@@ -1,6 +1,7 @@
 {
   "state": "in_progress; signed candidate",
   "version": 1794270237,
+  "distributed_baseline": 1794569619,
   "package": "com.local.client.lab",
   "launcher_name": "RLLM",
   "signing_certificate_sha256": "ba3d016eb002221f6305378f9efe9b7dd9531a525bad8044cedd2cf63a3dbbd5",

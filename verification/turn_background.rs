@@ -6,7 +6,18 @@ use std::process::Command;
 
 use twin::{obj, report_value, s, Value};
 
-const SCOPE: &str = "The turn-promotion contract read from the real manifest, the real Activity and service sources, and read back out of the packaged APK with the real linker and dexdump: declared promotion type, permission count, wake-lock window, held-reply publication and the tap-to-conversation route. No device is attached, so the platform behaviour of a refused background start, the per-app foreground budget and a real notification delivery are asserted as source contract only, not observed on hardware.";
+const SCOPE: &str = "The turn-promotion contract read from the real manifest, the real Activity and service sources, the real core sources, and read back out of the packaged APK with the real linker and dexdump: the process-scoped owner of a turn, the durable request identity of a turn and its holder token, the admission decision and the lease, the single user-visible notice of a lost protection, the held reply that survives a recreation and a later grant, and the tap-to-conversation route. No device is attached, so the platform behaviour of a refused background start, the per-app foreground budget, Home, screen-off, process pressure, task removal and a real notification delivery are asserted as source contract only, not observed on hardware.";
+
+/// The Java class the turn owner is compiled into. The Java package is fixed by
+/// the tree (platform/com/local/client) and is what the dex payload carries;
+/// only the APPLICATION package differs between the shipped forms.
+const TURN_SERVICE_CLASS: &str = "com.local.client.TurnService";
+/// The services that existed before the turn owner and must survive beside it.
+const PRIOR_SERVICE_CLASSES: [&str; 3] = [
+    "com.local.client.VoiceSession",
+    "com.local.client.Execution",
+    "com.local.client.Gateway",
+];
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -48,14 +59,17 @@ fn run(project: &Path, apk_argument: Option<&str>) -> Vec<String> {
     check(
         &mut passed,
         "the promotion is started from the model-effect path and asks once for reply permission",
-        activity.contains("turnActive=true;startRateClock(token,e.optString(\"model_ticket\"),started);protectionNoted=false;try{if(TurnService.begin(this,e.optString(\"model_ticket\"),started,turnLease(e),\"Replying\")==TurnService.REFUSED)turnProtectionLost();}catch(Exception unavailable){turnProtectionLost();}askReplyNotifications();"),
+        activity.contains("final boolean model=kind.equals(\"network\")&&e.optString(\"purpose\").equals(\"model\");")
+            && activity.contains("if(model){turnActive=true;turnTicket=e.optString(\"model_ticket\");startRateClock(token,turnTicket,started);protectionNoted=false;try{startModelTurn(e,token,started);}catch(Exception unavailable){turnProtectionLost(\"\");}askReplyNotifications();}")
+            && activity.contains("private void startModelTurn(JSONObject effect,int token,long started)throws Exception{"),
     );
     check(
         &mut passed,
         "the promotion holds a partial wake lock for the turn window and releases it at the deadline",
         service.contains("PowerManager.PARTIAL_WAKE_LOCK,\"rllm:turn\"")
             && service.contains("wake.setReferenceCounted(false);wake.acquire(lease);")
-            && service.contains("if(elapsed>=lease){stopSelf();return;}"),
+            && service.contains("JSONObject tick=tick(SystemClock.elapsedRealtime()-leaseSince);")
+            && service.contains("if(tick.optBoolean(\"expired\")){expire();return;}"),
     );
     check(
         &mut passed,
@@ -75,7 +89,7 @@ fn run(project: &Path, apk_argument: Option<&str>) -> Vec<String> {
             && service.contains("long next=leaseOf(window);")
             && service.contains("static long leaseOf(long window)throws Exception")
             && service.contains("\"turn_clock\"")
-            && service.contains("return value.getString(\"text\");")
+            && service.contains("return value.getLong(\"lease_ms\");")
             && !service.contains("Math.max(MIN_LEASE")
             && !service.contains("MIN_LEASE=")
             && !service.contains("MAX_LEASE=")
@@ -86,18 +100,18 @@ fn run(project: &Path, apk_argument: Option<&str>) -> Vec<String> {
     check(
         &mut passed,
         "a core miss supplies no lease and does not substitute the requested timeout",
-        activity.contains("private long turnLease(JSONObject effect)throws Exception{return TurnService.leaseOf(effect.optLong(\"timeout_ms\",120000L));}")
-            && activity.contains("catch(Exception unavailable){turnProtectionLost();}")
+        activity.contains("long window=effect.optLong(\"timeout_ms\",120000L);")
+            && activity.contains("catch(Exception unavailable){turnProtectionLost(\"\");}")
             && !activity.contains("return requested")
             && !activity.contains("Math.max(30000L,Math.min(600000L")
-            && service.contains("if(!intent.hasExtra(EXTRA_LEASE)){lost();if(openTicket(value))live=null;stop();return START_NOT_STICKY;}")
-            && !service.contains("getLongExtra(EXTRA_LEASE,120000L)")
+            && service.contains("if(!intent.hasExtra(EXTRA_WINDOW)){lost();stop();return START_NOT_STICKY;}")
+            && !service.contains("getLongExtra(EXTRA_WINDOW,120000L)")
             && !service.contains("Math.max(MIN_LEASE"),
     );
 
     let lease_line = activity
         .split('\n')
-        .find(|line| line.contains("private long turnLease"))
+        .find(|line| line.contains("optLong(\"timeout_ms\",120000L)"))
         .unwrap_or("");
     let transport_line = activity
         .split('\n')
@@ -153,14 +167,15 @@ fn run(project: &Path, apk_argument: Option<&str>) -> Vec<String> {
     check(
         &mut passed,
         "a chained model effect re-extends the live promotion instead of starting a second one",
-        service.contains("if(service!=null&&service.active){live=new Ticket(ticket);try{service.extend(ticket,started,lease,label);return HELD;}catch(Exception refused){if(openTicket(ticket))live=null;service.stop();return REFUSED;}}")
-            && service.contains("if(active){try{extend(value,from,window,text);}catch(Exception refused){lost();if(openTicket(value))live=null;stop();}return START_NOT_STICKY;}"),
+        service.contains("if(service!=null&&service.active){")
+            && service.contains("try{service.extend(value,holderToken,from,window,cadenceMs,text);return HELD;}")
+            && service.contains("if(active){try{extend(value,holderToken,from,window,cadenceMs,text);}catch(Exception refused){lost();}return START_NOT_STICKY;}"),
     );
     let refuse_at = service
-        .find("if(!openTicket(value)){if(!(active&&openTicket(ticket)))stopSelf(id);return START_NOT_STICKY;}")
+        .find("if(!openTicket(value,holderToken)){stopSelf(id);return START_NOT_STICKY;}")
         .unwrap_or(usize::MAX);
     let absent_at = service
-        .find("if(!intent.hasExtra(EXTRA_LEASE)){lost();if(openTicket(value))live=null;stop();return START_NOT_STICKY;}")
+        .find("if(!intent.hasExtra(EXTRA_WINDOW)){lost();stop();return START_NOT_STICKY;}")
         .unwrap_or(usize::MAX);
     let promote_at = service
         .find("startForeground(PROGRESS_ID,notification,ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);")
@@ -169,7 +184,7 @@ fn run(project: &Path, apk_argument: Option<&str>) -> Vec<String> {
         .find("wake.setReferenceCounted(false);wake.acquire(lease);")
         .unwrap_or(0);
     let extend_check = service
-        .find("if(!openTicket(value))throw new IllegalStateException(\"Turn ticket is not admitted\");")
+        .find("if(!openTicket(value,holderToken))throw new IllegalStateException(\"Turn ticket is not admitted\");")
         .unwrap_or(usize::MAX);
     let extend_acquire = service
         .find("wake.acquire(next);")
@@ -177,7 +192,8 @@ fn run(project: &Path, apk_argument: Option<&str>) -> Vec<String> {
     check(
         &mut passed,
         "a start that arrives after its ticket was retired never promotes or takes the wake lock",
-        service.contains("static void finish(){live=null;TurnService service=current;if(service!=null)service.stop();}")
+        service.contains("static void release(String value,String holderToken){")
+            && service.contains("if(value==null||holderToken==null||!value.equals(held.ticket)||!holderToken.equals(held.holder))return;")
             && refuse_at < absent_at
             && absent_at < promote_at
             && refuse_at < acquire_at
@@ -208,20 +224,25 @@ fn run(project: &Path, apk_argument: Option<&str>) -> Vec<String> {
     check(
         &mut passed,
         "the promotion is released on every turn-ending path",
-        activity.matches("TurnService.finish()").count() >= 4,
+        activity.matches("finishTurn()").count() >= 3
+            && activity.contains("finally{TurnService.release(value,holderToken);turnTicket=\"\";turnHolder=\"\";}")
+            && !activity.contains("TurnService.finish()"),
     );
     check(
         &mut passed,
         "a reply that lands while backgrounded is held and then drained when notifications are allowed",
-        activity.contains("if(!ratePaused)return;\n        pendingReplyTitle=title;pendingReplyBody=body.trim();pendingReplyChat=conversation;\n        publishPendingReply();")
-            && activity.contains("if(!TurnService.notificationsAllowed(this))return;")
-            && activity.contains("TurnService.post(this,title,body,chat);"),
+        activity.contains("JSONObject result=TurnService.publish(state,body,conversation,value,failed,ratePaused,TurnService.notificationsAllowed(this));")
+            && activity.contains("if(result.optString(\"decision\").equals(\"publish\"))postReply(result);")
+            && !activity.contains("pendingReplyTitle")
+            && read(project, "core/lib.rs").contains("state_put(&mut st, \"turn_pending\","),
     );
     check(
         &mut passed,
         "the held reply is drained on resume and after the permission result arrives",
-        activity.contains("if(code==56)publishPendingReply();")
-            && activity.contains("refreshRateClock();openRequestedConversation();"),
+        activity.contains("if(code==56)deliverPendingAnnouncement();")
+            && activity.contains("deliverPendingAnnouncement();dispatch(\"phone_access_status\");refreshRateClock();openRequestedConversation();")
+            && activity.contains("JSONObject result=TurnService.drain(state,TurnService.notificationsAllowed(this));")
+            && !activity.contains("pendingReplyTitle=\"\""),
     );
     check(
         &mut passed,
@@ -239,6 +260,168 @@ fn run(project: &Path, apk_argument: Option<&str>) -> Vec<String> {
             + service.matches("catch(RuntimeException retired)").count()
             >= 5
             && service.contains("catch(RuntimeException unavailable){/* A refused notification never blocks the committed reply. */}"),
+    );
+
+    // --- The owner, the durable identity and the one notice (F04, F03-TURN-SCOPE). ---
+    let operation_source = read(project, "core/operation.rs");
+    let application_source = read(project, "core/application.rs");
+    let detach_line = service
+        .split('\n')
+        .find(|line| line.contains("static void detach(Activity activity){"))
+        .unwrap_or("");
+    let interrupt_line = operation_source
+        .split('\n')
+        .find(|line| line.contains("pub(super) fn interrupt("))
+        .unwrap_or("");
+    let rebind_block = activity
+        .split("private void rebindTurn(){")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or("");
+    let lost_literal = clock
+        .split("const TURN_PROTECTION_LOST: &str = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("")
+        .to_string();
+    check(
+        &mut passed,
+        "the model transport runs on the process-scoped owner, so the view can go while the turn runs",
+        activity.contains("final java.util.concurrent.ExecutorService lane=model?TurnService.workers():workers;")
+            && activity.contains("final java.util.concurrent.ScheduledExecutorService laneDeadlines=model?TurnService.deadlines():deadlines;")
+            && activity.contains("(model?TurnService.resolver():resolution).address(")
+            && service.contains("private static final ExecutorService WORKERS=")
+            && service.contains("private static final ScheduledExecutorService DEADLINES=")
+            && service.contains("private static final Resolution RESOLVER=new Resolution();"),
+    );
+    check(
+        &mut passed,
+        "the owner claims the transport token and the socket of the model turn, and its token space cannot collide with the view's",
+        activity.contains("if(model)TurnService.track(token,raw);else activeConnections.add(raw);")
+            && activity.contains("if(model)TurnService.untrack(token,raw);else activeConnections.remove(raw);")
+            && service.contains("static void track(int token,Socket socket){")
+            && service.contains("static int nextToken(){return -TOKENS.incrementAndGet();}")
+            && activity.contains("private boolean alive(int token){return (!closed&&token==generation)||TurnService.alive(token);}"),
+    );
+    check(
+        &mut passed,
+        "a destroyed view detaches from the turn and leaves the live scope alone",
+        activity.contains("@Override protected void onDestroy(){VoiceSession.release(this);TurnService.detach(this);")
+            && !activity.contains("TurnService.finish()")
+            && !detach_line.is_empty()
+            && !detach_line.contains("live=null")
+            && service.contains("static void detach(Activity activity){Activity held=owner.get();if(held==activity)owner=new WeakReference<>(null);}"),
+    );
+    check(
+        &mut passed,
+        "a recreated view re-binds to the live turn by its durable identity instead of starting a second turn",
+        activity.contains("dispatch(\"resume\",recovered);rebindTurn();")
+            && activity.contains("private void rebindTurn(){")
+            && activity.contains("JSONObject result=TurnService.rebind(state);")
+            && service.contains("static JSONObject rebind(JSONObject state)throws Exception{")
+            && clock.contains("\"rebind\" => turn_rebind(v),")
+            && clock.contains("state_put(&mut st, \"model_expected\", s(&live));"),
+    );
+    check(
+        &mut passed,
+        "a returning view adopts the running turn and never issues the request again",
+        !rebind_block.is_empty()
+            && !rebind_block.contains("TurnService.begin(")
+            && !rebind_block.contains("startModelTurn(")
+            && rebind_block.contains("TurnService.rebind(state)")
+            && rebind_block.contains("TurnService.take(turnTicket)"),
+    );
+    check(
+        &mut passed,
+        "the durable identity and the held reply live in the committed state, not in the view's fields",
+        clock.contains("state_put(st, \"turn_expected\", Null);")
+            && clock.contains("\"turn_expected\",")
+            && clock.contains("state_put(&mut st, \"turn_pending\",")
+            && activity.contains("private String turnTicket=\"\",turnHolder=\"\";")
+            && !activity.contains("pendingReplyTitle")
+            && !activity.contains("pendingReplyBody")
+            && !activity.contains("pendingReplyChat"),
+    );
+    check(
+        &mut passed,
+        "the state the core returns is committed, so the identity survives the view that carried it",
+        activity.contains("try{save(next);state=next;TurnService.remember(next);}catch(Throwable ignored){}")
+            && service.contains("static void remember(JSONObject state){remembered=state;}"),
+    );
+    check(
+        &mut passed,
+        "the expiry notice and the refused-start notice reach the user as the same string",
+        !lost_literal.is_empty()
+            && lost_literal == "Background protection was lost. The turn still runs."
+            && application_source.contains(&format!("put(&mut st,\"notice\",s(\"{lost_literal}\"))"))
+            && service.contains("private void expire(){")
+            && service.contains("lost(notice);")
+            && service.contains("private static void lost(String notice){Activity activity=owner.get();if(activity!=null)activity.turnProtectionLost(notice);}")
+            && activity.contains("void turnProtectionLost(String notice){"),
+    );
+    check(
+        &mut passed,
+        "the lease expiry reaches the user through the lost bridge instead of ending silently",
+        service.contains("if(tick.optBoolean(\"expired\")){expire();return;}")
+            && service.contains("try{notice=expireNotice().optString(\"notice\");}catch(Exception unavailable){}")
+            && service.contains("lost(notice);")
+            && !service.contains("if(elapsed>=lease){stopSelf();return;}"),
+    );
+    check(
+        &mut passed,
+        "the reply limit, the titles and the channels are owned by the core, not by the platform",
+        clock.contains("const TURN_REPLY_LIMIT: usize = 600;")
+            && clock.contains("if trimmed.chars().count() <= TURN_REPLY_LIMIT {")
+            && clock.contains("const TURN_REPLY_TITLE: &str = \"RLLM reply\";")
+            && clock.contains("const TURN_FAILED_TITLE: &str = \"RLLM turn failed\";")
+            && clock.contains("const TURN_PROGRESS_TITLE: &str = \"RLLM is working\";")
+            && clock.contains("const TURN_REPLY_CHANNEL: &str = \"replies\";")
+            && !activity.contains("substring(0,600)")
+            && !activity.contains("substring(0, 600)")
+            && !service.contains("substring(0,600)")
+            && !service.contains("substring(0, 600)"),
+    );
+    check(
+        &mut passed,
+        "the platform half of the turn reaches the core through one typed operation and no second call site",
+        service.contains("new JSONObject().put(\"op\",\"turn\").put(\"action\",action)")
+            && service.matches("put(\"op\",\"turn\")").count() == 1
+            && !activity.contains("put(\"op\",\"turn\"")
+            && service.contains("private static JSONObject call(String action,JSONObject fields)throws Exception{"),
+    );
+    check(
+        &mut passed,
+        "the admission, the lease and the holder token are decided by the core, and the platform only realizes the decision",
+        activity.contains("JSONObject admitted=TurnService.begin(state,value,window,started);")
+            && activity.contains("if(admitted.optString(\"decision\").equals(\"refused\")){turnProtectionLost(\"\");return;}")
+            && activity.contains("turnHolder=admitted.optString(\"holder\");")
+            && activity.contains("if(!renewed.optBoolean(\"extended\")){turnProtectionLost(\"\");return;}")
+            && clock.contains("\"begin\" => turn_begin(v),")
+            && clock.contains("\"extend\" => turn_extend(v),"),
+    );
+    check(
+        &mut passed,
+        "the identity is retired only by the holder that owns it, so a stale teardown leaves a newer live turn alone",
+        clock.contains("&& held_holder == holder;")
+            && clock.contains("&& turn_holder_identity(&st) == holder;")
+            && service.contains("static void release(String value,String holderToken){")
+            && service.contains("if(value==null||holderToken==null||!value.equals(held.ticket)||!holderToken.equals(held.holder))return;")
+            && activity.contains("finally{TurnService.release(value,holderToken);"),
+    );
+    check(
+        &mut passed,
+        "an interrupted turn keeps its durable identity, so a returning view can still re-bind to it",
+        !interrupt_line.is_empty()
+            && interrupt_line.contains("retire(&text(get(st,\"operation_expected\"),\"ticket\"))")
+            && !interrupt_line.contains("turn_expected")
+            && operation_source.contains("a_running_turn_keeps_its_durable_identity_through_an_interrupt"),
+    );
+    check(
+        &mut passed,
+        "a turn whose remote completion is uncertain is never replayed",
+        clock.contains("const TURN_UNCERTAIN: &str = \"The previous turn did not finish. Nothing was replayed.\";")
+            && clock.contains("(\"decision\", s(\"uncertain\"))")
+            && activity.contains("}else if(decision.equals(\"uncertain\")){"),
     );
 
     let apk = subject(project, apk_argument);
@@ -279,22 +462,30 @@ fn packaged_checks(
         tree.status.success(),
     );
     let xml = String::from_utf8_lossy(&tree.stdout).into_owned();
-    let at = xml.find("name(0x01010003)=\"com.local.client.TurnService\"");
+    // A packaged manifest spells a component the way the packager wrote it: the
+    // tree's own manifest declares `.TurnService`, the Lab render expands it to
+    // `com.local.client.TurnService`, and the link step keeps whichever spelling
+    // it was handed. The declared name is therefore resolved against the
+    // packaged package attribute before anything is compared, so this leg binds
+    // the class the artifact declares in either shipped form instead of one
+    // spelling of it.
+    let package = manifest_package(&xml);
+    let services = packaged_services(&xml, package.as_deref());
+    let resolved: Vec<&str> = services
+        .iter()
+        .filter_map(|service| service.resolved.as_deref())
+        .collect();
     check(
         passed,
         "the packaged application declares the turn service that outlives focus",
-        at.is_some(),
+        resolved.contains(&TURN_SERVICE_CLASS),
     );
-    let block = at
-        .map(|position| {
-            xml[position..]
-                .lines()
-                .take(5)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
+    let turn_block = services
+        .iter()
+        .find(|service| service.resolved.as_deref() == Some(TURN_SERVICE_CLASS))
+        .map(|service| service.block.clone())
         .unwrap_or_default();
-    let promoted = foreground_service_type(&block);
+    let promoted = foreground_service_type(&turn_block);
     check(
         passed,
         "the packaged turn service is promoted as dataSync",
@@ -306,13 +497,16 @@ fn packaged_checks(
         xml.contains("android.permission.FOREGROUND_SERVICE_DATA_SYNC")
             && xml.matches("E: uses-permission").count() == 15,
     );
+    let distinct: BTreeSet<&str> = resolved.iter().copied().collect();
     check(
         passed,
         "the packaged service set keeps the three prior services beside the turn service",
-        xml.matches("E: service ").count() == 4
-            && ["com.local.client.VoiceSession", "com.local.client.Execution", "com.local.client.Gateway"]
+        services.len() == 4
+            && distinct.len() == 4
+            && distinct.contains(TURN_SERVICE_CLASS)
+            && PRIOR_SERVICE_CLASSES
                 .iter()
-                .all(|name| xml.contains(name)),
+                .all(|name| distinct.contains(*name)),
     );
 
     let names = archive_names(apk);
@@ -338,6 +532,24 @@ fn packaged_checks(
         check(passed, &format!("dexdump reads {name}"), read_out.status.success());
         dump.push_str(&String::from_utf8_lossy(&read_out.stdout));
     }
+
+    // The manifest declaration and the dex payload have to name the same class.
+    // A service the manifest declares but the dex does not carry is an
+    // application that cannot start its own owner, and no string comparison in
+    // the manifest can see that: the class names have to be resolved first.
+    let descriptors = class_descriptors(&dump);
+    check(
+        passed,
+        "the packaged service declarations resolve to the classes the dex carries",
+        !services.is_empty()
+            && services.iter().all(|service| {
+                service
+                    .resolved
+                    .as_deref()
+                    .map(|class| descriptors.contains(&class.replace('.', "/")))
+                    .unwrap_or(false)
+            }),
+    );
 
     let service_methods = methods(&dump, "TurnService");
     let required_service = [
@@ -367,8 +579,12 @@ fn packaged_checks(
     let required_activity = [
         "turnSettled",
         "publishReply",
-        "publishPendingReply",
-        "turnLease",
+        "deliverPendingAnnouncement",
+        "postReply",
+        "startModelTurn",
+        "rebindTurn",
+        "finishTurn",
+        "turnState",
         "turnProtectionLost",
         "askReplyNotifications",
         "refreshRateClock",
@@ -440,6 +656,125 @@ fn rate_clock_pattern(activity: &str) -> bool {
         base = end;
     }
     false
+}
+
+/// One `<service>` element of a packaged manifest: the class it resolves to
+/// and the element's own lines, which carry its foreground-service type.
+struct PackagedService {
+    resolved: Option<String>,
+    block: String,
+}
+
+/// The application package a packaged manifest declares. A relative component
+/// name is resolved against it, so the leg reads a manifest that keeps the
+/// relative spelling as well as one that spells every name out.
+fn manifest_package(xml: &str) -> Option<String> {
+    attribute_value(xml, "A: package=\"")
+}
+
+/// Reads the value of `needle="…"` out of one line of linker output.
+fn attribute_value(text: &str, needle: &str) -> Option<String> {
+    let start = text.find(needle)? + needle.len();
+    let end = text[start..].find('"')? + start;
+    Some(text[start..end].to_string())
+}
+
+/// The `<service>` elements of a packaged manifest, in the order the linker
+/// emitted them. The element's own attributes are the lines indented one level
+/// below it; a nested element's attributes sit deeper and are not its own.
+fn packaged_services(xml: &str, package: Option<&str>) -> Vec<PackagedService> {
+    let lines: Vec<&str> = xml.lines().collect();
+    let mut services = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = lines[index];
+        if !line.contains("E: service ") {
+            index += 1;
+            continue;
+        }
+        let indent = leading_spaces(line);
+        let mut own: Vec<&str> = Vec::new();
+        let mut block: Vec<&str> = vec![line];
+        let mut next = index + 1;
+        while next < lines.len() {
+            let candidate = lines[next];
+            if candidate.trim().is_empty() {
+                break;
+            }
+            let candidate_indent = leading_spaces(candidate);
+            if candidate_indent <= indent {
+                break;
+            }
+            block.push(candidate);
+            if candidate_indent == indent + 2 && candidate.trim_start().starts_with("A: ") {
+                own.push(candidate);
+            }
+            next += 1;
+        }
+        let declared = own
+            .iter()
+            .find_map(|entry| attribute_value(entry, "name(0x01010003)=\""))
+            .unwrap_or_default();
+        let resolved = package.and_then(|value| resolve_component(value, &declared));
+        services.push(PackagedService {
+            resolved,
+            block: block.join("\n"),
+        });
+        index = next;
+    }
+    services
+}
+
+/// Resolves a declared component name into the class it names. A name that
+/// starts with a dot is relative to the application package; a name that
+/// carries a package of its own is already qualified. A bare name is neither,
+/// and stays unresolved rather than being guessed at.
+fn resolve_component(package: &str, declared: &str) -> Option<String> {
+    if declared.is_empty() {
+        return None;
+    }
+    if let Some(rest) = declared.strip_prefix('.') {
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(format!("{package}.{rest}"));
+    }
+    if declared.contains('.') {
+        return Some(declared.to_string());
+    }
+    None
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// The class descriptors a dex payload carries, in the `com/local/client/…`
+/// form a dotted class name resolves into.
+fn class_descriptors(dump: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for section in dump.split("Class descriptor") {
+        let head = section
+            .trim_start()
+            .strip_prefix(':')
+            .unwrap_or("")
+            .trim_start();
+        let Some(rest) = head.strip_prefix('\'').and_then(|value| value.strip_prefix('L')) else {
+            continue;
+        };
+        // dexdump closes a class descriptor with `;'`, never `';`.
+        let Some(end) = rest
+            .find(';')
+            .filter(|at| rest.as_bytes().get(at + 1) == Some(&b'\''))
+        else {
+            continue;
+        };
+        if rest[..end].contains('\'') {
+            continue;
+        }
+        found.insert(rest[..end].to_string());
+    }
+    found
 }
 
 fn foreground_service_type(block: &str) -> Option<String> {

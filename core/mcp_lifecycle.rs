@@ -8,7 +8,7 @@ pub(super) fn plan(context:&Json,session:&str,cancel:bool)->Result<Json>{
     if session.len()>256||!session.bytes().all(|b|(0x21..=0x7e).contains(&b)){return Err("Invalid MCP lifecycle session".into());}
     let mut headers=vec![("Accept","application/json, text/event-stream".into())];
     if context.get("request").and_then(Json::text)!=Ok("initialize"){headers.push(("MCP-Protocol-Version",version.into()));}
-    if !key.is_empty(){headers.push(("Authorization",format!("Bearer {key}")));}
+    if let Some(token)=network::mcp_bearer_token(&key)?{headers.push(network::mcp_authorization_header(&token)?);}
     if !session.is_empty(){headers.push(("Mcp-Session-Id",session.into()));}
     if context.get("request").is_ok(){super::mcp_identity::captured(context)?;}
     let mut requests=Vec::new();

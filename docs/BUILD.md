@@ -24,10 +24,12 @@ Run `bash project/RLLM/tools/build-tools.sh` from the workspace root, then `proj
 ## Complete APK
 
 ```bash
-CLIENT_VARIANT=lab CLIENT_SIGNING_DIR=/private/rllm-identity CLIENT_VERSION_CODE=$(date +%s) bash package.sh
+CLIENT_VARIANT=lab CLIENT_SIGNING_DIR=/private/rllm-identity CLIENT_VERSION_CODE=$(output/tools/apk --next-version-code) bash package.sh
 ```
 
 This builds both Android ABIs, JNI, Android resources and Java/DEX, packages the full APK, applies16KiB alignment and signs with the retained authorized key. The final RLLM.apk path is printed under the UTC build-start directory. CLIENT_UNSIGNED=1 allows local compilation checks and yields RLLM-unsigned.apk; it is not an installable update. The matching signed APK is delivered separately from the source ZIP.
+
+The release number is not read from the wall clock. `output/tools/apk --next-version-code` returns the first version code strictly above the distributed baseline recorded in PUBLICATION-MANIFEST.json, so the number advances by construction and the same invocation yields the same code on any host that holds the record. A code at or below the baseline is refused by name before any toolchain or build directory is touched.
 
 ## Current signing identity
 
@@ -81,7 +83,7 @@ Before signing, the build runs tools/build-tools.sh to compile the native packag
 
 Tool recovery also verifies persisted compiler archives after a parent-owned sequential write, file fsync, close and rename, then verifies them again before extraction. One bounded download retry is allowed. Rejected cache bytes are retained under distinct names; failed or truncated downloads cannot be reported as restored tools. This repairs an observed recovery where two target standard-library archives became truncated after the old downloader reported success.
 
-The current check runner contains 69 ordered groups. Packaging compares the complete ordered runner inventory and every report mapping rather than an older fixed group count. New transport groups are included in counts and retained reports. Published-controller provenance must name the actual verified source archive and hash the actual executable; it must not describe a different published build. Missing historical comparison results remain blocking or explicitly unavailable under the existing candidate policy; they are never replaced by current-controller results. These are build-time controls only.
+The current check runner contains 72 ordered groups. Packaging compares the complete ordered runner inventory and every report mapping rather than an older fixed group count. New transport groups are included in counts and retained reports. Published-controller provenance must name the actual verified source archive and hash the actual executable; it must not describe a different published build. Missing historical comparison results remain blocking or explicitly unavailable under the existing candidate policy; they are never replaced by current-controller results. These are build-time controls only.
 
 The credential-rotation group exercises malformed refresh responses through actual local HTTP authorization/storage peers. Its preceding-controller reproduction is recorded separately; source token validation never depends on those development results.
 

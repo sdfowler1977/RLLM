@@ -2407,7 +2407,7 @@ fn event_inner(v: &Json) -> Result<Json> {
                     if web_callback&&text(&web_context,"tool")!="web_read"{web_failure_kind=Some("response");}
                     if ["drive_update_write", "drive_update_confirm"].contains(&text(inputs, "purpose").as_str()) {
                         format!("{error} Previous contents were saved at {}. The requested update is not confirmed.", text(get(&st, "drive_revision"), "backup"))
-                    } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{error} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.")} else { error }
+                    } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{error} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.")} else if text(inputs,"purpose").starts_with("mcp_client_") {harness::mcp_client_http_error(&st,&bytes,&error)} else { error }
                 })?;
                 if text(inputs, "purpose") == "drive_tool_folder" && status != 201 {
                     return Err(format!(

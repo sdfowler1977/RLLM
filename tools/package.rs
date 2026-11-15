@@ -17,10 +17,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "\
 usage: package --destination DESTINATION [--candidate] [--dry-run]
+       package --release-numbering [--apply]
 
 --destination DIRECTORY   publication directory (created if needed)
 --candidate               allow the single binary_flow gap
 --dry-run                 check and print artifact sizes, write nothing inside the destination
+--release-numbering       print the release numbering this publication would record, and refuse a
+                          release number that may not be recorded downward
+--apply                   write the advanced release numbering into the publication record
 ";
 
 fn refuse(message: &str) -> String {
@@ -1508,6 +1512,122 @@ fn j_str(value: &str) -> Json {
     Json::Str(value.to_string())
 }
 
+// The monotone record: a release number may only ever grow. The record carries
+// the version that was published last and the distributed baseline every later
+// release must be at or above, so a version below either of them is refused
+// with both values named instead of quietly lowering the floor. The advance
+// records the greater of the recorded baseline and the incoming version, so the
+// recorded floor never moves backwards, and a record that carries no baseline
+// yet records the incoming version as its first baseline.
+//
+// The two guards and the advance live in one function so the publisher's route
+// and this function are the same mechanism: a guard that is only reachable
+// through a route is a guard no unit case can convict.
+fn monotone_record(manifest: &mut Json, incoming_version: i128) -> Result<i128, String> {
+    if let Some(recorded) = get(manifest, "version").and_then(as_i128) {
+        if incoming_version < recorded {
+            return Err(refuse(&format!(
+                "Version {incoming_version} is below the recorded version {recorded}; a release may not be recorded downward"
+            )));
+        }
+    }
+    let recorded_baseline = get(manifest, "distributed_baseline").and_then(as_i128);
+    if let Some(baseline) = recorded_baseline {
+        if incoming_version < baseline {
+            return Err(refuse(&format!(
+                "Version {incoming_version} is below the distributed baseline {baseline}; a release may not be recorded downward"
+            )));
+        }
+    }
+    let next_baseline = recorded_baseline.map(|value| value.max(incoming_version)).unwrap_or(incoming_version);
+    upsert(
+        manifest,
+        "distributed_baseline",
+        j_int(i64::try_from(next_baseline).map_err(|_| refuse("distributed baseline"))?),
+    )?;
+    Ok(next_baseline)
+}
+
+// The release numbering of one publication: the version the release carries,
+// the version the record published last, the distributed baseline every later
+// release must be at or above, and the baseline the record carries after this
+// release. The monotone rule lives in monotone_record; this function is the
+// one place that reads the record, applies the rule and reports the result,
+// so the publish route and the release-numbering route are the same mechanism
+// and a guard that one route applies is the guard the other route applies.
+struct ReleaseNumbering {
+    incoming: i128,
+    recorded_version: Option<i128>,
+    recorded_baseline: Option<i128>,
+    next_baseline: i128,
+}
+
+fn release_numbering(manifest: &mut Json, incoming_version: i128) -> Result<ReleaseNumbering, String> {
+    let recorded_version = get(manifest, "version").and_then(as_i128);
+    let recorded_baseline = get(manifest, "distributed_baseline").and_then(as_i128);
+    let next_baseline = monotone_record(manifest, incoming_version)?;
+    Ok(ReleaseNumbering {
+        incoming: incoming_version,
+        recorded_version,
+        recorded_baseline,
+        next_baseline,
+    })
+}
+
+// The release numbering as the publisher's own route reports it. The route
+// reads the release number the inspected APK carries and the record the
+// publication owns, so it settles the release number without a build, without
+// the toolchain and without walking the tree.
+fn release_numbering_route(root: &Path, apply: bool) -> Result<String, String> {
+    let apk = read_required(root, "output/checks/apk.json")?;
+    let version_value = get(&apk, "version")
+        .ok_or_else(|| refuse("output/checks/apk.json version"))?
+        .clone();
+    let incoming_version = as_i128(&version_value).ok_or_else(|| refuse("output/checks/apk.json version"))?;
+    let manifest_path = root.join("PUBLICATION-MANIFEST.json");
+    let manifest_text = fs::read_to_string(&manifest_path).map_err(|_| refuse("PUBLICATION-MANIFEST.json absent"))?;
+    let mut manifest = parse_json(&manifest_text).map_err(|err| refuse(&format!("PUBLICATION-MANIFEST.json {err}")))?;
+    let numbering = release_numbering(&mut manifest, incoming_version)?;
+    if apply {
+        write_record(&manifest_path, json_text(&manifest).as_bytes())?;
+    }
+    Ok(release_numbering_text(&numbering, apply))
+}
+
+// The record is replaced by a rename, so a reader never sees a half-written
+// record.
+fn write_record(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temporary = path.with_extension("json.release-tmp");
+    fs::write(&temporary, bytes).map_err(|_| refuse(&format!("{} is unwritable", temporary.display())))?;
+    fs::rename(&temporary, path).map_err(|_| refuse(&format!("{} could not be replaced", path.display())))?;
+    Ok(())
+}
+
+fn release_numbering_text(numbering: &ReleaseNumbering, applied: bool) -> String {
+    let mut members: Vec<(String, Json)> = vec![(
+        "incoming_version".to_string(),
+        j_int(i64::try_from(numbering.incoming).unwrap_or(i64::MAX)),
+    )];
+    if let Some(recorded) = numbering.recorded_version {
+        members.push((
+            "recorded_version".to_string(),
+            j_int(i64::try_from(recorded).unwrap_or(i64::MAX)),
+        ));
+    }
+    if let Some(recorded) = numbering.recorded_baseline {
+        members.push((
+            "recorded_distributed_baseline".to_string(),
+            j_int(i64::try_from(recorded).unwrap_or(i64::MAX)),
+        ));
+    }
+    members.push((
+        "next_distributed_baseline".to_string(),
+        j_int(i64::try_from(numbering.next_baseline).unwrap_or(i64::MAX)),
+    ));
+    members.push(("applied".to_string(), Json::Bool(applied)));
+    json_text(&Json::Obj(members))
+}
+
 fn refuse_groups_absent() -> String {
     refuse("tools/harness.rs absent; expected const GROUPS")
 }
@@ -1840,6 +1960,7 @@ const HYPHEN_PAIRS: &[&str] = &[
     "mcp_history",
     "self_rebuild",
     "rrsi_loop",
+    "release_numbering",
 ];
 
 fn report_pairs() -> Vec<(String, String)> {
@@ -2192,7 +2313,7 @@ const TOOL_PYTHON: &[ToolPython] = &[
 
 // Both ceilings are the measured verification/ totals after every Python leg
 // that a native twin replaced was deleted. Measured against the runner's own
-// inventory: 71 groups in GROUPS, 70 of them with no verification/<name>.py
+// inventory: 72 groups in GROUPS, 71 of them with no verification/<name>.py
 // left, 2 files and 114 lines still present (one wired group, history_migration,
 // plus live_web.py, which is not a wired group). A larger file count or line
 // count refuses; a smaller count still passes. The ceilings move down with every
@@ -2714,6 +2835,23 @@ struct PublishOptions<'a> {
 fn prepare(opts: &PublishOptions<'_>) -> Result<Plan, String> {
     let root = opts.root;
     let apk = read_required(root, "output/checks/apk.json")?;
+    // The release numbering is settled before anything else is read. A release
+    // number that may not be recorded downward is refused before the tree is
+    // walked, before the connected groups are counted and before a single
+    // artifact is produced, so the refusal costs nothing and names the two
+    // values that collide.
+    let version_value = get(&apk, "version")
+        .ok_or_else(|| refuse("output/checks/apk.json version"))?
+        .clone();
+    let incoming_version = as_i128(&version_value).ok_or_else(|| refuse("output/checks/apk.json version"))?;
+    let manifest_path = root.join("PUBLICATION-MANIFEST.json");
+    let manifest_text = fs::read_to_string(&manifest_path).map_err(|_| refuse("PUBLICATION-MANIFEST.json absent"))?;
+    let mut manifest = parse_json(&manifest_text).map_err(|err| refuse(&format!("PUBLICATION-MANIFEST.json {err}")))?;
+    // A release number may only ever grow. The record carries the version that
+    // was published last and the distributed baseline every later release must
+    // be at or above, so recording a downward version is refused with both
+    // values named instead of quietly lowering the floor.
+    let numbering = release_numbering(&mut manifest, incoming_version)?;
     let apk_path_text = json_string(get(&apk, "path").ok_or_else(|| refuse("output/checks/apk.json path"))?)
         .ok_or_else(|| refuse("output/checks/apk.json path"))?;
     let apk_path = PathBuf::from(&apk_path_text);
@@ -2803,7 +2941,6 @@ fn prepare(opts: &PublishOptions<'_>) -> Result<Plan, String> {
     if hex_digest(&sha256(&controller_bytes)) != controller_sha {
         return Err(refuse("Published comparator executable changed"));
     }
-    let version_value = get(&apk, "version").ok_or_else(|| refuse("output/checks/apk.json version"))?.clone();
     let version = show_scalar(&version_value)?;
     let bytes_text = show_scalar(get(&apk, "bytes").ok_or_else(|| refuse("output/checks/apk.json bytes"))?)?;
     let sha_text = declared_sha.clone();
@@ -2948,9 +3085,9 @@ fn prepare(opts: &PublishOptions<'_>) -> Result<Plan, String> {
         }
         return Err(refuse(&format!("Source differs from inspected APK inputs: {differ}")));
     }
-    let manifest_path = root.join("PUBLICATION-MANIFEST.json");
-    let manifest_text = fs::read_to_string(&manifest_path).map_err(|_| refuse("PUBLICATION-MANIFEST.json absent"))?;
-    let mut manifest = parse_json(&manifest_text).map_err(|err| refuse(&format!("PUBLICATION-MANIFEST.json {err}")))?;
+    // The record was read and the release numbering settled at the top of this
+    // function, before the tree was walked: the version that may not be
+    // recorded downward was refused there, with both values named.
     let published_name = format!("RLLM__Candidate-Application__{stamp}.apk");
     let source_name = format!("RLLM__Candidate-Source__{stamp}.zip");
     let sums_name = format!("RLLM__Candidate-Checksums__{stamp}.txt");
@@ -3062,6 +3199,13 @@ fn prepare(opts: &PublishOptions<'_>) -> Result<Plan, String> {
         Artifact { path: root.join("output/checks/packaged.json"), bytes: packaged },
     ];
     let mut preview = python_line;
+    preview.push_str(&format!(
+        "release numbering: incoming {}, recorded version {}, recorded distributed baseline {}, next distributed baseline {}\n",
+        numbering.incoming,
+        numbering.recorded_version.map(|value| value.to_string()).unwrap_or_else(|| "absent".to_string()),
+        numbering.recorded_baseline.map(|value| value.to_string()).unwrap_or_else(|| "absent".to_string()),
+        numbering.next_baseline
+    ));
     for artifact in before.iter().chain(std::iter::once(&apk_artifact)).chain(after.iter()) {
         push_preview(&mut preview, &artifact.path, &artifact.bytes);
     }
@@ -3109,15 +3253,19 @@ fn project_root() -> Result<PathBuf, String> {
 }
 
 struct Cli {
-    destination: PathBuf,
+    destination: Option<PathBuf>,
     candidate: bool,
     dry_run: bool,
+    release_numbering: bool,
+    apply: bool,
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli, i32> {
     let mut destination = None;
     let mut candidate = false;
     let mut dry_run = false;
+    let mut release_numbering = false;
+    let mut apply = false;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -3128,6 +3276,16 @@ fn parse_cli(args: &[String]) -> Result<Cli, i32> {
         }
         if arg == "--candidate" {
             candidate = true;
+            index += 1;
+            continue;
+        }
+        if arg == "--release-numbering" {
+            release_numbering = true;
+            index += 1;
+            continue;
+        }
+        if arg == "--apply" {
+            apply = true;
             index += 1;
             continue;
         }
@@ -3155,10 +3313,21 @@ fn parse_cli(args: &[String]) -> Result<Cli, i32> {
         return Err(2);
     }
     let Some(destination) = destination else {
+        if release_numbering {
+            return Ok(Cli { destination: None, candidate, dry_run, release_numbering, apply });
+        }
         eprintln!("{USAGE}package: error: --destination is required");
         return Err(2);
     };
-    Ok(Cli { destination, candidate, dry_run })
+    if release_numbering {
+        eprintln!("{USAGE}package: error: --release-numbering does not publish and takes no destination");
+        return Err(2);
+    }
+    if apply {
+        eprintln!("{USAGE}package: error: --apply belongs to --release-numbering");
+        return Err(2);
+    }
+    Ok(Cli { destination: Some(destination), candidate, dry_run, release_numbering: false, apply: false })
 }
 
 fn publish(root: &Path, destination: &Path, candidate: bool, dry_run: bool) -> Result<String, String> {
@@ -3192,16 +3361,34 @@ fn main() {
                 println!("{err}");
                 1
             }
-            Ok(root) => match publish(&root, &cli.destination, cli.candidate, cli.dry_run) {
-                Ok(text) => {
-                    println!("{text}");
-                    0
+            Ok(root) => {
+                if cli.release_numbering {
+                    match release_numbering_route(&root, cli.apply) {
+                        Ok(text) => {
+                            println!("{text}");
+                            0
+                        }
+                        Err(err) => {
+                            println!("{err}");
+                            1
+                        }
+                    }
+                } else if let Some(destination) = cli.destination {
+                    match publish(&root, &destination, cli.candidate, cli.dry_run) {
+                        Ok(text) => {
+                            println!("{text}");
+                            0
+                        }
+                        Err(err) => {
+                            println!("{err}");
+                            1
+                        }
+                    }
+                } else {
+                    eprintln!("{USAGE}package: error: --destination is required");
+                    2
                 }
-                Err(err) => {
-                    println!("{err}");
-                    1
-                }
-            },
+            }
         },
     };
     std::process::exit(code);
@@ -3237,9 +3424,9 @@ mod checks {
         pairs_cover(&names).unwrap();
         assert_eq!(EXPLICIT_PAIRS.len(), 35);
         assert_eq!(IDENTITY_PAIRS.len(), 22);
-        assert_eq!(HYPHEN_PAIRS.len(), 14);
-        assert_eq!(names.len(), 71, "{}", names.len());
-        assert_eq!(report_pairs().len(), 71);
+        assert_eq!(HYPHEN_PAIRS.len(), 15);
+        assert_eq!(names.len(), 72, "{}", names.len());
+        assert_eq!(report_pairs().len(), 72);
         assert_eq!(names.len(), EXPLICIT_PAIRS.len() + IDENTITY_PAIRS.len() + HYPHEN_PAIRS.len());
         assert_eq!(names.first().map(String::as_str), Some("provider_process"));
         assert_eq!(names.last().map(String::as_str), Some("rrsi_loop"));
@@ -3345,6 +3532,7 @@ const GROUPS: &[&str] = &[
             "capture_lifecycle",
             "scene",
             "apk_alignment",
+            "release_numbering",
             "audio_route",
             "state_sealing",
             "desktop_runtime",
@@ -3380,9 +3568,9 @@ const GROUPS: &[&str] = &[
     }
 
     #[test]
-    fn single_groups_declaration_returns_the_real_71_names() {
+    fn single_groups_declaration_returns_the_real_72_names() {
         let expected = real_runner_group_names();
-        assert_eq!(expected.len(), 71);
+        assert_eq!(expected.len(), 72);
         let parsed = parse_groups_list(&real_groups_declaration()).unwrap();
         assert_eq!(parsed, expected);
         let runner = load_runner_groups(&project_root().unwrap()).unwrap();
@@ -3412,7 +3600,7 @@ const GROUPS: &[&str] = &[
         names.push("not_a_group".into());
         let err = pairs_cover(&names).unwrap_err();
         assert!(err.contains("Packaging report inventory differs from the runner GROUPS list"), "{err}");
-        assert!(err.contains("groups 71, pairs 71"), "{err}");
+        assert!(err.contains("groups 72, pairs 72"), "{err}");
         pairs_cover(&report_pairs().into_iter().map(|(name, _)| name).collect::<Vec<_>>()).unwrap();
     }
 
@@ -3723,7 +3911,7 @@ const GROUPS: &[&str] = &[
         assert!(root.join("output/checks/packaged.json").is_file());
         let notes = fs::read_to_string(root.join("release/NOTES.md")).unwrap();
         assert!(notes.contains("Auto chooses a direct reply"), "{notes}");
-        assert!(notes.contains("71/71 connected groups passed"), "{notes}");
+        assert!(notes.contains("72/72 connected groups passed"), "{notes}");
         assert!(notes.contains("4 Rust cases from the full suite"), "{notes}");
         let readme = fs::read_to_string(root.join("README.md")).unwrap();
         assert!(readme.contains("Current signed candidate 7"), "{readme}");
@@ -4180,5 +4368,134 @@ const GROUPS: &[&str] = &[
         assert_eq!(VERIFICATION_PY_LINE_CEILING, 114);
         assert!(line.contains("elsewhere files 0 lines 0"), "{line}");
         println!("{line}");
+    }
+
+    // The publisher's monotone record. The two guards and the advance live in
+    // one function, so these cases convict the mechanism the publisher's route
+    // runs, not a copy of it.
+    #[test]
+    fn monotone_record_refuses_a_version_below_the_recorded_version() {
+        let mut manifest = obj(vec![
+            ("version", j_int(1794569619)),
+            ("distributed_baseline", j_int(1794569600)),
+        ]);
+        let error = monotone_record(&mut manifest, 1794569618).unwrap_err();
+        assert_eq!(
+            error,
+            "refusing: Version 1794569618 is below the recorded version 1794569619; a release may not be recorded downward"
+        );
+        // A refused release leaves the record exactly as it was.
+        assert_eq!(as_i128(get(&manifest, "distributed_baseline").unwrap()), Some(1794569600));
+    }
+
+    #[test]
+    fn monotone_record_refuses_a_version_below_the_distributed_baseline() {
+        let mut manifest = obj(vec![
+            ("version", j_int(1794569600)),
+            ("distributed_baseline", j_int(1794569619)),
+        ]);
+        let error = monotone_record(&mut manifest, 1794569618).unwrap_err();
+        assert_eq!(
+            error,
+            "refusing: Version 1794569618 is below the distributed baseline 1794569619; a release may not be recorded downward"
+        );
+        assert_eq!(as_i128(get(&manifest, "distributed_baseline").unwrap()), Some(1794569619));
+    }
+
+    #[test]
+    fn monotone_record_advances_the_baseline_to_the_greater_value() {
+        // A version above the recorded baseline becomes the recorded baseline.
+        let mut manifest = obj(vec![
+            ("version", j_int(1794569600)),
+            ("distributed_baseline", j_int(1794569619)),
+        ]);
+        let advanced = monotone_record(&mut manifest, 1794569620).unwrap();
+        assert_eq!(advanced, 1794569620);
+        assert_eq!(as_i128(get(&manifest, "distributed_baseline").unwrap()), Some(1794569620));
+        // A version at or above the recorded baseline leaves it where it is.
+        let mut manifest = obj(vec![
+            ("version", j_int(1794569600)),
+            ("distributed_baseline", j_int(1794569619)),
+        ]);
+        let advanced = monotone_record(&mut manifest, 1794569619).unwrap();
+        assert_eq!(advanced, 1794569619);
+        assert_eq!(as_i128(get(&manifest, "distributed_baseline").unwrap()), Some(1794569619));
+    }
+
+    #[test]
+    fn monotone_record_records_the_first_baseline_when_the_record_carries_none() {
+        let mut manifest = obj(vec![("version", j_int(1794569600))]);
+        assert!(get(&manifest, "distributed_baseline").is_none());
+        let advanced = monotone_record(&mut manifest, 1794569620).unwrap();
+        assert_eq!(advanced, 1794569620);
+        assert_eq!(as_i128(get(&manifest, "distributed_baseline").unwrap()), Some(1794569620));
+    }
+
+    // The publisher's own route. The route reads the release number the
+    // inspected APK carries and the record the publication owns, so these
+    // cases convict the route a release runs, not a copy of it.
+    fn release_numbering_tree(label: &str, version: i64, record: &str) -> (TempDir, PathBuf) {
+        let tree = TempDir::new();
+        let root = tree.0.join(label);
+        fs::create_dir_all(root.join("output/checks")).unwrap();
+        fs::write(
+            root.join("output/checks/apk.json"),
+            format!("{{\n  \"version\": {version}\n}}\n"),
+        )
+        .unwrap();
+        fs::write(root.join("PUBLICATION-MANIFEST.json"), record).unwrap();
+        (tree, root)
+    }
+
+    #[test]
+    fn the_release_numbering_route_refuses_a_version_below_the_recorded_version() {
+        let (_tree, root) = release_numbering_tree(
+            "refuse",
+            1794270237,
+            "{\n  \"version\": 1794569619,\n  \"distributed_baseline\": 1794569619\n}\n",
+        );
+        let error = release_numbering_route(&root, false).unwrap_err();
+        assert_eq!(
+            error,
+            "refusing: Version 1794270237 is below the recorded version 1794569619; a release may not be recorded downward"
+        );
+        // A refused release leaves the record exactly as it was.
+        let after = fs::read_to_string(root.join("PUBLICATION-MANIFEST.json")).unwrap();
+        assert!(after.contains("\"distributed_baseline\": 1794569619"), "{after}");
+    }
+
+    #[test]
+    fn the_release_numbering_route_advances_the_record_and_leaves_a_nested_decoy_alone() {
+        let (_tree, root) = release_numbering_tree(
+            "advance",
+            1794569620,
+            "{\n  \"version\": 1794270237,\n  \"distributed_baseline\": 1794569619,\n  \"nested\": { \"distributed_baseline\": 9999999999 }\n}\n",
+        );
+        let text = release_numbering_route(&root, true).unwrap();
+        assert!(text.contains("\"next_distributed_baseline\": 1794569620"), "{text}");
+        assert!(text.contains("\"applied\": true"), "{text}");
+        let after = fs::read_to_string(root.join("PUBLICATION-MANIFEST.json")).unwrap();
+        let record = parse_json(&after).unwrap();
+        assert_eq!(as_i128(get(&record, "distributed_baseline").unwrap()), Some(1794569620));
+        let nested = get(&record, "nested").unwrap();
+        assert_eq!(as_i128(get(nested, "distributed_baseline").unwrap()), Some(9999999999));
+    }
+
+    #[test]
+    fn the_release_numbering_route_reports_the_numbering_it_would_record() {
+        let (_tree, root) = release_numbering_tree(
+            "report",
+            1794569620,
+            "{\n  \"version\": 1794270237,\n  \"distributed_baseline\": 1794569619\n}\n",
+        );
+        let text = release_numbering_route(&root, false).unwrap();
+        assert!(text.contains("\"incoming_version\": 1794569620"), "{text}");
+        assert!(text.contains("\"recorded_version\": 1794270237"), "{text}");
+        assert!(text.contains("\"recorded_distributed_baseline\": 1794569619"), "{text}");
+        assert!(text.contains("\"next_distributed_baseline\": 1794569620"), "{text}");
+        assert!(text.contains("\"applied\": false"), "{text}");
+        // A route that reports does not write.
+        let after = fs::read_to_string(root.join("PUBLICATION-MANIFEST.json")).unwrap();
+        assert!(after.contains("\"distributed_baseline\": 1794569619"), "{after}");
     }
 }

@@ -258,7 +258,8 @@ impl Transfer {
         let session=if self.mcp_session.is_empty(){configured}else{&self.mcp_session};
         let mut headers=vec![("Content-Type","application/json".into()),("Accept","application/json, text/event-stream".into())];
         if context.get("request").and_then(Json::text)!=Ok("initialize"){headers.push(("MCP-Protocol-Version",version.into()));}
-        let key=context.get("key").and_then(Json::text).unwrap_or("");if !key.is_empty(){headers.push(("Authorization",format!("Bearer {key}")));}
+        let key=context.get("key").and_then(Json::text).unwrap_or("");
+        if let Some(token)=network::mcp_bearer_token(&key)?{headers.push(network::mcp_authorization_header(&token)?);}
         if !session.is_empty(){headers.push(("Mcp-Session-Id",session.into()));}
         let mut effect=network::wire(endpoint,endpoint.starts_with("http://"),"POST",&reply.string(),headers)?;
         let ticket=control_ticket()?;
@@ -499,13 +500,23 @@ impl Transfer {
                 if self.interim>4{return Err("Too many informational HTTP responses".into());}
                 if code==101 {return Err("Unsupported informational response".into());}
                 let mut length_seen = false;
+                let mut coding_seen = false;
                 for line in lines {
                     let (name, value) = network::response_field(line)?;
                     if name.eq_ignore_ascii_case("transfer-encoding") {
                         return Err("Unsupported informational response".into());
                     }
-                    if name.eq_ignore_ascii_case("content-encoding") && !value.eq_ignore_ascii_case("identity") {
-                        return Err("Unsupported streaming content encoding".into());
+                    if name.eq_ignore_ascii_case("content-encoding") {
+                        // One field per name per head, as the frame session
+                        // enforces it. An informational head is framing too, so
+                        // a repeated coding header is refused here as well.
+                        if coding_seen {
+                            return Err("Duplicate streaming framing header".into());
+                        }
+                        coding_seen = true;
+                        if !value.eq_ignore_ascii_case("identity") {
+                            return Err("Unsupported streaming content encoding".into());
+                        }
                     }
                     if name.eq_ignore_ascii_case("content-length") {
                         if length_seen || network::response_length(value)? != 0 {
@@ -878,7 +889,7 @@ pub fn operation(v: &Json) -> Result<Json> {
         let mut context=lease.context.clone();if let Obj(f)=&mut context{f.insert("owner".into(),v.get("owner")?.clone());f.insert("resumable".into(),Bool(true));f.insert("resume_token".into(),Num(reservation_token.to_string()));}
         let endpoint=field(config,"endpoint")?;let key=field(config,"key")?;
         let mut headers=vec![("Accept","text/event-stream".into()),("MCP-Protocol-Version",field(&context,"version")?.into()),("Last-Event-ID",lease.cursor.clone())];
-        if !key.is_empty(){headers.push(("Authorization",format!("Bearer {key}")));}let session=field(&context,"session")?;if !session.is_empty(){headers.push(("Mcp-Session-Id",session.into()));}
+        if let Some(token)=network::mcp_bearer_token(&key)?{headers.push(network::mcp_authorization_header(&token)?);}let session=field(&context,"session")?;if !session.is_empty(){headers.push(("Mcp-Session-Id",session.into()));}
         let mut e=network::wire(endpoint,endpoint.starts_with("http://"),"GET","",headers)?;
         if let Obj(f)=&mut e{f.insert("mcp_control".into(),context);f.insert("stream".into(),Bool(true));f.insert("stream_protocol".into(),s("mcp_server"));f.insert("purpose".into(),v.get("owner")?.clone());}
         if action=="stream_resume"{sessions.next=reservation_token.checked_add(1).ok_or("MCP reservation ticket exhausted")?;let lease=sessions.lease.as_mut().unwrap();lease.token=reservation_token;lease.reserved=Some(field(v,"owner")?.into());}return Ok(e);

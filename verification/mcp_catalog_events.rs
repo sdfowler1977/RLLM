@@ -131,6 +131,17 @@ fn handle(mut stream: TcpStream, _port: u16, state: Arc<Mutex<PeerState>>) {
         state.requests.push((path.clone(), "GET".to_string(), last));
         let stream_case = state.stream_case.clone();
         drop(state);
+        if stream_case == "method-not-allowed" {
+            // The endpoint does not offer the optional server GET stream. The
+            // refusal is a status, not a broken stream.
+            write_headers(
+                &mut stream,
+                "405 Method Not Allowed",
+                &[("Content-Type", "text/event-stream"), ("Content-Length", "0")],
+                &[],
+            );
+            return;
+        }
         let other = notice("notifications/resources/list_changed", None);
         let changed = notice("notifications/tools/list_changed", Some(obj(vec![("untrusted".into(), s("SERVER_PAYLOAD"))])));
         if matches!(stream_case.as_str(), "trailer-observation" | "chunk-limit-observation") {
@@ -162,6 +173,9 @@ fn handle(mut stream: TcpStream, _port: u16, state: Arc<Mutex<PeerState>>) {
         } else {
             vec![other, changed]
         };
+        if let Some(prefix) = interim_prefix(&stream_case) {
+            stream.write_all(prefix).unwrap_or_else(|error| panic!("peer write: {error}"));
+        }
         write_body(&mut stream, 200, "text/event-stream", &sse(&records));
         return;
     }
@@ -516,6 +530,20 @@ fn write_body(stream: &mut TcpStream, status: u16, mime: &str, body: &[u8]) {
     stream.write_all(&wire).unwrap_or_else(|error| panic!("peer write: {error}"));
 }
 
+/// The informational head a peer may put in front of a real response. An
+/// informational head is framing too, so the same three shapes are offered
+/// here and in the mcp_catalog group: one input can judge both paths.
+fn interim_prefix(case: &str) -> Option<&'static [u8]> {
+    Some(match case {
+        "interim-identity" => b"HTTP/1.1 103 Early Hints\r\nContent-Encoding: identity\r\n\r\n",
+        "interim-duplicate-coding" => {
+            b"HTTP/1.1 103 Early Hints\r\nContent-Encoding: identity\r\nContent-Encoding: identity\r\n\r\n"
+        }
+        "interim-gzip" => b"HTTP/1.1 103 Early Hints\r\nContent-Encoding: gzip\r\n\r\n",
+        _ => return None,
+    })
+}
+
 fn write_chunk(stream: &mut TcpStream, body: &[u8]) {
     let mut wire = format!("{:x}\r\n", body.len()).into_bytes();
     wire.extend_from_slice(body);
@@ -645,8 +673,16 @@ fn run(controller: &mut Controller, peer: &Peer, passed: &mut Vec<String>) {
     let (sid, obs) = open_get(controller, &paused);
     keep(passed, "first resumable segment has no tool-change event", obs.get("tool_changes") == Some(&twin::n("0")));
     let paused = finish_get(controller, &paused, &sid, root, true);
+    // The peer counter has to see a second GET when the product really sends
+    // one, so a later bound on the number of GETs is not vacuous.
+    let gets_before_resume = request_method_count(peer, "GET");
     let resumed = controller.event(Some(state(&paused)), "mcp_client_resume", obj(vec![]), root);
     let (sid, obs) = open_get(controller, &resumed);
+    keep(
+        passed,
+        "the peer counts the second server GET an explicit resume sends",
+        request_method_count(peer, "GET") == gets_before_resume + 1,
+    );
     keep(
         passed,
         "owned resume retains negotiated change capability and cursor",
@@ -966,6 +1002,97 @@ fn run(controller: &mut Controller, peer: &Peer, passed: &mut Vec<String>) {
         let progressed = progress(controller, &listening, rejected.get("observation").unwrap_or_else(|| panic!("rejected observation")), None, root);
         keep(passed, &format!("{case} rejected GET progress cannot dirty the catalog"), unmarked(state(&progressed)));
         close_stream(controller, &stream);
+    }
+    // An endpoint that does not offer the optional server GET stream refuses
+    // it with a status. The refusal names that optional stream, so the user
+    // is not left with a generic transport failure, and it is not retried.
+    {
+        let before_gets = request_method_count(peer, "GET");
+        let listening = negotiate(controller, state(&alpha), "mcp_client_listen", root);
+        let effect = listening.get("effect").cloned().unwrap_or_else(|| panic!("listen effect"));
+        set_stream_case(peer, "method-not-allowed");
+        let raw = network(&effect);
+        set_stream_case(peer, "normal");
+        let stream = open_stream(controller, &effect, "mcp_server");
+        let refused = feed(controller, &stream, &raw);
+        keep(
+            passed,
+            "an endpoint without the optional MCP GET stream names that stream instead of failing generically",
+            error_is(
+                &refused,
+                "This MCP endpoint does not offer an optional server GET stream (HTTP 405); no retry was sent",
+            ),
+        );
+        keep(
+            passed,
+            "a refused optional MCP GET stream sends no retry request",
+            request_method_count(peer, "GET") == before_gets + 1,
+        );
+        // The host reports the refused stream to the product the way it reports
+        // every other failed transport. The product must stop waiting for that
+        // stream and hand the user back.
+        let reported = fail(
+            controller,
+            state(&listening),
+            effect.get("purpose").map(Value::str_).unwrap_or_else(|| panic!("stream purpose")),
+            &error_text(&refused),
+            true,
+            root,
+        );
+        keep(
+            passed,
+            "a refused optional MCP GET stream leaves the product waiting for nothing",
+            released(state(&reported).get("mcp_client_expected")),
+        );
+        keep(
+            passed,
+            "a refused optional MCP GET stream releases the product to act again",
+            idle(state(&reported)),
+        );
+        close_stream(controller, &stream);
+    }
+    // An informational head is framing too. The streaming path judges the
+    // same three head shapes the request path judges in the mcp_catalog
+    // group, so one input can be read against both paths.
+    {
+        // The plain head first, so the accepted interim head can be compared
+        // with what the same stream yields without one.
+        let listening = negotiate(controller, state(&alpha), "mcp_client_listen", root);
+        let effect = listening.get("effect").cloned().unwrap_or_else(|| panic!("listen effect"));
+        let raw = network(&effect);
+        let stream = open_stream(controller, &effect, "mcp_server");
+        let plain = feed(controller, &stream, &raw);
+        let plain_observation = plain.get("observation").cloned();
+        close_stream(controller, &stream);
+        for (case, description, message) in [
+            ("interim-identity", "declares only identity coding", ""),
+            ("interim-duplicate-coding", "repeats the coding header", "Duplicate streaming framing header"),
+            ("interim-gzip", "declares a compressed coding", "Unsupported streaming content encoding"),
+        ] {
+            let listening = negotiate(controller, state(&alpha), "mcp_client_listen", root);
+            let effect = listening.get("effect").cloned().unwrap_or_else(|| panic!("listen effect"));
+            set_stream_case(peer, case);
+            let raw = network(&effect);
+            set_stream_case(peer, "normal");
+            let stream = open_stream(controller, &effect, "mcp_server");
+            let part = feed(controller, &stream, &raw);
+            if message.is_empty() {
+                keep(
+                    passed,
+                    "an informational head that declares only identity coding leaves the streamed records unchanged",
+                    part.get("error").is_none()
+                        && plain_observation.is_some()
+                        && part.get("observation") == plain_observation.as_ref(),
+                );
+            } else {
+                keep(
+                    passed,
+                    &format!("an informational head that {description} is refused on the streaming path"),
+                    error_is(&part, message) && no_controls(&part),
+                );
+            }
+            close_stream(controller, &stream);
+        }
     }
     for (case, tail) in [
         ("framed-length", LENGTH_TAIL),
@@ -1589,6 +1716,20 @@ fn error_text(part: &Value) -> String {
         Some(other) => other.to_string(),
         None => String::new(),
     }
+}
+
+/// A field the product no longer holds.
+fn released(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Str(text)) => text.is_empty(),
+        _ => false,
+    }
+}
+
+/// The product is not waiting for an operation to finish.
+fn idle(st: &Value) -> bool {
+    !matches!(st.get("busy"), Some(Value::Bool(true)))
 }
 
 fn output_has(st: &Value, needle: &str) -> bool {

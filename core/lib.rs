@@ -24,6 +24,7 @@ mod har_evidence;
 mod dotnet_evidence;
 #[path="js_evidence.rs"] mod js_evidence;
 use std::{collections::BTreeMap, ffi::CString, os::raw::c_char};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Json {
@@ -409,6 +410,381 @@ fn turn_clock(v: &Json) -> Result<Json> {
     }
     Ok(obj(fields))
 }
+
+// --- The turn owner -----------------------------------------------------------------
+// One typed operation holds the whole policy of a model turn: admission, the
+// lease, the cadence, the expiry notice, the reply text, the title and channel
+// defaults and the durable request identity. The Android side keeps only the
+// platform calls, so no turn policy is duplicated in Java.
+//
+// The durable identity of a turn is the pair of its request ticket and the
+// holder token this core issued for it. Only the holder may extend the lease
+// or retire the identity, so a turn that is already over cannot strip the
+// lease, the notification or the identity of a newer live turn.
+//
+// The actions are begin, extend, tick, expire, finish, publish and rebind.
+// begin is the only writer of the identity. extend decides the lease, tick
+// decides the progress and the expiry, expire produces the notice that the
+// refused start also produces, finish retires the identity, publish composes
+// and holds the reply, and rebind restores the model identity of a turn that
+// this process still owns.
+
+/// How often a running turn reports its progress.
+const TURN_CADENCE_MS: i64 = 1000;
+/// The longest reply text a notification may carry.
+const TURN_REPLY_LIMIT: usize = 600;
+/// The default label of a running turn.
+const TURN_LABEL: &str = "Replying";
+/// The title of the progress notification.
+const TURN_PROGRESS_TITLE: &str = "RLLM is working";
+/// The title of a published reply.
+const TURN_REPLY_TITLE: &str = "RLLM reply";
+/// The title of a turn that failed.
+const TURN_FAILED_TITLE: &str = "RLLM turn failed";
+/// The notification channel of a running turn.
+const TURN_PROGRESS_CHANNEL: &str = "turn";
+/// The notification channel of a published reply.
+const TURN_REPLY_CHANNEL: &str = "replies";
+/// The display name of the running turn's channel.
+const TURN_PROGRESS_CHANNEL_NAME: &str = "Working";
+/// The display name of the reply channel.
+const TURN_REPLY_CHANNEL_NAME: &str = "Replies";
+/// The notice a turn shows when its background protection is lost. The refused
+/// start path and the lease expiry path both reach the user through this text.
+const TURN_PROTECTION_LOST: &str = "Background protection was lost. The turn still runs.";
+/// The notice a turn shows when its outcome cannot be established. Nothing is
+/// replayed, because the remote completion of the request is uncertain.
+const TURN_UNCERTAIN: &str = "The previous turn did not finish. Nothing was replayed.";
+/// The holder tokens of the admitted turns. The counter is process local; the
+/// request ticket keeps the pair of ticket and holder unique across a restart.
+static TURN_HOLDERS: AtomicU64 = AtomicU64::new(0);
+
+/// A state field. An absent field has no value.
+fn state_get<'a>(st: &'a Json, k: &str) -> Option<&'a Json> {
+    match st {
+        Obj(o) => o.get(k),
+        _ => None,
+    }
+}
+/// A state field as text. An absent or null field reads as empty.
+fn state_text(st: &Json, k: &str) -> String {
+    match state_get(st, k) {
+        Some(value) => value.text().unwrap_or("").into(),
+        None => String::new(),
+    }
+}
+/// A state field as a flag.
+fn state_bool(st: &Json, k: &str) -> bool {
+    match state_get(st, k) {
+        Some(Bool(true)) => true,
+        Some(Str(text)) => text.trim() == "true",
+        _ => false,
+    }
+}
+fn state_put(st: &mut Json, k: &str, v: Json) {
+    if let Obj(o) = st {
+        o.insert(k.into(), v);
+    }
+}
+/// A field of a nested state object.
+fn nested_text(st: &Json, outer: &str, inner: &str) -> String {
+    match state_get(st, outer) {
+        Some(value) => state_text(value, inner),
+        None => String::new(),
+    }
+}
+/// An optional request field as text.
+fn opt_text<'a>(v: &'a Json, k: &str) -> Option<&'a str> {
+    match v.get(k) {
+        Ok(value) => value.text().ok(),
+        Err(_) => None,
+    }
+}
+
+/// The durable identity of an in-flight model turn. It lives in the encrypted
+/// application state, so it survives a process kill and is the only handle a
+/// recreated Activity may re-bind to. Nothing else writes it.
+fn turn_identity(st: &Json) -> String {
+    nested_text(st, "turn_expected", "ticket")
+}
+/// The holder token of the durable identity. Only this holder may extend the
+/// lease or retire the identity.
+fn turn_holder_identity(st: &Json) -> String {
+    nested_text(st, "turn_expected", "holder")
+}
+/// The holder token of a new admission. It is issued here, so the caller never
+/// invents one and a stale turn cannot claim the lease of a newer turn.
+fn turn_holder() -> String {
+    format!("h{}", TURN_HOLDERS.fetch_add(1, Ordering::Relaxed))
+}
+/// Write the durable turn identity.
+fn turn_record(st: &mut Json, ticket: &str, holder: &str, started_ms: i64, lease_ms: i64) {
+    state_put(
+        st,
+        "turn_expected",
+        obj(vec![
+            ("ticket", s(ticket)),
+            ("holder", s(holder)),
+            ("started_ms", Num(started_ms.to_string())),
+            ("lease_ms", Num(lease_ms.to_string())),
+            ("phase", s("running")),
+        ]),
+    );
+}
+/// Retire the durable turn identity. Only a decided end of the turn does this:
+/// an uncertain remote completion is never adopted and never replayed.
+fn turn_retire(st: &mut Json) {
+    state_put(st, "turn_expected", Null);
+}
+/// The label of a running turn.
+fn turn_label(v: &Json) -> String {
+    let label = opt_text(v, "label").unwrap_or("");
+    if label.trim().is_empty() {
+        TURN_LABEL.into()
+    } else {
+        label.trim().into()
+    }
+}
+/// The text a notification may carry. The limit is owned here, so a fresh reply
+/// and a drained one are composed by the same rule.
+fn turn_text(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= TURN_REPLY_LIMIT {
+        return trimmed.into();
+    }
+    let mut out: String = trimmed.chars().take(TURN_REPLY_LIMIT).collect();
+    out.push('…');
+    out
+}
+/// The application state a turn operation works on. A missing state is an
+/// empty one, so a turn can be decided before the first state exists.
+fn turn_state(v: &Json) -> Json {
+    match v.get("state") {
+        Ok(value) if matches!(value, Obj(_)) => value.clone(),
+        _ => obj(vec![]),
+    }
+}
+fn turn_begin(v: &Json) -> Result<Json> {
+    let ticket = field(v, "ticket")?.trim().to_string();
+    let lease = turn_lease(whole_ms(v, "window_ms")?);
+    let started = whole_ms(v, "started_ms").unwrap_or(0);
+    let label = turn_label(v);
+    let live = opt_text(v, "live_ticket").unwrap_or("").trim().to_string();
+    let mut st = turn_state(v);
+    if ticket.is_empty() {
+        // A turn without a request identity is refused and no identity is kept.
+        turn_retire(&mut st);
+        return Ok(obj(vec![
+            ("decision", s("refused")),
+            ("holder", s("")),
+            ("lease_ms", Num(lease.to_string())),
+            ("cadence_ms", Num(TURN_CADENCE_MS.to_string())),
+            ("title", s(TURN_PROGRESS_TITLE)),
+            ("channel", s(TURN_PROGRESS_CHANNEL)),
+            ("channel_name", s(TURN_PROGRESS_CHANNEL_NAME)),
+            ("label", s(&label)),
+            ("state", st),
+        ]));
+    }
+    // A turn that begins while another one is live takes the lease scope over
+    // from it. The holder token of the new turn is the only one that may
+    // extend that lease or retire the identity afterwards.
+    let decision = if live.is_empty() { "queued" } else { "held" };
+    let holder = turn_holder();
+    turn_record(&mut st, &ticket, &holder, started, lease);
+    Ok(obj(vec![
+        ("decision", s(decision)),
+        ("holder", s(&holder)),
+        ("lease_ms", Num(lease.to_string())),
+        ("cadence_ms", Num(TURN_CADENCE_MS.to_string())),
+        ("title", s(TURN_PROGRESS_TITLE)),
+        ("channel", s(TURN_PROGRESS_CHANNEL)),
+        ("channel_name", s(TURN_PROGRESS_CHANNEL_NAME)),
+        ("label", s(&label)),
+        ("state", st),
+    ]))
+}
+fn turn_extend(v: &Json) -> Result<Json> {
+    let ticket = opt_text(v, "ticket").unwrap_or("").trim().to_string();
+    let holder = opt_text(v, "holder").unwrap_or("").trim().to_string();
+    let lease = turn_lease(whole_ms(v, "window_ms")?);
+    let label = turn_label(v);
+    let st = turn_state(v);
+    // The lease belongs to the holder that was admitted for it. A turn that is
+    // no longer the holder is refused the lease, so a stale teardown cannot
+    // keep the wake lock of a newer live turn. This action decides the lease
+    // and writes nothing: begin is the only writer of the identity.
+    let extended = !ticket.is_empty()
+        && !holder.is_empty()
+        && turn_identity(&st) == ticket
+        && turn_holder_identity(&st) == holder;
+    Ok(obj(vec![
+        ("extended", Bool(extended)),
+        ("lease_ms", Num(lease.to_string())),
+        ("cadence_ms", Num(TURN_CADENCE_MS.to_string())),
+        ("title", s(TURN_PROGRESS_TITLE)),
+        ("channel", s(TURN_PROGRESS_CHANNEL)),
+        ("channel_name", s(TURN_PROGRESS_CHANNEL_NAME)),
+        ("label", s(&label)),
+        ("state", st),
+    ]))
+}
+fn turn_tick(v: &Json) -> Result<Json> {
+    let elapsed = whole_ms(v, "elapsed_ms")?;
+    let lease = whole_ms(v, "lease_ms")?;
+    let label = turn_label(v);
+    Ok(obj(vec![
+        ("expired", Bool(elapsed >= lease)),
+        ("progress_text", s(&format!("{label} · {}", turn_elapsed(elapsed)))),
+        ("elapsed_text", s(&turn_elapsed(elapsed))),
+        ("cadence_ms", Num(TURN_CADENCE_MS.to_string())),
+        ("title", s(TURN_PROGRESS_TITLE)),
+        ("channel", s(TURN_PROGRESS_CHANNEL)),
+        ("channel_name", s(TURN_PROGRESS_CHANNEL_NAME)),
+        ("label", s(&label)),
+    ]))
+}
+fn turn_expire(_v: &Json) -> Result<Json> {
+    Ok(obj(vec![
+        ("notice", s(TURN_PROTECTION_LOST)),
+        ("title", s(TURN_PROGRESS_TITLE)),
+        ("channel", s(TURN_PROGRESS_CHANNEL)),
+        ("channel_name", s(TURN_PROGRESS_CHANNEL_NAME)),
+        ("cadence_ms", Num(TURN_CADENCE_MS.to_string())),
+    ]))
+}
+fn turn_finish(v: &Json) -> Result<Json> {
+    let mut st = turn_state(v);
+    let ticket = opt_text(v, "ticket").unwrap_or("").trim().to_string();
+    let holder = opt_text(v, "holder").unwrap_or("").trim().to_string();
+    let held = turn_identity(&st);
+    let held_holder = turn_holder_identity(&st);
+    // The identity belongs to the holder that was admitted for it. A turn that
+    // is not the holder is a stale teardown and leaves the identity of the
+    // newer live turn alone.
+    let retired = !held.is_empty()
+        && !ticket.is_empty()
+        && held == ticket
+        && held_holder == holder;
+    if retired {
+        turn_retire(&mut st);
+    }
+    Ok(obj(vec![("retired", Bool(retired)), ("state", st)]))
+}
+fn turn_publish(v: &Json) -> Result<Json> {
+    let mut st = turn_state(v);
+    let drain = state_bool(v, "drain");
+    let allowed = state_bool(v, "notifications_allowed");
+    let backgrounded = state_bool(v, "backgrounded");
+    let failed = state_bool(v, "failed");
+    let chat = opt_text(v, "chat").unwrap_or("").trim().to_string();
+    let title = match opt_text(v, "title") {
+        Some(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => {
+            if failed {
+                TURN_FAILED_TITLE.into()
+            } else {
+                TURN_REPLY_TITLE.into()
+            }
+        }
+    };
+    let reply = |st: Json, decision: &str, title: &str, text: &str, chat: &str| {
+        obj(vec![
+            ("decision", s(decision)),
+            ("title", s(title)),
+            ("text", s(text)),
+            ("chat", s(chat)),
+            ("channel", s(TURN_REPLY_CHANNEL)),
+            ("channel_name", s(TURN_REPLY_CHANNEL_NAME)),
+            ("state", st),
+        ])
+    };
+    if drain {
+        let pending = state_get(&st, "turn_pending").cloned().unwrap_or(Null);
+        let body = state_text(&pending, "text");
+        if body.is_empty() {
+            return Ok(reply(st, "suppress", &title, "", &chat));
+        }
+        let pending_chat = state_text(&pending, "chat");
+        let pending_title = state_text(&pending, "title");
+        let held_chat = if pending_chat.is_empty() { chat } else { pending_chat };
+        let held_title = if pending_title.is_empty() {
+            title
+        } else {
+            pending_title
+        };
+        // The announcement is delivered when the platform shows it, and surfaced
+        // in the app when it cannot be shown. A held reply is cleared only when
+        // it was really delivered, so a later grant still announces it.
+        if allowed {
+            state_put(&mut st, "turn_pending", Null);
+            return Ok(reply(st, "publish", &held_title, &body, &held_chat));
+        }
+        return Ok(reply(st, "surface", &held_title, &body, &held_chat));
+    }
+    let body = opt_text(v, "body").unwrap_or("");
+    let text = turn_text(body);
+    if text.is_empty() {
+        return Ok(reply(st, "suppress", &title, "", &chat));
+    }
+    if !backgrounded {
+        return Ok(reply(st, "suppress", &title, &text, &chat));
+    }
+    let ticket = opt_text(v, "ticket").unwrap_or("").trim().to_string();
+    state_put(
+        &mut st,
+        "turn_pending",
+        obj(vec![
+            ("ticket", s(&ticket)),
+            ("chat", s(&chat)),
+            ("title", s(&title)),
+            ("text", s(&text)),
+        ]),
+    );
+    if allowed {
+        state_put(&mut st, "turn_pending", Null);
+        return Ok(reply(st, "publish", &title, &text, &chat));
+    }
+    Ok(reply(st, "hold", &title, &text, &chat))
+}
+fn turn_rebind(v: &Json) -> Result<Json> {
+    let mut st = turn_state(v);
+    let live = opt_text(v, "live_ticket").unwrap_or("").trim().to_string();
+    let live_holder = opt_text(v, "live_holder").unwrap_or("").trim().to_string();
+    let held = turn_identity(&st);
+    let held_holder = turn_holder_identity(&st);
+    if held.is_empty() {
+        return Ok(obj(vec![("decision", s("none")), ("state", st)]));
+    }
+    if !live.is_empty() && held == live && held_holder == live_holder {
+        // The request identity matches the turn this process still owns, so the
+        // model identity is restored and the turn continues under its own name.
+        state_put(&mut st, "model_expected", s(&live));
+        return Ok(obj(vec![
+            ("decision", s("rebound")),
+            ("ticket", s(&live)),
+            ("holder", s(&live_holder)),
+            ("state", st),
+        ]));
+    }
+    // The turn is not owned by this process any more. Its remote completion is
+    // uncertain, so nothing is adopted and nothing is replayed.
+    turn_retire(&mut st);
+    state_put(&mut st, "notice", s(TURN_UNCERTAIN));
+    Ok(obj(vec![("decision", s("uncertain")), ("state", st)]))
+}
+fn turn_operation(v: &Json) -> Result<Json> {
+    match field(v, "action")? {
+        "begin" => turn_begin(v),
+        "extend" => turn_extend(v),
+        "tick" => turn_tick(v),
+        "expire" => turn_expire(v),
+        "finish" => turn_finish(v),
+        "publish" => turn_publish(v),
+        "rebind" => turn_rebind(v),
+        _ => Err("Unknown turn action".into()),
+    }
+}
 fn operation(input: &str) -> Result<Json> {
     let v = parse(input)?;
     match field(&v, "op")? {
@@ -475,6 +851,7 @@ fn operation(input: &str) -> Result<Json> {
         "self_commit" => self_build::commit(&v),
         "self_resume" => self_build::resume(&v),
         "turn_clock" => turn_clock(&v),
+        "turn" => turn_operation(&v),
         _ => Err("Unknown operation".into()),
     }
 }
@@ -620,6 +997,499 @@ mod checks {
     #[test]
     fn depth_limit() {
         assert!(parse(&("[".repeat(66) + "0" + &"]".repeat(66))).is_err());
+    }
+    fn turn_request(fields: Vec<(&str, Json)>) -> Json {
+        let mut all = vec![("op", s("turn"))];
+        all.extend(fields);
+        obj(all)
+    }
+    #[test]
+    fn a_turn_keeps_a_durable_identity_and_the_core_lease() {
+        let begun = operation(
+            &turn_request(vec![
+                ("action", s("begin")),
+                ("state", obj(vec![])),
+                ("ticket", s("ticket-1")),
+                ("window_ms", Num("120000".into())),
+                ("started_ms", Num("7".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(begun.get("decision").unwrap().text().unwrap(), "queued");
+        assert_eq!(begun.get("lease_ms").unwrap(), &Num("120000".into()));
+        assert_eq!(begun.get("cadence_ms").unwrap(), &Num("1000".into()));
+        assert_eq!(begun.get("label").unwrap().text().unwrap(), "Replying");
+        assert_eq!(begun.get("title").unwrap().text().unwrap(), "RLLM is working");
+        assert_eq!(begun.get("channel").unwrap().text().unwrap(), "turn");
+        let holder = begun.get("holder").unwrap().text().unwrap().to_string();
+        assert!(!holder.is_empty());
+        assert_eq!(
+            begun
+                .get("state")
+                .unwrap()
+                .get("turn_expected")
+                .unwrap()
+                .get("ticket")
+                .unwrap()
+                .text()
+                .unwrap(),
+            "ticket-1"
+        );
+        assert_eq!(
+            begun
+                .get("state")
+                .unwrap()
+                .get("turn_expected")
+                .unwrap()
+                .get("holder")
+                .unwrap()
+                .text()
+                .unwrap(),
+            holder
+        );
+        let clamped = operation(
+            &turn_request(vec![
+                ("action", s("begin")),
+                ("state", obj(vec![])),
+                ("ticket", s("ticket-2")),
+                ("window_ms", Num("9000000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(clamped.get("lease_ms").unwrap(), &Num("600000".into()));
+    }
+    #[test]
+    fn a_turn_without_an_identity_is_refused_and_a_live_turn_is_held() {
+        let refused = operation(
+            &turn_request(vec![
+                ("action", s("begin")),
+                ("state", obj(vec![])),
+                ("ticket", s("")),
+                ("window_ms", Num("120000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(refused.get("decision").unwrap().text().unwrap(), "refused");
+        assert_eq!(refused.get("state").unwrap().get("turn_expected").unwrap(), &Null);
+        let held = operation(
+            &turn_request(vec![
+                ("action", s("begin")),
+                ("state", obj(vec![])),
+                ("ticket", s("ticket-3")),
+                ("live_ticket", s("ticket-1")),
+                ("window_ms", Num("120000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(held.get("decision").unwrap().text().unwrap(), "held");
+    }
+    #[test]
+    fn a_turn_reports_its_progress_and_its_expiry_from_the_core() {
+        let tick = operation(
+            &turn_request(vec![
+                ("action", s("tick")),
+                ("elapsed_ms", Num("59000".into())),
+                ("lease_ms", Num("60000".into())),
+                ("label", s("Replying")),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(tick.get("expired").unwrap(), &Bool(false));
+        assert_eq!(tick.get("progress_text").unwrap().text().unwrap(), "Replying · 59s");
+        assert_eq!(tick.get("elapsed_text").unwrap().text().unwrap(), "59s");
+        let late = operation(
+            &turn_request(vec![
+                ("action", s("tick")),
+                ("elapsed_ms", Num("60000".into())),
+                ("lease_ms", Num("60000".into())),
+                ("label", s("Replying")),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(late.get("expired").unwrap(), &Bool(true));
+    }
+    #[test]
+    fn the_expiry_notice_is_the_refused_start_notice() {
+        let expire = operation(&turn_request(vec![("action", s("expire"))]).string()).unwrap();
+        assert_eq!(
+            expire.get("notice").unwrap().text().unwrap(),
+            "Background protection was lost. The turn still runs."
+        );
+    }
+    #[test]
+    fn the_reply_text_limit_and_the_titles_are_owned_by_the_core() {
+        let body = "x".repeat(900);
+        let published = operation(
+            &turn_request(vec![
+                ("action", s("publish")),
+                ("state", obj(vec![])),
+                ("body", s(&body)),
+                ("chat", s("chat-1")),
+                ("backgrounded", Bool(true)),
+                ("notifications_allowed", Bool(true)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(published.get("decision").unwrap().text().unwrap(), "publish");
+        assert_eq!(published.get("title").unwrap().text().unwrap(), "RLLM reply");
+        assert_eq!(published.get("channel").unwrap().text().unwrap(), "replies");
+        let text = published.get("text").unwrap().text().unwrap();
+        assert_eq!(text.chars().count(), 601);
+        assert!(text.ends_with('…'));
+        let failed = operation(
+            &turn_request(vec![
+                ("action", s("publish")),
+                ("state", obj(vec![])),
+                ("body", s("boom")),
+                ("failed", Bool(true)),
+                ("backgrounded", Bool(true)),
+                ("notifications_allowed", Bool(true)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(failed.get("title").unwrap().text().unwrap(), "RLLM turn failed");
+        let foreground = operation(
+            &turn_request(vec![
+                ("action", s("publish")),
+                ("state", obj(vec![])),
+                ("body", s("boom")),
+                ("backgrounded", Bool(false)),
+                ("notifications_allowed", Bool(true)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(foreground.get("decision").unwrap().text().unwrap(), "suppress");
+    }
+    #[test]
+    fn a_held_reply_is_announced_after_a_resume() {
+        let held = operation(
+            &turn_request(vec![
+                ("action", s("publish")),
+                ("state", obj(vec![])),
+                ("body", s("the answer")),
+                ("chat", s("chat-9")),
+                ("backgrounded", Bool(true)),
+                ("notifications_allowed", Bool(false)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(held.get("decision").unwrap().text().unwrap(), "hold");
+        let state = held.get("state").unwrap().clone();
+        assert_eq!(
+            state.get("turn_pending").unwrap().get("text").unwrap().text().unwrap(),
+            "the answer"
+        );
+        let drained = operation(
+            &turn_request(vec![
+                ("action", s("publish")),
+                ("state", state),
+                ("drain", Bool(true)),
+                ("notifications_allowed", Bool(false)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(drained.get("decision").unwrap().text().unwrap(), "surface");
+        assert_eq!(drained.get("text").unwrap().text().unwrap(), "the answer");
+        assert_eq!(drained.get("chat").unwrap().text().unwrap(), "chat-9");
+        // A reply that could not be shown is still held, so a later grant
+        // announces it instead of dropping it.
+        assert_eq!(
+            drained
+                .get("state")
+                .unwrap()
+                .get("turn_pending")
+                .unwrap()
+                .get("text")
+                .unwrap()
+                .text()
+                .unwrap(),
+            "the answer"
+        );
+        let granted = operation(
+            &turn_request(vec![
+                ("action", s("publish")),
+                ("state", drained.get("state").unwrap().clone()),
+                ("drain", Bool(true)),
+                ("notifications_allowed", Bool(true)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(granted.get("decision").unwrap().text().unwrap(), "publish");
+        assert_eq!(granted.get("text").unwrap().text().unwrap(), "the answer");
+        assert_eq!(granted.get("state").unwrap().get("turn_pending").unwrap(), &Null);
+        let again = operation(
+            &turn_request(vec![
+                ("action", s("publish")),
+                ("state", granted.get("state").unwrap().clone()),
+                ("drain", Bool(true)),
+                ("notifications_allowed", Bool(true)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(again.get("decision").unwrap().text().unwrap(), "suppress");
+    }
+    #[test]
+    fn a_recreated_activity_rebinds_to_the_live_turn_by_its_identity() {
+        let begun = operation(
+            &turn_request(vec![
+                ("action", s("begin")),
+                ("state", obj(vec![])),
+                ("ticket", s("ticket-7")),
+                ("window_ms", Num("120000".into())),
+                ("started_ms", Num("3".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        let holder = begun.get("holder").unwrap().text().unwrap().to_string();
+        let rebound = operation(
+            &turn_request(vec![
+                ("action", s("rebind")),
+                ("state", begun.get("state").unwrap().clone()),
+                ("live_ticket", s("ticket-7")),
+                ("live_holder", s(&holder)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(rebound.get("decision").unwrap().text().unwrap(), "rebound");
+        assert_eq!(rebound.get("ticket").unwrap().text().unwrap(), "ticket-7");
+        assert_eq!(
+            rebound.get("state").unwrap().get("model_expected").unwrap().text().unwrap(),
+            "ticket-7"
+        );
+        // A live turn that this process does not hold the lease of is not
+        // adopted, even when the request identity is the same.
+        let foreign = operation(
+            &turn_request(vec![
+                ("action", s("rebind")),
+                ("state", begun.get("state").unwrap().clone()),
+                ("live_ticket", s("ticket-7")),
+                ("live_holder", s("h-foreign")),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(foreign.get("decision").unwrap().text().unwrap(), "uncertain");
+    }
+    #[test]
+    fn an_uncertain_turn_is_never_replayed() {
+        let begun = operation(
+            &turn_request(vec![
+                ("action", s("begin")),
+                ("state", obj(vec![])),
+                ("ticket", s("ticket-8")),
+                ("window_ms", Num("120000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        let uncertain = operation(
+            &turn_request(vec![
+                ("action", s("rebind")),
+                ("state", begun.get("state").unwrap().clone()),
+                ("live_ticket", s("")),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(uncertain.get("decision").unwrap().text().unwrap(), "uncertain");
+        assert_eq!(
+            uncertain.get("state").unwrap().get("notice").unwrap().text().unwrap(),
+            "The previous turn did not finish. Nothing was replayed."
+        );
+        assert_eq!(uncertain.get("state").unwrap().get("turn_expected").unwrap(), &Null);
+    }
+    #[test]
+    fn only_the_turn_that_owns_the_identity_retires_it() {
+        let begun = operation(
+            &turn_request(vec![
+                ("action", s("begin")),
+                ("state", obj(vec![])),
+                ("ticket", s("ticket-9")),
+                ("window_ms", Num("120000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        let holder = begun.get("holder").unwrap().text().unwrap().to_string();
+        let state = begun.get("state").unwrap().clone();
+        let stale = operation(
+            &turn_request(vec![
+                ("action", s("finish")),
+                ("state", state.clone()),
+                ("ticket", s("ticket-8")),
+                ("holder", s("h-other")),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(stale.get("retired").unwrap(), &Bool(false));
+        assert_eq!(
+            stale
+                .get("state")
+                .unwrap()
+                .get("turn_expected")
+                .unwrap()
+                .get("ticket")
+                .unwrap()
+                .text()
+                .unwrap(),
+            "ticket-9"
+        );
+        let own = operation(
+            &turn_request(vec![
+                ("action", s("finish")),
+                ("state", state),
+                ("ticket", s("ticket-9")),
+                ("holder", s(&holder)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(own.get("retired").unwrap(), &Bool(true));
+        assert_eq!(own.get("state").unwrap().get("turn_expected").unwrap(), &Null);
+    }
+    #[test]
+    fn only_the_holder_may_extend_the_lease() {
+        let begun = operation(
+            &turn_request(vec![
+                ("action", s("begin")),
+                ("state", obj(vec![])),
+                ("ticket", s("ticket-10")),
+                ("window_ms", Num("120000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        let holder = begun.get("holder").unwrap().text().unwrap().to_string();
+        let state = begun.get("state").unwrap().clone();
+        let own = operation(
+            &turn_request(vec![
+                ("action", s("extend")),
+                ("state", state.clone()),
+                ("ticket", s("ticket-10")),
+                ("holder", s(&holder)),
+                ("window_ms", Num("120000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(own.get("extended").unwrap(), &Bool(true));
+        assert_eq!(own.get("lease_ms").unwrap(), &Num("120000".into()));
+        // The lease decision writes nothing: begin is the only writer of the
+        // identity, so an extension can never take it over.
+        assert_eq!(
+            own.get("state").unwrap().get("turn_expected").unwrap(),
+            state.get("turn_expected").unwrap()
+        );
+        let foreign = operation(
+            &turn_request(vec![
+                ("action", s("extend")),
+                ("state", state.clone()),
+                ("ticket", s("ticket-10")),
+                ("holder", s("h-other")),
+                ("window_ms", Num("120000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(foreign.get("extended").unwrap(), &Bool(false));
+        assert_eq!(
+            foreign.get("state").unwrap().get("turn_expected").unwrap(),
+            state.get("turn_expected").unwrap()
+        );
+    }
+    #[test]
+    fn a_stale_teardown_leaves_the_newer_live_turn_alone() {
+        let first = operation(
+            &turn_request(vec![
+                ("action", s("begin")),
+                ("state", obj(vec![])),
+                ("ticket", s("ticket-11")),
+                ("window_ms", Num("120000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        let first_holder = first.get("holder").unwrap().text().unwrap().to_string();
+        let second = operation(
+            &turn_request(vec![
+                ("action", s("begin")),
+                ("state", first.get("state").unwrap().clone()),
+                ("ticket", s("ticket-12")),
+                ("live_ticket", s("ticket-11")),
+                ("window_ms", Num("120000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(second.get("decision").unwrap().text().unwrap(), "held");
+        let second_holder = second.get("holder").unwrap().text().unwrap().to_string();
+        assert_ne!(first_holder, second_holder);
+        let state = second.get("state").unwrap().clone();
+        // The turn that is already over may not retire the identity of the
+        // newer live turn, and it may not extend its lease either.
+        let stale = operation(
+            &turn_request(vec![
+                ("action", s("finish")),
+                ("state", state.clone()),
+                ("ticket", s("ticket-11")),
+                ("holder", s(&first_holder)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(stale.get("retired").unwrap(), &Bool(false));
+        assert_eq!(
+            stale
+                .get("state")
+                .unwrap()
+                .get("turn_expected")
+                .unwrap()
+                .get("ticket")
+                .unwrap()
+                .text()
+                .unwrap(),
+            "ticket-12"
+        );
+        let stale_lease = operation(
+            &turn_request(vec![
+                ("action", s("extend")),
+                ("state", state.clone()),
+                ("ticket", s("ticket-12")),
+                ("holder", s(&first_holder)),
+                ("window_ms", Num("120000".into())),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(stale_lease.get("extended").unwrap(), &Bool(false));
+        let own = operation(
+            &turn_request(vec![
+                ("action", s("finish")),
+                ("state", state),
+                ("ticket", s("ticket-12")),
+                ("holder", s(&second_holder)),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert_eq!(own.get("retired").unwrap(), &Bool(true));
+        assert_eq!(own.get("state").unwrap().get("turn_expected").unwrap(), &Null);
     }
     #[test]
     fn binary_network_zip_reaches_import_preview() {

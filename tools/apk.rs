@@ -1693,20 +1693,635 @@ fn parse_cli(args: &[String]) -> Result<Cli, i32> {
     Ok(Cli { apk: positionals.remove(0), version: version.unwrap() })
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let code = match parse_cli(&args) {
-        Err(code) => code,
-        Ok(cli) => match inspect(Path::new(&cli.apk), &cli.version) {
-            Ok(text) => {
-                println!("{text}");
+// ---------------------------------------------------------------------------
+// Release floor and next version code.
+//
+// Android refuses to install an APK whose android:versionCode is not strictly
+// greater than the code already installed on the device, so a release number
+// may only ever grow. The floor below is derived from measured bytes -- the
+// compiled AndroidManifest versionCode of every retained artifact the tree
+// holds -- joined with the values recorded in PUBLICATION-MANIFEST.json. It is
+// never a constant and never the wall clock, so the same tree on any host
+// derives the same number.
+//
+// The compiled manifest is decoded here instead of through aapt: the Android
+// SDK on this host is not the one the toolchain pins, and a release number
+// must not depend on which build-tools happen to be installed.
+// ---------------------------------------------------------------------------
+
+const ANDROID_RES_NAMESPACE: &str = "http://schemas.android.com/apk/res/android";
+const RES_XML_TYPE: u16 = 0x0003;
+const RES_STRING_POOL_TYPE: u16 = 0x0001;
+const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102;
+const RES_STRING_POOL_UTF8_FLAG: u32 = 1 << 8;
+const ATTRIBUTE_TYPE_INT_DEC: u8 = 0x10;
+const ATTRIBUTE_TYPE_INT_HEX: u8 = 0x11;
+const NO_ENTRY: u32 = 0xFFFF_FFFF;
+
+fn u16_le(bytes: &[u8], at: usize) -> Option<u16> {
+    let slice = bytes.get(at..at + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn u32_le(bytes: &[u8], at: usize) -> Option<u32> {
+    let slice = bytes.get(at..at + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_length_u8(bytes: &[u8], at: usize) -> Option<(u32, usize)> {
+    let first = *bytes.get(at)?;
+    if first & 0x80 == 0 {
+        return Some((first as u32, at + 1));
+    }
+    let second = *bytes.get(at + 1)?;
+    Some(((((first & 0x7f) as u32) << 8) | second as u32, at + 2))
+}
+
+fn read_length_u16(bytes: &[u8], at: usize) -> Option<(u32, usize)> {
+    let first = u16_le(bytes, at)?;
+    if first & 0x8000 == 0 {
+        return Some((first as u32, at + 2));
+    }
+    let second = u16_le(bytes, at + 2)?;
+    Some(((((first & 0x7fff) as u32) << 16) | second as u32, at + 4))
+}
+
+struct AxmlPool {
+    strings_start: usize,
+    offsets: Vec<u32>,
+    utf8: bool,
+}
+
+impl AxmlPool {
+    fn parse(bytes: &[u8], chunk: usize, header: usize) -> Option<AxmlPool> {
+        let count = u32_le(bytes, chunk + 8)? as usize;
+        let flags = u32_le(bytes, chunk + 16)?;
+        let strings_start = u32_le(bytes, chunk + 20)? as usize;
+        let mut offsets = Vec::with_capacity(count);
+        for index in 0..count {
+            offsets.push(u32_le(bytes, chunk + header + index * 4)?);
+        }
+        Some(AxmlPool {
+            strings_start: chunk + strings_start,
+            offsets,
+            utf8: flags & RES_STRING_POOL_UTF8_FLAG != 0,
+        })
+    }
+
+    fn string(&self, bytes: &[u8], index: u32) -> Option<String> {
+        if index == NO_ENTRY {
+            return None;
+        }
+        let offset = *self.offsets.get(index as usize)? as usize;
+        let at = self.strings_start + offset;
+        if self.utf8 {
+            let (_, cursor) = read_length_u8(bytes, at)?;
+            let (length, cursor) = read_length_u8(bytes, cursor)?;
+            let slice = bytes.get(cursor..cursor + length as usize)?;
+            Some(String::from_utf8_lossy(slice).to_string())
+        } else {
+            let (length, mut cursor) = read_length_u16(bytes, at)?;
+            let mut units = Vec::with_capacity(length as usize);
+            for _ in 0..length {
+                units.push(u16_le(bytes, cursor)?);
+                cursor += 2;
+            }
+            Some(String::from_utf16_lossy(&units))
+        }
+    }
+}
+
+// The android:versionCode attribute of the compiled manifest, read from the
+// attribute table of the manifest element. None means the manifest carries no
+// integer version code, which is the case for the resource-only packages the
+// build leaves behind.
+fn axml_version_code(bytes: &[u8]) -> Option<u64> {
+    if u16_le(bytes, 0)? != RES_XML_TYPE {
+        return None;
+    }
+    let header = u16_le(bytes, 2)? as usize;
+    let declared = u32_le(bytes, 4)? as usize;
+    let end = if declared == 0 { bytes.len() } else { declared.min(bytes.len()) };
+    let mut cursor = header;
+    let mut pool: Option<AxmlPool> = None;
+    while cursor + 8 <= end {
+        let chunk_type = u16_le(bytes, cursor)?;
+        let chunk_header = u16_le(bytes, cursor + 2)? as usize;
+        let chunk_size = u32_le(bytes, cursor + 4)? as usize;
+        if chunk_size < 8 {
+            return None;
+        }
+        let chunk_end = cursor + chunk_size;
+        if chunk_end > end {
+            return None;
+        }
+        match chunk_type {
+            RES_STRING_POOL_TYPE => pool = AxmlPool::parse(bytes, cursor, chunk_header),
+            RES_XML_START_ELEMENT_TYPE => {
+                let pool = pool.as_ref()?;
+                let attributes = cursor + 16;
+                let attribute_start = u16_le(bytes, attributes + 8)? as usize;
+                let attribute_size = u16_le(bytes, attributes + 10)? as usize;
+                let attribute_count = u16_le(bytes, attributes + 12)? as usize;
+                if attribute_size < 20 {
+                    return None;
+                }
+                for index in 0..attribute_count {
+                    let at = attributes + attribute_start + index * attribute_size;
+                    let namespace = u32_le(bytes, at)?;
+                    let name = u32_le(bytes, at + 4)?;
+                    let data_type = *bytes.get(at + 15)?;
+                    let data = u32_le(bytes, at + 16)?;
+                    if pool.string(bytes, name).as_deref() != Some("versionCode") {
+                        continue;
+                    }
+                    // The release number is the android-namespaced attribute and
+                    // only that attribute: an attribute named versionCode that
+                    // belongs to no namespace is a different attribute of the
+                    // manifest, and reading it as the release number would take
+                    // the version of a package that never declared one.
+                    let resolved = pool.string(bytes, namespace).unwrap_or_default();
+                    if resolved != ANDROID_RES_NAMESPACE {
+                        continue;
+                    }
+                    return match data_type {
+                        ATTRIBUTE_TYPE_INT_DEC | ATTRIBUTE_TYPE_INT_HEX => Some(data as u64),
+                        _ => None,
+                    };
+                }
+            }
+            _ => {}
+        }
+        cursor = chunk_end;
+    }
+    None
+}
+
+fn json_string_at(bytes: &[u8], at: usize) -> Option<(String, usize)> {
+    let mut index = at + 1;
+    let mut raw = Vec::new();
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            index += 1;
+            let escape = *bytes.get(index)?;
+            match escape {
+                b'n' => raw.push(b'\n'),
+                b't' => raw.push(b'\t'),
+                b'r' => raw.push(b'\r'),
+                b'b' => raw.push(0x08),
+                b'f' => raw.push(0x0c),
+                b'u' => {
+                    let hex = bytes.get(index + 1..index + 5)?;
+                    let code = u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+                    let character = char::from_u32(code).unwrap_or('\u{fffd}');
+                    let mut encoded = [0u8; 4];
+                    raw.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+                    index += 4;
+                }
+                other => raw.push(other),
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            return Some((String::from_utf8_lossy(&raw).to_string(), index + 1));
+        }
+        raw.push(byte);
+        index += 1;
+    }
+    None
+}
+
+// A top-level integer member of a JSON object. Nested objects are ignored, so
+// a "version" recorded inside another member never stands in for the record's
+// own version. The member's value span is located once and read from, so the
+// record has one reader for both the floor and the advance.
+fn json_top_level_number(text: &str, key: &str) -> Option<u64> {
+    let (start, end) = json_top_level_member(text, key)?;
+    let raw = text.get(start..end)?.trim();
+    let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+// The byte span of a top-level member's value inside a JSON text. A member of
+// the same name inside another object is not a top-level member, so a record
+// that carries "distributed_baseline" under another key never stands in for
+// the record's own member, whatever the record's layout.
+fn json_top_level_member(text: &str, key: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    json_skip_ws(bytes, &mut index);
+    if bytes.get(index) != Some(&b'{') {
+        return None;
+    }
+    index += 1;
+    loop {
+        json_skip_ws(bytes, &mut index);
+        if bytes.get(index) == Some(&b'}') {
+            return None;
+        }
+        let (name, next) = json_string_at(bytes, index)?;
+        index = next;
+        json_skip_ws(bytes, &mut index);
+        if bytes.get(index) != Some(&b':') {
+            return None;
+        }
+        index += 1;
+        json_skip_ws(bytes, &mut index);
+        let start = index;
+        json_skip_value(bytes, &mut index)?;
+        let end = index;
+        if name == key {
+            return Some((start, end));
+        }
+        json_skip_ws(bytes, &mut index);
+        if bytes.get(index) != Some(&b',') {
+            return None;
+        }
+        index += 1;
+    }
+}
+
+fn json_skip_ws(bytes: &[u8], index: &mut usize) {
+    while *index < bytes.len() && bytes[*index].is_ascii_whitespace() {
+        *index += 1;
+    }
+}
+
+// The end of one JSON value, so a member's value span can be read or
+// rewritten without reformatting the rest of the record.
+fn json_skip_value(bytes: &[u8], index: &mut usize) -> Option<()> {
+    match bytes.get(*index)? {
+        b'"' => {
+            let (_, next) = json_string_at(bytes, *index)?;
+            *index = next;
+            Some(())
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            loop {
+                match bytes.get(*index)? {
+                    b'"' => {
+                        let (_, next) = json_string_at(bytes, *index)?;
+                        *index = next;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        if depth == 0 {
+                            return None;
+                        }
+                        depth -= 1;
+                        if depth == 0 {
+                            *index += 1;
+                            return Some(());
+                        }
+                    }
+                    _ => {}
+                }
+                *index += 1;
+            }
+        }
+        _ => {
+            while let Some(byte) = bytes.get(*index) {
+                match byte {
+                    b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E' | b't' | b'r' | b'u' | b'n' | b'a' | b'l' | b's' | b'f' => *index += 1,
+                    _ => break,
+                }
+            }
+            Some(())
+        }
+    }
+}
+
+struct ReleaseArtifact {
+    path: PathBuf,
+    code: Option<u64>,
+}
+
+struct ReleaseScan {
+    floor: u64,
+    artifacts: Vec<ReleaseArtifact>,
+    recorded_version: Option<u64>,
+    recorded_baseline: Option<u64>,
+}
+
+fn collect_apks(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(_) => continue,
+        };
+        if kind.is_dir() {
+            collect_apks(&path, out);
+        } else if kind.is_file() && path.extension().map(|ext| ext == "apk").unwrap_or(false) {
+            out.push(path);
+        }
+    }
+}
+
+// The derived floor: the highest compiled versionCode any retained artifact
+// carries, joined with the version and the baseline the publication record
+// holds. A missing record, or a record that names neither value, is a
+// refusal: a floor that cannot be derived must not become a default.
+fn scan_release(root: &Path) -> Result<ReleaseScan, String> {
+    let mut paths = Vec::new();
+    collect_apks(&root.join("APK"), &mut paths);
+    collect_apks(&root.join("output"), &mut paths);
+    paths.sort();
+    let mut artifacts = Vec::new();
+    let mut floor = 0u64;
+    for path in paths {
+        let archive = Archive::open(&path)
+            .map_err(|err| format!("{}: {}", path.display(), err.traceback_line()))?;
+        let manifest = archive
+            .read_name("AndroidManifest.xml")
+            .map_err(|err| format!("{}: {}", path.display(), err.traceback_line()))?;
+        let code = axml_version_code(&manifest);
+        if let Some(code) = code {
+            if code > floor {
+                floor = code;
+            }
+        }
+        artifacts.push(ReleaseArtifact { path, code });
+    }
+    let record = root.join("PUBLICATION-MANIFEST.json");
+    let text = fs::read_to_string(&record).map_err(|_| format!("{} is absent", record.display()))?;
+    let recorded_version = json_top_level_number(&text, "version");
+    let recorded_baseline = json_top_level_number(&text, "distributed_baseline");
+    for value in [recorded_version, recorded_baseline].into_iter().flatten() {
+        if value > floor {
+            floor = value;
+        }
+    }
+    if recorded_version.is_none() && recorded_baseline.is_none() {
+        return Err(format!(
+            "{} records neither a version nor a distributed baseline",
+            record.display()
+        ));
+    }
+    Ok(ReleaseScan { floor, artifacts, recorded_version, recorded_baseline })
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ReleaseMode {
+    Baseline,
+    Next,
+    Report,
+    ReportJson,
+    Advance,
+}
+
+fn release_report(root: &Path, scan: &ReleaseScan) {
+    println!("root: {}", root.display());
+    println!("recorded version: {}", scan.recorded_version.map(|v| v.to_string()).unwrap_or_else(|| "absent".to_string()));
+    println!("recorded distributed baseline: {}", scan.recorded_baseline.map(|v| v.to_string()).unwrap_or_else(|| "absent".to_string()));
+    for artifact in &scan.artifacts {
+        let code = artifact.code.map(|v| v.to_string()).unwrap_or_else(|| "none".to_string());
+        println!("artifact {} {}", code, artifact.path.display());
+    }
+    println!("release baseline: {}", scan.floor);
+    println!("next version code: {}", scan.floor + 1);
+}
+
+// The same measurement as the human report, in a shape a reader can parse
+// instead of scrape: the release floor, the version code the allocator hands
+// out next, the values the record holds and the compiled version code of every
+// retained artifact. A member the record does not carry is absent from the
+// document rather than present with a placeholder, so a reader cannot mistake
+// an absent value for a number.
+fn release_report_json(root: &Path, scan: &ReleaseScan) -> String {
+    let mut members: Vec<(String, Json)> = vec![
+        ("root".to_string(), Json::Str(root.display().to_string())),
+        ("release_baseline".to_string(), Json::Number(scan.floor.to_string())),
+        ("next_version_code".to_string(), Json::Number((scan.floor + 1).to_string())),
+    ];
+    if let Some(version) = scan.recorded_version {
+        members.push(("recorded_version".to_string(), Json::Number(version.to_string())));
+    }
+    if let Some(baseline) = scan.recorded_baseline {
+        members.push((
+            "recorded_distributed_baseline".to_string(),
+            Json::Number(baseline.to_string()),
+        ));
+    }
+    let artifacts: Vec<Json> = scan
+        .artifacts
+        .iter()
+        .map(|artifact| {
+            let mut fields = vec![(
+                "path".to_string(),
+                Json::Str(artifact.path.display().to_string()),
+            )];
+            if let Some(code) = artifact.code {
+                fields.push(("version_code".to_string(), Json::Number(code.to_string())));
+            }
+            Json::Obj(fields)
+        })
+        .collect();
+    members.push(("artifacts".to_string(), Json::Arr(artifacts)));
+    dump(&Json::Obj(members))
+}
+
+// The distributed baseline the record carries, advanced to the greater of the
+// recorded value and the code that was built. The advance never lowers the
+// recorded value, and it rewrites the record's own top-level member only, so
+// a member of the same name inside another object is left exactly as it was.
+// The record is replaced by a rename, so a reader never sees a half-written
+// record.
+//
+// A code below the recorded baseline is refused with both values named rather
+// than silently leaving the record where it is: a caller that believes it
+// advanced the floor has to learn that it did not, instead of reading a
+// success that changed nothing.
+fn advance_baseline(root: &Path, code: u64) -> Result<u64, String> {
+    let record = root.join("PUBLICATION-MANIFEST.json");
+    let text = fs::read_to_string(&record)
+        .map_err(|err| format!("{} is unreadable: {}", record.display(), err))?;
+    let span = json_top_level_member(&text, "distributed_baseline");
+    let recorded = span.and_then(|(start, end)| text.get(start..end)?.trim().parse::<u64>().ok());
+    if let Some(recorded) = recorded {
+        if code < recorded {
+            return Err(format!(
+                "version code {code} is below the recorded distributed baseline {recorded}; a release number may not move downward"
+            ));
+        }
+    }
+    let next = recorded.map(|value| value.max(code)).unwrap_or(code);
+    if recorded == Some(next) {
+        return Ok(next);
+    }
+    let updated = match span {
+        Some((start, end)) => {
+            let mut out = String::with_capacity(text.len());
+            out.push_str(&text[..start]);
+            out.push_str(&next.to_string());
+            out.push_str(&text[end..]);
+            out
+        }
+        None => insert_top_level_member(&text, "distributed_baseline", &next.to_string())?,
+    };
+    let temporary = record.with_extension("json.advance-tmp");
+    fs::write(&temporary, updated.as_bytes())
+        .map_err(|err| format!("{} is unwritable: {}", temporary.display(), err))?;
+    fs::rename(&temporary, &record)
+        .map_err(|err| format!("{} could not be replaced: {}", record.display(), err))?;
+    Ok(next)
+}
+
+// A member the record does not carry yet is added as a top-level member, in
+// the record's own layout: a record written one member per line keeps that
+// layout, and a compact record keeps its compact form.
+fn insert_top_level_member(text: &str, key: &str, value: &str) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let open = bytes
+        .iter()
+        .position(|byte| *byte == b'{')
+        .ok_or_else(|| "the publication record is not a JSON object".to_string())?;
+    let run_start = open + 1;
+    let mut cursor = run_start;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    let run = &text[run_start..cursor];
+    let inserted = if bytes.get(cursor) == Some(&b'}') {
+        format!("\"{key}\": {value}")
+    } else if let Some(at) = run.rfind('\n') {
+        format!("\n{}\"{key}\": {value},", &run[at + 1..])
+    } else {
+        format!("\"{key}\": {value},")
+    };
+    let mut out = String::with_capacity(text.len() + inserted.len());
+    out.push_str(&text[..open + 1]);
+    out.push_str(&inserted);
+    out.push_str(&text[open + 1..]);
+    Ok(out)
+}
+
+fn release_command(args: &[String]) -> i32 {
+    let mut mode: Option<ReleaseMode> = None;
+    let mut advance_code: Option<u64> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let candidate = match args[index].as_str() {
+            "--release-baseline" => Some(ReleaseMode::Baseline),
+            "--next-version-code" => Some(ReleaseMode::Next),
+            "--release-report" => Some(ReleaseMode::Report),
+            "--release-report-json" => Some(ReleaseMode::ReportJson),
+            "--advance-baseline" => Some(ReleaseMode::Advance),
+            other => {
+                eprintln!("apk: unrecognized arguments: {other}");
+                return 2;
+            }
+        };
+        if candidate == Some(ReleaseMode::Advance) {
+            index += 1;
+            let value = match args.get(index) {
+                Some(value) => value,
+                None => {
+                    eprintln!("apk: --advance-baseline needs a version code");
+                    return 2;
+                }
+            };
+            match value.parse::<u64>() {
+                Ok(code) => advance_code = Some(code),
+                Err(_) => {
+                    eprintln!("apk: --advance-baseline needs a version code, not {value}");
+                    return 2;
+                }
+            }
+        }
+        if let Some(candidate) = candidate {
+            if mode.is_some() && mode != Some(candidate) {
+                eprintln!("apk: --release-baseline, --next-version-code, --release-report, --release-report-json and --advance-baseline cannot be combined");
+                return 2;
+            }
+            mode = Some(candidate);
+        }
+        index += 1;
+    }
+    let mode = match mode {
+        Some(mode) => mode,
+        None => return 2,
+    };
+    let root = match project_root() {
+        Ok(root) => root,
+        Err(err) => {
+            eprintln!("{}", err.traceback_line());
+            return 1;
+        }
+    };
+    if mode == ReleaseMode::Advance {
+        let code = match advance_code {
+            Some(code) => code,
+            None => {
+                eprintln!("apk: --advance-baseline needs a version code");
+                return 2;
+            }
+        };
+        return match advance_baseline(&root, code) {
+            Ok(value) => {
+                println!("{value}");
                 0
             }
-            Err(err) => {
-                eprintln!("{}", err.traceback_line());
+            Err(message) => {
+                eprintln!("apk: {message}");
                 1
             }
-        },
+        };
+    }
+    let scan = match scan_release(&root) {
+        Ok(scan) => scan,
+        Err(message) => {
+            eprintln!("apk: {message}");
+            return 1;
+        }
+    };
+    match mode {
+        ReleaseMode::Baseline => println!("{}", scan.floor),
+        ReleaseMode::Next => println!("{}", scan.floor + 1),
+        ReleaseMode::Report => release_report(&root, &scan),
+        ReleaseMode::ReportJson => println!("{}", release_report_json(&root, &scan)),
+        // The advance returned above: it needs the record, not a scan.
+        ReleaseMode::Advance => {}
+    }
+    0
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let release = args.iter().any(|arg| {
+        arg == "--release-baseline"
+            || arg == "--next-version-code"
+            || arg == "--release-report"
+            || arg == "--release-report-json"
+            || arg == "--advance-baseline"
+    });
+    let code = if release {
+        release_command(&args)
+    } else {
+        match parse_cli(&args) {
+            Err(code) => code,
+            Ok(cli) => match inspect(Path::new(&cli.apk), &cli.version) {
+                Ok(text) => {
+                    println!("{text}");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("{}", err.traceback_line());
+                    1
+                }
+            },
+        }
     };
     std::process::exit(code);
 }
@@ -1781,6 +2396,95 @@ fn elf_image(machine: u16, align: u64) -> Vec<u8> {
 }
 
 #[cfg(test)]
+fn axml_pool(strings: &[&str]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    for text in strings {
+        offsets.push(data.len() as u32);
+        data.push(text.chars().count() as u8);
+        data.push(text.len() as u8);
+        data.extend_from_slice(text.as_bytes());
+        data.push(0);
+    }
+    let header = 28usize;
+    let size = header + strings.len() * 4 + data.len();
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+    chunk.extend_from_slice(&(header as u16).to_le_bytes());
+    chunk.extend_from_slice(&(size as u32).to_le_bytes());
+    chunk.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    chunk.extend_from_slice(&0u32.to_le_bytes());
+    chunk.extend_from_slice(&RES_STRING_POOL_UTF8_FLAG.to_le_bytes());
+    chunk.extend_from_slice(&((header + strings.len() * 4) as u32).to_le_bytes());
+    chunk.extend_from_slice(&0u32.to_le_bytes());
+    for offset in &offsets {
+        chunk.extend_from_slice(&offset.to_le_bytes());
+    }
+    chunk.extend_from_slice(&data);
+    chunk
+}
+
+// A compiled manifest carrying one android:versionCode attribute, or none.
+#[cfg(test)]
+fn axml_manifest(version_code: Option<u32>) -> Vec<u8> {
+    axml_manifest_in(version_code, true)
+}
+
+// The same compiled manifest with the release number declared by an attribute
+// that belongs to no namespace. That attribute is named versionCode but it is
+// not the android release number, so it must not be read as one.
+#[cfg(test)]
+fn axml_manifest_unnamespaced(version_code: Option<u32>) -> Vec<u8> {
+    axml_manifest_in(version_code, false)
+}
+
+#[cfg(test)]
+fn axml_manifest_in(version_code: Option<u32>, namespaced: bool) -> Vec<u8> {
+    let mut strings = vec![ANDROID_RES_NAMESPACE, "manifest"];
+    if version_code.is_some() {
+        strings.push("versionCode");
+    }
+    let pool = axml_pool(&strings);
+    let mut attributes = Vec::new();
+    if let Some(code) = version_code {
+        let namespace: u32 = if namespaced { 0 } else { NO_ENTRY };
+        let mut attribute = Vec::new();
+        attribute.extend_from_slice(&namespace.to_le_bytes());
+        attribute.extend_from_slice(&2u32.to_le_bytes());
+        attribute.extend_from_slice(&NO_ENTRY.to_le_bytes());
+        attribute.extend_from_slice(&8u16.to_le_bytes());
+        attribute.push(0);
+        attribute.push(ATTRIBUTE_TYPE_INT_DEC);
+        attribute.extend_from_slice(&code.to_le_bytes());
+        attributes = attribute;
+    }
+    let count = if version_code.is_some() { 1u16 } else { 0u16 };
+    let element_size = 16 + 20 + attributes.len();
+    let mut element = Vec::new();
+    element.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
+    element.extend_from_slice(&16u16.to_le_bytes());
+    element.extend_from_slice(&(element_size as u32).to_le_bytes());
+    element.extend_from_slice(&1u32.to_le_bytes());
+    element.extend_from_slice(&NO_ENTRY.to_le_bytes());
+    element.extend_from_slice(&NO_ENTRY.to_le_bytes());
+    element.extend_from_slice(&1u32.to_le_bytes());
+    element.extend_from_slice(&20u16.to_le_bytes());
+    element.extend_from_slice(&20u16.to_le_bytes());
+    element.extend_from_slice(&count.to_le_bytes());
+    element.extend_from_slice(&0u16.to_le_bytes());
+    element.extend_from_slice(&0u16.to_le_bytes());
+    element.extend_from_slice(&0u16.to_le_bytes());
+    element.extend_from_slice(&attributes);
+    let mut document = Vec::new();
+    document.extend_from_slice(&RES_XML_TYPE.to_le_bytes());
+    document.extend_from_slice(&8u16.to_le_bytes());
+    document.extend_from_slice(&((8 + pool.len() + element.len()) as u32).to_le_bytes());
+    document.extend_from_slice(&pool);
+    document.extend_from_slice(&element);
+    document
+}
+
+#[cfg(test)]
 mod checks {
     use super::*;
 
@@ -1790,6 +2494,148 @@ mod checks {
         fs::create_dir_all(&path).unwrap();
         path
     }
+
+    #[test]
+    fn compiled_manifest_yields_its_version_code() {
+        assert_eq!(axml_version_code(&axml_manifest(Some(1794270237))), Some(1794270237));
+        assert_eq!(axml_version_code(&axml_manifest(Some(2100000000))), Some(2100000000));
+        assert_eq!(axml_version_code(&axml_manifest(None)), None);
+        assert_eq!(axml_version_code(b"not a manifest"), None);
+    }
+
+    #[test]
+    fn top_level_number_ignores_nested_members() {
+        let text = "{\n  \"state\": \"in_progress\",\n  \"version\": 1794270237,\n  \"nested\": { \"version\": 12 }\n}";
+        assert_eq!(json_top_level_number(text, "version"), Some(1794270237));
+        assert_eq!(json_top_level_number(text, "distributed_baseline"), None);
+        assert_eq!(json_top_level_number("{\"a\": [1, 2], \"b\": 3}", "b"), Some(3));
+    }
+
+    #[test]
+    fn an_unnamespaced_version_code_attribute_is_not_the_release_number() {
+        assert_eq!(axml_version_code(&axml_manifest(Some(1794270237))), Some(1794270237));
+        assert_eq!(axml_version_code(&axml_manifest_unnamespaced(Some(1794270237))), None);
+    }
+
+    #[test]
+    fn the_advance_refuses_a_code_below_the_recorded_baseline() {
+        let root = scratch("advance-refuse");
+        let record = root.join("PUBLICATION-MANIFEST.json");
+        let text = "{\n  \"version\": 1794270237,\n  \"distributed_baseline\": 1794569619\n}\n";
+        fs::write(&record, text).unwrap();
+        let error = advance_baseline(&root, 1794569618).unwrap_err();
+        assert!(error.contains("1794569618"), "{error}");
+        assert!(error.contains("1794569619"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&record).unwrap(),
+            text,
+            "a refused advance must leave the record exactly as it was"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_advance_rewrites_only_the_top_level_baseline() {
+        let root = scratch("advance-decoy");
+        let record = root.join("PUBLICATION-MANIFEST.json");
+        fs::write(
+            &record,
+            "{\n  \"version\": 1794270237,\n  \"distributed_baseline\": 1794569619,\n  \"nested\": { \"distributed_baseline\": 9999999999 }\n}\n",
+        )
+        .unwrap();
+        assert_eq!(advance_baseline(&root, 1794569620).unwrap(), 1794569620);
+        let after = fs::read_to_string(&record).unwrap();
+        assert_eq!(json_top_level_number(&after, "distributed_baseline"), Some(1794569620));
+        assert!(
+            after.contains("\"distributed_baseline\": 9999999999"),
+            "the nested decoy must be untouched: {after}"
+        );
+        assert_eq!(
+            after.matches("9999999999").count(),
+            1,
+            "the decoy must appear exactly once: {after}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_json_release_report_carries_the_floor_and_every_artifact() {
+        let root = scratch("report-json");
+        fs::create_dir_all(root.join("APK")).unwrap();
+        fs::write(
+            root.join("APK/one.apk"),
+            stored_zip(&[("AndroidManifest.xml", &axml_manifest(Some(1794270237)))]),
+        )
+        .unwrap();
+        fs::write(
+            root.join("PUBLICATION-MANIFEST.json"),
+            "{\n  \"version\": 1794270237,\n  \"distributed_baseline\": 1794569619\n}\n",
+        )
+        .unwrap();
+        let scan = scan_release(&root).unwrap();
+        let text = release_report_json(&root, &scan);
+        assert!(text.contains("\"release_baseline\": 1794569619"), "{text}");
+        assert!(text.contains("\"next_version_code\": 1794569620"), "{text}");
+        assert!(text.contains("\"recorded_version\": 1794270237"), "{text}");
+        assert!(text.contains("\"recorded_distributed_baseline\": 1794569619"), "{text}");
+        assert!(text.contains("\"version_code\": 1794270237"), "{text}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn release_floor_joins_the_record_with_the_retained_artifacts() {
+        let root = scratch("floor");
+        fs::create_dir_all(root.join("APK")).unwrap();
+        fs::create_dir_all(root.join("output/2026-11-13__11-33-43Z")).unwrap();
+        fs::write(
+            root.join("APK/RLLM__Candidate-Application__2026-11-10__00-23-57Z.apk"),
+            stored_zip(&[("AndroidManifest.xml", &axml_manifest(Some(1794270237)))]),
+        )
+        .unwrap();
+        fs::write(
+            root.join("output/2026-11-13__11-33-43Z/RLLM-unsigned.apk"),
+            stored_zip(&[("AndroidManifest.xml", &axml_manifest(Some(1794569618)))]),
+        )
+        .unwrap();
+        fs::write(
+            root.join("PUBLICATION-MANIFEST.json"),
+            "{\n  \"version\": 1794270237,\n  \"distributed_baseline\": 1794569619\n}\n",
+        )
+        .unwrap();
+        let scan = scan_release(&root).unwrap();
+        assert_eq!(scan.recorded_version, Some(1794270237));
+        assert_eq!(scan.recorded_baseline, Some(1794569619));
+        assert_eq!(scan.floor, 1794569619);
+        assert_eq!(scan.artifacts.len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn release_floor_is_measured_from_the_artifacts_when_the_record_has_no_baseline() {
+        let root = scratch("floor-measured");
+        fs::create_dir_all(root.join("output/2026-11-13__11-33-43Z")).unwrap();
+        fs::write(
+            root.join("output/2026-11-13__11-33-43Z/RLLM-unsigned.apk"),
+            stored_zip(&[("AndroidManifest.xml", &axml_manifest(Some(1794569618)))]),
+        )
+        .unwrap();
+        fs::write(root.join("PUBLICATION-MANIFEST.json"), "{\n  \"version\": 1794270237\n}\n").unwrap();
+        let scan = scan_release(&root).unwrap();
+        assert_eq!(scan.floor, 1794569618);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn release_floor_refuses_a_record_that_names_no_version() {
+        let root = scratch("floor-absent");
+        fs::create_dir_all(root.join("APK")).unwrap();
+        fs::write(root.join("PUBLICATION-MANIFEST.json"), "{\n  \"state\": \"in_progress\"\n}\n").unwrap();
+        assert!(scan_release(&root).is_err());
+        fs::write(root.join("PUBLICATION-MANIFEST.json"), "{}\n").unwrap();
+        assert!(scan_release(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
 
     #[test]
     fn inventory_drift_added_and_removed() {

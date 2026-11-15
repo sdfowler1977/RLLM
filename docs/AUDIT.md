@@ -155,9 +155,11 @@ Three files changed, nothing deleted. Note the javac form: `-bootclasspath <andr
 Not proven here: that the owner's phone now delivers the reply while backgrounded — `DEVICE-ACCEPTANCE`
 is blocked (no device attached), so the claim rests on the mechanism, not on observed behaviour. The
 artifact side is now closed as far as this machine can close it: `CLIENT_UNSIGNED=1
-CLIENT_VERSION_CODE=$(date +%s) bash package.sh` (after `source tooling/env.sh`) rebuilt the Lab APK end
-to end — `output/2026-11-10__22-31-38Z/RLLM-unsigned.apk`, 6,944,777 bytes, `versionCode 1794349898`,
-`PKG_EXIT=0`, `Alignment payload validation: 25 exact members` — and reading the shipped artifact back
+CLIENT_VERSION_CODE=$(output/tools/apk --next-version-code) bash package.sh` (after `source tooling/env.sh`)
+rebuilds the Lab APK end to end, taking the release number from the recorded distributed baseline rather
+than the wall clock — the run of 2026-11-10 produced `output/2026-11-10__22-31-38Z/RLLM-unsigned.apk`,
+6,944,777 bytes, `versionCode 1794349898` (the wall-clock code that run used, before the recorded baseline
+existed), `PKG_EXIT=0`, `Alignment payload validation: 25 exact members` — and reading the shipped artifact back
 with the pinned tools shows `com.local.client.TurnService foregroundServiceType=0x00000001` beside the
 unchanged `VoiceSession 0x00000082`, `Execution isolatedProcess=true process=":execution"` and
 `Gateway 0x40000000`, 15 permissions and 4 services, and a `classes.dex` with 224 class descriptors
@@ -400,9 +402,11 @@ Proof that the checks discriminate (four arms, each red naming exactly its own c
 `/tmp/apk-mut2.sh`): re-introduce the hardcoded default in `turn_background.py`; shorten the manifest's
 `sha256`; `touch release/stray.apk`; replace `readback.py`'s companion branch with `pass`. Every file was
 restored by copy and the post-arm digests equal the baseline. Direct refusal proof — with the pinned env and no
-`RLLM_CHECK_APK`, `python3 verification/turn_background.py` exits 1 with
+`RLLM_CHECK_APK`, `output/verification/turn_background` (the native instrument; the retired Python leg
+`verification/turn_background.py` no longer exists) exits 101 with
 “refusing to invent an artifact: PUBLICATION-MANIFEST.json delivers
-`RLLM__Candidate-Application__2026-11-10__00-23-57Z.apk` as a companion file that is not on this machine”.
+`RLLM__Candidate-Application__2026-11-10__00-23-57Z.apk` as a companion file that is not on this machine; set
+RLLM_CHECK_APK to the APK under test”.
 
 Two instrument traps surfaced and are recorded so they do not recur: the first guard searched for the literal
 `os.environ.get('RLLM_CHECK_APK',` inside the very file containing that pattern, so it failed on a clean tree

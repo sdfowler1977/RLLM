@@ -5,6 +5,109 @@ project_dir=$(cd "$(dirname "$0")" && pwd)
 # replacement signer; subsequent builds must reuse this exact identity.
 CLIENT_VARIANT=${CLIENT_VARIANT:-lab}
 case "$CLIENT_VARIANT" in main|lab) ;; *) printf '%s\n' 'Only the existing main or Lab application can be built.' >&2; exit 2 ;; esac
+# The release number may only ever grow: Android refuses to install an APK
+# whose android:versionCode is not strictly greater than the one already
+# installed on the device. The floor is the product's own join: the highest
+# compiled versionCode any retained artifact carries, joined with the version
+# and the distributed baseline the publication record holds. The route reads
+# that floor from the product tool, so the route and the tool can never hold
+# two different floors, and a floor that cannot be derived is a refusal rather
+# than a default.
+publication_record="$project_dir/PUBLICATION-MANIFEST.json"
+release_tool="$project_dir/output/tools/apk"
+# The manifest the tree ships is the source of every variant substitution.
+source_manifest="$project_dir/AndroidManifest.xml"
+variant=${CLIENT_VARIANT}
+label="RLLM"
+read_baseline() {
+ # The floor is read from the product tool, never from a second reader of the
+ # record: the tool resolves the record's own top-level members and joins them
+ # with the codes the retained artifacts carry.
+ "$release_tool" --release-baseline 2>&1
+}
+if [[ ! -x "$release_tool" ]]; then
+ printf 'The release tool %s is absent; build it with: bash tools/build-tools.sh output/tools\n' "$release_tool" >&2
+ exit 2
+fi
+if ! baseline=$(read_baseline); then
+ printf 'The release floor cannot be derived: %s\n' "$baseline" >&2
+ exit 2
+fi
+if [[ ! "$baseline" =~ ^[0-9]+$ ]]; then
+ printf 'The release floor cannot be derived: %s\n' "$baseline" >&2
+ exit 2
+fi
+# The floor is a single number, read once, before anything is built.
+check_version_code() {
+ local code=$1
+ if [[ ! "$code" =~ ^[1-9][0-9]{0,9}$ ]] || (( code > 2100000000 )); then
+  printf '%s\n' 'Version code must be 1..2100000000' >&2
+  return 2
+ fi
+ if (( code <= baseline )); then
+  printf 'Version code %s is not above the release floor %s; a release must carry a higher code.\n' "$code" "$baseline" >&2
+  return 2
+ fi
+ return 0
+}
+# The distributed baseline the record carries is advanced by the product tool:
+# the tool rewrites the record's own top-level member, so a member of the same
+# name inside another object is left exactly as it was, and the recorded value
+# never moves backwards.
+advance_baseline() {
+ local code=$1
+ local advanced
+ if ! advanced=$("$release_tool" --advance-baseline "$code" 2>&1); then
+  printf 'The distributed baseline in %s could not be advanced to %s: %s\n' "$publication_record" "$code" "$advanced" >&2
+  exit 2
+ fi
+}
+# The release number is checked before anything is built, so a refused code
+# costs no build directory, no toolchain and no output.
+case "$CLIENT_VARIANT" in
+ main) : "${CLIENT_VERSION_CODE:?Set CLIENT_VERSION_CODE to an increasing Main version code}" ;;
+ lab) : "${CLIENT_VERSION_CODE:?Set CLIENT_VERSION_CODE to an increasing Lab version code}" ;;
+esac
+check_version_code "$CLIENT_VERSION_CODE" || exit $?
+# The floor is a first-class product surface, not only a step inside the
+# build: it can be exercised on its own, without the toolchain.
+if [[ "${1:-}" == '--check-version-code' ]]; then
+ printf 'version code %s accepted: strictly above the release floor %s\n' "$CLIENT_VERSION_CODE" "$baseline"
+ exit 0
+fi
+# The manifest a build would carry is a product surface too: rendering it
+# without a build lets the variant substitution be read directly, so the main
+# package identity and the substituted release number can be inspected apart
+# from a whole APK.
+render_manifest() {
+ case "$CLIENT_VARIANT" in
+  main)
+   # The main application keeps its installed package identity, its launcher
+   # label and its class names; only the release number is substituted, so the
+   # shipped main package never carries the placeholder code 1.
+   sed -e "s/android:versionCode=\"[^\"]*\"/android:versionCode=\"$CLIENT_VERSION_CODE\"/" \
+       -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"0.1-$variant.$CLIENT_VERSION_CODE\"/" \
+       "$source_manifest"
+   ;;
+  lab)
+   # Keep the installed package and Java/JNI names when correcting the label.
+   sed -e "s/package=\"com.local.client\"/package=\"com.local.client.$variant\"/" \
+       -e "s/android:label=\"RLLM\"/android:label=\"$label\"/" \
+       -e 's/android:name="\./android:name="com.local.client./g' \
+       -e 's/android:targetActivity="\./android:targetActivity="com.local.client./g' \
+       -e 's/android:parentActivityName="\./android:parentActivityName="com.local.client./g' \
+       -e "s/android:scheme=\"com.local.client.oauth\"/android:scheme=\"com.local.client.$variant.oauth\"/" \
+       -e "s/android:versionCode=\"[^\"]*\"/android:versionCode=\"$CLIENT_VERSION_CODE\"/" \
+       -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"0.1-$variant.$CLIENT_VERSION_CODE\"/" \
+       "$source_manifest"
+   ;;
+  *) printf '%s\n' 'Unknown CLIENT_VARIANT' >&2; exit 2 ;;
+ esac
+}
+if [[ "${1:-}" == '--render-manifest' ]]; then
+ render_manifest
+ exit 0
+fi
 : "${CLIENT_JDK:?Set CLIENT_JDK to a JDK 17 directory}"
 : "${CLIENT_ANDROID:?Set CLIENT_ANDROID to the Android platform directory containing android.jar}"
 : "${CLIENT_TOOLS:?Set CLIENT_TOOLS to Android build-tools 35.0.0}"
@@ -26,10 +129,18 @@ export JAVA_HOME="$CLIENT_JDK"
 export PATH="$CLIENT_JDK/bin:$PATH"
 export LD_LIBRARY_PATH="$CLIENT_TOOLS/lib64:$CLIENT_RUST/lib:$CLIENT_JDK/lib:$CLIENT_JDK/lib/server:${LD_LIBRARY_PATH:-}"
 out="$project_dir/output/$(date -u +%Y-%m-%d__%H-%M-%SZ)"
+# A build directory is named by its publication stamp, so one stamp names one
+# build: refuse to reuse a directory instead of overwriting the artifacts of
+# the build that already owns it.
+mkdir -p "$project_dir/output"
+if ! mkdir "$out"; then
+ printf 'Output directory %s already exists; a publication stamp names one build.\n' "$out" >&2
+ exit 2
+fi
 mkdir -p "$out/classes" "$out/dex" "$out/stage/lib/arm64-v8a" "$out/stage/lib/x86_64" "$out/gen"
 mkdir -p "$out/tmp"
 export TMPDIR="$out/tmp"
-manifest="$project_dir/AndroidManifest.xml"
+manifest="$source_manifest"
 artifact="RLLM"
 resource_package=()
 source_fingerprint() {
@@ -39,24 +150,12 @@ source_fingerprint() {
 }
 build_source=$(source_fingerprint)
 case "$CLIENT_VARIANT" in
- main) ;;
+ main)
+  render_manifest > "$out/AndroidManifest.xml"
+  manifest="$out/AndroidManifest.xml"
+  ;;
  lab)
-  : "${CLIENT_VERSION_CODE:?Set CLIENT_VERSION_CODE to an increasing Lab version code}"
-  if [[ ! "$CLIENT_VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]] || (( CLIENT_VERSION_CODE > 2100000000 )); then
-   printf '%s\n' 'Version code must be 1..2100000000' >&2; exit 2
-  fi
-  variant=${CLIENT_VARIANT}
-  label="RLLM"
-  # Keep the installed package and Java/JNI names when correcting the label.
-  sed -e "s/package=\"com.local.client\"/package=\"com.local.client.$variant\"/" \
-      -e "s/android:label=\"RLLM\"/android:label=\"$label\"/" \
-      -e 's/android:name="\./android:name="com.local.client./g' \
-      -e 's/android:targetActivity="\./android:targetActivity="com.local.client./g' \
-      -e 's/android:parentActivityName="\./android:parentActivityName="com.local.client./g' \
-      -e "s/android:scheme=\"com.local.client.oauth\"/android:scheme=\"com.local.client.$variant.oauth\"/" \
-      -e "s/android:versionCode=\"[^\"]*\"/android:versionCode=\"$CLIENT_VERSION_CODE\"/" \
-      -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"0.1-$variant.$CLIENT_VERSION_CODE\"/" \
-      "$manifest" > "$out/AndroidManifest.xml"
+  render_manifest > "$out/AndroidManifest.xml"
   manifest="$out/AndroidManifest.xml"
   resource_package=(--custom-package com.local.client)
   ;;
@@ -111,6 +210,7 @@ fi
 printf '%s\n' "$build_source" > "$out/build-inputs.sha256"
 if [[ "${CLIENT_UNSIGNED:-0}" == 1 ]]; then
  cp "$out/aligned.apk" "$out/$artifact-unsigned.apk"
+ advance_baseline "$CLIENT_VERSION_CODE"
  printf '%s\n' "$out/$artifact-unsigned.apk"
  exit 0
 fi
@@ -127,4 +227,5 @@ if [[ -n "$expected_certificate" ]]; then
  grep -Fqx "Signer #1 certificate SHA-256 digest: $expected_certificate" "$out/signature.txt" || { printf '%s\n' 'Signed APK identity verification failed.' >&2; exit 2; }
 fi
 "$CLIENT_TOOLS/zipalign" -c -P 16 4 "$out/$artifact.apk"
+advance_baseline "$CLIENT_VERSION_CODE"
 printf '%s\n' "$out/$artifact.apk"

@@ -379,7 +379,7 @@ pub(super) fn modal_for(st:&Json)->Json{
   vec![
    field_ui("name","Connection name (optional)",&text(e,"name"),"text"),
    field_ui("endpoint","Server URL, port and MCP path",&text(e,"endpoint"),"uri"),
-   field_ui("key","Bearer token (optional)",&text(e,"key"),"secret"),
+   field_ui("key","Server bearer token (required if the server uses authentication)",&text(e,"key"),"secret"),
    field_ui("access","Allow MCP access",if get(e,"access")==&Null{if workspace::allowed(st,"mcp"){"true"}else{"false"}}else if boolean(e,"access"){"true"}else{"false"},"check"),
    field_ui("agent_access","Allow the selected agent to use MCP tools",if get(e,"agent_access")==&Null{if text(&active_agent(st),"tools").split(',').any(|tool|tool.trim()=="mcp"){"true"}else{"false"}}else if boolean(e,"agent_access"){"true"}else{"false"},"check"),
    field_ui("note","Connection flow","Enter the full MCP endpoint, for example http://server:port/mcp. Saving makes this server active. Discovery, tool calls and streams use the active server. Use MCP connections to switch between saved servers.","readonly")
@@ -446,6 +446,11 @@ pub(super) fn event_for(st:&mut Json,a:&str,inputs:&Json)->Result<Json>{
   if !matches!(dialog.as_str(),"mcp_client_settings"|"mcp_client_new"){return Err("Open an MCP connection before saving".into());}
   if interaction::locked(st){return Err("Finish or cancel the current task or tool review before saving an MCP connection".into());}
   let mut config=get(st,"edit").clone();
+  // The credential is canonicalised once, where it is entered, so every later
+  // request carries the same token instead of the pasted text.
+  if let Some(token)=network::mcp_bearer_token(&text(&config,"key"))?{
+   if let Obj(fields)=&mut config{fields.insert("key".into(),s(&token));}
+  }
   let name=bounded(&config,"name",128)?;
   if name.chars().any(char::is_control){return Err("MCP connection name cannot contain control characters".into());}
   let mut next=st.clone();
@@ -1454,9 +1459,15 @@ fn activate_mcp(st:&mut Json,mut next:Json,config:Json,discover:bool,dialog:&str
  put(&mut next,"dialog",s(dialog));
  put(&mut next,"notice",s("MCP connection selected"));
  if super::super::mcp_schema::state_bytes(&next)>6*1024*1024-8192{return Err("The MCP connection does not fit current saved state; existing connections retained".into());}
- let mut effect=if discover&&workspace::allowed(&next,"mcp"){
+ let access=workspace::allowed(&next,"mcp");
+ let mut effect=if discover&&access{
   put(&mut next,"mcp_client_next",s("list"));mcp_client_initialize(&mut next)?
  }else{Null};
+ if discover&&!access{
+  // The connection is saved; the reason no request went out is named so the
+  // user is not left with a silent selection.
+  put(&mut next,"notice",s("MCP connection saved. MCP server access is off in Workspace → Setup → Access permissions, so no discovery request was sent."));
+ }
  let cleanup=mcp_client_resume_release(st);
  if !cleanup.array()?.is_empty(){
   if effect==Null{effect=obj(vec![("kind",s("mcp_cleanup"))]);}
@@ -1523,6 +1534,9 @@ fn mcp_client_config(st:&Json)->Result<Json>{
  let config=get(st,"mcp");let endpoint=bounded(config,"endpoint",8192)?;let key=bounded(config,"key",8192)?;
  if endpoint.is_empty(){return Err("Configure the MCP endpoint first".into());}
  network::url(&endpoint,endpoint.starts_with("http://"))?;
+ // Connections saved before the normaliser existed are canonicalised here, at
+ // the request boundary, so no request carries a pasted header line.
+ let key=network::mcp_bearer_token(&key)?.unwrap_or_default();
  Ok(obj(vec![("endpoint",s(&endpoint)),("key",s(&key))]))
 }
 fn mcp_call_scope(st: &Json) -> String {
@@ -1598,7 +1612,7 @@ fn mcp_client_wire(st:&mut Json,method:&str,params:Json,purpose:&str,notificatio
  let mut message=obj(vec![("jsonrpc",s("2.0")),("method",s(method)),("params",params)]);if !notification{put(&mut message,"id",request_id.clone());}
  let mut headers=vec![("Content-Type","application/json".into()),("Accept","application/json, text/event-stream".into())];
  if method!="initialize"{headers.push(("MCP-Protocol-Version",version.clone()));}
- if !key.is_empty(){headers.push(("Authorization",format!("Bearer {key}")));}
+ if let Some(token)=network::mcp_bearer_token(&key)?{headers.push(network::mcp_authorization_header(&token)?);}
  let session=text(st,"mcp_client_session");if !session.is_empty(){if session.len()>256||!session.bytes().all(|b|(0x21..=0x7e).contains(&b)){return Err("Invalid MCP session ID".into());}headers.push(("Mcp-Session-Id",session));}
  let mut e=network::wire(&endpoint,endpoint.starts_with("http://"),"POST",&message.string(),headers)?;
  static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
@@ -1662,7 +1676,7 @@ fn mcp_client_server_stream(st:&mut Json)->Result<Json>{
  if !MCP_CLIENT_VERSIONS.contains(&version.as_str())||!boolean(st,"mcp_client_tools_capability"){return Err("MCP server stream requires current negotiation".into());}
  let session=text(st,"mcp_client_session");
  let mut headers=vec![("Accept","text/event-stream".into()),("MCP-Protocol-Version",version.clone())];
- if !key.is_empty(){headers.push(("Authorization",format!("Bearer {key}")));}if !session.is_empty(){headers.push(("Mcp-Session-Id",session.clone()));}
+ if let Some(token)=network::mcp_bearer_token(&key)?{headers.push(network::mcp_authorization_header(&token)?);}if !session.is_empty(){headers.push(("Mcp-Session-Id",session.clone()));}
  let mut e=network::wire(endpoint,endpoint.starts_with("http://"),"GET","",headers)?;
  let ticket=mcp_client_server_ticket()?;
  put(&mut e,"purpose",s(&ticket));put(&mut e,"stream",Bool(true));put(&mut e,"stream_protocol",s("mcp_server"));
@@ -1682,6 +1696,9 @@ fn mcp_client_initialization(st:&mut Json,result:&Json,raw:&[u8])->Result<Json>{
  let mut label=Vec::new();for key in ["name","version"]{let value=bounded(info,key,128)?;if value.trim().is_empty()||value.chars().any(char::is_control){return Err("Invalid MCP server identity".into());}label.push((key,s(&value)));}
  let session=mcp_client_session(raw)?;put(st,"mcp_client_protocol",s(&version));put(st,"mcp_client_tools_capability",Bool(true));put(st,"mcp_client_list_changed",Bool(boolean(tools,"listChanged")));put(st,"mcp_client_session",session.map(|v|s(&v)).unwrap_or(Null));
  put(st,"mcp_client_negotiation",obj(vec![("protocol",s(&version)),("server",obj(label)),("tools",Bool(true)),("source",s(&mcp_client_source(&text(get(st,"mcp_client_connection"),"endpoint"))))]));
+ // A successful exchange states whether a credential was sent, so a missing
+ // credential never reads like a rejected one.
+ put(st,"notice",s(if text(get(st,"mcp_client_connection"),"key").is_empty(){"MCP connected without a bearer token."}else{"MCP connected with a bearer token."}));
  let mut effect=mcp_client_wire(st,"notifications/initialized",obj(vec![]),"mcp_client_notification",true)?;let cleanup=mcp_client_cleanup(st);if !cleanup.array()?.is_empty(){put(&mut effect,"mcp_abort_cleanup",cleanup);}Ok(effect)
 }
 pub(super) fn mcp_client_notice_fit(st:&mut Json){
@@ -1693,9 +1710,105 @@ pub(super) fn mcp_client_notice_fit(st:&mut Json){
  for c in value.chars(){let bytes=cost(c);if bytes>budget.saturating_sub(used){break;}out.push(c);used+=bytes;}
  out.push_str(marker);put(st,"notice",s(&out));
 }
-fn mcp_client_error(error:&Json)->String{
+fn mcp_client_error(st:&Json,error:&Json)->String{
  let mut value=format!("MCP error: {}",error.string());
+ value=mcp_client_redact(st,&value);
  if value.len()>1024 {let mut end=1024;while !value.is_char_boundary(end){end-=1;}value.truncate(end);value.push_str("… [server error truncated]");}value
+}
+/// Server-authored text can echo the credential the product sent. The
+/// credential is removed before that text can become a user-visible notice.
+fn mcp_client_redact(st:&Json,value:&str)->String{
+ let mut out=value.to_string();
+ for source in [text(get(st,"mcp_client_connection"),"key"),text(get(st,"mcp"),"key")]{
+  if source.is_empty(){continue;}
+  out=out.replace(source.as_str(),"[redacted]");
+ }
+ mcp_client_redact_bearer(&out)
+}
+fn mcp_client_redact_bearer(value:&str)->String{
+ let bytes=value.as_bytes();let mut out=String::with_capacity(value.len());let mut index=0;
+ while index<bytes.len(){
+  let tail=&value[index..];
+  if tail.len()>=6&&tail.as_bytes()[..6].eq_ignore_ascii_case(b"bearer"){
+   let mut end=index+6;
+   if end<bytes.len()&&bytes[end].is_ascii_whitespace(){
+    while end<bytes.len()&&bytes[end].is_ascii_whitespace(){end+=1;}
+    let start=end;
+    while end<bytes.len()&&(bytes[end].is_ascii_alphanumeric()||b"-._~+/=".contains(&bytes[end])){end+=1;}
+    if end>start{out.push_str(&value[index..start]);out.push_str("[redacted]");index=end;continue;}
+   }
+  }
+  let character=tail.chars().next().unwrap_or(' ');
+  out.push(character);index+=character.len_utf8();
+ }
+ out
+}
+/// The MCP client's own wording for a refused request.
+///
+/// The shared decoder aborts on a non-2xx status, so this consumer-side mapper
+/// receives the raw response and reports what the peer actually answered. The
+/// credential is never echoed, and a missing credential reads differently from
+/// a rejected one.
+pub(super) fn mcp_client_http_error(st:&Json,raw:&[u8],error:&str)->String{
+ let Some((status,head))=mcp_client_response(raw) else{return error.into();};
+ if (200..300).contains(&status){return error.into();}
+ let sent=!text(get(st,"mcp_client_connection"),"key").is_empty()||!text(get(st,"mcp"),"key").is_empty();
+ let challenge=mcp_client_challenge(head);
+ match status{
+  401 if !sent=>"MCP HTTP 401: no bearer token was sent. Save the server bearer token for this connection and connect again.".into(),
+  401 if challenge.as_deref()==Some("invalid_token")=>"MCP HTTP 401: the endpoint reported the bearer token RLLM sent as invalid. Save a current token for this server and connect again.".into(),
+  401 if challenge.as_deref()==Some("insufficient_scope")=>"MCP HTTP 401: the endpoint reported the bearer token RLLM sent as missing a required scope. Save a token with the required scope and connect again.".into(),
+  401=>"MCP HTTP 401: the endpoint rejected the bearer token RLLM sent. Save a current token for this server and connect again.".into(),
+  403=>"MCP HTTP 403: the endpoint refused this connection. Check the access rules this server applies to the credential.".into(),
+  404=>"MCP HTTP 404: the MCP endpoint path was not found on this server.".into(),
+  405=>"MCP HTTP 405: this MCP endpoint does not accept requests at this path.".into(),
+  _=>format!("MCP HTTP {status}: the MCP request was refused by the server."),
+ }
+}
+/// The status and the header block the peer answered with, after any
+/// informational replies the peer sent first.
+fn mcp_client_response(raw:&[u8])->Option<(u16,&str)>{
+ let mut start=0;
+ for _ in 0..=4{
+  let end=start+raw[start..].windows(4).position(|window|window==b"\r\n\r\n")?;
+  if end>65536{return None;}
+  let head=std::str::from_utf8(&raw[start..end]).ok()?;
+  let code=head.lines().next().and_then(|line|line.split_whitespace().nth(1)).and_then(|code|code.parse::<u16>().ok())?;
+  if (100..200).contains(&code){start=end+4;continue;}
+  return Some((code,head));
+ }
+ None
+}
+/// The RFC 6750 error code from a WWW-Authenticate challenge. Only a sanitised
+/// token is kept: the peer's own text never reaches a product message.
+fn mcp_client_challenge(head:&str)->Option<String>{
+ for line in head.lines().skip(1){
+  let Some((name,value))=line.split_once(':') else{continue;};
+  if !name.trim().eq_ignore_ascii_case("www-authenticate"){continue;}
+  return mcp_client_challenge_code(value);
+ }
+ None
+}
+fn mcp_client_challenge_code(value:&str)->Option<String>{
+ let bytes=value.as_bytes();let mut index=0;
+ while index+5<=bytes.len(){
+  if bytes[index..index+5].eq_ignore_ascii_case(b"error"){
+   let mut end=index+5;
+   if end<bytes.len()&&(bytes[end]==b'_'||bytes[end].is_ascii_alphanumeric()){index=end;continue;}
+   while end<bytes.len()&&bytes[end].is_ascii_whitespace(){end+=1;}
+   if end>=bytes.len()||bytes[end]!=b'='{index+=5;continue;}
+   end+=1;
+   while end<bytes.len()&&bytes[end].is_ascii_whitespace(){end+=1;}
+   if end>=bytes.len(){return None;}
+   let start=if bytes[end]==b'"'{end+=1;let start=end;while end<bytes.len()&&bytes[end]!=b'"'{end+=1;}start}else{let start=end;while end<bytes.len()&&!bytes[end].is_ascii_whitespace()&&bytes[end]!=b','&&bytes[end]!=b';'{end+=1;}start};
+   let raw=value.get(start..end)?;
+   let token:String=raw.chars().filter(|character|character.is_ascii_alphanumeric()||*character=='_'||*character=='-').take(64).collect();
+   let token=token.to_ascii_lowercase();
+   if !token.is_empty(){return Some(token);}
+   index+=5;
+  }else{index+=1;}
+ }
+ None
 }
 pub(super) fn mcp_client_result(st:&mut Json,purpose:&str,body:&str,raw:&[u8],catalog_changed:bool)->Result<Json>{
  let phase=purpose.split(':').next().unwrap_or("");
@@ -1767,7 +1880,7 @@ fn mcp_client_result_inner(st:&mut Json,purpose:&str,body:&str,raw:&[u8],catalog
  let result=get(&response,"result");let error=get(&response,"error");
  if get(&response,"jsonrpc")!=&s("2.0")||!super::super::mcp_identity::matches(get(&response,"id"),get(st,"mcp_client_request_id"))||(response.get("result").is_ok()==response.get("error").is_ok()){return Err("Invalid or mismatched MCP response".into());}
  super::super::mcp_schema::response(&response)?;
- if response.get("error").is_ok(){return Err(mcp_client_error(error));}
+ if response.get("error").is_ok(){return Err(mcp_client_error(st,error));}
  if !matches!(result,Obj(_)){return Err("Invalid MCP result object".into());}
  if purpose=="mcp_client_init"{return mcp_client_initialization(st,result,raw);}
  if !MCP_CLIENT_VERSIONS.contains(&text(st,"mcp_client_protocol").as_str())||!boolean(st,"mcp_client_tools_capability"){return Err("MCP tools were not negotiated for this operation".into());}

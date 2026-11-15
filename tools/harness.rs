@@ -28,8 +28,8 @@ const GROUPS: &[&str] = &[
     "storage_auth", "storage_oauth", "credential_rotation", "storage_owner", "voice_settings",
     "field_flow", "flags_flow", "product_flow", "diagnostics", "services", "media", "jobs", "voice",
     "media_stream", "media_upload", "voice_interruption", "voice_background", "voice_session",
-    "capture_lifecycle", "scene", "apk_alignment", "audio_route", "state_sealing", "desktop_runtime",
-    "turn_background", "permission_modes", "self_rebuild", "rrsi_loop",
+    "capture_lifecycle", "scene", "apk_alignment", "release_numbering", "audio_route", "state_sealing",
+    "desktop_runtime", "turn_background", "permission_modes", "self_rebuild", "rrsi_loop",
 ];
 
 // Scripts under verification/ that are not runner groups. A file outside these
@@ -2293,8 +2293,8 @@ mod checks {
         let identity = rust_quoted(&source, "const IDENTITY_PAIRS:");
         let hyphen = rust_quoted(&source, "const HYPHEN_PAIRS:");
         assert_eq!(explicit.len() % 2, 0, "explicit pairs are not paired");
-        assert_eq!(GROUPS.len(), 71, "runner group count");
-        assert_eq!(explicit.len() / 2 + identity.len() + hyphen.len(), 71, "publisher pair count");
+        assert_eq!(GROUPS.len(), 72, "runner group count");
+        assert_eq!(explicit.len() / 2 + identity.len() + hyphen.len(), 72, "publisher pair count");
         for name in GROUPS {
             let expected = if let Some(chunk) = explicit.chunks(2).find(|chunk| chunk[0] == *name) {
                 format!("{}.json", chunk[1])
@@ -2397,9 +2397,9 @@ mod checks {
         assert!(text.contains(&format!("\"reason\": \"{reason}\"")), "failing group reason");
         assert!(text.contains("history is recorded as 0 because that group produced no positive check count"), "zero_count_disclosure");
         let (groups, total) = counts_in(&text).expect("counts");
-        assert_eq!(groups, 71, "counts groups");
-        assert_eq!(total, 70 * 3, "totals equal the sum of counts");
-        assert!(text.contains("\"groups_passed\": 70"), "groups_passed");
+        assert_eq!(groups, 72, "counts groups");
+        assert_eq!(total, 71 * 3, "totals equal the sum of counts");
+        assert!(text.contains("\"groups_passed\": 71"), "groups_passed");
     }
 
     #[test]
@@ -2437,14 +2437,14 @@ mod checks {
         let text = std::fs::read_to_string(&record).unwrap();
         let checks = json_object_after(&text, "checks");
         let keys = object_keys(checks);
-        assert_eq!(keys.len(), 71, "checks rows");
+        assert_eq!(keys.len(), 72, "checks rows");
         assert_eq!(keys, GROUPS.iter().copied().map(str::to_string).collect::<Vec<_>>(), "checks group order");
         let provider = json_field(checks, "provider_process");
         assert_eq!(provider, report, "executed report was reformatted");
         assert_eq!(object_keys(provider), vec!["scope".to_string(), "passed".to_string()], "executed checks keys");
         let (groups, total) = counts_in(&text).expect("counts");
-        assert_eq!(groups, 71, "counts groups");
-        assert_eq!(total, 70 * 3 + 2, "executed report did not change the other counts");
+        assert_eq!(groups, 72, "counts groups");
+        assert_eq!(total, 71 * 3 + 2, "executed report did not change the other counts");
     }
 
     #[test]

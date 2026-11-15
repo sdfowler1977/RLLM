@@ -163,6 +163,76 @@ pub fn credential_header(name:&str,prefix:&str,key:&str)->Result<(String,String)
     Ok((name.into(),if prefix.is_empty(){key.into()}else{format!("{prefix} {key}")}))
 }
 pub(crate) fn bearer_token(token:&str)->bool{let base=token.trim_end_matches('=');!base.is_empty()&&base.bytes().all(|b|b.is_ascii_alphanumeric()||b"-._~+/".contains(&b))}
+fn strip_prefix_ci<'a>(value:&'a str,prefix:&str)->Option<&'a str>{
+ let bytes=value.as_bytes();
+ if bytes.len()<prefix.len()||!bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()){return None;}
+ Some(&value[prefix.len()..])
+}
+/// Strip one layer of matching quotes from a pasted credential.
+///
+/// The text outside the closing quote is kept, so a scheme-only paste
+/// ("Bearer ") still carries the separator that tells it apart from a token.
+fn unquote_credential(value:&str)->&str{
+ let end=value.trim_end();
+ if end.len()>=2{
+  let bytes=end.as_bytes();let first=bytes[0];let last=bytes[bytes.len()-1];
+  if (first==b'"'&&last==b'"')||(first==b'\''&&last==b'\''){return &value[1..end.len()-1];}
+ }
+ value
+}
+/// Recognise the bearer scheme in a pasted credential.
+///
+/// The scheme is only a prefix when a separator follows it, so a credential
+/// that is exactly the word "Bearer" stays the token it legally is. A pasted
+/// header line has already proved the intent, so there the scheme word alone
+/// is a scheme with no token behind it.
+fn bearer_scheme<'a>(value:&'a str,header_line:bool)->Option<&'a str>{
+ let rest=strip_prefix_ci(value.trim_start(),"bearer")?;
+ if rest.is_empty(){return if header_line{Some(rest)}else{None};}
+ if rest.as_bytes()[0].is_ascii_whitespace(){return Some(rest);}
+ None
+}
+/// One canonical MCP bearer credential.
+///
+/// A pasted credential arrives in the shapes a clipboard or a copied header
+/// line produces: bare, padded, quoted, scheme-prefixed, or prefixed with the
+/// header name itself. The normaliser returns the bare RFC 6750 b64token that
+/// every MCP request then carries, or no credential at all. A value that cannot
+/// be a token is refused here instead of being sent. A blank value is no
+/// credential, not a malformed one.
+pub(crate) fn mcp_bearer_token(raw:&str)->Result<Option<String>>{
+ if raw.len()>8192||raw.chars().any(char::is_control){return Err("Invalid MCP bearer token format.".into());}
+ if raw.trim().is_empty(){return Ok(None);}
+ // The trailing separator is kept while the scheme is recognised, so a
+ // scheme-only paste stays apart from a token that happens to be the word
+ // "Bearer".
+ let mut value=unquote_credential(raw.trim_start());
+ let mut header_line=false;
+ for _ in 0..12{
+  value=unquote_credential(value);
+  if let Some(rest)=strip_prefix_ci(value.trim_start(),"authorization:"){
+   value=rest.trim_start();
+   header_line=true;
+   continue;
+  }
+  if let Some(rest)=bearer_scheme(value,header_line){
+   value=rest.trim_start();
+   continue;
+  }
+  break;
+ }
+ let token=value.trim();
+ if token.is_empty()||!bearer_token(token){return Err("Invalid MCP bearer token format.".into());}
+ Ok(Some(token.to_string()))
+}
+/// The canonical Authorization header for an MCP credential.
+///
+/// The header name is a fixed literal so a caller can push it into the
+/// request builder the same way it pushes its own literal header names.
+pub(crate) fn mcp_authorization_header(token:&str)->Result<(&'static str,String)>{
+ let (_name,value)=credential_header("Authorization","Bearer",token)?;
+ Ok(("Authorization",value))
+}
 pub(crate) fn storage_oauth_context(connection:&Json)->Json{
     Obj(["url","tls_name","plain","oauth"].into_iter().map(|key|(key.into(),connection.get(key).unwrap_or(&Null).clone())).collect())
 }
@@ -436,6 +506,9 @@ fn decoded_bytes_with_interim(bytes: &[u8], interim_count: u8, allowed_error: u1
     let code = response_status(status)?;
     let mut chunked = false;
     let mut length = None;
+    // One field per name per head, as the frame session enforces it. A single
+    // field naming several codings is one field and stays legal input.
+    let mut coding = false;
     for line in lines {
         let (k, v) = response_field(line)?;
         match k.to_ascii_lowercase().as_str() {
@@ -456,6 +529,10 @@ fn decoded_bytes_with_interim(bytes: &[u8], interim_count: u8, allowed_error: u1
                 }
             }
             "content-encoding" => {
+                if coding {
+                    return Err("Duplicate response coding".into());
+                }
+                coding = true;
                 if code != 304 && !coded && !v.trim().eq_ignore_ascii_case("identity") {
                     return Err("Compressed response not supported by this transport".into());
                 }
@@ -605,6 +682,14 @@ mod checks {
         );
         assert!(decoded(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc").is_err());
         assert!(decoded(b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n").is_err());
+        // A repeated field is refused on the final head and on a 1xx head; one
+        // field naming several codings is one field and is judged by its value.
+        let repeated = "HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Encoding: identity\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(decoded(repeated.as_bytes()).unwrap_err(), "Duplicate response coding");
+        let repeated_interim = "HTTP/1.1 100 Continue\r\nContent-Encoding: identity\r\nContent-Encoding: identity\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(decoded(repeated_interim.as_bytes()).unwrap_err(), "Duplicate response coding");
+        assert_eq!(decoded("HTTP/1.1 200 OK\r\nContent-Encoding: identity, identity\r\nContent-Length: 0\r\n\r\n".as_bytes()).unwrap_err(), "Compressed response not supported by this transport");
+        assert_eq!(decoded("HTTP/1.1 100 Continue\r\nContent-Encoding: identity\r\n\r\nHTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: 0\r\n\r\n".as_bytes()).unwrap(), (200, String::new()));
     }
     #[test]
     fn bodyless_representation_metadata_retains_its_actual_status() {
