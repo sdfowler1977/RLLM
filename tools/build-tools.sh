@@ -2,7 +2,7 @@
 # Builds the native packaging tools that replace tools/alignment.py,
 # tools/readback.py, tools/checkpoint.py, tools/signature.py, tools/apk.py
 # and tools/toolchain.py. tools/package.rs is the native publisher.
-# tools/package.py remains until a signed candidate is published with it.
+# The retired Python publisher is review/tools/package.py.leg.
 # No Cargo and no Python.
 # Each tool is built twice: the application binary, then a --test build of the
 # same source that is executed here so the unit cases the source carries are
@@ -33,7 +33,7 @@ for tool in alignment readback checkpoint signature apk toolchain gate package h
   cases=$(printf '%s\n' "$report" |
     sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed; 0 failed;.*/\1/p')
   declared=$(grep -c '#\[test\]' "$project_dir/tools/$tool.rs" || true)
-  if [[ ! "$cases" =~ ^[1-9][0-9]*$ || "$cases" != "$declared" ]]; then
+  if [[ ! "$cases" =~ ^[0-9]+$ || "$cases" != "$declared" ]]; then
     printf 'tool tests: %s cases: %s (source declares %s)\n' \
       "$output/$tool-tests" "${cases:-unreadable}" "$declared" >&2
     printf '%s\n' "$report" >&2

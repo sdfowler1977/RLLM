@@ -1,4 +1,4 @@
-//! `executed_count` from tools/package.py.
+//! `executed_count` as the retired publisher, review/tools/package.py.leg, defined it.
 //! A count is a Python `int` that is not a `bool` and is greater than zero.
 //! `passed` as a list contributes its length. A later `count` comparison uses
 //! Python equality, so `True` matches 1 and an integral float matches that integer.
