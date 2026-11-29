@@ -997,7 +997,15 @@ pub(super) fn agent_prompt(st:&Json,agent:&Json)->String{
   return prompt;
  }
  if mode==answer_mode::Mode::Investigate{prompt.push_str(&process_context(st));}
- if answer_mode::uses_rea(st){prompt.push_str(inquiry::WHITE_ROOM);}
+ if answer_mode::uses_rea(st){
+  prompt.push_str(inquiry::WHITE_ROOM);
+  let web_tools=available_tools(st,agent);
+  if web_tools.iter().any(|tool|tool=="web_search"||tool=="web_read"){
+   prompt.push_str(" For reverse-engineering questions about a public program, protocol, format, or library with no supplied artifact, research public behavior with the available web_search and/or web_read operations using official documentation, specifications, and source code. Answer from that evidence, cite sources, and label inferences. Ask for an artifact only when the question truly depends on a specific local file.");
+   if web_tools.iter().any(|tool|tool=="web_search"){prompt.push_str(" Use web_search with {query} for a focused query.");}
+   if web_tools.iter().any(|tool|tool=="web_read"){prompt.push_str(" Use web_read with {url} for an exact relevant public page.");}
+  }
+ }
  prompt.push_str(&operation_reference(st,agent));
  if available_tools(st,agent).iter().any(|v|matches!(v.as_str(),"inspect"|"compare")){
  prompt.push('\n');prompt.push_str(super::investigation::NATIVE_CAPABILITIES);
