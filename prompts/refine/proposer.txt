@@ -1,0 +1,5 @@
+Propose improved agent instructions for the task below, using the baseline and measured evidence. Return only the proposed instructions, at most 16000 characters. Use the baseline and observed evidence to formulate the candidate.
+TASK: {task}
+BASELINE: {contrast}
+OBSERVATIONS: {observations}
+CURRENT INSTRUCTIONS: {instructions}

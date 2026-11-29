@@ -1,0 +1,6 @@
+Compare baseline and candidate probe on the same task. Produce improved agent instructions only, at most 16000 characters. Compare the actual observations and preserve current tool permissions.
+TASK: {task}
+BASELINE: {contrast}
+CANDIDATE INSTRUCTIONS: {candidate}
+PROBE: {probe}
+OBSERVATIONS: {observations}

@@ -1,0 +1,1 @@
+A candidate that repeats a rejected component and hypothesis, names a pruned component, copies a recorded task or expected check, or leaves its component unchanged is refused before scoring.
