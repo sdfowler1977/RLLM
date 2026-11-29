@@ -972,6 +972,82 @@ fn join_readers(
     stop.store(true, std::sync::atomic::Ordering::Release);
     let _ = canceller.join();
 }
+#[cfg(windows)]
+fn join_readers_until(
+    out_thread: std::thread::JoinHandle<()>,
+    err_thread: std::thread::JoinHandle<()>,
+    out_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    err_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    limit: Duration,
+) {
+    let out_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let err_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The readers are joined through their own threads, so a reader that is
+    // still blocked when the limit arrives does not hold this call open.
+    let out_flag = std::sync::Arc::clone(&out_ready);
+    std::thread::spawn(move || {
+        let _ = out_thread.join();
+        out_flag.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let err_flag = std::sync::Arc::clone(&err_ready);
+    std::thread::spawn(move || {
+        let _ = err_thread.join();
+        err_flag.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let now = std::time::Instant::now();
+    let deadline = now + limit;
+    // A reader that still holds a pipe from a live descendant blocks until
+    // that descendant exits. CancelSynchronousIo releases it, but a cancel can
+    // also drop bytes the reader had not stored yet. The readers are given the
+    // wall time left to finish on their own first; the cancel is the backstop
+    // for the last moments of the budget.
+    let cancel_at = if limit > Duration::from_millis(250) {
+        deadline - Duration::from_millis(250)
+    } else {
+        now
+    };
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let canceller = std::thread::spawn({
+        let stop = std::sync::Arc::clone(&stop);
+        let out_ready = std::sync::Arc::clone(&out_ready);
+        let err_ready = std::sync::Arc::clone(&err_ready);
+        move || {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                if std::time::Instant::now() >= cancel_at {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            // The readers did not finish in time. Release them now.
+            loop {
+                cancel_reader(out_id.load(std::sync::atomic::Ordering::Acquire));
+                cancel_reader(err_id.load(std::sync::atomic::Ordering::Acquire));
+                if out_ready.load(std::sync::atomic::Ordering::Acquire)
+                    && err_ready.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+    while !out_ready.load(std::sync::atomic::Ordering::Acquire)
+        || !err_ready.load(std::sync::atomic::Ordering::Acquire)
+    {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = canceller.join();
+}
 /// Windows children are placed in a job when the host allows it, so a timeout
 /// can call `TerminateJobObject`. Creating or assigning that job is optional:
 /// a failure leaves the child running. `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
@@ -1066,11 +1142,21 @@ fn bounded_child(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    // The direct child exited, but a descendant can still hold the inherited
+    // output pipes. The readers then block until that descendant exits, which
+    // can hold this call far past its wall. Stop the remaining tree first: the
+    // snapshot keeps the exited child as the parent of its orphans, so the walk
+    // still reaches them. Whatever the walk leaves behind is released by the
+    // reader cancel, and the join is bounded by the wall time left.
     if let Some(handle) = job.take() {
-        unsafe { CloseHandle(handle); }
+        unsafe {
+            TerminateJobObject(handle, 1);
+            CloseHandle(handle);
+        }
     }
-    let _ = out_thread.join();
-    let _ = err_thread.join();
+    terminate_process_tree(child.id());
+    let left = wall.saturating_sub(start.elapsed());
+    join_readers_until(out_thread, err_thread, out_thread_id, err_thread_id, left);
     let out = out.lock().map(|mut held| std::mem::replace(&mut *held, Captured { body: Vec::new(), tail: Vec::new(), total: 0 })).unwrap_or(Captured {
         body: Vec::new(),
         tail: Vec::new(),
