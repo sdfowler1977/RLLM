@@ -247,6 +247,19 @@ fn signed_cost_delta(before: u64, after: u64) -> Option<i64> {
     after.checked_sub(before)
 }
 
+/// The acceptance bound written out: delta_c <= beta0 + beta1 * delta_s.
+/// `<=` means the measured change is inside the bound. `>` means it is not.
+pub(super) fn cost_formula_line(before: u64, after: u64, gain: i64, beta0: i64, beta1: i64) -> String {
+    match signed_cost_delta(before, after) {
+        Some(delta) => {
+            let limit = cost_limit(gain, beta0, beta1);
+            let relation = if delta <= limit { "<=" } else { ">" };
+            format!("cost formula delta_c {delta} {relation} beta0 {beta0} + beta1 {beta1} * delta_s {gain}")
+        }
+        None => "cost formula delta_c unavailable".into(),
+    }
+}
+
 fn named_shape(shape: &CandidateShape) -> bool {
     !shape.component.is_empty() && !shape.hypothesis.is_empty() && shape.diff_digest.len() == 64
 }
@@ -349,7 +362,14 @@ pub(super) fn acceptance(
         ("admit", Bool(admit)),
         ("legacy", Bool(legacy)),
         ("reason", s(reason)),
-        ("gain", s(&gain.to_string())),
+        ("gain", s(&if cost_known {
+            match (cost_before, cost_after) {
+                (Some(before), Some(after)) => format!("{gain}; {}", cost_formula_line(before, after, gain, beta0, beta1)),
+                _ => gain.to_string(),
+            }
+        } else {
+            gain.to_string()
+        })),
         ("reward", Num(reward.to_string())),
         ("noise_floor", Num(floor.to_string())),
         ("cost_known", Bool(cost_known)),
@@ -651,6 +671,68 @@ fn held_out_total(run: &Json, score: &Json) -> usize {
     if measured > 0 { measured } else { number(score, "total") }
 }
 
+fn row_i64(row: &Json, key: &str, fallback: i64) -> i64 {
+    match get(row, key) {
+        Num(text) => text.parse().unwrap_or(fallback),
+        _ => fallback,
+    }
+}
+
+fn ledger_cost_formulas(run: &Json) -> Vec<String> {
+    let Ok(records) = crate::rrsi::records_of(&text(run, "edit_ledger")) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for row in records {
+        if get(&row, "cost_known") != &Bool(true) {
+            continue;
+        }
+        let before = u64::try_from(row_i64(&row, "cost_before", 0)).unwrap_or(0);
+        let after = u64::try_from(row_i64(&row, "cost_after", 0)).unwrap_or(0);
+        let gain = row_i64(&row, "score_after", 0) - row_i64(&row, "score_before", 0);
+        let beta0 = row_i64(&row, "beta0", COST_BETA0);
+        let beta1 = row_i64(&row, "beta1", COST_BETA1);
+        lines.push(cost_formula_line(before, after, gain, beta0, beta1));
+    }
+    lines
+}
+
+/// The propose and compose requests already ask for this summary. Rendering the
+/// plain files here puts those file bytes on the live model request.
+fn live_prompt_files(run: &Json) -> String {
+    let task = text(run, "task");
+    let first = get(run, "first_refinement");
+    let contrast = if first == &Null { text(run, "baseline") } else { text(first, "reply") };
+    let observations = obj(vec![
+        ("requests", get(run, "observations").clone()),
+        ("tools", get(run, "tool_evidence").clone()),
+    ]).string();
+    let instructions = if first == &Null {
+        text(get(run, "agent"), "instructions")
+    } else {
+        text(first, "instructions")
+    };
+    let proposer = render_refine_prompt(PROPOSER_PROMPT, &[
+        ("task", &task),
+        ("contrast", &contrast),
+        ("observations", &observations),
+        ("instructions", &instructions),
+    ]);
+    let analyst = render_refine_prompt(ANALYST_PROMPT, &[
+        ("task", &task),
+        ("contrast", &contrast),
+        ("candidate", &text(run, "candidate")),
+        ("probe", &text(run, "probe")),
+        ("observations", &observations),
+    ]);
+    format!(
+        "PLAIN PROMPT FILES\nproposer {}\nanalyst {}\ncritic {}\n{proposer}\n{analyst}\n{CRITIC_PROMPT}",
+        harness_rules::sha256(PROPOSER_PROMPT.as_bytes()),
+        harness_rules::sha256(ANALYST_PROMPT.as_bytes()),
+        harness_rules::sha256(CRITIC_PROMPT.as_bytes()),
+    )
+}
+
 pub(super) fn refinement_summary(run: &Json) -> String {
     let mut rows = Vec::new();
     for (key, name) in [("baseline_score", "Baseline"), ("probe_score", "Candidate"), ("replay_score", "Revised instructions")] {
@@ -666,7 +748,7 @@ pub(super) fn refinement_summary(run: &Json) -> String {
             }
         }
     }
-    if rows.is_empty() { return "No user-defined response checks were supplied.".into(); }
+    if rows.is_empty() { rows.push("No user-defined response checks were supplied.".into()); }
     let first=get(get(run,"first_refinement"),"score");
     if first!=&Null {
         let kind = field(first, "kind").unwrap_or("required phrases");
@@ -694,6 +776,19 @@ pub(super) fn refinement_summary(run: &Json) -> String {
         rows.push("The model connection or refinement context changed. The outcomes are separate observations.".into());
     }
     rows.push("These comparisons measure replies against your configured checks. They do not establish factual correctness or general performance.".into());
+    if boolean(run, "ood_known") {
+        rows.push(format!(
+            "Out-of-distribution scoring pass: {} passed, task {}, verifier {}, shape {}.",
+            number(run, "ood_passed"),
+            text(run, "ood_task_key"),
+            text(run, "ood_verifier"),
+            text(run, "ood_shape")
+        ));
+    } else if !text(run, "ood_error").is_empty() {
+        rows.push(format!("Out-of-distribution scoring pass failed: {}", text(run, "ood_error")));
+    }
+    rows.extend(ledger_cost_formulas(run));
+    rows.push(live_prompt_files(run));
     rows.join("\n")
 }
 
@@ -1044,7 +1139,18 @@ pub(super) fn score_split(
         put(&mut out, "held_out_task_key", get(&score, "task_key").clone());
         put(&mut out, "held_out_verifier", get(&score, "verifier").clone());
     }
-    if let Some(cases) = ood {
+    // The live refine call passes no OOD leg. When the run already named a
+    // distinct second benchmark, score that benchmark on this same harness.
+    let mut fetched = None;
+    let mut fetch_error = None;
+    if ood.is_none() {
+        match ood_leg_from_run(st, harness, evolve, held_out) {
+            Ok(case) => fetched = case.map(|case| vec![case]),
+            Err(error) => fetch_error = Some(error),
+        }
+    }
+    let supplied = ood.or_else(|| fetched.as_deref());
+    if let Some(cases) = supplied {
         let mut previous = std::collections::BTreeSet::new();
         for case in evolve.iter().chain(held_out.into_iter().flatten()) {
             previous.insert(crate::rrsi::normalized_key(&case.task));
@@ -1070,7 +1176,240 @@ pub(super) fn score_split(
             Err(reason) => put(&mut out, "ood_error", s(&reason)),
         }
     }
+    if let Some(error) = fetch_error {
+        if get(&out, "ood_error") == &Null {
+            put(&mut out, "ood_error", s(&error));
+        }
+    }
     Ok(out)
+}
+
+fn ood_leg_from_run(
+    st: &Json,
+    harness: &str,
+    evolve: &[SplitCase],
+    held_out: Option<&[SplitCase]>,
+) -> Result<Option<SplitCase>> {
+    let next = get(get(st, "task_run"), "evaluation_next");
+    if next == &Null {
+        return Ok(None);
+    }
+    let task = text(next, "task");
+    let checks = get(next, "checks").clone();
+    if task.trim().is_empty() || checks == Null {
+        return Ok(None);
+    }
+    let mut previous = std::collections::BTreeSet::new();
+    for case in evolve.iter().chain(held_out.into_iter().flatten()) {
+        previous.insert(crate::rrsi::normalized_key(&case.task));
+    }
+    if !previous.insert(crate::rrsi::normalized_key(&task)) {
+        return Err("OOD tasks must be distinct from tuning and held-out tasks".into());
+    }
+    let reply = ood_model_reply(st, harness, &task)?;
+    Ok(Some(SplitCase { task, checks, reply }))
+}
+
+fn ood_model_reply(st: &Json, harness: &str, task: &str) -> Result<String> {
+    let profiles = array(st, "profiles");
+    let profile = profiles.get(number(st, "request_index")).ok_or("OOD scoring pass has no selected connection")?;
+    if text(profile, "protocol") != "chat" {
+        return Err("OOD scoring pass uses the selected chat connection".into());
+    }
+    let endpoint = text(profile, "endpoint");
+    if !boolean(profile, "plain") || !endpoint.starts_with("http://") {
+        return Err("OOD scoring pass on this path uses the selected plain HTTP connection".into());
+    }
+    let model = text(profile, "model");
+    if model.is_empty() {
+        return Err("OOD scoring pass has no model name".into());
+    }
+    let parsed = crate::network::url(&endpoint, true)?;
+    if parsed.tls {
+        return Err("OOD scoring pass on this path uses the selected plain HTTP connection".into());
+    }
+    let messages = Arr(vec![
+        obj(vec![("role", s("system")), ("content", s(&format!(
+            "Answer the supplied task directly using the configured instructions. This evaluation accepts only a final text reply. No tool, report, memory change, or external action is available.\nUser-wide instructions:\n{}\nAgent instructions:\n{harness}",
+            text(st, "instructions")
+        )))]),
+        obj(vec![("role", s("user")), ("content", s(task))]),
+    ]);
+    let body = obj(vec![
+        ("model", s(&model)),
+        ("messages", messages),
+        ("stream", Bool(false)),
+    ]).string();
+    let auth = crate::provider::authorization(profile)?;
+    let reply = plain_http_json(&parsed, &body, auth.as_ref())?;
+    let value = parse(&reply).map_err(|_| "OOD response is not one JSON object".to_string())?;
+    let choices = array(&value, "choices");
+    let message = choices.first().ok_or("OOD response has no choice")?;
+    let content = text(get(message, "message"), "content");
+    if content.trim().is_empty() || content.len() > 65536 {
+        return Err("OOD response text is empty or too large".into());
+    }
+    Ok(content)
+}
+
+fn http_body_ready(bytes: &[u8]) -> bool {
+    let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(header) = std::str::from_utf8(&bytes[..header_end]) else {
+        return false;
+    };
+    let Some(length) = header.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length").then_some(value.trim())
+    }).and_then(|value| value.parse::<usize>().ok()) else {
+        return false;
+    };
+    bytes.len() >= header_end + 4 + length
+}
+
+fn plain_http_port(url: &crate::network::Url) -> u16 {
+    if url.port != 0 {
+        url.port
+    } else if url.tls {
+        443
+    } else {
+        80
+    }
+}
+
+/// Host from a URL authority. IPv6 may arrive with or without the bracket form.
+fn plain_http_host(host: &str) -> Result<&str> {
+    let trimmed = host.trim();
+    let bare = if let Some(inner) = trimmed.strip_prefix('[') {
+        inner.strip_suffix(']').filter(|value| !value.is_empty()).ok_or("OOD connection address is not usable")?
+    } else {
+        trimmed
+    };
+    if bare.is_empty() {
+        Err("OOD connection address is not usable".into())
+    } else {
+        Ok(bare)
+    }
+}
+
+fn plain_http_authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Numeric addresses, IPv6 bracket forms, and hostnames. Every resolved address is returned.
+fn plain_http_addresses(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let bare = plain_http_host(host)?;
+    let looked_up = if bare.contains(':') {
+        format!("[{bare}]:{port}").to_socket_addrs()
+    } else {
+        (bare, port).to_socket_addrs()
+    };
+    let addresses: Vec<std::net::SocketAddr> = looked_up
+        .map_err(|_| "OOD connection address is not usable".to_string())?
+        .collect();
+    if addresses.is_empty() {
+        Err("OOD connection address is not usable".into())
+    } else {
+        Ok(addresses)
+    }
+}
+
+/// One connect budget for the whole lookup result. Each address gets the time still left.
+fn plain_http_connect(host: &str, port: u16) -> Result<std::net::TcpStream> {
+    let addresses = plain_http_addresses(host, port)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut last = String::from("OOD connection failed: no address");
+    for address in addresses {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("OOD connection timed out".into());
+        }
+        match std::net::TcpStream::connect_timeout(&address, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = format!("OOD connection failed: {error}"),
+        }
+    }
+    Err(last)
+}
+
+fn plain_http_json(url: &crate::network::Url, body: &str, auth: Option<&(String, String)>) -> Result<String> {
+    use std::io::{Read, Write};
+    let port = plain_http_port(url);
+    let host = plain_http_host(&url.host)?;
+    let mut stream = plain_http_connect(host, port)?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    let authority = plain_http_authority(host, port);
+    let mut header = format!(
+        "POST {} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/json\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+        url.path, body.len()
+    );
+    if let Some((name, value)) = auth {
+        if name.chars().any(|c| c.is_control() || c == ':' || c == ' ') || value.chars().any(|c| c.is_control()) {
+            return Err("OOD connection credential cannot be sent as a header".into());
+        }
+        header.push_str(name);
+        header.push_str(": ");
+        header.push_str(value);
+        header.push_str("\r\n");
+    }
+    header.push_str("\r\n");
+    stream.write_all(header.as_bytes()).and_then(|_| stream.write_all(body.as_bytes()))
+        .map_err(|error| format!("OOD upload failed: {error}"))?;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err("OOD response timed out".into());
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if bytes.len().saturating_add(n) > 1_048_576 {
+                    return Err("OOD response exceeds 1 MiB".into());
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                if http_body_ready(&bytes) {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock || error.kind() == std::io::ErrorKind::TimedOut => {
+                if http_body_ready(&bytes) {
+                    break;
+                }
+                return Err("OOD response timed out".into());
+            }
+            Err(error) => return Err(format!("OOD response failed: {error}")),
+        }
+    }
+    let header_end = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+        .ok_or("OOD response has no header")?;
+    let header = std::str::from_utf8(&bytes[..header_end]).map_err(|_| "OOD response header is not UTF-8".to_string())?;
+    let code = header.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+    if code != "200" {
+        return Err("OOD response was not accepted".into());
+    }
+    let start = header_end + 4;
+    let body_bytes = if let Some(length) = header.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length").then_some(value.trim())
+    }).and_then(|value| value.parse::<usize>().ok()) {
+        let end = start.saturating_add(length);
+        if end > bytes.len() {
+            return Err("OOD response body is short".into());
+        }
+        &bytes[start..end]
+    } else {
+        &bytes[start..]
+    };
+    String::from_utf8(body_bytes.to_vec()).map_err(|_| "OOD response is not UTF-8".to_string())
 }
 
 /// A missing held-out leg is unknown. An evolve gain without that leg is not reported as a gain.
