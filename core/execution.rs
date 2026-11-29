@@ -61,21 +61,49 @@ pub fn cancel() {
     let _=CANCEL_GENERATION.try_update(Ordering::SeqCst,Ordering::SeqCst,|n|Some(if n<SCOPED_BIT-1{n+1}else{u64::MAX}));
     CANCEL.store(true, Ordering::SeqCst);
 }
-fn drain(input: &mut impl Read, out: &mut Vec<u8>) -> Result<()> {
+const PROCESS_IDLE: Duration = Duration::from_secs(120);
+const SCRIPT_CAPTURE: usize = 32 * 1024 * 1024;
+const CHILD_CAPTURE: usize = 65536;
+
+struct Capture {
+    bytes: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl Capture {
+    fn new(limit: usize) -> Self { Self { bytes: Vec::new(), limit, truncated: false } }
+    fn push(&mut self, chunk: &[u8]) -> bool {
+        if chunk.is_empty() { return false; }
+        if self.bytes.len() >= self.limit {
+            self.truncated = true;
+            return true;
+        }
+        let room = self.limit - self.bytes.len();
+        let take = chunk.len().min(room);
+        self.bytes.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() { self.truncated = true; }
+        true
+    }
+}
+
+fn drain(input: &mut impl Read, out: &mut Capture) -> Result<bool> {
     let mut buffer = [0; 4096];
+    let mut grew = false;
     // Yield back to the deadline/cancellation checks even for continuously ready pipes.
     for _ in 0..32 {
         match input.read(&mut buffer) {
             Ok(0) => break,
-            Ok(n) => {
-                let retain = n.min(65536usize.saturating_sub(out.len()));
-                out.extend_from_slice(&buffer[..retain]);
-            }
+            Ok(n) => grew |= out.push(&buffer[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(e) => return Err(e.to_string()),
         }
     }
-    Ok(())
+    Ok(grew)
+}
+
+fn idle_stop(program: &str) -> String {
+    format!("{program} produced no output for two minutes and was stopped. The command was still running.")
 }
 
 #[cfg(unix)]
@@ -113,12 +141,15 @@ pub fn run(v: &Json) -> Result<Json> {
             return Err("Unable to configure bounded output".into());
         }
     }
-    let mut out = Vec::new();
-    let mut err = Vec::new();
+    let mut out = Capture::new(SCRIPT_CAPTURE);
+    let mut err = Capture::new(SCRIPT_CAPTURE);
     let start = Instant::now();
+    let mut last_output = Instant::now();
     let status = loop {
-        drain(&mut stdout, &mut out)?;
-        drain(&mut stderr, &mut err)?;
+        let grew_out = drain(&mut stdout, &mut out)?;
+        let grew_err = drain(&mut stderr, &mut err)?;
+        let grew = grew_out || grew_err;
+        if grew { last_output = Instant::now(); }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
         }
@@ -127,21 +158,27 @@ pub fn run(v: &Json) -> Result<Json> {
             let _ = child.wait();
             return Err("Program cancelled or exceeded its 30-second limit".into());
         }
+        if last_output.elapsed() >= PROCESS_IDLE {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(idle_stop("script"));
+        }
         std::thread::sleep(Duration::from_millis(20));
     };
     drop(_group);
-    drain(&mut stdout, &mut out)?;
-    drain(&mut stderr, &mut err)?;
+    let _ = drain(&mut stdout, &mut out);
+    let _ = drain(&mut stderr, &mut err);
     drop(writer);
+    let note = if out.truncated || err.truncated { "\nOutput capture stopped at 32 MiB." } else { "" };
     Ok(s(&format!(
-        "{}: exit {}\n{}\n{}",
+        "{}: exit {}\n{}\n{}{note}",
         if check { "Syntax check" } else { "Execution" },
         status
             .code()
             .map(|c| c.to_string())
             .unwrap_or("signal".into()),
-        String::from_utf8_lossy(&out),
-        String::from_utf8_lossy(&err)
+        String::from_utf8_lossy(&out.bytes),
+        String::from_utf8_lossy(&err.bytes)
     )))
 }
 
@@ -149,6 +186,7 @@ pub(super) struct BoundedOutput {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    pub truncated: bool,
 }
 
 /// Run one child in its own process group and stop it when the time limit or cancellation hits.
@@ -187,12 +225,15 @@ pub(super) fn bounded_process(
             return Err("Unable to configure bounded output".into());
         }
     }
-    let mut out = Vec::new();
-    let mut err = Vec::new();
+    let mut out = Capture::new(CHILD_CAPTURE);
+    let mut err = Capture::new(CHILD_CAPTURE);
     let start = Instant::now();
+    let mut last_output = Instant::now();
     let status = loop {
-        drain(&mut stdout, &mut out)?;
-        drain(&mut stderr, &mut err)?;
+        let grew_out = drain(&mut stdout, &mut out)?;
+        let grew_err = drain(&mut stderr, &mut err)?;
+        let grew = grew_out || grew_err;
+        if grew { last_output = Instant::now(); }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
         }
@@ -202,32 +243,45 @@ pub(super) fn bounded_process(
             drop(group);
             return Err("Child process exceeded its time limit or was cancelled".into());
         }
+        if last_output.elapsed() >= PROCESS_IDLE {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(group);
+            return Err(idle_stop(program));
+        }
         std::thread::sleep(Duration::from_millis(20));
     };
     drop(group);
-    drain(&mut stdout, &mut out)?;
-    drain(&mut stderr, &mut err)?;
+    let _ = drain(&mut stdout, &mut out);
+    let _ = drain(&mut stderr, &mut err);
     Ok(BoundedOutput {
         code: status.code(),
-        stdout: String::from_utf8_lossy(&out).into_owned(),
-        stderr: String::from_utf8_lossy(&err).into_owned(),
+        stdout: String::from_utf8_lossy(&out.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err.bytes).into_owned(),
+        truncated: out.truncated || err.truncated,
     })
 }
 
 #[cfg(windows)]
-fn capture_pipe(mut input: impl Read, slot: Arc<Mutex<(Vec<u8>, bool)>>) {
+struct PipeCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+    seen: u64,
+}
+
+#[cfg(windows)]
+fn capture_pipe(mut input: impl Read, slot: Arc<Mutex<PipeCapture>>, limit: usize) {
     let mut buffer = [0u8; 4096];
     loop {
         match input.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if let Ok(mut held) = slot.lock() {
-                    let room = 65536usize.saturating_sub(held.0.len());
-                    if n > room {
-                        held.1 = true;
-                    }
+                    held.seen = held.seen.saturating_add(n as u64);
+                    let room = limit.saturating_sub(held.bytes.len());
+                    if n > room { held.truncated = true; }
                     let retain = n.min(room);
-                    held.0.extend_from_slice(&buffer[..retain]);
+                    if retain > 0 { held.bytes.extend_from_slice(&buffer[..retain]); }
                 }
             }
         }
@@ -237,7 +291,7 @@ fn capture_pipe(mut input: impl Read, slot: Arc<Mutex<(Vec<u8>, bool)>>) {
 /// One Windows child in a job so a timeout stops that child. The job is
 /// assigned immediately after the process starts.
 #[cfg(windows)]
-pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<BoundedOutput> {
+pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Duration, cancelled: &dyn Fn() -> bool, capture_limit: usize) -> Result<BoundedOutput> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     struct BasicLimit {
@@ -292,16 +346,26 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
     }
     let stdout = child.stdout.take().ok_or("Child output is unavailable")?;
     let stderr = child.stderr.take().ok_or("Child error output is unavailable")?;
-    let out = Arc::new(Mutex::new((Vec::new(), false)));
-    let err = Arc::new(Mutex::new((Vec::new(), false)));
+    let fresh = || Arc::new(Mutex::new(PipeCapture { bytes: Vec::new(), truncated: false, seen: 0 }));
+    let out = fresh();
+    let err = fresh();
     let out_slot = Arc::clone(&out);
     let err_slot = Arc::clone(&err);
-    let out_thread = std::thread::spawn(move || capture_pipe(stdout, out_slot));
-    let err_thread = std::thread::spawn(move || capture_pipe(stderr, err_slot));
+    let out_limit = capture_limit;
+    let err_limit = capture_limit;
+    let out_thread = std::thread::spawn(move || capture_pipe(stdout, out_slot, out_limit));
+    let err_thread = std::thread::spawn(move || capture_pipe(stderr, err_slot, err_limit));
     let start = Instant::now();
+    let mut last_output = Instant::now();
+    let mut seen = 0u64;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             break status;
+        }
+        let current = out.lock().map(|held| held.seen).unwrap_or(0).saturating_add(err.lock().map(|held| held.seen).unwrap_or(0));
+        if current != seen {
+            seen = current;
+            last_output = Instant::now();
         }
         if cancelled() || start.elapsed() > timeout {
             unsafe { TerminateJobObject(job, 1); }
@@ -312,17 +376,28 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
             unsafe { CloseHandle(job); }
             return Err("Child process exceeded its time limit or was cancelled".into());
         }
+        if last_output.elapsed() >= PROCESS_IDLE {
+            unsafe { TerminateJobObject(job, 1); }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            unsafe { CloseHandle(job); }
+            return Err(idle_stop(program));
+        }
         std::thread::sleep(Duration::from_millis(20));
     };
     let _ = out_thread.join();
     let _ = err_thread.join();
     unsafe { CloseHandle(job); }
-    let (stdout, _) = out.lock().map(|held| held.clone()).unwrap_or_default();
-    let (stderr, _) = err.lock().map(|held| held.clone()).unwrap_or_default();
+    let stdout = out.lock().map(|held| held.bytes.clone()).unwrap_or_default();
+    let stderr = err.lock().map(|held| held.bytes.clone()).unwrap_or_default();
+    let truncated = out.lock().map(|held| held.truncated).unwrap_or(false) || err.lock().map(|held| held.truncated).unwrap_or(false);
     Ok(BoundedOutput {
         code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        truncated,
     })
 }
 
@@ -355,10 +430,11 @@ pub fn run(v: &Json) -> Result<Json> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = spawn_bounded("cmd.exe", command, Duration::from_secs(30), &cancelled)?;
+    let output = spawn_bounded("cmd.exe", command, Duration::from_secs(30), &cancelled, SCRIPT_CAPTURE)?;
     let _ = std::fs::remove_file(&script);
+    let note = if output.truncated { "\nOutput capture stopped at 32 MiB." } else { "" };
     Ok(s(&format!(
-        "Execution: exit {}\n{}\n{}",
+        "Execution: exit {}\n{}\n{}{note}",
         output.code.map(|code| code.to_string()).unwrap_or_else(|| "signal".into()),
         output.stdout,
         output.stderr
@@ -378,7 +454,7 @@ pub(super) fn bounded_process(
     }
     let mut command = Command::new(program);
     command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    spawn_bounded(program, command, timeout, cancelled)
+    spawn_bounded(program, command, timeout, cancelled, CHILD_CAPTURE)
 }
 
 /// Replace this process with the successor image. Returns only when exec fails.

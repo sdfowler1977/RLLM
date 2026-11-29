@@ -11,7 +11,11 @@ use std::{
 pub(super) const TOOL: &str = "run_shell_command";
 pub(super) const DEFAULT_TIMEOUT: u64 = 1200;
 pub(super) const MAX_TIMEOUT: u64 = 3600;
-const OUTPUT_BYTES: usize = 16 * 1024;
+const VIEW_BYTES: usize = 64 * 1024;
+const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+const STDOUT_PREVIEW: usize = 16 * 1024;
+const STDERR_PREVIEW: usize = 4 * 1024;
+const IDLE_OUTPUT: Duration = Duration::from_secs(120);
 
 struct Arguments<'a> {
     command: &'a str,
@@ -64,21 +68,29 @@ pub(super) fn directory(root: &Path, args: &Json) -> Result<PathBuf> {
 }
 
 #[derive(Default)]
-struct Tail {
-    bytes: std::collections::VecDeque<u8>,
-    truncated: bool,
+struct Capture {
+    bytes: Vec<u8>,
+    total: u64,
+    stopped: bool,
 }
 
-impl Tail {
-    fn push(&mut self, chunk: &[u8]) {
-        let discard = (self.bytes.len() + chunk.len()).saturating_sub(OUTPUT_BYTES);
-        self.truncated |= discard != 0;
-        self.bytes.drain(..discard);
-        self.bytes.extend(chunk);
+impl Capture {
+    fn push(&mut self, chunk: &[u8]) -> bool {
+        if chunk.is_empty() { return false; }
+        self.total = self.total.saturating_add(chunk.len() as u64);
+        if self.bytes.len() >= CAPTURE_BYTES {
+            self.stopped = true;
+            return true;
+        }
+        let room = CAPTURE_BYTES - self.bytes.len();
+        let take = chunk.len().min(room);
+        self.bytes.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() { self.stopped = true; }
+        true
     }
 
-    fn text(&mut self) -> String {
-        String::from_utf8_lossy(self.bytes.make_contiguous()).into_owned()
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
     }
 }
 
@@ -101,8 +113,9 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
         platform::prepare(&stdout)?;
         platform::prepare(&stderr)?;
         let started = Instant::now();
-        let mut out = Tail::default();
-        let mut err = Tail::default();
+        let mut last_output = Instant::now();
+        let mut out = Capture::default();
+        let mut err = Capture::default();
         let (status, reason) = loop {
             if cancelled() {
                 break (None, "cancelled");
@@ -113,8 +126,13 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
             if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
                 break (Some(status), "exited");
             }
-            drain(&mut stdout, &mut out)?;
-            drain(&mut stderr, &mut err)?;
+            let grew_out = drain(&mut stdout, &mut out)?;
+            let grew_err = drain(&mut stderr, &mut err)?;
+            let grew = grew_out || grew_err;
+            if grew { last_output = Instant::now(); }
+            else if last_output.elapsed() >= IDLE_OUTPUT {
+                break (None, "idle");
+            }
             std::thread::sleep(Duration::from_millis(20));
         };
         tree.stop()?;
@@ -122,16 +140,22 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
             Some(status) => status,
             None => child.wait().map_err(|error| error.to_string())?,
         };
-        drain(&mut stdout, &mut out)?;
-        drain(&mut stderr, &mut err)?;
-        Ok(obj(vec![
-            ("status", s(reason)),
-            ("exit_code", status.code().map(|code| Num(code.to_string())).unwrap_or(Null)),
-            ("stdout", s(&out.text())),
-            ("stderr", s(&err.text())),
-            ("stdout_truncated", Bool(out.truncated)),
-            ("stderr_truncated", Bool(err.truncated)),
-        ]).string())
+        let _ = drain(&mut stdout, &mut out);
+        let _ = drain(&mut stderr, &mut err);
+        if reason == "idle" {
+            let mut message = format!(
+                "run_shell_command produced no output for two minutes and was stopped. The command was still running. Captured {} stdout bytes and {} stderr bytes before it stalled.",
+                out.total, err.total
+            );
+            if out.total > 0 || err.total > 0 {
+                match shell_transcript(root, &out, &err) {
+                    Ok(path) => message.push_str(&format!(" Captured output is at {path}.")),
+                    Err(error) => message.push_str(&format!(" Captured output could not be saved ({error}).")),
+                }
+            }
+            return Err(message);
+        }
+        Ok(shell_result(root, reason, status.code(), &out, &err)?)
     })();
     if outcome.is_err() {
         let _ = tree.stop();
@@ -141,19 +165,68 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
     outcome
 }
 
-fn drain(pipe: &mut (impl Read + platform::Pipe), tail: &mut Tail) -> Result<()> {
+fn drain(pipe: &mut (impl Read + platform::Pipe), capture: &mut Capture) -> Result<bool> {
     let mut buffer = [0; 4096];
+    let mut grew = false;
     for _ in 0..32 {
         let available = platform::available(pipe)?.min(buffer.len());
         if available == 0 { break; }
         match pipe.read(&mut buffer[..available]) {
             Ok(0) => break,
-            Ok(count) => tail.push(&buffer[..count]),
+            Ok(count) => grew |= capture.push(&buffer[..count]),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
             Err(error) => return Err(format!("Reading shell output: {error}")),
         }
     }
-    Ok(())
+    Ok(grew)
+}
+
+fn preview(text: &str, max: usize) -> &str {
+    if text.len() <= max { return text; }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) { end -= 1; }
+    &text[..end]
+}
+
+fn shell_transcript(root: &Path, out: &Capture, err: &Capture) -> Result<String> {
+    let mut body = format!(
+        "stdout_bytes_seen: {}\nstdout_bytes_saved: {}\nstdout_capture_stopped: {}\nstderr_bytes_seen: {}\nstderr_bytes_saved: {}\nstderr_capture_stopped: {}\n--- stdout ---\n",
+        out.total, out.bytes.len(), out.stopped, err.total, err.bytes.len(), err.stopped
+    ).into_bytes();
+    body.extend_from_slice(&out.bytes);
+    body.extend_from_slice(b"\n--- stderr ---\n");
+    body.extend_from_slice(&err.bytes);
+    super::application::spill_shell_output(root, &body)
+}
+
+fn shell_result(root: &Path, reason: &str, code: Option<i32>, out: &Capture, err: &Capture) -> Result<String> {
+    let stdout = out.text();
+    let stderr = err.text();
+    let large = out.total > VIEW_BYTES as u64 || err.total > VIEW_BYTES as u64 || out.stopped || err.stopped;
+    let (stdout_view, stderr_view, path) = if large {
+        let path = shell_transcript(root, out, err)?;
+        (preview(&stdout, STDOUT_PREVIEW).to_owned(), preview(&stderr, STDERR_PREVIEW).to_owned(), Some(path))
+    } else {
+        (stdout, stderr, None)
+    };
+    let mut fields = vec![
+        ("status", s(reason)),
+        ("exit_code", code.map(|code| Num(code.to_string())).unwrap_or(Null)),
+        ("stdout", s(&stdout_view)),
+        ("stderr", s(&stderr_view)),
+        ("stdout_truncated", Bool(out.total > stdout_view.len() as u64 || out.stopped)),
+        ("stderr_truncated", Bool(err.total > stderr_view.len() as u64 || err.stopped)),
+        ("stdout_bytes", Num(out.total.to_string())),
+        ("stderr_bytes", Num(err.total.to_string())),
+    ];
+    if out.stopped || err.stopped {
+        fields.push(("capture_stopped", s("capture stopped after 33554432 bytes")));
+    }
+    if let Some(path) = path {
+        fields.push(("full_output", s(&path)));
+        fields.push(("paging", s(&format!("Full output is at {path}. Page it with read path, offset, and limit. limit is at most 65536. offset 0 is the first byte."))));
+    }
+    Ok(obj(fields).string())
 }
 
 #[cfg(unix)]
