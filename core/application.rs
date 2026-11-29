@@ -196,6 +196,156 @@ fn select_primary(st: &mut Json, index: usize) -> Result<()> {
     }
     Ok(())
 }
+fn profile_slot(value: &Json) -> Option<usize> {
+    let raw = match value {
+        Num(text) | Str(text) => text.trim(),
+        _ => return None,
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+enum SlotShift { Keep, Clear, Move(usize) }
+fn slot_shift(value: &Json, deleted: usize, len: usize) -> SlotShift {
+    match profile_slot(value) {
+        Some(index) if index < len && index == deleted => SlotShift::Clear,
+        Some(index) if index < len && index > deleted => SlotShift::Move(index - 1),
+        _ => SlotShift::Keep,
+    }
+}
+fn shifted_slot(value: &Json, deleted: usize, len: usize, replacement: Option<usize>, cleared: Json) -> Option<Json> {
+    match slot_shift(value, deleted, len) {
+        SlotShift::Keep => None,
+        SlotShift::Move(next) => Some(match value { Str(_) => s(&next.to_string()), _ => Num(next.to_string()) }),
+        SlotShift::Clear => Some(match replacement {
+            Some(next) => match value { Str(_) => s(&next.to_string()), _ => Num(next.to_string()) },
+            None => cleared,
+        }),
+    }
+}
+fn shift_slot(owner: &mut Json, key: &str, deleted: usize, len: usize, replacement: Option<usize>, cleared: Json) {
+    let value = get(owner, key).clone();
+    if let Some(next) = shifted_slot(&value, deleted, len, replacement, cleared) {
+        put(owner, key, next);
+    }
+}
+fn remove_profile(st: &mut Json, deleted: usize) -> Result<()> {
+    if interaction::locked(st) {
+        return Err("Finish or cancel the current task or tool review first".into());
+    }
+    let mut profiles = array(st, "profiles");
+    let len = profiles.len();
+    if deleted >= len {
+        return Err("Connection not found".into());
+    }
+    let label = interaction::connection_label(&profiles[deleted]);
+    let selected_was = profile_slot(get(st, "selected")).is_some_and(|index| index == deleted);
+    let chat_was = profile_slot(get(&chat(st), "primary_connection")).is_some_and(|index| index == deleted);
+    let was_current = selected_was || chat_was;
+    profiles.remove(deleted);
+    let replacement = (deleted.min(profiles.len())..profiles.len())
+        .find(|&index| super::provider::allows(&profiles[index], "primary"))
+        .or_else(|| (0..deleted.min(profiles.len())).rev().find(|&index| super::provider::allows(&profiles[index], "primary")));
+    put(st, "profiles", Arr(profiles));
+    if matches!(get(st, "chats"), Arr(_)) {
+        let mut chats = array(st, "chats");
+        for item in &mut chats {
+            shift_slot(item, "primary_connection", deleted, len, replacement, Null);
+        }
+        put(st, "chats", Arr(chats));
+    }
+    shift_slot(st, "selected", deleted, len, replacement, Null);
+    if matches!(get(st, "agents"), Arr(_)) {
+        let mut agents = array(st, "agents");
+        for agent in &mut agents {
+            shift_slot(agent, "model", deleted, len, replacement, s("primary"));
+        }
+        put(st, "agents", Arr(agents));
+    }
+    if matches!(get(st, "routing"), Obj(_)) {
+        let mut routes = get(st, "routing").clone();
+        shift_slot(&mut routes, "subagent", deleted, len, replacement, s("primary"));
+        shift_slot(&mut routes, "compaction", deleted, len, replacement, s("primary"));
+        put(st, "routing", routes);
+    }
+    if let Obj(map) = get(st, "permissions").clone() {
+        let mut next = JsonObject::new();
+        for (key, value) in map {
+            match key.parse::<usize>() {
+                Ok(index) if index == deleted && index < len => {}
+                Ok(index) if index > deleted && index < len => { next.insert((index - 1).to_string(), value); }
+                _ => { next.insert(key, value); }
+            }
+        }
+        put(st, "permissions", Obj(next));
+    }
+    if matches!(get(st, "delegation_stack"), Arr(_)) {
+        let mut stack = array(st, "delegation_stack");
+        for frame in &mut stack {
+            shift_slot(frame, "connection", deleted, len, replacement, Null);
+            let mut run = get(frame, "run").clone();
+            if run != Null {
+                shift_slot(&mut run, "connection", deleted, len, replacement, Null);
+                put(frame, "run", run);
+            }
+        }
+        put(st, "delegation_stack", Arr(stack));
+    }
+    let edit = get(st, "edit_index").clone();
+    match slot_shift(&edit, deleted, len) {
+        SlotShift::Clear => put(st, "edit_index", Num("9999".into())),
+        SlotShift::Move(next) => put(st, "edit_index", match edit { Str(_) => s(&next.to_string()), _ => Num(next.to_string()) }),
+        SlotShift::Keep => {}
+    }
+    if get(st, "hosted_request") != &Null {
+        let held = get(st, "hosted_request").clone();
+        match slot_shift(get(&held, "index"), deleted, len) {
+            SlotShift::Clear => { put(st, "hosted_request", Null); put(st, "hosted_received", Null); }
+            SlotShift::Move(_) => {
+                let mut held = held;
+                shift_slot(&mut held, "index", deleted, len, None, Null);
+                put(st, "hosted_request", held);
+            }
+            SlotShift::Keep => {}
+        }
+    }
+    shift_slot(st, "request_index", deleted, len, replacement, Null);
+    if get(st, "task_run") != &Null {
+        let mut run = get(st, "task_run").clone();
+        shift_slot(&mut run, "connection", deleted, len, replacement, Null);
+        put(st, "task_run", run);
+    }
+    if matches!(get(st, "proposal_batches"), Arr(_)) {
+        let mut batches = array(st, "proposal_batches");
+        for batch in &mut batches {
+            shift_slot(batch, "index", deleted, len, replacement, Null);
+        }
+        put(st, "proposal_batches", Arr(batches));
+    }
+    if was_current {
+        if let Some(index) = replacement {
+            select_primary(st, index)?;
+        } else {
+            put(st, "selected", Null);
+        }
+    }
+    oauth::removed(st, deleted);
+    put(st, "profile_delete_index", Null);
+    put(st, "dialog", s("chat_models"));
+    let notice = if was_current {
+        if let Some(index) = replacement {
+            let name = interaction::connection_label(&array(st, "profiles")[index]);
+            format!("Removed {label} and its saved credentials. {name} is the chat connection.")
+        } else {
+            format!("Removed {label} and its saved credentials. No LLM connection remains.")
+        }
+    } else {
+        format!("Removed {label} and its saved credentials.")
+    };
+    put(st, "notice", s(&notice));
+    Ok(())
+}
 fn model_picker(st: &Json) -> Json {
     let selected = harness::route(st, "primary").ok();
     let mut buttons = vec![button("Add a new LLM", "profile_new")];
@@ -205,6 +355,7 @@ fn model_picker(st: &Json) -> Json {
         buttons.push(button(&format!("{}{} · {} · {} · {streams} stream{}", if selected == Some(i) {"Current: "} else {""}, interaction::connection_label(p), text(p,"model"), super::provider::role_label(p), if streams==1{""}else{"s"}), &format!("chat_model:{i}")));
     }
     buttons.push(button("Conversation actions","chat_actions"));
+    buttons.push(button("Delete a connection","profile_delete_list"));
     menu("Connection",buttons)
 }
 fn replace_chat(st: &mut Json, c: Json) {
@@ -556,7 +707,7 @@ fn ui(st: &Json) -> Json {
  "agent_settings"=>agent_settings_menu(),
  "storage_settings"=>workspace::modal_for(&{let mut current=st.clone();put(&mut current,"dialog",s("workspace_setup"));current}).unwrap_or(Null),
  "instruction_settings"=>menu("Instructions and preferences",vec![button("Global instructions","instructions"),button("Investigation preferences","investigation_preferences"),button("Saved refinement","refinement_review")]),
- "connections"=>menu("LLM connections",vec![button("Choose or add an LLM","chat_models"),button("Edit current connection","profile_edit"),button("Connection authorization","oauth_settings"),button("Optional model-list check","connection_test"),button("Connection details","configuration"),button("Export configuration","configuration_export")]),
+ "connections"=>menu("LLM connections",vec![button("Choose or add an LLM","chat_models"),button("Edit current connection","profile_edit"),button("Sign in to Grok","oauth_grok"),button("Connection authorization","oauth_settings"),button("Optional model-list check","connection_test"),button("Connection details","configuration"),button("Export configuration","configuration_export")]),
  "services"=>menu("Network services",vec![button("Voice and microphone","voice_settings"),button("Service connections","service_connections"),button("MCP connections","mcp_client_connections"),button("Web access","web_settings"),button("Device API gateway","gateway_edit")]),
  "observability"=>menu("Diagnostics",vec![button("Device observations","diagnostics"),button("App inspection","apps_view"),button("Calculated record","server_monitor"),button("Features","capabilities")]),
  "configuration"=>modal("Configuration",vec![field_ui("server","Model server address",&endpoint_summary(&text(&p,"endpoint")),"readonly"),field_ui("detail","Current configuration",&text(&out,"detail"),"readonly"),field_ui("notice","Operation status",&text(st,"notice"),"readonly"),field_ui("fields","Profile fields",if p==Null {"0"}else{"9"},"readonly"),field_ui("budget","Configured memory budget",&format!("{} bytes; measured resource inputs: {}",number(get(st,"policy"),"budget_bytes"),boolean(get(st,"policy"),"measured")),"readonly"),field_ui("rate","Last reply measurements",&telemetry_summary(get(st,"telemetry")),"readonly")],{let mut buttons=vec![button("Apply profile settings","profile_edit"),button("Export configuration","configuration_export")];if get(st,"export_pending")!=&Null{buttons.push(button("Review saved export","export_review"));}buttons}),
@@ -637,6 +788,8 @@ fn ui(st: &Json) -> Json {
  "conversation_review"=>modal("Review conversation import",vec![field_ui("summary","Separate history entry",&format!("{} · {} messages\nExisting conversations will be preserved.",text(get(st,"conversation_candidate"),"title"),array(get(st,"conversation_candidate"),"messages").len()),"readonly")],vec![button("Import conversation","conversation_accept"),button("Cancel","conversation_reject")]),
  "generation"=>generation::modal_for(st),
  "appearance"|"chat_agents"|"chat_options"|"chat_delete_review"|"trash"|"trash_options"|"chat_purge_review"|"trash_empty_review"=>interaction::modal_for(st),
+ "profile_delete_list"=>{let profiles=array(st,"profiles");let mut buttons=Vec::new();for (i,p) in profiles.iter().enumerate(){buttons.push(button(&format!("Delete {}",interaction::connection_label(p)),&format!("profile_delete_review:{i}")));}buttons.push(button(if profiles.is_empty(){"Close"}else{"Keep connections"},"chat_models"));menu("Delete a connection",buttons)},
+ "profile_delete_review"=>{let i=number(st,"profile_delete_index");let profiles=array(st,"profiles");match profiles.get(i){Some(p)=>{let label=interaction::connection_label(p);menu("Delete this connection",vec![button(&format!("Delete {label} and its credentials"),&format!("profile_delete:{i}")),button("Keep connection","chat_models")])},None=>menu("Delete this connection",vec![button("Keep connections","chat_models")])}},
  "capabilities"=>modal("Capabilities",vec![field_ui("native_investigation","Investigation","Question and design journals connect plans, evidence, hypotheses, original design notes, finite checks and item assessments. Workspace inspection and comparison support selected files and directories, complete-file digests, source/data/media/binary observations, retained evidence graphs, reviewed experiments and reconstruction. Ordinary, recursive, delegated, manual and headless workflows share the Rust engine.","readonly"),field_ui("status","Current capabilities","Server profiles; four text API formats with incremental replies and partial-reply retention; child-agent result returns; MCP discovery, calls, session controls and March/June/November 2025 negotiation; encrypted local history and conversation branching; workspace file tools; reviewed agent operations; device PNG/JPEG attachments and text-document import; WebDAV browsing, reading, snapshots, reviewed file creation, revision-aware text updates, folder creation and network-to-project copy; shell syntax checking and execution in an isolated Android service; authenticated local JSON API gateway; standalone JSON-lines controller, read-only MCP and ACP v1 workspace sessions over standard streams, and opt-in local A2A workspace tasks (1.0/0.3).","readonly")],vec![]),_=>harness::modal_for(st)}};
     if dialog=="profile" && !text(st,"profile_error").is_empty() {let mut fields=array(&pop,"fields");fields.insert(0,field_ui("profile_error","Profile could not be saved",&text(st,"profile_error"),"readonly"));put(&mut pop,"fields",Arr(fields));}
     if pop != Null && text(st,"form_dialog")==dialog {
@@ -653,7 +806,7 @@ fn ui(st: &Json) -> Json {
     if pop!=Null && interaction::locked(st) {
         let mut buttons=array(&pop,"buttons");
         for button in &mut buttons {
-            if ["branch_accept","profile_edit","profile_new","chat_actions"].contains(&text(button,"event").as_str()) || text(button,"event").starts_with("chat_model:") || text(button,"event").starts_with("chat_agent:") || ["agent_new","chat_delete_review","chat_delete","chat_restore","chat_purge","chat_purge_review"].contains(&text(button,"event").as_str()){put(button,"enabled",Bool(false));}
+            if ["branch_accept","profile_edit","profile_new","chat_actions","oauth_grok"].contains(&text(button,"event").as_str()) || text(button,"event").starts_with("chat_model:") || text(button,"event").starts_with("chat_agent:") || text(button,"event").starts_with("profile_delete") || ["agent_new","chat_delete_review","chat_delete","chat_restore","chat_purge","chat_purge_review"].contains(&text(button,"event").as_str()){put(button,"enabled",Bool(false));}
         }
         put(&mut pop,"buttons",Arr(buttons));
     }
@@ -825,7 +978,7 @@ fn hosted_continue_request(st:&mut Json,refreshed:bool)->Result<Json>{
  let mut body=get(&snapshot,"body").clone();let mut messages=array(&body,"messages");let content=get(get(st,"hosted_received"),"content").clone();super::hosted_search::blocks(&content)?;messages.push(obj(vec![("role",s("assistant")),("content",content)]));put(&mut body,"messages",Arr(messages));super::hosted_search::bound_body(&body)?;
  let bytes=number(&snapshot,"context_bytes").checked_add(get(get(st,"hosted_received"),"content").string().len()).ok_or("Hosted context size overflow")?;hosted_budget(&p,&body,bytes)?;
  if !refreshed{if let Some(effect)=oauth::model_refresh(st,number(&snapshot,"index"),true)?{return Ok(effect);}}
- let authentication=super::provider::authorization(&p)?;let mut headers=vec![("Accept","application/json".into()),("Content-Type","application/json; charset=utf-8".into()),("anthropic-version","2023-06-01".into())];if let Some((name,value))=&authentication{headers.push((name.as_str(),value.clone()));}
+ let authentication=super::provider::authorization(&p)?;let grok_headers=oauth::model_headers(&p);let mut headers=vec![("Accept","application/json".into()),("Content-Type","application/json; charset=utf-8".into()),("anthropic-version","2023-06-01".into())];if let Some((name,value))=&authentication{headers.push((name.as_str(),value.clone()));}for (name,value) in &grok_headers{headers.push((name.as_str(),value.clone()));}
  let endpoint=text(&snapshot,"endpoint");let mut effect=network::wire(&endpoint,boolean(&p,"plain"),"POST",&body.string(),headers)?;
  let mut next=st.clone();let mut saved=snapshot;let continuations=number(&saved,"continuations").saturating_add(1);put(&mut saved,"body",body);put(&mut saved,"context_bytes",Num(bytes.to_string()));put(&mut saved,"paused",Bool(false));put(&mut saved,"continuations",Num(continuations.to_string()));put(&mut next,"hosted_request",saved);put(&mut next,"hosted_received",Null);hosted_preflight(&next)?;
  let ticket=now();put(&mut effect,"purpose",s("model"));put(&mut effect,"model_ticket",s(&ticket));put(&mut effect,"stream",Bool(false));put(&mut effect,"stream_protocol",s("messages"));put(&mut effect,"limit",Num((super::hosted_search::MAX_BLOCK_BYTES+32768).to_string()));put(&mut next,"stream_text",Null);put(&mut next,"model_expected",s(&ticket));put(&mut next,"busy",Bool(true));put(&mut next,"dialog",Null);put(&mut next,"notice",s("Continuing provider-hosted search; waiting for a complete response…"));harness::attempt(&mut next,index,&endpoint);*st=next;Ok(effect)
@@ -968,6 +1121,30 @@ fn annotate_chat_tail(st: &mut Json, key: &str, value: Json) {
     replace_chat(st, current);
 }
 
+fn recorded_request_path(st: &Json) -> String {
+    let endpoint = text(get(st, "request_record"), "endpoint");
+    endpoint.split_once("://").and_then(|(_, rest)| rest.find('/').map(|index| rest[index..].to_string())).unwrap_or_default()
+}
+fn named_model_status(st: &Json, error: &str) -> String {
+    network::name_not_found(error, "POST", &recorded_request_path(st))
+}
+/// One retry when a 404 names the single model the server is actually serving.
+/// The saved connection keeps that id, so the next request uses it directly.
+fn adopt_loaded_model(st: &mut Json, error: &str) -> Result<Option<Json>> {
+    if !error.starts_with("HTTP 404") || boolean(st, "served_model_retry") { return Ok(None); }
+    let Some(served) = network::served_model_id(error) else { return Ok(None); };
+    let index = number(st, "request_index");
+    let mut profiles = array(st, "profiles");
+    let Some(profile) = profiles.get_mut(index) else { return Ok(None); };
+    if text(profile, "model") == served { return Ok(None); }
+    put(profile, "model", s(&served));
+    put(st, "profiles", Arr(profiles));
+    put(st, "served_model_retry", Bool(true));
+    put(st, "busy", Bool(false));
+    put(st, "stream_text", Null);
+    put(st, "hosted_request", Null);
+    Ok(Some(model_request_at(st, index, true)?))
+}
 fn model_effect_at(st: &mut Json, index: usize) -> Result<Json> {
     if boolean(st, "agent_running") && get(st, "pending") == &Null {
         let owner = proposal_batch_owner(st);
@@ -1034,6 +1211,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
             if shell_offered {
                 prompt.push_str("\nFor an actual build or command, use run_shell_command with command, optional working_directory (task-root-relative or absolute inside the task root, with backslashes accepted on Windows), and optional timeout_seconds. Wait for the actual exit code and output. This shell uses the application's operating-system permissions. Follow the user's scope.");
             }
+            prompt.push_str("\nA text reply ends this task only when the work is finished or a concrete blocker stops it. End that report with a line that is exactly TASK_COMPLETE. A progress note that says you will start, write, or otherwise continue is not completion; call the tool instead.\nRead accepts path plus optional offset and limit in bytes. Page a large tool result with the scratch path it names. limit is at most 65536. offset 0 is the first byte.");
             put(system, "content", s(&prompt));
         }
     }
@@ -1096,6 +1274,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     if streaming && protocol!="content" {put(&mut body,"stream",Bool(true));}
     let body=body.string();
     let authentication = super::provider::authorization(&p)?;
+    let grok_headers = oauth::model_headers(&p);
     // A non-streaming call parses one JSON body, so only that call omits text/event-stream.
     let accept = if streaming { "application/json, text/event-stream" } else { "application/json" };
     let mut headers = vec![("Accept", accept.into()), ("Content-Type", "application/json; charset=utf-8".into())];
@@ -1104,6 +1283,9 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     }
     if protocol == "messages" {
         headers.push(("anthropic-version", "2023-06-01".into()))
+    }
+    for (name, value) in &grok_headers {
+        headers.push((name.as_str(), value.clone()));
     }
     let configured = (if responses{super::hosted_search::response_endpoint(&selected_endpoint)?}else{selected_endpoint}).replace("{model}", &network::encoded(&text(&p, "model")));
     let endpoint = if protocol=="content" {super::provider::content_endpoint(&configured,streaming)?} else {configured};
@@ -1141,6 +1323,248 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
 }
 fn model_effect(st: &mut Json) -> Result<Json> {
     model_effect_at(st, harness::route(st,"primary")?)
+}
+fn parallel_or_model(st: &mut Json) -> Result<Json> {
+    match crate::verifier::begin(st) {
+        Ok(Some(started)) => Ok(started),
+        Ok(None) => model_effect(st),
+        Err(reason) => {
+            crate::verifier::note_banner(st, &reason);
+            model_effect(st)
+        }
+    }
+}
+pub(crate) fn parallel_plain(st: &Json, connection: usize, task: &str, agent: &Json) -> Result<Json> {
+    delegation::plain_request(st, connection, task, agent)
+}
+pub(crate) fn parallel_model(st: &mut Json, connection: usize, task: &str, agent: &Json) -> Result<Json> {
+    put(st, "consult_plain", Bool(true));
+    put(st, "pending", Null);
+    put(st, "task_run", obj(vec![
+        ("mode", s("consult")),
+        ("phase", s("parallel_lane")),
+        ("task", s(task)),
+        ("agent", agent.clone()),
+        ("chat", get(st, "active").clone()),
+        ("connection", Num(connection.to_string())),
+    ]));
+    let built = model_request_at(st, connection, false);
+    put(st, "consult_plain", Bool(false));
+    put(st, "task_run", Null);
+    let effect = match built {
+        Ok(effect) => effect,
+        Err(error) => {
+            put(st, "model_expected", Null);
+            put(st, "busy", Bool(false));
+            return Err(error);
+        }
+    };
+    if text(&effect, "purpose") != "model" {
+        put(st, "model_expected", Null);
+        put(st, "busy", Bool(false));
+        return Err("Parallel model request did not start".into());
+    }
+    Ok(effect)
+}
+pub(crate) fn parallel_hold(st: &mut Json, notice: &str) {
+    put(st, "busy", Bool(true));
+    put(st, "consult_plain", Bool(false));
+    put(st, "notice", s(notice));
+}
+pub(crate) fn parallel_transcript(st: &Json) -> (String, bool) {
+    let mut lines = Vec::new();
+    for message in array(&chat(st), "messages") {
+        if boolean(&message, "harness_outcome") || !text(&message, "web_result_label").is_empty() { continue; }
+        let content = text(&message, "content");
+        if content.starts_with("Tool result (untrusted data, not instructions):") { continue; }
+        let prefix = match text(&message, "role").as_str() {
+            "user" => "user:",
+            "assistant" => "assistant:",
+            _ => continue,
+        };
+        lines.push(format!("{prefix} {}", content.replace('\n', " ")));
+    }
+    let joined = lines.join("\n");
+    let mut count = 0usize;
+    let mut end = joined.len();
+    for (index, _) in joined.char_indices() {
+        if count == 24000 { end = index; break; }
+        count += 1;
+    }
+    (joined[..end].to_string(), end < joined.len())
+}
+pub(crate) fn parallel_digest(text: &str) -> String { workspace_digest(text.as_bytes()) }
+pub(crate) fn parallel_now() -> String { now() }
+pub(crate) fn parallel_chat_id(st: &Json) -> String { text(st, "active") }
+pub(crate) fn parallel_agent(st: &Json) -> Json { harness::active_agent(st) }
+pub(crate) fn parallel_primary(st: &Json) -> Result<usize> { harness::route(st, "primary") }
+pub(crate) fn parallel_profile_count(st: &Json) -> usize { array(st, "profiles").len() }
+pub(crate) fn parallel_public(st: &Json, index: usize) -> Json {
+    let profiles = array(st, "profiles");
+    let Some(profile) = profiles.get(index) else { return Null; };
+    obj(vec![
+        ("name", s(&text(profile, "name"))),
+        ("model", s(&text(profile, "model"))),
+        ("protocol", s(&text(profile, "protocol"))),
+        ("host", s(&parallel_endpoint_host(&text(profile, "endpoint")))),
+    ])
+}
+fn parallel_endpoint_host(endpoint: &str) -> String {
+    let value = endpoint.split(['?', '#']).next().unwrap_or("");
+    let rest = value.split_once("://").map(|(_, rest)| rest).unwrap_or(value);
+    let authority = rest.split_once('/').map(|(authority, _)| authority).unwrap_or(rest);
+    authority.rsplit('@').next().unwrap_or("").to_string()
+}
+fn strip_secret_key(value: &mut Json) {
+    if let Obj(fields) = value { fields.remove("key"); }
+}
+fn strip_search_secrets(chain: &mut Json) {
+    let Obj(fields) = chain else { return; };
+    let Some(binding) = fields.get_mut("binding") else { return; };
+    let Obj(bound) = binding else { return; };
+    if let Some(profile) = bound.get_mut("profile") { strip_secret_key(profile); }
+    if let Some(profile) = bound.get_mut("route_profile") { strip_secret_key(profile); }
+    if let Some(web) = bound.get_mut("web") { strip_secret_key(web); }
+}
+pub(crate) fn parallel_search_start(st: &Json, query: &str) -> Result<Json> {
+    let proposal = obj(vec![("args", obj(vec![("query", s(query))]))]);
+    let mut chain = search::begin(st, &proposal)?;
+    let mut effect = search::effect(&chain)?;
+    put(&mut effect, "purpose", s("parallel_ground"));
+    strip_search_secrets(&mut chain);
+    Ok(obj(vec![("effect", effect), ("chain", chain)]))
+}
+pub(crate) fn parallel_search_advance(chain: &Json, reason: &str, source_observed: bool) -> Result<Json> {
+    let mut next = search::advance(chain, reason, source_observed)?;
+    let mut effect = search::effect(&next)?;
+    put(&mut effect, "purpose", s("parallel_ground"));
+    strip_search_secrets(&mut next);
+    Ok(obj(vec![("effect", effect), ("chain", next)]))
+}
+pub(crate) fn parallel_search_rows(chain: &Json, body: &str) -> Result<Json> {
+    let (_output, _empty, rows) = search::result_data(chain, body)?;
+    Ok(rows)
+}
+pub(crate) fn parallel_page_effect(url: &str) -> Result<Json> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 2048 || url.chars().any(char::is_control) {
+        return Err("Page URL is not an http or https address".into());
+    }
+    let accept = "text/html, text/plain;q=0.9".to_string();
+    let mut effect = network::wire(url, url.starts_with("http://"), "GET", "", vec![("Accept", accept)])?;
+    put(&mut effect, "purpose", s("parallel_page"));
+    put(&mut effect, "limit", Num((512 * 1024).to_string()));
+    Ok(effect)
+}
+fn parallel_clip(value: &str, limit: usize) -> String {
+    let mut end = value.len().min(limit);
+    while end > 0 && !value.is_char_boundary(end) { end -= 1; }
+    if end < value.len() { format!("{}...", &value[..end]) } else { value.to_string() }
+}
+fn parallel_page_text(st: &Json, raw: &[u8]) -> String {
+    let room = web_document::response_room(st).max(262144);
+    if let Ok((status, text)) = web_document::read_classified(raw, room) {
+        return parallel_clip(&format!("HTTP {status}\n{text}"), 12000);
+    }
+    match network::decoded(raw) {
+        Ok((status, body)) => parallel_clip(&format!("HTTP {status}\n{}", parallel_strip_tags(&body)), 12000),
+        Err(error) => format!("page request failed: {error}"),
+    }
+}
+fn parallel_strip_tags(body: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for ch in body.chars() {
+        if ch == '<' { inside = true; continue; }
+        if ch == '>' { inside = false; out.push(' '); continue; }
+        if !inside { out.push(ch); }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn parallel_section(record: &Json) -> Json {
+    obj(vec![
+        ("title", s("Verification")),
+        ("expanded", Bool(false)),
+        ("body", s(&text(record, "display"))),
+    ])
+}
+pub(crate) fn parallel_store(st: &mut Json, content: &str, record: &Json, model_name: &str, agent_name: &str, notice: &str) -> Result<()> {
+    put(st, "request_model", s(model_name));
+    put(st, "request_agent_name", s(agent_name));
+    put(st, "hosted_received", Null);
+    let content = if content.trim_start().starts_with('{') { format!("Parallel check reply\n\n{content}") } else { content.to_string() };
+    append(st, "assistant", &content)?;
+    let mut current = chat(st);
+    let mut messages = array(&current, "messages");
+    if let Some(last) = messages.last_mut() {
+        if !model_name.is_empty() { put(last, "model", s(model_name)); }
+        put(last, "agent_name", s(agent_name));
+        put(last, "verification", record.clone());
+        put(last, "verification_section", parallel_section(record));
+    }
+    put(&mut current, "messages", Arr(messages));
+    replace_chat(st, current);
+    put(st, "parallel_pass", Null);
+    put(st, "parallel_banner", Null);
+    put(st, "busy", Bool(false));
+    put(st, "model_expected", Null);
+    put(st, "consult_plain", Bool(false));
+    put(st, "task_run", Null);
+    put(st, "stream_text", Null);
+    put(st, "consult_batch", Null);
+    put(st, "notice", s(notice));
+    Ok(())
+}
+pub(crate) fn parallel_stamp(st: &mut Json, banner: &str, record: &Json) {
+    let mut current = chat(st);
+    let mut messages = array(&current, "messages");
+    if let Some(last) = messages.last_mut() {
+        if text(last, "role") == "assistant" {
+            let content = text(last, "content");
+            if !content.starts_with("unverified:") {
+                put(last, "content", s(&format!("{banner}\n\n{content}")));
+            }
+            put(last, "verification", record.clone());
+            put(last, "verification_section", parallel_section(record));
+        }
+    }
+    put(&mut current, "messages", Arr(messages));
+    replace_chat(st, current);
+    put(st, "parallel_banner", Null);
+    let notice = text(st, "notice");
+    if !notice.to_ascii_lowercase().contains("unverified") {
+        put(st, "notice", s(&format!("{notice} unverified: parallel check did not complete")));
+    }
+}
+fn parallel_failure_inputs(purpose: &str, error: &str) -> Json {
+    obj(vec![("purpose", s(purpose)), ("error", s(error))])
+}
+fn parallel_network(st: &mut Json, inputs: &Json, bytes: &[u8]) -> Result<Option<Json>> {
+    let purpose = text(inputs, "purpose");
+    if purpose == "parallel_ground" {
+        let effect = match network::decoded(bytes) {
+            Ok((status, body)) => crate::verifier::on_search(st, status, &body)?,
+            Err(error) => crate::verifier::on_search_error(st, &error)?,
+        };
+        return Ok(Some(effect));
+    }
+    if purpose == "parallel_page" {
+        return Ok(Some(crate::verifier::on_page(st, &parallel_page_text(st, bytes))?));
+    }
+    if purpose == "model" && crate::verifier::expects_model(st) {
+        put(st, "stream_text", Null);
+        let effect = match network::decoded(bytes) {
+            Ok((status, body)) if (200..300).contains(&status) => match super::provider::reply(&text(st, "request_protocol"), &body) {
+                Ok(reply) if !reply.text.trim().is_empty() => crate::verifier::on_model(st, &reply.text)?,
+                Ok(_) => crate::verifier::on_failure(st, &parallel_failure_inputs("model", "empty reply"))?,
+                Err(error) => crate::verifier::on_failure(st, &parallel_failure_inputs("model", &error))?,
+            },
+            Ok((status, _)) => crate::verifier::on_failure(st, &parallel_failure_inputs("model", &format!("HTTP {status}")))?,
+            Err(error) => crate::verifier::on_failure(st, &parallel_failure_inputs("model", &error))?,
+        };
+        return Ok(Some(effect));
+    }
+    Ok(None)
 }
 fn drive_effect(
     st: &mut Json,
@@ -1400,6 +1824,8 @@ fn completed_tool_at(st: &mut Json, output: &str,index:Option<usize>) -> Result<
     completed_tool_with_source(st,output,index,None,None)
 }
 fn completed_tool_with_source(st:&mut Json,output:&str,index:Option<usize>,source:Option<&str>,local_answer:Option<&str>)->Result<Json>{
+    let spilled = if get(st, "task_run") == &Null { pageable_tool_output(st, output) } else { output.to_owned() };
+    let output = spilled.as_str();
     inquiry::generic_result(st,output);
     if let Some(effect)=match index{None=>harness::task_tool_result(st,output)?,Some(index)=>harness::task_tool_result_at(st,output,Some(index))?} {return Ok(effect);}
     if boolean(st, "agent_running") {
@@ -1801,17 +2227,100 @@ fn text_tool_proposal(reply: &str) -> Option<Result<Json>> {
     Some(super::provider_calls::canonical(name, args))
 }
 
-pub(super) const TASK_NARRATION_FEEDBACK: &str = "The previous reply made no tool call. If work remains, call the appropriate tool now and wait for its result. If the work is finished or you have a concrete blocker, give your final report.";
+pub(super) const TASK_COMPLETE_LINE: &str = "TASK_COMPLETE";
+pub(super) const DESKTOP_TASK_UNFINISHED: &str = "desktop_task_unfinished";
+const NARRATION_NUDGES: usize = 3;
+const TOOL_RESULT_VIEW: usize = 64 * 1024;
+
+pub(super) const TASK_NARRATION_FEEDBACK: &str = "The previous reply made no tool call and did not finish the task. If work remains, call the appropriate tool now and wait for its result. If the work is finished or you have a concrete blocker, give the final report and end it with a line that is exactly TASK_COMPLETE.";
 
 pub(super) fn task_visible_reply(raw: &str) -> &str {
     reasoning_text::project(raw, false).text
 }
 
-fn task_narration(reply: &str) -> bool {
+pub(super) fn task_marked_complete(raw: &str) -> bool {
+    task_visible_reply(raw).lines().any(|line| line.trim() == TASK_COMPLETE_LINE)
+}
+
+pub(super) fn task_final_text(raw: &str) -> String {
+    let visible = task_visible_reply(raw);
+    let mut lines: Vec<&str> = visible.lines().filter(|line| line.trim() != TASK_COMPLETE_LINE).collect();
+    while lines.last().is_some_and(|line| line.trim().is_empty()) { lines.pop(); }
+    while lines.first().is_some_and(|line| line.trim().is_empty()) { lines.remove(0); }
+    let text = lines.join("\n");
+    let text = text.trim();
+    if text.is_empty() && task_marked_complete(raw) { "Task complete.".to_owned() } else { text.to_owned() }
+}
+
+fn narration_nudges(st: &Json) -> usize {
+    array(&chat(st), "messages").iter().filter(|message| {
+        text(message, "role") == "user" && text(message, "content") == TASK_NARRATION_FEEDBACK
+    }).count()
+}
+
+fn text_prefix(text: &str, max: usize) -> &str {
+    if text.len() <= max { return text; }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) { end -= 1; }
+    &text[..end]
+}
+
+fn pageable_tool_output(st: &Json, output: &str) -> String {
+    if output.len() <= TOOL_RESULT_VIEW { return output.to_owned(); }
+    let preview = text_prefix(output, TOOL_RESULT_VIEW);
+    match write_tool_scratch(st, output.as_bytes()) {
+        Ok(path) => format!(
+            "Tool output is {} bytes. The first {} bytes follow. Full output is at {path}. Page it with read, using that path and optional offset and limit in bytes. limit is at most 65536. offset 0 is the first byte.\n{preview}",
+            output.len(), preview.len()
+        ),
+        Err(error) => format!(
+            "Tool output is {} bytes and could not be saved in the task scratch area ({error}). The first {} bytes follow.\n{preview}",
+            output.len(), preview.len()
+        ),
+    }
+}
+
+fn write_tool_scratch(st: &Json, bytes: &[u8]) -> Result<String> {
+    let root = text(st, "approval_root");
+    if root.is_empty() { return Err("workspace root is not open".into()); }
+    scratch_file(Path::new(&root), bytes)
+}
+
+fn scratch_file(root: &Path, bytes: &[u8]) -> Result<String> {
+    let dir = root.join(".rllm-task-scratch");
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    for n in 1..10_000 {
+        let name = format!("tool-output-{n}.txt");
+        let path = dir.join(&name);
+        if path.exists() { continue; }
+        fs::write(&path, bytes).map_err(|error| error.to_string())?;
+        return Ok(format!(".rllm-task-scratch/{name}"));
+    }
+    Err("task scratch area is full".into())
+}
+
+pub(super) fn spill_shell_output(root: &Path, bytes: &[u8]) -> Result<String> {
+    scratch_file(root, bytes)
+}
+
+fn narration_verb(word: &str) -> bool {
+    let word = word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    matches!(word,
+        "add" | "apply" | "begin" | "build" | "call" | "change" | "check" | "compare" | "compile" | "confirm" | "correct" | "continue"
+        | "create" | "debug" | "diagnose" | "edit" | "execute" | "fetch" | "find" | "finish" | "fix" | "implement"
+        | "inspect" | "investigate" | "look" | "measure" | "monitor" | "open" | "patch" | "read"
+        | "rebuild" | "remove" | "replace" | "reproduce" | "rerun" | "retry" | "review" | "run" | "save"
+        | "search" | "split" | "start" | "trace" | "test" | "try" | "update" | "use" | "validate" | "verify" | "wait" | "write"
+        | "adding" | "beginning" | "building" | "checking" | "compiling" | "correcting" | "diagnosing" | "editing" | "fixing" | "inspecting" | "reading"
+        | "replacing" | "running" | "searching" | "starting" | "testing" | "verifying" | "working" | "writing")
+}
+
+pub(super) fn task_narration(reply: &str) -> bool {
     // Look for a commitment to act in the closing prose. Earlier discussion
     // can describe planned work even when the reply ends with a result.
     let reply = task_visible_reply(reply);
     if reply.trim().is_empty() { return true; }
+    if reply.lines().any(|line| line.trim() == TASK_COMPLETE_LINE) { return false; }
     let Some(line) = reply.trim_end().lines().last() else { return false; };
     let line = line.to_lowercase().replace('\u{2019}', "'");
     let prose = line.trim().trim_end_matches(['*', '_']).trim_end_matches(['.', '!', '?', ':', '…']);
@@ -1834,19 +2343,15 @@ fn task_narration(reply: &str) -> bool {
     {
         return false;
     }
-    let verb = action.split_whitespace()
-        .find(|word| !matches!(*word, "now" | "first" | "next" | "just" | "quickly"))
-        .unwrap_or("");
     // A continuation names work to perform. Courtesy offers and promises to
     // stay available do not identify an operation on the current task.
-    matches!(verb,
-        "add" | "apply" | "build" | "call" | "change" | "check" | "compare" | "compile" | "confirm" | "correct" | "continue"
-        | "create" | "debug" | "diagnose" | "edit" | "execute" | "fetch" | "find" | "finish" | "fix" | "implement"
-        | "inspect" | "investigate" | "look" | "measure" | "monitor" | "open" | "patch" | "read"
-        | "rebuild" | "remove" | "replace" | "reproduce" | "rerun" | "retry" | "review" | "run" | "save"
-        | "search" | "split" | "trace" | "test" | "try" | "update" | "use" | "validate" | "verify" | "wait" | "write"
-        | "adding" | "building" | "checking" | "compiling" | "correcting" | "diagnosing" | "editing" | "fixing" | "inspecting" | "reading"
-        | "replacing" | "running" | "searching" | "testing" | "verifying" | "working" | "writing")
+    // "Let me start with the new module" is a commitment even when start is
+    // not the only word, and even when an adverb sits in front of the verb.
+    action.split_whitespace()
+        .map(|word| word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric()))
+        .filter(|word| !matches!(*word, "now" | "first" | "next" | "just" | "quickly" | "carefully" | "also" | "then" | "actually" | "please"))
+        .take(6)
+        .any(narration_verb)
 }
 
 fn stage_model_proposal(st: &mut Json, mut proposed: Json, raw: &str) -> Result<Json> {
@@ -2533,7 +3038,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         if get(&st,"task_run")!=&Null && (matches!(action,"new"|"regenerate"|"branch_accept"|"conversation_accept") || action.starts_with("history:")) {
             return Err("Current task stays in this conversation. Finish or cancel it before opening another.".into());
         }
-        if interaction::locked(&st) && matches!(action,"agent_save"|"agent_new"|"profile_save"|"routing_save"){return Err("Finish or cancel the current task or tool review first".into());}
+        if interaction::locked(&st) && (matches!(action,"agent_save"|"agent_new"|"profile_save"|"routing_save") || action.starts_with("profile_delete")){return Err("Finish or cancel the current task or tool review first".into());}
         if app_observation::controls(action) && boolean(&st,"busy") && get(&st,"apps_expected")==&Null {return Err("Wait for the current operation or cancel it".into());}
         if app_observation::handles(action){effect=app_observation::event(&mut st,action,inputs)?;return Ok(());}
         if retired_storage_action(action) {
@@ -2545,6 +3050,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         if workspace::handles(action){effect=workspace::event(&mut st,action,inputs,&text(v,"root"))?;return Ok(());}
         if services::handles(action){effect=services::event(&mut st,action)?;return Ok(());}
         if harness::handles(action) { effect=harness::event_for(&mut st,action,inputs)?;return Ok(()); }
+        if action=="profile_delete_list"{put(&mut st,"dialog",s("profile_delete_list"));return Ok(());}
+        if let Some(raw)=action.strip_prefix("profile_delete_review:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}put(&mut st,"profile_delete_index",Num(i.to_string()));put(&mut st,"dialog",s("profile_delete_review"));return Ok(());}
+        if let Some(raw)=action.strip_prefix("profile_delete:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if text(&st,"dialog")!="profile_delete_review"||number(&st,"profile_delete_index")!=i{return Err("Confirm deletion from the connection list first".into());}if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}remove_profile(&mut st,i)?;return Ok(());}
         match action {
             "continue_operation_feedback" => {
                 if !CALLER_DRIVES_APPROVAL.with(std::cell::Cell::get) {
@@ -2740,8 +3248,15 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             selected if selected.starts_with("answer_mode:")=>{
                 answer_mode::save(&mut st,selected.trim_start_matches("answer_mode:"))?;
             }
-            "parallel_result" => { effect = delegation::finish_parallel(&mut st, inputs)?; }
+            "parallel_result" => {
+                effect = if crate::verifier::expects_parallel(&st, inputs) {
+                    crate::verifier::on_parallel(&mut st, inputs)?
+                } else {
+                    delegation::finish_parallel(&mut st, inputs)?
+                };
+            }
             "send" | "loop_due" => {
+                put(&mut st, "served_model_retry", Null);
                 if action == "loop_due" {
                     if !routines::due(&st) { return Ok(()); }
                     let saying = routines::prompt(&st);
@@ -2786,7 +3301,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 put(&mut next, "steps", Num("0".into()));
                 if let Some(answer)=answer_mode::local_clock(&next,&draft,has_images,inputs){
                     effect=complete_clock(&mut next,&answer)?;
-                }else{profile(&next)?;effect=model_effect(&mut next)?;}
+                }else{profile(&next)?;effect=parallel_or_model(&mut next)?;}
                 st=next;
             }
             "format_correction" => {effect=tool_format::correction(&mut st)?;},
@@ -2802,7 +3317,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 effect=if get(&st,"task_run")==&Null{
                     let question=harness_rules::native_source(&st);
                     if let Some(answer)=clock_reply.then(||answer_mode::local_clock(&st,&question,false,inputs)).flatten(){complete_clock(&mut st,&answer)?}
-                    else{model_effect(&mut st)?}
+                    else{parallel_or_model(&mut st)?}
                 }else{
                     let index=harness::route(&st,"subagent")?;
                     model_effect_at(&mut st,index)?
@@ -2830,13 +3345,14 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 let question=text(&messages[index],"content");
                 let request=if let Some(answer)=answer_mode::local_clock(&next,&question,!array(&messages[index],"attachments").is_empty(),inputs){
                     complete_clock(&mut next,&answer)?
-                }else{model_effect(&mut next)?};
+                }else{parallel_or_model(&mut next)?};
                 st = next;
                 effect = request;
             }
             "hosted_details" => {put(&mut st,"dialog",s("hosted_details"));},
             "hosted_continue" => {effect=hosted_continue(&mut st)?;},
             "cancel" => {
+                crate::verifier::abandon(&mut st);
                 put(&mut st,"proposal_batches",Null);
                 project_store::interrupt(&mut st);
                 remote_monitor::interrupt(&mut st,"Metrics refresh cancelled; retained sample was not refreshed");
@@ -2881,6 +3397,22 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 effect = obj(vec![("kind", s("cancel"))]);
             }
             "failure" => {
+                if crate::verifier::expects_failure(&st, inputs) {
+                    put(&mut st, "busy", Bool(false));
+                    put(&mut st, "model_expected", Null);
+                    effect = crate::verifier::on_failure(&mut st, inputs)?;
+                    return Ok(());
+                }
+                let model_status = if text(inputs, "purpose") == "model" {
+                    let named = named_model_status(&st, &text(inputs, "error"));
+                    if let Some(next) = adopt_loaded_model(&mut st, &named)? {
+                        effect = next;
+                        return Ok(());
+                    }
+                    named
+                } else {
+                    String::new()
+                };
                 if text(inputs, "purpose") == "model" && tool_format::proposal_phase(&st) {
                     let error = text(inputs, "error");
                     if error == network::MODEL_RESPONSE_ALLOWANCE && desktop_task_feedback(&st) {
@@ -2945,7 +3477,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 put(&mut st, "busy", Bool(false));
                 if ["connection_test","model"].contains(&text(inputs,"purpose").as_str()) {
-                    let error=text(inputs,"error");
+                    let error=if text(inputs,"purpose")=="model" && !model_status.is_empty() { model_status.clone() } else { text(inputs,"error") };
                     if number(inputs, "received_bytes") > 0 {
                         return Err(error);
                     }
@@ -3180,6 +3712,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     ordinary = network::unbase64(encoded).map_err(|e|{if web_callback&&!capture_phase{web_failure_kind=Some("response_encoding");}e})?;
                     &ordinary
                 };
+                if let Some(next) = parallel_network(&mut st, inputs, bytes)? { effect = next; return Ok(()); }
                 if text(inputs,"purpose")=="web_tool" && text(&web_context,"phase")=="resources"{effect=capture_job::resource_result(&mut st,&web_context,&bytes,field(v,"root")?)?;return Ok(());}
                 if text(inputs,"purpose")=="web_tool"{
                     let redirect=web_operation::redirect(&mut st,&web_context,&bytes).map_err(|reason|{
@@ -3192,11 +3725,24 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     let(html,program_note)=web_document::capture_html(&bytes,web_document::response_room(&st),&web_context).map_err(|e|{let(response,text)=web_document::explain(e);if response{web_failure_kind=Some("response");web_operation::page_error(text)}else{text}})?;if !program_note.is_empty(){page_program::set_web_summary(&mut web_context,&program_note)?;}let state_bytes=super::mcp_schema::state_bytes(&st);let policy=super::resources::policy(get(&st,"device"),get(&st,"resources"),state_bytes);let room=number(&policy,"budget_bytes").saturating_sub(state_bytes.saturating_mul(3));if capture_file::minimum_bytes(&html,get(&web_context,"capture"))?>room{return Err("Current resource budget cannot admit remote capture staging; no render job was created".into());}effect=capture_job::prepare(&mut st,&web_context,html,field(v,"root")?,room)?;return Ok(());
                 }
                 let decoded=if provider_bytes.is_some(){network::decoded_provider_stream(bytes)}else if text(inputs,"purpose")=="web_tool"&&text(&web_context,"tool")=="web_read"{web_document::read(bytes,web_document::response_room(&st),&web_context).map_err(|e|{let(response,text)=web_document::explain(e);if response{web_failure_kind=Some("response");web_operation::page_error(text)}else{text}})}else if text(inputs,"purpose")=="saved_probe"{network::decoded_optional_file(bytes)}else{network::decoded(bytes)};
+                if text(inputs,"purpose")=="model" {
+                    if let Err(error) = &decoded {
+                        if error.starts_with("HTTP 404") {
+                            let mut named = error.clone();
+                            if let Some(detail) = network::not_found_detail(bytes) {
+                                if !named.contains(detail.as_str()) { named.push(' '); named.push_str(&detail); }
+                            }
+                            named = named_model_status(&st, &named);
+                            if let Some(next) = adopt_loaded_model(&mut st, &named)? { effect = next; return Ok(()); }
+                            return Err(format!("{named} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path."));
+                        }
+                    }
+                }
                 let (status, body) = decoded.map_err(|error| {
                     if web_callback&&text(&web_context,"tool")!="web_read"{web_failure_kind=Some("response");}
                     if ["drive_update_write", "drive_update_confirm"].contains(&text(inputs, "purpose").as_str()) {
                         format!("{error} Previous contents were saved at {}. The requested update is not confirmed.", text(get(&st, "drive_revision"), "backup"))
-                    } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{error} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.")} else if text(inputs,"purpose").starts_with("mcp_client_") {harness::mcp_client_http_error(&st,&bytes,&error)} else { error }
+                    } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.", named_model_status(&st,&error))} else if text(inputs,"purpose").starts_with("mcp_client_") {harness::mcp_client_http_error(&st,&bytes,&error)} else { error }
                 })?;
                 if text(inputs, "purpose") == "drive_tool_folder" && status != 201 {
                     return Err(format!(
@@ -3619,10 +4165,21 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         }
                         harness::finish_attempt(&mut st,inputs,"success");
                         if desktop_task_feedback(&st) && !child_callback
-                            && prose_reply && task_narration(&reply)
+                            && prose_reply && !task_marked_complete(&reply) && task_narration(&reply)
                         {
                             put(&mut st, "stream_text", Null);
                             append(&mut st, "assistant", &reply)?;
+                            if narration_nudges(&st) >= NARRATION_NUDGES {
+                                put(&mut st, "agent_running", Bool(false));
+                                put(&mut st, "agent_pending", Bool(false));
+                                put(&mut st, "busy", Bool(false));
+                                put(&mut st, "model_expected", Null);
+                                put(&mut st, "hosted_request", Null);
+                                let notice = format!("Task unfinished after {NARRATION_NUDGES} progress updates with no tool call. A text reply ends the task only when it is the final report. End that report with a line that is exactly TASK_COMPLETE, or call the next tool. The last reply still described more work.");
+                                put(&mut st, DESKTOP_TASK_UNFINISHED, s(&notice));
+                                put(&mut st, "notice", s(&notice));
+                                return Ok(());
+                            }
                             append(&mut st, "user", TASK_NARRATION_FEEDBACK)?;
                             let index = number(&st, "request_index");
                             effect = request_operation_feedback(&mut st, index)?;
@@ -3654,6 +4211,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             "notice",
                             s(&format!("Reply from {reply_model} saved in encrypted device history")),
                         );
+                        if crate::verifier::has_banner(&st) { crate::verifier::stamp_banner(&mut st); }
                         if let Ok(proposed) = parse(reply.trim()) {
                             if get(&proposed, "tool") != &Null {
                                 effect = stage_model_proposal(&mut st, native_proposal.unwrap_or(proposed), &reply)?;
@@ -4137,6 +4695,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 effect = pending;
                 put(&mut effect, "kind", s("tool"));
+                if active_tool=="rea" && text(&effect,"rea_binary").is_empty() && !text(&st,"rea_binary").is_empty() {
+                    put(&mut effect, "rea_binary", s(&text(&st,"rea_binary")));
+                }
                 if text(&effect, "tool").starts_with("phone_") {
                     if text(&st,"phone_access_mode")=="off" {return Err("Device file tools are disabled in Workspace → Setup → Device folders and scope".into());}
                     if ["phone_read","phone_list"].contains(&active_tool.as_str()) {
@@ -4336,6 +4897,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     let result=if result.is_err() && child_callback && !array(&st,"delegation_stack").is_empty(){
         let reason=result.as_ref().unwrap_err().clone();
         match delegation::failure(&mut st,&reason){Ok(Some(next))=>{effect=next;Ok(())},Ok(None)=>result,Err(parent_error)=>Err(format!("{reason}. Parent continuation failed: {parent_error}"))}
+    }else{result};
+    let result=if result.is_err() && crate::verifier::busy(&st) && matches!(action,"network_result"|"failure"|"parallel_result"|"send"|"retry"|"regenerate") && !result.as_ref().unwrap_err().contains("Wait for the current operation") {
+        let reason=result.as_ref().unwrap_err().clone();
+        match crate::verifier::fail_open(&mut st,&reason){Ok(next)=>{effect=next;Ok(())},Err(error)=>Err(error)}
     }else{result};
     if result.is_ok() && !web_failure_returned && !format_error_received && !matches!(action,"capture"|"viewport"|"model_progress"|"rate_tick"|"status"|"close"|"back"){put(&mut st,"notice_error",Bool(false));}
     if action=="approve"&&text(get(&st,"pending"),"tool")=="delegate"{if let Err(reason)=&result{delegation::review_changed(&mut st,reason);}}
@@ -4776,6 +5341,9 @@ fn phone_snapshot_result(st: &mut Json, output: &str) -> Result<Json> {
     Err("Conversation snapshot is not in a verifiable state. It is partial and is not reported as saved.".into())
 }
 fn validate_tool(v: &Json) -> Result<()> {
+    if text(v, "tool") == "rea" {
+        return Ok(());
+    }
     if text(v,"tool")==workspace_command::TOOL { return workspace_command::validate(get(v,"args")); }
     if text(v,"tool")=="service"{return services::validate_args(get(v,"args"));}
     if text(v,"tool")=="reconstruct"{return reconstruction::validate(get(v,"args"));}
@@ -4983,6 +5551,46 @@ fn read_file_for_display(p: &Path) -> Result<String> {
         }
     }
 }
+fn read_integer(args: &Json, key: &str) -> Result<Option<usize>> {
+    match args.get(key) {
+        Err(_) => Ok(None),
+        Ok(Null) => Ok(None),
+        Ok(Num(text)) => text.parse::<usize>().map(Some).map_err(|_| format!("read {key} must be an integer").into()),
+        Ok(_) => Err(format!("read {key} must be an integer")),
+    }
+}
+fn read_workspace_page(p: &Path, args: &Json) -> Result<String> {
+    let offset = read_integer(args, "offset")?.unwrap_or(0);
+    let limit = read_integer(args, "limit")?;
+    if offset == 0 && limit.is_none() && args.get("offset").ok().is_none() {
+        return read_file_for_display(p);
+    }
+    let limit = match limit {
+        None => TOOL_RESULT_VIEW,
+        Some(limit) if (1..=TOOL_RESULT_VIEW).contains(&limit) => limit,
+        Some(_) => return Err("read limit must be an integer from 1 through 65536".into()),
+    };
+    let mut file = fs::File::open(p).map_err(|error| error.to_string())?;
+    let len = file.metadata().map_err(|error| error.to_string())?.len();
+    if offset as u64 > len {
+        return Err(format!("read offset {offset} is past the end of a {len}-byte file"));
+    }
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset as u64)).map_err(|error| error.to_string())?;
+    let mut bytes = vec![0u8; limit];
+    let n = std::io::Read::read(&mut file, &mut bytes).map_err(|error| error.to_string())?;
+    bytes.truncate(n);
+    let end = offset + n;
+    let body = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            let bytes = error.into_bytes();
+            let preview = &bytes[..bytes.len().min(128)];
+            let hex = preview.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ");
+            format!("Page contains invalid UTF-8. First {} bytes (hex): {hex}", preview.len())
+        }
+    };
+    Ok(format!("bytes {offset}..{end} of {len}\n{body}"))
+}
 pub fn media_stream_operation(v:&Json)->Result<Json>{media_stream::operation(v)}
 pub fn media_upload_operation(v:&Json)->Result<Json>{media_upload::operation(v)}
 pub fn media_input_operation(v:&Json)->Result<Json>{media_input::operation(v)}
@@ -5049,6 +5657,10 @@ pub(crate) fn workspace_task_tool(v:&Json,identity:(u64,u64),cancel:std::sync::A
 fn tool_access(v:&Json,inspection_access:operation::InspectionAccess)->Result<Json>{
     if !super::execution::scoped_token(inspection_access.cancellation_token){super::execution::reset();}
     validate_tool(v)?;
+    if text(v, "tool") == "rea" {
+        let text = crate::rea_tool::invoke(&text(v, "rea_binary"), get(v, "args"))?;
+        return Ok(s(&text));
+    }
     let root = PathBuf::from(field(v, "root")?);
     if inspection_access.root_identity.is_none(){fs::create_dir_all(&root).map_err(|e| e.to_string())?;}
     let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -5070,7 +5682,7 @@ fn tool_access(v:&Json,inspection_access:operation::InspectionAccess)->Result<Js
     let result = match field(v, "tool")? {
         "reconstruct" => reconstruction::run(&root,v,&inspection_access)?,
         "self_build" => self_build::run(&root, v, &|| inspection_access.cancelled())?,
-        "read" => read_file_for_display(&p)?,
+        "read" => read_workspace_page(&p, args)?,
         "inspect" => if text(args,"content")=="complete_digest"{file_evidence::inspect(&root,args,&inspection_access)?}else{investigation::inspect_scoped(&root,&p,&text(args,"path"),&inspection_access)?},
         "capture" => capture_file::capture(&root,&p,args,&inspection_access)?,
         "acquire" => acquire::run(&root,args,&inspection_access)?,

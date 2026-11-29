@@ -124,6 +124,24 @@ pub(super) fn start_parallel(st:&mut Json,p:&Json)->Result<Json>{
  put(st,"notice",s(&format!("Asking {} sub-agents at once…",requests.len())));
  Ok(obj(vec![("kind",s("parallel")),("purpose",s("parallel")),("consult",s(&id)),("requests",Arr(requests))]))
 }
+/// One independent request for parallel mode. The clone carries consult_plain and
+/// the lane task; the parent state is left unchanged. Any saved connection is
+/// accepted. The caller compares stream_protocol and must not store the effect,
+/// because its wire can contain an authorization header.
+pub(super) fn plain_request(st:&Json,connection:usize,task:&str,agent:&Json)->Result<Json>{
+ let profile=array(st,"profiles").get(connection).cloned().ok_or("Parallel model connection is missing")?;
+ let limit=super::provider::streams(&profile).max(1);
+ let mut tmp=st.clone();
+ put(&mut tmp,"consult_plain",Bool(true));
+ put(&mut tmp,"pending",Null);
+ put(&mut tmp,"delegation_stack",Arr(vec![]));
+ put(&mut tmp,"task_run",obj(vec![("mode",s("consult")),("phase",s("parallel_lane")),("task",s(task)),("agent",agent.clone()),("chat",get(st,"active").clone()),("connection",Num(connection.to_string()))]));
+ let mut effect=model_request_at(&mut tmp,connection,false)?;
+ if text(&effect,"purpose")!="model"{return Err("Parallel model request did not start".into());}
+ put(&mut effect,"lane",Num(connection.to_string()));
+ put(&mut effect,"lane_limit",Num(limit.to_string()));
+ Ok(effect)
+}
 pub(super) fn finish_parallel(st:&mut Json,inputs:&Json)->Result<Json>{
  let batch=get(st,"consult_batch").clone();
  if batch==Null||text(&batch,"id")!=text(inputs,"consult")||text(&batch,"chat")!=text(st,"active"){put(st,"busy",Bool(false));put(st,"consult_batch",Null);return Err("This parallel result is stale. Nothing was applied.".into());}

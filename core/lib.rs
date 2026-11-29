@@ -1,4 +1,5 @@
 mod application;
+mod verifier;
 mod host_fs;
 #[path = "adb_client.rs"]
 mod adb_client;

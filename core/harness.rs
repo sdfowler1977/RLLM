@@ -1,7 +1,7 @@
 //! User-owned agent configuration and bounded request orchestration.
 use super::*;
 const TOOLS:&[&str]=&["service","delegate","list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build"];
-pub(super) fn known_tool(name:&str)->bool{TOOLS.contains(&name)}
+pub(super) fn known_tool(name:&str)->bool{name=="rea"||TOOLS.contains(&name)}
 const INVESTIGATION_GUIDANCE:&str="Use an evidence-led workflow to understand products, features, behavior, documentation, software and files. Identify the question and relevant sources, divide complex work into testable subquestions, gather observations through the permitted operations, compare explanations with evidence, and apply the findings. Use configured child agents for focused tasks when useful. Keep authored hypotheses/design decisions linked to observations. Experiments run reviewed operations against an explicit plan. Reconstruction creates selected file, representation or structural outputs through current source checks and readback. Scale the process to the task and follow the user's chosen method.";
 fn investigation_enabled(st:&Json,agent:&Json)->bool {
     get(get(st,"investigation_preferences"),"enabled")!=&Bool(false) && get(agent,"investigation_preferences")!=&Bool(false)
@@ -367,15 +367,50 @@ fn refinement_ledger_section(run:&Json)->String{
  let records=crate::rrsi::records_of(&source).unwrap_or_default();
  format!("{history}{}",crate::rrsi::budget_line(&records,&digest,round))
 }
+fn json_strings(run:&Json,key:&str)->Vec<String>{
+ let mut out=Vec::new();
+ for item in array(run,key){
+  if let Ok(text)=item.text(){out.push(text.to_string());}
+ }
+ out
+}
+fn seal_contrast(run:&mut Json){
+ let baseline=text(run,"baseline");
+ let probe=text(run,"probe");
+ if baseline.is_empty()||probe.is_empty(){return;}
+ let root=if text(run,"edit_ledger_root").is_empty(){crate::rrsi::default_root()}else{text(run,"edit_ledger_root")};
+ let agent_text=text(get(run,"agent"),"instructions");
+ let incumbent=if agent_text.is_empty(){text(run,"composition")}else{agent_text};
+ if incumbent.is_empty()||text(run,"task").is_empty(){return;}
+ let input=crate::two_level::Input{task:text(run,"task"),incumbent,baseline,probe,invariants:json_strings(run,"invariants"),domains:json_strings(run,"domains")};
+ match crate::two_level::contrast_step(std::path::Path::new(&root),&input){
+  Ok(step)=>{
+   put(run,"model_compose",get(run,"composition").clone());
+   put(run,"composition",s(&step.successor));
+   put(run,"contrast_successor",s(&step.successor));
+   put(run,"two_level_report",s(&step.report));
+   put(run,"deliverable",s(&step.deliverable));
+   put(run,"reflection",s(&step.reflection));
+   put(run,"invariant",s(&step.invariant));
+   put(run,"domain_scope",s(&step.domain_scope));
+  }
+  Err(error)=>put(run,"two_level_report",s(&error)),
+ }
+}
 fn historical_experience(run:&Json)->String{
  let root=if text(run,"edit_ledger_root").is_empty(){crate::rrsi::default_root()}else{text(run,"edit_ledger_root")};
  // The stored index is the library this run resumed. Compare it here, where
  // the propose and compose prompts already load that library, before the
  // round is shown history that disk no longer has.
- match crate::rrsi::historical_section_checked(&root,&text(run,"task"),get(run,"library_index")){
+ let historical=match crate::rrsi::historical_section_checked(&root,&text(run,"task"),get(run,"library_index")){
   Ok(section)=>section,
   Err(error)=>format!("\nHISTORICAL EXPERIENCE\n{error}"),
- }
+ };
+ let later=match crate::two_level::lesson_section(std::path::Path::new(&root),&text(run,"task")){
+  Ok(section)=>section,
+  Err(error)=>format!("\nTWO-LEVEL HARNESS\n{error}"),
+ };
+ format!("{historical}{later}")
 }
 // A new process builds task_run with an empty ledger. The propose prompt
 // (request_messages) and gate_candidate/evaluate_pool both read that memory,
@@ -425,6 +460,11 @@ fn resume_durable_ledger(run:&mut Json)->Result<()>{
  let document=text(&resumed,"edit_ledger");
  let records=crate::rrsi::records_of(&document).unwrap_or_default();
  put(run,"rejudge",rejudge(&records,&digest));
+ match crate::two_level::resume_notes(root_path){
+  Ok(notes)=>put(run,"two_level_resume",s(&notes)),
+  Err(_) if !root_path.join("two-level.jsonl").is_file()=>{}
+  Err(error)=>put(run,"two_level_resume_error",s(&error)),
+ }
  Ok(())
 }
 fn record_settled_library(run:&mut Json){
@@ -479,13 +519,44 @@ pub(super) fn connection_form(st:&Json)->Json{
  modal("Connect to LLM",fields,vec![button("Thinking and context","generation"),button(if boolean(st,"profile_advanced"){"Hide advanced options"}else{"Advanced options"},"profile_advanced"),button("Save","profile_save")])
 }
 fn saved_list(st:&Json,key:&str,title:&str,new:&str,prefix:&str)->Json{let mut buttons=vec![button(&format!("Add {}",title.to_lowercase()),new)];for(i,a)in array(st,key).iter().enumerate(){buttons.push(button(&text(a,"name"),&format!("{prefix}{i}")));}menu(title,buttons)}
+fn parallel_editor_fields(st:&Json,e:&Json)->Vec<Json>{
+ let mut options=vec![option("None","none")];
+ options.extend(connections(st,false));
+ let current=text(e,"parallel_model");
+ let shown=if current.is_empty()||!options.iter().any(|item|text(item,"value")==current){"none"}else{&current};
+ let on=get(e,"parallel")==&Bool(true)||text(e,"parallel")=="true";
+ let ground=get(e,"parallel_grounding")!=&Bool(false)&&text(e,"parallel_grounding")!="false";
+ vec![
+  field_ui("parallel","Parallel mode",if on{"true"}else{"false"},"check"),
+  choice("parallel_model","Second model",shown,options),
+  field_ui("parallel_grounding","Research a discrepancy on the web",if ground{"true"}else{"false"},"check"),
+  field_ui("parallel_note","Parallel mode","When parallel mode is on, every message in this profile asks its model and the second model the same question at the same time. Neither draft is shown to the other. Agreeing drafts are merged. A material difference is stated in the reply, and web research runs only then, and only while this switch is on. If the second model does not answer, the reply is still delivered with an unverified note. Profiles saved without these fields stay single-model.","readonly"),
+ ]
+}
+fn normalize_parallel(st:&Json,e:&mut Json)->Result<()>{
+ if let Obj(fields)=e{fields.remove("parallel_note");}
+ let on=get(e,"parallel")==&Bool(true)||text(e,"parallel")=="true";
+ if !on{
+  if let Obj(fields)=e{fields.remove("parallel");fields.remove("parallel_model");fields.remove("parallel_grounding");}
+  return Ok(());
+ }
+ let raw=text(e,"parallel_model");
+ let Some(index)=raw.parse::<usize>().ok().filter(|&i|raw!="none"&&i<array(st,"profiles").len()) else{
+  return Err("Choose a second model for parallel mode, or turn parallel mode off".into());
+ };
+ put(e,"parallel",Bool(true));
+ put(e,"parallel_model",s(&index.to_string()));
+ let grounding=get(e,"parallel_grounding")!=&Bool(false)&&text(e,"parallel_grounding")!="false";
+ put(e,"parallel_grounding",Bool(grounding));
+ Ok(())
+}
 pub(super) fn modal_for(st:&Json)->Json{
  let e=get(st,"edit");match text(st,"dialog").as_str(){
  "inquiry_list"|"inquiry_view"|"inquiry_new"|"inquiry_plan"|"inquiry_note"|"inquiry_check"|"inquiry_export"|"inquiry_assessment"|"inquiry_delete"=>inquiry::dialog(st),
  "hosted_pause"=>modal("Hosted search paused",vec![field_ui("pause","Provider response","The provider paused this turn. Continue sends the captured conversation plus its exact response blocks to the same connection. No original device tool is replayed. Cancel retains the received history.","readonly")],vec![button("Continue hosted search","hosted_continue"),button("Stop","cancel")]),
  "routing"=>modal("Models and routing",vec![choice("primary","Primary chat model",&route(st,"primary").unwrap_or(number(st,"selected")).to_string(),connections_for(st,false,Some("primary"))),choice("subagent","Default task and child model",&route_value(st,"subagent"),connections_for(st,true,Some("subagent"))),choice("compaction","Default compaction model",&route_value(st,"compaction"),connections(st,true))],vec![button("Save routing","routing_save"),button("Add connection","profile_new")]),
  "agents"=>{let mut buttons=vec![button("Add agent profile","agent_new")];for(i,agent)in array(st,"agents").iter().enumerate(){let llm=match agent_connection(agent).and_then(|index|array(st,"profiles").get(index).cloned()){Some(profile)=>interaction::connection_label(&profile),None=>"unassigned".into()};buttons.push(button(&format!("{} · {llm}",text(agent,"name")),&format!("agent_edit:{i}")));}menu("Agent profiles",buttons)},
- "agent_editor"=>{let mut fields=vec![field_ui("name","Agent name",&text(e,"name"),"text"),field_ui("instructions","Agent instructions",&text(e,"instructions"),"multiline"),field_ui("investigation_preferences","Use additional investigation guidance",if get(e,"investigation_preferences")==&Bool(false){"false"}else{"true"},"check"),choice("model","LLM for this profile",&text(e,"model"),connections(st,false)),field_ui("tools","Allowed tools (comma-separated)",&text(e,"tools"),"multiline"),choice("role","Execution role",if text(e,"role").is_empty(){"any"}else{e.get("role").and_then(Json::text).unwrap_or("any")},vec![option("Any role","any"),option("Orchestrator","orchestrator"),option("Coding","coding"),option("Non-writing auditor/tester","nonwrite")]),field_ui("specialty","Specialty (for role-based selection)",&text(e,"specialty"),"text")];let profile_llm=text(e,"model").parse::<usize>().ok();for(i,child)in array(st,"agents").iter().enumerate(){if agent_connection(child)!=profile_llm{continue;}fields.push(field_ui(&format!("child_{i}"),&format!("Callable subagent: {}",text(child,"name")),if array(e,"subagents").contains(&Num(i.to_string())){"true"}else{"false"},"check"));}for(i,skill)in array(st,"skills").iter().enumerate(){fields.push(field_ui(&format!("skill_{i}"),&format!("Skill: {}",text(skill,"name")),if array(e,"skills").contains(&Num(i.to_string())){"true"}else{"false"},"check"));}modal("Agent profile",fields,vec![button("Save and select","agent_save")])},
+ "agent_editor"=>{let mut fields=vec![field_ui("name","Agent name",&text(e,"name"),"text"),field_ui("instructions","Agent instructions",&text(e,"instructions"),"multiline"),field_ui("investigation_preferences","Use additional investigation guidance",if get(e,"investigation_preferences")==&Bool(false){"false"}else{"true"},"check"),choice("model","LLM for this profile",&text(e,"model"),connections(st,false)),field_ui("tools","Allowed tools (comma-separated)",&text(e,"tools"),"multiline"),choice("role","Execution role",if text(e,"role").is_empty(){"any"}else{e.get("role").and_then(Json::text).unwrap_or("any")},vec![option("Any role","any"),option("Orchestrator","orchestrator"),option("Coding","coding"),option("Non-writing auditor/tester","nonwrite")]),field_ui("specialty","Specialty (for role-based selection)",&text(e,"specialty"),"text")];fields.extend(parallel_editor_fields(st,e));let profile_llm=text(e,"model").parse::<usize>().ok();for(i,child)in array(st,"agents").iter().enumerate(){if agent_connection(child)!=profile_llm{continue;}fields.push(field_ui(&format!("child_{i}"),&format!("Callable subagent: {}",text(child,"name")),if array(e,"subagents").contains(&Num(i.to_string())){"true"}else{"false"},"check"));}for(i,skill)in array(st,"skills").iter().enumerate(){fields.push(field_ui(&format!("skill_{i}"),&format!("Skill: {}",text(skill,"name")),if array(e,"skills").contains(&Num(i.to_string())){"true"}else{"false"},"check"));}modal("Agent profile",fields,vec![button("Save and select","agent_save")])},
  "skills"=>saved_list(st,"skills","Skills","skill_new","skill_edit:"),
  "investigation_preferences"=>investigation_preferences(st),
  "investigation_editor"=>modal("Additional investigation guidance",vec![field_ui("instructions","Additional guidance",&investigation_instructions(st),"multiline")],vec![button("Save guidance","investigation_save")]),
@@ -576,7 +647,7 @@ pub(super) fn event_for(st:&mut Json,a:&str,inputs:&Json)->Result<Json>{
  "profile_advanced"=>{put(st,"profile_advanced",Bool(!boolean(st,"profile_advanced")));},
  "routing_save"=>{let primary=text(inputs,"primary").parse::<usize>().map_err(|_|"Choose a primary model")?;if primary>=array(st,"profiles").len(){return Err("Choose a primary model".into());}let mut routes=obj(vec![]);for role in ["subagent","compaction"]{let v=text(inputs,role);if v!="primary"&&v.parse::<usize>().ok().filter(|&i|i<array(st,"profiles").len()).is_none(){return Err("Invalid role model".into());}if role=="subagent"&&v!="primary"&&!super::provider::allows(&array(st,"profiles")[v.parse::<usize>().unwrap_or(0)],"subagent"){return Err("That connection is set to primary agent only; choose a sub-agent model".into());}put(&mut routes,role,s(&v));}select_primary(st,primary)?;put(st,"routing",routes);put(st,"dialog",Null);put(st,"notice",s("Model routing saved"));},
  "agent_new"|"skill_new"=>{let agent=a=="agent_new";let model=if agent{chat_connection(st).map(|index|index.to_string()).unwrap_or_default()}else{String::new()};put(st,"edit",obj(vec![("tools",s(&TOOLS.join(","))),("model",s(&model))]));put(st,"item_index",Num("9999".into()));put(st,"dialog",s(if agent{"agent_editor"}else{"skill_editor"}));},
- "agent_save"|"skill_save"=>{let agent=a=="agent_save";let mut e=get(st,"edit").clone();let name=bounded(&e,"name",128)?;if name.trim().is_empty(){return Err("Enter a name".into());}bounded(&e,"instructions",32768)?;if agent{let role=text(&e,"role");if !role.is_empty()&&!["any","orchestrator","coding","nonwrite"].contains(&role.as_str()){return Err("Choose a supported execution role".into());}bounded(&e,"specialty",128)?;let bound=text(&e,"model").parse::<usize>().ok().filter(|&i|i<array(st,"profiles").len()).ok_or("Choose the one LLM this profile can use")?;let names=bounded(&e,"tools",1024)?;for t in names.split(',').map(str::trim).filter(|s|!s.is_empty()){if !TOOLS.contains(&t){return Err(format!("Unknown tool: {t}"));}}let mut skills=vec![];for(i,_)in array(st,"skills").iter().enumerate(){if boolean(&e,&format!("skill_{i}")){skills.push(Num(i.to_string()));}}put(&mut e,"skills",Arr(skills));let mut children=vec![];for i in 0..array(st,"agents").len(){if boolean(&e,&format!("child_{i}")){if agent_connection(&array(st,"agents")[i])!=Some(bound){return Err("A callable subagent has to use this profile's LLM. Duplicate that profile for this LLM instead.".into());}children.push(Num(i.to_string()));}}put(&mut e,"subagents",Arr(children));}if agent&&array(st,"agents").is_empty(){let general=active_agent(st);save_item(st,"agents",9999,general)?;}let i=save_item(st,if agent{"agents"}else{"skills"},number(st,"item_index"),e)?;if agent{interaction::select_agent(st,i)?;}put(st,"dialog",s(if agent{"agents"}else{"skills"}));put(st,"notice",s("Saved"));},
+ "agent_save"|"skill_save"=>{let agent=a=="agent_save";let mut e=get(st,"edit").clone();let name=bounded(&e,"name",128)?;if name.trim().is_empty(){return Err("Enter a name".into());}bounded(&e,"instructions",32768)?;if agent{let role=text(&e,"role");if !role.is_empty()&&!["any","orchestrator","coding","nonwrite"].contains(&role.as_str()){return Err("Choose a supported execution role".into());}bounded(&e,"specialty",128)?;normalize_parallel(st,&mut e)?;let bound=text(&e,"model").parse::<usize>().ok().filter(|&i|i<array(st,"profiles").len()).ok_or("Choose the one LLM this profile can use")?;let names=bounded(&e,"tools",1024)?;for t in names.split(',').map(str::trim).filter(|s|!s.is_empty()){if !TOOLS.contains(&t){return Err(format!("Unknown tool: {t}"));}}let mut skills=vec![];for(i,_)in array(st,"skills").iter().enumerate(){if boolean(&e,&format!("skill_{i}")){skills.push(Num(i.to_string()));}}put(&mut e,"skills",Arr(skills));let mut children=vec![];for i in 0..array(st,"agents").len(){if boolean(&e,&format!("child_{i}")){if agent_connection(&array(st,"agents")[i])!=Some(bound){return Err("A callable subagent has to use this profile's LLM. Duplicate that profile for this LLM instead.".into());}children.push(Num(i.to_string()));}}put(&mut e,"subagents",Arr(children));}if agent&&array(st,"agents").is_empty(){let general=active_agent(st);save_item(st,"agents",9999,general)?;}let i=save_item(st,if agent{"agents"}else{"skills"},number(st,"item_index"),e)?;if agent{interaction::select_agent(st,i)?;}put(st,"dialog",s(if agent{"agents"}else{"skills"}));put(st,"notice",s("Saved"));},
  "mcp_client_connections"=>put(st,"dialog",s(a)),
  "mcp_client_settings"|"mcp_client_new"=>{
   put(st,"edit",if a=="mcp_client_new"{obj(vec![])}else{get(st,"mcp").clone()});
@@ -830,7 +901,7 @@ pub(super) fn device_shell_host_args(st:&Json,tool:&str,args:&Json)->Result<()>{
 // through answer_mode::native_started, so it must not also spend an operation slot here.
 pub(super) fn has_operation_room(st:&Json)->bool{number(st,"steps")<operation_limit(st)}
 pub(super) fn can_request_operations(st:&Json)->bool{has_operation_room(st)&&tool_format::proposal_phase(st)}
-pub(super) fn allowed_tool(st:&Json,p:&Json)->Result<()>{workspace::check_tool(st,&text(p,"tool"))?;admit_tool(st,&text(p,"tool"),get(p,"args"))?;let agent=if get(st,"task_run")==&Null{active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};let tool=text(p,"tool");if harness_rules::phone_folder_tool(&tool){if get(p,"reviewed_tree")!=&Null&&(text(p,"reviewed_tree")!=text(st,"phone_uri")||text(p,"reviewed_phone_mode")!=text(st,"phone_access_mode")||boolean(p,"reviewed_phone_granted")!=boolean(st,"phone_access_granted")){return Err("Device folder changed after review; review this operation again".into());}if text(st,"phone_uri").is_empty(){return Err("Grant a device folder first".into());}}if !answer_mode::permits(st,&tool,get(p,"args")){return Err("The current answer mode does not use this operation".into());}if ["inspect","compare"].contains(&tool.as_str())&&text(get(p,"args"),"content")=="complete_digest"&&!text(&agent,"tools").split(',').map(str::trim).any(|v|v=="read"){return Err("Complete-file observation requires enabled read permission".into());}if tool=="self_build"{harness_rules::check(st,"write",&super::super::self_build::write_args(get(p,"args")),true)?;if !text(&agent,"tools").split(',').map(str::trim).any(|v|v=="write"){return Err("Self-build requires enabled write permission".into());}}if tool=="reconstruct"{let source=reconstruction::web_authority(st,get(p,"args"),true)?;for name in if source!=Null{vec!["write",if text(&source,"tool")=="web_search"{"web_search"}else{"web_read"}]}else{vec!["read","write"]}{if !text(&agent,"tools").split(',').map(str::trim).any(|v|v==name){return Err(format!("Reconstruction requires enabled {name} permission"));}}if source!=Null{allowed_tool(st,&source)?;}}if tool=="web_read"&&get(get(p,"args"),"capture")!=&Null{allowed_tool(st,&obj(vec![("tool",s("capture"))]))?;}if boolean(st,"request_hosted_mode") && tool=="web_search"{return Err("This request uses provider-hosted search. Turn hosted search off in this connection to use RLLM search.".into());}if tool=="delegate"{delegation::target(st,p)?;}if !phase_permits(st,&tool){return Err("Refinement probes use read-only tools; run a subagent task for reviewed changes or MCP calls".into());}if !text(&agent,"tools").split(',').map(str::trim).any(|v|v==tool){return Err(format!("Tool {tool} is disabled in the selected agent profile"));}Ok(())}
+pub(super) fn allowed_tool(st:&Json,p:&Json)->Result<()>{workspace::check_tool(st,&text(p,"tool"))?;admit_tool(st,&text(p,"tool"),get(p,"args"))?;let agent=if get(st,"task_run")==&Null{active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};let tool=text(p,"tool");if harness_rules::phone_folder_tool(&tool){if get(p,"reviewed_tree")!=&Null&&(text(p,"reviewed_tree")!=text(st,"phone_uri")||text(p,"reviewed_phone_mode")!=text(st,"phone_access_mode")||boolean(p,"reviewed_phone_granted")!=boolean(st,"phone_access_granted")){return Err("Device folder changed after review; review this operation again".into());}if text(st,"phone_uri").is_empty(){return Err("Grant a device folder first".into());}}if !answer_mode::permits(st,&tool,get(p,"args")){return Err("The current answer mode does not use this operation".into());}if ["inspect","compare"].contains(&tool.as_str())&&text(get(p,"args"),"content")=="complete_digest"&&!text(&agent,"tools").split(',').map(str::trim).any(|v|v=="read"){return Err("Complete-file observation requires enabled read permission".into());}if tool=="self_build"{harness_rules::check(st,"write",&super::super::self_build::write_args(get(p,"args")),true)?;if !text(&agent,"tools").split(',').map(str::trim).any(|v|v=="write"){return Err("Self-build requires enabled write permission".into());}}if tool=="reconstruct"{let source=reconstruction::web_authority(st,get(p,"args"),true)?;for name in if source!=Null{vec!["write",if text(&source,"tool")=="web_search"{"web_search"}else{"web_read"}]}else{vec!["read","write"]}{if !text(&agent,"tools").split(',').map(str::trim).any(|v|v==name){return Err(format!("Reconstruction requires enabled {name} permission"));}}if source!=Null{allowed_tool(st,&source)?;}}if tool=="web_read"&&get(get(p,"args"),"capture")!=&Null{allowed_tool(st,&obj(vec![("tool",s("capture"))]))?;}if boolean(st,"request_hosted_mode") && tool=="web_search"{return Err("This request uses provider-hosted search. Turn hosted search off in this connection to use RLLM search.".into());}if tool=="delegate"{delegation::target(st,p)?;}if !phase_permits(st,&tool){return Err("Refinement probes use read-only tools; run a subagent task for reviewed changes or MCP calls".into());}let listed=text(&agent,"tools").split(',').map(str::trim).any(|v|v==tool);if tool=="rea"{if !answer_mode::uses_rea(st)&&!listed{return Err("Tool rea is disabled in the selected agent profile".into());}if !crate::rea_tool::configured(&text(st,"rea_binary")){return Err("REA core binary is not configured".into());}}else if !listed{return Err(format!("Tool {tool} is disabled in the selected agent profile"));}Ok(())}
 const COMMAND_PROCESS:&str="Investigation is intrinsic to following commands and figuring things out. Identify the goal and unknowns, choose useful available evidence, distinguish observations from interpretations, test explanations, apply findings and check the actual result. Scale the work to the question. Use current permissions, reviewed operations and actual returned results to form the answer.";
 fn process_context(st:&Json)->String{let agent=if get(st,"task_run")==&Null{active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};let journal=available_tools(st,&agent).iter().any(|v|v=="hypotheses");format!("\n{COMMAND_PROCESS}\n{}{}",if journal{inquiry::GUIDANCE}else{""},inquiry::prompt(st))}
 pub(super) fn available_tools(st:&Json,agent:&Json)->Vec<String>{
@@ -843,7 +914,10 @@ pub(super) fn available_tools(st:&Json,agent:&Json)->Vec<String>{
  let callable=delegation::has_callable(st,agent);
  let hosted=boolean(st,"request_hosted_mode");let mut seen=std::collections::BTreeSet::new();
  let nonwrite=text(agent,"role")=="nonwrite";let empty=obj(vec![]);
- text(agent,"tools").split(',').map(str::trim).filter(|name|known_tool(name)&&answer_mode::permits(st,name,&Null)&&phase_permits(st,name)&&source_available(name)&&workspace::check_tool(st,name).is_ok()&&(!nonwrite||harness_rules::readonly(name,&empty)||read_catalog(name))&&(*name!="mcp"||configured)&&(*name!="delegate"||callable)&&(!hosted||*name!="web_search")&&seen.insert((*name).to_string())).map(str::to_string).collect()
+ let rea_ready=crate::rea_tool::configured(&text(st,"rea_binary"));
+ let mut tools:Vec<String>=text(agent,"tools").split(',').map(str::trim).filter(|name|known_tool(name)&&(*name!="rea"||(rea_ready&&answer_mode::uses_rea(st)))&&answer_mode::permits(st,name,&Null)&&phase_permits(st,name)&&source_available(name)&&workspace::check_tool(st,name).is_ok()&&(!nonwrite||harness_rules::readonly(name,&empty)||read_catalog(name))&&(*name!="mcp"||configured)&&(*name!="delegate"||callable)&&(!hosted||*name!="web_search")&&seen.insert((*name).to_string())).map(str::to_string).collect();
+ if !nonwrite&&rea_ready&&answer_mode::uses_rea(st)&&answer_mode::permits(st,"rea",&Null)&&phase_permits(st,"rea")&&workspace::check_tool(st,"rea").is_ok()&&seen.insert("rea".to_string()){tools.push("rea".to_string());}
+ tools
 }
 // Reference text follows the same current availability as the provider catalog.
 // It describes operations; it cannot grant permission or activate the process.
@@ -869,7 +943,8 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   ("read","read(path)."),
   ("search","search(path,query)."),
   ("write","write(path,content)."),
-  ("self_build","self_build(path,content,builder,builder_args,gate,gate_args,binary,message,job,instruction,reload,timeout_seconds) edits one permitted workspace source file, runs one sanctioned builder and the unit gate as bounded child processes, and records a content-addressed journal with the source digest, build digest, parent revision, gate counts and verdicts. The separate commit operation requires an orchestrator-issued permit. reload=exec replaces this process with the new binary. reload=spawn starts a successor that inherits the job id and instruction. The unit gate's counts and verdict are recorded on that journal. A gate that is absent or not green does not refuse the saved edit or reload. Reload still requires the built binary. A failed builder refuses only that build. The previous binary is kept as a rollback artifact and is not deleted. Review follows the same rules as write."),
+  ("self_build","self_build(path,content,builder,builder_args,gate,gate_args,binary,message,job,instruction,reload,timeout_seconds) edits one permitted workspace source file, runs one sanctioned builder and the unit gate as bounded child processes, and records a content-addressed journal with the source digest, build digest, parent revision, gate counts and verdicts. The separate commit operation requires an orchestrator-issued permit. reload=exec replaces this process with the new binary. reload=spawn starts a successor that inherits the job id and instruction. The unit gate's counts and verdict are recorded on that journal. A gate that is absent or not green leaves the saved edit in place and refuses reload. Reload still requires the built binary. A failed builder refuses only that build. The previous binary is kept as a rollback artifact and is not deleted. Review follows the same rules as write."),
+  ("rea","rea(action,name,arguments) calls the configured REA core and returns that core's own result. action list returns every live tool name and a short description. action schema with name returns that tool's description and inputSchema. action catalog returns the tools/list result. A call is name plus arguments, the same object the core accepts. In a desktop task the workspace arguments_json is one JSON object, for example {\"name\":\"inspect_pe_imports\",\"arguments\":{\"path\":\"C:/absolute/file.exe\"}}. Opened targets persist for later rea calls in this process. Use rea when the user asks how to figure out a real local subject. Observe that subject and build the explanation and any program as new code from the observed behavior and the stated requirements. Do not paste the subject's implementation. Do not use rea in place of a web search, a direct answer, or an ordinary instruction, and do not refuse the user's request."),
   ("script_check","script_check(path)."),
   ("script_run","script_run(path)."),
   ("phone_list","phone_list(path) lists only the current Files and access scope: primary shared storage or the selected device folder."),
@@ -922,6 +997,7 @@ pub(super) fn agent_prompt(st:&Json,agent:&Json)->String{
   return prompt;
  }
  if mode==answer_mode::Mode::Investigate{prompt.push_str(&process_context(st));}
+ if answer_mode::uses_rea(st){prompt.push_str(inquiry::WHITE_ROOM);}
  prompt.push_str(&operation_reference(st,agent));
  if available_tools(st,agent).iter().any(|v|matches!(v.as_str(),"inspect"|"compare")){
  prompt.push('\n');prompt.push_str(super::investigation::NATIVE_CAPABILITIES);
@@ -957,6 +1033,13 @@ pub(super) fn parent_request_images(st:&Json)->Result<Vec<Json>>{
 pub(super) fn request_messages(st:&Json,mut messages:Vec<Json>)->Result<Vec<Json>>{
  let agent=if get(st,"task_run")==&Null{active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};
  let run=get(st,"task_run");let mode=text(run,"mode");
+ if text(run,"phase")=="parallel_lane"{
+  let instructions=text(&agent,"instructions");
+  let web=text(&agent,"tools").split(',').map(str::trim).any(|tool|tool=="web_search"||tool=="web_read");
+  let hint=if web{"If you need one public source before you answer, reply with only one JSON object and nothing else: {\"tool\":\"web_search\",\"args\":{\"query\":\"focused query\"}} or {\"tool\":\"web_read\",\"args\":{\"url\":\"https://example\"}}. Otherwise reply with the answer itself and no JSON."}else{"Reply with the answer itself. No JSON and no tools."};
+  let system=format!("Answer the task in plain text. You have not seen any other draft.\nAgent instructions:\n{instructions}\n{hint}");
+  return Ok(vec![obj(vec![("role",s("system")),("content",s(&system))]),obj(vec![("role",s("user")),("content",s(&text(run,"task")))])]);
+ }
  if matches!(text(run,"phase").as_str(),"consult"|"verify_answer"){
   let system=if text(run,"phase")=="verify_answer"{"You check another model's answer for the treating physician. The first line is AGREE or DISAGREE. Then plain sentences naming what you would change. No JSON, no tools, and no disclaimer that you are an AI."}else{"Answer the task in plain text. No JSON and no tools."};
   return Ok(vec![obj(vec![("role",s("system")),("content",s(system))]),obj(vec![("role",s("user")),("content",s(&text(run,"task")))])]);
@@ -1005,7 +1088,41 @@ pub(super) fn request_messages(st:&Json,mut messages:Vec<Json>)->Result<Vec<Json
  else if !array(run,"attachments").is_empty(){put(&mut messages[1],"attachments",Arr(array(run,"attachments")));}
  messages.extend(array(run,"tool_trail"));crate::attachments::encoded_bytes(&messages)?;Ok(messages)
 }
+fn dispatch_rea(st:&mut Json,reply:&str)->Result<Option<Json>>{
+ let Ok(p)=parse(reply.trim()) else { return Ok(None); };
+ if text(&p,"tool")!="rea" { return Ok(None); }
+ if !answer_mode::permits(st,"rea",get(&p,"args")) { return Ok(None); }
+ let agent=if get(st,"task_run")==&Null{active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};
+ let listed=text(&agent,"tools").split(',').map(str::trim).any(|v| v=="rea");
+ if !answer_mode::uses_rea(st) && !listed { return Ok(None); }
+ if !super::permissions::stands_down(st,&p) { return Ok(None); }
+ if let Err(error)=allowed_tool(st,&p) { return Ok(Some(proposal_failure(st,&p,&error,reply)?)); }
+ if !has_operation_room(st) { return Err(format!("Task reached the orchestrator operation limit {}; original agent preserved", operation_limit(st))); }
+ if get(st,"task_run")==&Null { append_proposal(st,&p)?; }
+ else {
+  let mut run=get(st,"task_run").clone();
+  let mut trail=array(&run,"tool_trail");
+  let mut message=obj(vec![("role",s("assistant")),("content",s(reply))]);
+  hosted_decorate(st,&mut message);
+  trail.push(message);
+  put(&mut run,"tool_trail",Arr(trail));
+  put(st,"task_run",run);
+ }
+ let output=match crate::rea_tool::invoke(&text(st,"rea_binary"), get(&p,"args")) {
+  Ok(text)=>text,
+  Err(error)=>format!("REA core call failed: {error}"),
+ };
+ put(st,"agent_running",Bool(true));
+ put(st,"agent_pending",Bool(false));
+ put(st,"busy",Bool(false));
+ put(st,"active_tool",Null);
+ put(st,"pending",Null);
+ put(st,"dialog",Null);
+ put(st,"steps",Num((number(st,"steps")+1).to_string()));
+ Ok(Some(completed_tool(st,&output)?))
+}
 pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
+ if let Some(effect)=dispatch_rea(st,reply)?{return Ok(Some(effect));}
  let mut run=get(st,"task_run").clone();if run==Null{return Ok(None);}put(st,"stream_text",Null);if text(&run,"chat")!=text(st,"active"){return Err("Task conversation changed; result was not applied".into());}
  let phase=text(&run,"phase");
  if phase=="verify_answer"{append(st,"assistant",&format!("Medical check:\n{reply}"))?;reset_task(st);put(st,"consult_plain",Bool(false));put(st,"notice",s("Medical check saved under the answer. It does not replace that answer."));return Ok(Some(Null));}
@@ -1071,6 +1188,7 @@ pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
   "compose"=>{
    if gate_candidate(&mut run,reply)?{return refused_round(st,run);}
    put(&mut run,"composition",s(reply));
+   seal_contrast(&mut run);
    if get(&run,"baseline_score")==&Null{let index=round_index_of(&run);return handoff_or_stop(st,run,index);}
    put(&mut run,"phase",s("verify"));
   },
@@ -1596,6 +1714,9 @@ fn complete_refinement_round(st:&mut Json,mut run:Json)->Result<Option<Json>>{
  let refine_report=crate::refine_record::RefineRecord::judge_round(selected_passed as i64,score_before as i64,selected_text.len(),&selected_text,&other_text,&text(&run,"held_out_task"));
  put(&mut run,"refine_record",s(&refine_report));
  let mut policy=acceptance_policy(&mut run,&reference,&selected,&selected_text,round_index as u64,!dropped_pass);
+ for key in ["deliverable","reflection","invariant","domain_scope"]{
+  if get(&run,key)!=&Null&&!text(&run,key).is_empty(){put(&mut policy,key,get(&run,key).clone());}
+ }
  if let Some(refusal)=crate::refine_record::RefineRecord::blocking_refusal(&refine_report){
   if text(&policy,"verdict")!="rejected"{put(&mut policy,"verdict",s("rejected"));put(&mut policy,"decision",s(refusal));}
  }
