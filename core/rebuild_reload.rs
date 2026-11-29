@@ -11,6 +11,12 @@ use std::path::{Component, Path};
 
 const SOURCE_REL: &str = "core/desktop.rs";
 const DEST_NAME: &str = "RLLM.exe";
+
+/// Compiled into the desktop image. A reviewed rebuild changes this text and
+/// the successor process prints the new value.
+pub fn chain_canary() -> &'static str {
+    "gap1-canary-base"
+}
 const SOURCE_CAP: u64 = 16 * 1024 * 1024;
 const TEST_COMMAND: &str = "rustc --edition 2021 --test --crate-name rebuild_reload -o build\\rebuild_reload_test.exe core\\rebuild_reload.rs";
 

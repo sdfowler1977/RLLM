@@ -1066,6 +1066,7 @@ fn operation(input: &str) -> Result<Json> {
         "self_handoff" => self_build::handoff(&v),
         "self_commit" => self_build::commit(&v),
         "self_resume" => self_build::resume(&v),
+        "self_chain" => self_build::chain(&v, &|| false).map(|text| s(&text)),
         "turn" => turn_operation(&v),
         _ => Err("Unknown operation".into()),
     }
