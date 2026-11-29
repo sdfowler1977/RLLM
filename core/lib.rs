@@ -5,6 +5,7 @@ mod host_fs;
 mod adb_client;
 mod self_build;
 mod rrsi;
+mod two_level;
 mod archive;
 mod compression;
 mod layout;
@@ -1001,7 +1002,55 @@ fn turn_operation(v: &Json) -> Result<Json> {
         _ => Err("Unknown turn action".into()),
     }
 }
+fn two_level_strings(v: &Json, key: &str) -> Result<Vec<String>> {
+    match v.get(key) {
+        Err(_) => Ok(Vec::new()),
+        Ok(value) => {
+            let mut out = Vec::new();
+            for item in value.array()? {
+                out.push(item.text()?.to_string());
+            }
+            Ok(out)
+        }
+    }
+}
+fn two_level_operation(v: &Json) -> Result<Json> {
+    let action = field(v, "action")?;
+    let root = std::path::PathBuf::from(field(v, "root")?);
+    match action {
+        "compose" => {
+            let input = two_level::Input {
+                task: field(v, "task")?.to_string(),
+                incumbent: field(v, "incumbent")?.to_string(),
+                baseline: field(v, "baseline")?.to_string(),
+                probe: field(v, "probe")?.to_string(),
+                invariants: two_level_strings(v, "invariants")?,
+                domains: two_level_strings(v, "domains")?,
+            };
+            let step = two_level::contrast_step(&root, &input)?;
+            Ok(obj(vec![
+                ("successor", s(&step.successor)),
+                ("report", s(&step.report)),
+                ("revision", s(&step.revision)),
+                ("deliverable", s(&step.deliverable)),
+                ("reflection", s(&step.reflection)),
+                ("invariant", s(&step.invariant)),
+                ("domain_scope", s(&step.domain_scope)),
+            ]))
+        }
+        "read" => {
+            let section = two_level::lesson_section(&root, field(v, "task")?)?;
+            Ok(obj(vec![("section", s(&section))]))
+        }
+        "resume" => {
+            let notes = two_level::resume_notes(&root)?;
+            Ok(obj(vec![("notes", s(&notes))]))
+        }
+        _ => Err("Unknown two_level action".into()),
+    }
+}
 fn operation(input: &str) -> Result<Json> {
+
     let v = parse(input)?;
     match field(&v, "op")? {
         "stream_open" | "stream_feed" | "stream_finish" | "stream_close" | "stream_control_ack" | "stream_control_probe" | "stream_abandon" | "stream_suspend" | "stream_resume" | "stream_resume_close" | "stream_resume_probe" | "stream_resume_summary" | "stream_prepare" | "stream_open_cleanup" | "stream_owner_cancel" => stream::operation(&v),
@@ -1067,6 +1116,7 @@ fn operation(input: &str) -> Result<Json> {
         "self_commit" => self_build::commit(&v),
         "self_resume" => self_build::resume(&v),
         "self_chain" => self_build::chain(&v, &|| false).map(|text| s(&text)),
+        "two_level" => two_level_operation(&v),
         "turn" => turn_operation(&v),
         _ => Err("Unknown operation".into()),
     }
