@@ -1,7 +1,9 @@
 //! Structural reconstruction of the captured instruction graph.
-use super::{coordinate_target, direct, mask, reg, statement, terminal, Branch, Instruction, State, Word};
+use super::{access_wide, coordinate_target, direct, load_signed, mask, memory_index, memory_replay_as_unknown, reg, statement, terminal, Branch, Instruction, State, Word};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
+#[path = "instruction_decompile.rs"]
+mod decompile;
 
 type Node = usize;
 const NO_NODE: Node = usize::MAX;
@@ -46,6 +48,9 @@ struct Block {
     first: Instruction,
     effect_count: usize,
     predicate_register: Option<u8>,
+    effects: Vec<Word>,
+    tail: Word,
+    tail_transfers: bool,
 }
 
 struct Table {
@@ -163,6 +168,29 @@ fn operand(register: u8, wide: bool, sp: bool) -> String {
     if register == 31 && !sp { "0".into() } else { reg(register, wide, sp) }
 }
 
+fn lower_arch(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let architectural = (bytes[index] == b'X' || bytes[index] == b'W')
+            && index + 1 < bytes.len()
+            && bytes[index + 1].is_ascii_digit()
+            && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric());
+        if architectural {
+            let start = index;
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_digit() { index += 1; }
+            out.push(if bytes[start] == b'X' { 'x' } else { 'w' });
+            out.push_str(&text[start + 1..index]);
+        } else {
+            out.push(bytes[index] as char);
+            index += 1;
+        }
+    }
+    out
+}
+
 fn add_expression(lhs: &str, rhs: u64, subtract: bool, wide: bool) -> String {
     if rhs == 0 {
         lhs.into()
@@ -177,6 +205,14 @@ fn definitions(pc: u64, register: &str, expression: &str) -> Vec<String> {
     vec![format!("let {temporary} = {expression};"), format!("{register} = {temporary};")]
 }
 
+fn replay_word(word: Word) -> Word {
+    if memory_replay_as_unknown(word.2) {
+        (word.0, word.1, word.2, word.3, Instruction::Unknown)
+    } else {
+        word
+    }
+}
+
 fn address_offset(base: &str, offset: i64) -> String {
     add_expression(base, offset.unsigned_abs(), offset < 0, true)
 }
@@ -184,7 +220,7 @@ fn address_offset(base: &str, offset: i64) -> String {
 fn lift(word: &Word, state: &mut State, label: &str) -> Vec<String> {
     use Instruction::*;
     let before = state.clone();
-    let evidence = statement(word.4, word.3, word.1, state, label);
+    let evidence = statement(word.4, word.3, word.1, state, label, word.2);
     let read = |n, wide, sp| {
         before.read(n, wide, sp).full().filter(|value| !value.relative)
             .map_or_else(|| operand(n, wide, sp), |value| format!("{:#x}", value.bits))
@@ -317,16 +353,41 @@ fn lift(word: &Word, state: &mut State, label: &str) -> Vec<String> {
             lines.extend(assignment(d, wide, false, expr));
         }
         Memory { load, size, t, n, offset, mode, .. } => {
+            let raw = word.2;
+            let wide = access_wide(raw, size, load);
+            let signed = load_signed(raw, size, load);
             let base = read(n, true, true);
             let update = address_offset(&base, offset);
-            let address = if mode == 1 { &base } else { &update };
+            let indexed = memory_index(raw);
+            let address = if let Some((rm, option, amount)) = indexed {
+                let index = match option {
+                    0b010 => format!("u32({})", read(rm, false, false)),
+                    0b110 => format!("sext32to64({})", read(rm, false, false)),
+                    _ => read(rm, true, false),
+                };
+                let index = if amount == 0 { index } else { format!("lsl64({index}, {amount})") };
+                if index == "0x0" || index == "0" { base } else { format!("u64({base} + {index})") }
+            } else if mode == 1 {
+                base
+            } else {
+                update.clone()
+            };
             let bits = 8usize << size;
             if load {
-                lines.extend(read_memory(t, size == 3, &format!("load{bits}({address})")));
+                let loaded = format!("load{bits}({address})");
+                let loaded = if signed {
+                    let to = if wide { 64 } else { 32 };
+                    format!("sext{bits}to{to}({loaded})")
+                } else {
+                    loaded
+                };
+                lines.extend(read_memory(t, wide, &loaded));
             } else {
                 lines.push(format!("store{bits}({address}, {});", read(t, size == 3, false)));
             }
-            if mode == 1 || mode == 3 { lines.extend(definitions(word.1, &reg(n, true, true), &update)); }
+            if indexed.is_none() && (mode == 1 || mode == 3) {
+                lines.extend(definitions(word.1, &reg(n, true, true), &update));
+            }
         }
         Pair { load, wide, t, t2, n, offset, mode } => {
             let base = read(n, true, true);
@@ -458,12 +519,17 @@ impl Graph {
                 },
                 None if last_is_transfer => End::Stop {
                     text: format!("unresolved_instruction({:#010x}); // {}",
-                        last.2, statement(last.4, None, last.1, &mut state, label)), incomplete: true,
+                        last.2, statement(last.4, None, last.1, &mut state, label, last.2)), incomplete: true,
                 },
                 None => End::Next(next),
             };
             Block { address: words[first].1, lines, end, first: words[first].4,
-                effect_count: effect_end - first, predicate_register }
+                effect_count: effect_end - first, predicate_register,
+                // Signed and register-offset loads are Memory, so they do not end the
+                // block. The decompiler Memory arm still zero-extends and drops the
+                // index; replaying the raw word as Unknown uses its audited recovery.
+                effects: words[first..effect_end].iter().copied().map(replay_word).collect(),
+                tail: *last, tail_transfers: last_is_transfer }
         }).collect();
         let mut successors: Vec<Vec<_>> = blocks.iter().map(|block| {
             block.end.targets().into_iter().filter_map(|target| match target {
@@ -667,8 +733,8 @@ impl Structure {
                     if block.effect_count != 1 || graph.blocks[head].predicate_register != Some(d)
                         || !matches!(block.end, End::Next(Target::Block(n)) if n == head)
                     { return None; }
-                    let register = reg(d, wide, false);
-                    Some(format!("{register} = {}", add_expression(&register, value, subtract, wide)))
+                    let register = lower_arch(&reg(d, wide, false));
+                    Some(format!("{register} = {}", lower_arch(&add_expression(&register, value, subtract, wide))))
                 });
                 (LoopKind::Head { body, condition, update }, Some(after))
             } else if let Some((latch, condition, after)) = tail_test {
@@ -1207,25 +1273,27 @@ pub(super) fn reconstruct(
     label: &str,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Reconstruction, String> {
-    let graph = Graph::build(words, starts, label);
+    let mut graph = Graph::build(words, starts, label);
     let mut covered = BTreeSet::new();
     let mut functions = Vec::new();
     let mut available_bytes = 0;
     let mut entries: [Vec<u64>; 4] = Default::default();
     // Direct call destinations have priority. For the remaining capture,
     // graph roots and then uncovered regions are candidate function entries.
-    let candidates = graph.entries.iter().copied()
+    let candidates: Vec<Node> = graph.entries.iter().copied()
         .chain((0..graph.blocks.len()).filter(|&node| graph.predecessors[node].is_empty()))
-        .chain(0..graph.blocks.len());
+        .chain(0..graph.blocks.len())
+        .collect();
     for entry in candidates {
         if cancelled() { return Err("Inspection cancelled during control-flow reconstruction".into()); }
         if covered.contains(&entry) { continue; }
         let members = reachable(entry, &graph.successors, |node| node == entry || !graph.entries.contains(&node));
+        decompile::expressions(&mut graph, entry, &members, label);
         let shape = Structure::discover(&graph, entry, &members);
         let mut renderer = Renderer { graph: &graph, structure: &shape, function: &members,
             label, text: String::new(), seen: BTreeSet::new() };
         let address = graph.blocks[entry].address;
-        renderer.line(0, &format!("function {label}0x{address:x} {{"));
+        renderer.line(0, &format!("function {label}0x{address:x}(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {{"));
         let prefix = renderer.text.len();
         let form = if shape.irreducible {
             Form::Goto
@@ -1278,6 +1346,7 @@ pub(super) fn reconstruct(
     }
     if count != 0 {
         summary.push_str("Register names denote architectural cells. W-register writes zero-extend into their 64-bit aliases.\n");
+        summary.push_str("Decompiler reconstruction folds constants, omits a register write that is overwritten before it is read, names AAPCS incoming arguments arg0-arg7, names entry-relative stack slots, and returns the reconstructed x0 value when the link register is unchanged.\n");
     }
     Ok(Reconstruction { summary, functions, count, available_bytes })
 }

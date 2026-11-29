@@ -25,14 +25,30 @@ const ROWS:usize=96;
 pub(super) type Word=(u64,u64,u32,Option<Branch>,Instruction);
 pub(super) struct Statement{pub offset:u64,pub address:u64,pub word:u32,pub block:u64,pub mnemonic:&'static str,pub text:String,pub path_facts:String}
 pub(super) struct Analysis{pub text:String,pub statements:Vec<Statement>}
-fn mnemonic(inst:Instruction,branch:Option<Branch>)->&'static str{use Instruction::*;match inst{
+fn mnemonic(inst:Instruction,branch:Option<Branch>,word:u32)->&'static str{use Instruction::*;match inst{
  Unknown=>"unclassified",Nop=>"NOP",Branch=>match branch.unwrap(){super::control_flow::Branch::Direct{link,..}=>if link{"BL"}else{"B"},super::control_flow::Branch::Conditional{consistent,..}=>if consistent{"BC.cond"}else{"B.cond"},super::control_flow::Branch::Compare{nonzero,..}=>if nonzero{"CBNZ"}else{"CBZ"},super::control_flow::Branch::Test{nonzero,..}=>if nonzero{"TBNZ"}else{"TBZ"},super::control_flow::Branch::Authenticated{kind,register:_,modifier,key_b}=>super::control_flow::authentication_name(kind,key_b,modifier),super::control_flow::Branch::Register{kind,..}=>["BR","BLR","RET"][kind as usize]},Trap{kind,..}=>["SVC","HVC","SMC","BRK"][kind as usize],
  Wide{kind,..}=>if kind==0{"MOVN"}else if kind==2{"MOVZ"}else{"MOVK"},Address{page,..}=>if page{"ADRP"}else{"ADR"},Immediate{subtract,flags,..}|Arithmetic{subtract,flags,..}=>match(subtract,flags){(false,false)=>"ADD",(false,true)=>"ADDS",(true,false)=>"SUB",_=>"SUBS"},
  Carry{subtract,flags,..}=>match(subtract,flags){(false,false)=>"ADC",(false,true)=>"ADCS",(true,false)=>"SBC",_=>"SBCS"},
  Logical{kind,invert,..}=>match(kind,invert){(0,false)=>"AND",(0,true)=>"BIC",(1,false)=>"ORR",(1,true)=>"ORN",(2,false)=>"EOR",(2,true)=>"EON",(3,false)=>"ANDS",_=>"BICS"},LogicalImmediate{kind,..}=>["AND","ORR","EOR","ANDS"][kind as usize],Bitfield{kind,..}=>["SBFM","BFM","UBFM"][kind as usize],Select{kind,..}=>["CSEL","CSINC","CSINV","CSNEG"][kind as usize],Product{subtract,..}=>if subtract{"MSUB"}else{"MADD"},Binary{kind,..}=>["UDIV","SDIV","LSLV","LSRV","ASRV","RORV"][kind as usize],Extract{..}=>"EXTR",
- Memory{load,size,unscaled,..}=>match(load,unscaled,size){(true,false,0)=>"LDRB",(true,false,1)=>"LDRH",(true,false,_)=>"LDR",(false,false,0)=>"STRB",(false,false,1)=>"STRH",(false,false,_)=>"STR",(true,true,0)=>"LDURB",(true,true,1)=>"LDURH",(true,true,_)=>"LDUR",(false,true,0)=>"STURB",(false,true,1)=>"STURH",_=>"STUR"},Pair{load,..}=>if load{"LDP"}else{"STP"},Literal{..}=>"LDR",
+ Memory{load,size,unscaled,..}=>memory_mnemonic(word,load,size,unscaled),Pair{load,..}=>if load{"LDP"}else{"STP"},Literal{..}=>"LDR",
 }}
 fn signed(n:u32,bits:u32)->i64{((n as i64)<<(64-bits))>>(64-bits)}
+fn memory_opc_ok(size:u32,opc:u32)->bool{matches!(opc,0|1)||matches!((size,opc),(0,2)|(0,3)|(1,2)|(1,3)|(2,2))}
+pub(super) fn load_signed(word:u32,size:u8,load:bool)->bool{load&&matches!((u32::from(size),(word>>22)&3),(0,2)|(0,3)|(1,2)|(1,3)|(2,2))}
+pub(super) fn access_wide(word:u32,size:u8,load:bool)->bool{if !load{return size==3;}matches!((u32::from(size),(word>>22)&3),(0,2)|(1,2)|(2,2)|(3,1))}
+pub(super) fn memory_index(word:u32)->Option<(u8,u8,u8)>{if word&0x3f200c00!=0x38200800{return None;}let option=((word>>13)&7)as u8;if !matches!(option,0b010|0b011|0b110|0b111){return None;}let amount=if word&(1<<12)!=0{(word>>30)as u8}else{0};Some((((word>>16)&31)as u8,option,amount))}
+fn memory_mnemonic(word:u32,load:bool,size:u8,unscaled:bool)->&'static str{if load_signed(word,size,load){return match(size,unscaled){(0,false)=>"LDRSB",(0,true)=>"LDURSB",(1,false)=>"LDRSH",(1,true)=>"LDURSH",(_,false)=>"LDRSW",_=>"LDURSW"};}match(load,unscaled,size){(true,false,0)=>"LDRB",(true,false,1)=>"LDRH",(true,false,_)=>"LDR",(false,false,0)=>"STRB",(false,false,1)=>"STRH",(false,false,_)=>"STR",(true,true,0)=>"LDURB",(true,true,1)=>"LDURH",(true,true,_)=>"LDUR",(false,true,0)=>"STURB",(false,true,1)=>"STURH",_=>"STUR"}}
+// True when instruction_decompile's Memory arm would drop signedness or the index.
+// Those words stay Memory here so terminal() does not split them; the structural
+// replay feeds the raw word through the audited Unknown load recovery.
+pub(super) fn memory_replay_as_unknown(word:u32)->bool{
+ let size=word>>30;let opc=(word>>22)&3;let signed=matches!((size,opc),(0,2)|(0,3)|(1,2)|(1,3)|(2,2));if !signed&&opc!=1{return false;}
+ if word&0x3f200c00==0x38200800{let option=(word>>13)&7;return matches!(option,0b010|0b011|0b110|0b111);}
+ if !signed{return false;}
+ if word&0x3f000000==0x39000000{return true;}
+ if word&0x3f200000==0x38000000{let mode=(word>>10)&3;let rt=word&31;let rn=(word>>5)&31;return mode!=2&&!(mode!=0&&rt==rn&&rn!=31);}
+ false
+}
 fn logical_mask(wide:bool,n:u32,r:u8,s:u8)->Option<u64>{
  if !wide&&n!=0{return None;}let selector=(n<<6)|((!s as u32)&63);if selector==0{return None;}let size=1u32<<(31-selector.leading_zeros());let width=if wide{64}else{32};if size<2||size>width{return None;}let ones=(s as u32&(size-1))+1;if ones==size{return None;}let rotation=r as u32&(size-1);let mut bits=0;
  for i in 0..width{if(i+rotation)%size<ones{bits|=1u64<<i;}}Some(bits)
@@ -59,8 +75,9 @@ pub(super) fn decode(w:u32,branch:Option<Branch>)->Instruction{
  if w&0x1f200000==0x0b000000{if shift==3||(!wide&&amount>=32){return Unknown;}return Arithmetic{wide,subtract,flags,d,n,m,shift,amount};}
  if w&0x1f000000==0x0a000000{if !wide&&amount>=32{return Unknown;}return Logical{wide,kind:((w>>29)&3)as u8,invert:w&(1<<21)!=0,d,n,m,shift,amount};}
  if w&0x3f000000==0x18000000{let kind=w>>30;if kind>1{return Unknown;}return Literal{wide:kind==1,t:d,offset:signed((w>>5)&0x7ffff,19)*4};}
- if w&0x3f000000==0x39000000{let opc=(w>>22)&3;if opc>1{return Unknown;}let size=(w>>30)as u8;return Memory{load:opc==1,size,t:d,n,offset:(((w>>10)&0xfff)as i64)<<size,mode:0,unscaled:false};}
- if w&0x3f200000==0x38000000{let opc=(w>>22)&3;let mode=((w>>10)&3)as u8;if opc>1||mode==2||(mode!=0&&n==d&&n!=31){return Unknown;}return Memory{load:opc==1,size:(w>>30)as u8,t:d,n,offset:signed((w>>12)&0x1ff,9),mode,unscaled:mode==0};}
+ if w&0x3f000000==0x39000000{let opc=(w>>22)&3;let size=(w>>30)as u8;if !memory_opc_ok(u32::from(size),opc){return Unknown;}return Memory{load:opc!=0,size,t:d,n,offset:(((w>>10)&0xfff)as i64)<<size,mode:0,unscaled:false};}
+ if w&0x3f200000==0x38000000{let opc=(w>>22)&3;let mode=((w>>10)&3)as u8;let size=(w>>30)as u8;if !memory_opc_ok(u32::from(size),opc)||mode==2||(mode!=0&&n==d&&n!=31){return Unknown;}return Memory{load:opc!=0,size,t:d,n,offset:signed((w>>12)&0x1ff,9),mode,unscaled:mode==0};}
+ if w&0x3f200c00==0x38200800{let opc=(w>>22)&3;let size=(w>>30)as u8;let option=(w>>13)&7;if !memory_opc_ok(u32::from(size),opc)||!matches!(option,0b010|0b011|0b110|0b111){return Unknown;}return Memory{load:opc!=0,size,t:d,n,offset:0,mode:0,unscaled:false};}
  if w&0x3e000000==0x28000000{let opc=w>>30;let load=w&(1<<22)!=0;let mode=((w>>23)&3)as u8;let t2=((w>>10)&31)as u8;if !matches!(opc,0|2)||mode==0||(load&&d==t2)||(mode!=2&&n!=31&&(n==d||n==t2)){return Unknown;}return Pair{load,wide:opc==2,t:d,t2,n,offset:signed((w>>15)&127,7)*if opc==2{8}else{4},mode};}
  Unknown
 }
@@ -187,9 +204,24 @@ fn condition(flags:Option<Flags>,code:u8)->Option<bool>{
  let value=match code>>1{0=>f.get(4),1=>f.get(2),2=>f.get(8),3=>f.get(1),4=>both(f.get(2),f.get(4).map(|v|!v)),5=>equal(f.get(8),f.get(1)),_=>both(equal(f.get(8),f.get(1)),f.get(4).map(|v|!v))};value.map(|v|if code&1!=0{!v}else{v})
 }
 fn memory_address(state:&State,n:u8,offset:i64)->Value{let base=state.read(n,true,true);if offset<0{arithmetic(base,Value::integer(offset.unsigned_abs()),true,true).0}else{arithmetic(base,Value::integer(offset as u64),true,false).0}}
+fn index_value(state:&State,rm:u8,option:u8,amount:u8)->Value{
+ let raw=match option{
+  0b010=>state.read(rm,false,false),
+  0b110=>match state.read(rm,false,false).full().filter(|v|!v.relative){Some(v)=>Value::integer(v.bits as u32 as i32 as i64 as u64),None=>UNKNOWN},
+  _=>state.read(rm,true,false),
+ };
+ shifted(raw,true,0,amount)
+}
 fn address_text(n:u8,offset:i64,mode:u8)->String{match mode{1=>format!("[{}], #{offset}",reg(n,true,true)),3=>format!("[{}, #{offset}]!",reg(n,true,true)),_=>format!("[{}, #{offset}]",reg(n,true,true))}}
+fn memory_address_text(word:u32,n:u8,offset:i64,mode:u8)->String{
+ if let Some((rm,option,amount))=memory_index(word){
+  let extend=match option{0b010=>"UXTW",0b110=>"SXTW",0b111=>"SXTX",_=>"LSL"};let wide=matches!(option,0b011|0b111);
+  let index=if option==0b011&&amount==0{reg(rm,true,false)}else if amount==0{format!("{}, {extend}",reg(rm,wide,false))}else{format!("{}, {extend} #{amount}",reg(rm,wide,false))};
+  format!("[{}, {index}]",reg(n,true,true))
+ }else{address_text(n,offset,mode)}
+}
 fn destination(state:&State,d:u8,wide:bool,sp:bool,label:&str)->String{if d==31&&!sp{"result discarded in zero register".into()}else{format!("{} <- {}",reg(d,wide,sp),state.read(d,wide,sp).describe(label))}}
-fn statement(inst:Instruction,branch:Option<Branch>,pc:u64,state:&mut State,label:&str)->String{
+fn statement(inst:Instruction,branch:Option<Branch>,pc:u64,state:&mut State,label:&str,word:u32)->String{
  use Instruction::*;
  match inst{
   Unknown=>"unclassified/reserved/unsupported word; candidate block and register/flag knowledge end here".into(),
@@ -222,8 +254,11 @@ fn statement(inst:Instruction,branch:Option<Branch>,pc:u64,state:&mut State,labe
   Product{wide,subtract,d,n,m,a}=>{let x=state.read(n,wide,false);let y=state.read(m,wide,false);let acc=state.read(a,wide,false);let p=product(x,y,wide);let one=|v:Value|v.known==u64::MAX&&!v.relative&&v.bits==1;let zero=|v:Value|v.known==u64::MAX&&!v.relative&&v.bits==0;let value=if subtract&&((a==n&&one(y))||(a==m&&one(x))){Value::integer(0)}else if zero(p){acc}else if !subtract&&zero(acc){p}else{arithmetic(acc,p,wide,subtract).0};state.write(d,wide,false,value);format!("{} {}, {}, {}, {}; {}",if subtract{"MSUB"}else{"MADD"},reg(d,wide,false),reg(n,wide,false),reg(m,wide,false),reg(a,wide,false),destination(state,d,wide,false,label))},
   Binary{wide,kind,d,n,m}=>{let a=state.read(n,wide,false);let b=state.read(m,wide,false).full().filter(|v|!v.relative);let value=if kind>=2{b.map(|b|shifted(a,wide,kind-2,(b.bits&if wide{63}else{31})as u8)).unwrap_or(UNKNOWN.width(wide))}else{a.full().filter(|a|!a.relative).zip(b).map(|(a,b)|Value::integer(if b.bits==0{0}else if kind==0{a.bits/b.bits}else if wide{(a.bits as i64).wrapping_div(b.bits as i64)as u64}else{((a.bits as u32)as i32).wrapping_div((b.bits as u32)as i32)as u32 as u64})).unwrap_or(UNKNOWN.width(wide))};state.write(d,wide,false,value);format!("{} {}, {}, {}; {}",["UDIV","SDIV","LSLV","LSRV","ASRV","RORV"][kind as usize],reg(d,wide,false),reg(n,wide,false),reg(m,wide,false),destination(state,d,wide,false,label))},
   Extract{wide,d,n,m,amount}=>{let value=extract(state.read(n,wide,false),state.read(m,wide,false),wide,amount);state.write(d,wide,false,value);format!("EXTR {}, {}, {}, #{amount}; {}",reg(d,wide,false),reg(n,wide,false),reg(m,wide,false),destination(state,d,wide,false,label))},
-  Memory{load,size,t,n,offset,mode,unscaled}=>{let addr=if mode==1{state.read(n,true,true)}else{memory_address(state,n,offset)};let update=memory_address(state,n,offset);let wide=size==3;if load{state.write(t,wide,false,UNKNOWN);}if mode==1||mode==3{state.write(n,true,true,update);}
-   format!("{}{} {}, {}; {}-byte {} at {}; {}{}",match(load,unscaled){(true,true)=>"LDUR",(false,true)=>"STUR",(true,false)=>"LDR",_=>"STR"},match size{0=>"B",1=>"H",_=>""},reg(t,wide,false),address_text(n,offset,mode),1usize<<size,if load{"load"}else{"store"},addr.describe(label),if load{"memory value unknown; destination overwritten"}else{"store described; memory not accessed"},if mode==1||mode==3{"; base writeback applied symbolically"}else{""})
+  Memory{load,size,t,n,offset,mode,unscaled}=>{
+   let indexed=memory_index(word);let wide=access_wide(word,size,load);let sign=load_signed(word,size,load);
+   let addr=if let Some((rm,option,amount))=indexed{arithmetic(state.read(n,true,true),index_value(state,rm,option,amount),true,false).0}else if mode==1{state.read(n,true,true)}else{memory_address(state,n,offset)};
+   let update=memory_address(state,n,offset);if load{state.write(t,wide,false,UNKNOWN);}if indexed.is_none()&&(mode==1||mode==3){state.write(n,true,true,update);}
+   format!("{} {}, {}; {}-byte {} at {}; {}{}",memory_mnemonic(word,load,size,unscaled),reg(t,wide,false),memory_address_text(word,n,offset,mode),1usize<<size,if sign{"sign-extended load"}else if load{"load"}else{"store"},addr.describe(label),if load{"memory value unknown; destination overwritten"}else{"store described; memory not accessed"},if indexed.is_none()&&(mode==1||mode==3){"; base writeback applied symbolically"}else{""})
   },
   Pair{load,wide,t,t2,n,offset,mode}=>{let addr=if mode==1{state.read(n,true,true)}else{memory_address(state,n,offset)};let update=memory_address(state,n,offset);if load{state.write(t,wide,false,UNKNOWN);state.write(t2,wide,false,UNKNOWN);}if mode!=2{state.write(n,true,true,update);}format!("{} {}, {}, {}; pair of {}-byte {} at {}; memory values unknown{}",if load{"LDP"}else{"STP"},reg(t,wide,false),reg(t2,wide,false),address_text(n,offset,mode),if wide{8}else{4},if load{"loads"}else{"stores"},addr.describe(label),if mode!=2{"; base writeback applied symbolically"}else{""})},
   Literal{wide,t,offset}=>{state.write(t,wide,false,UNKNOWN);format!("LDR {}, PC-relative literal displacement {offset}; {}-byte load at {}; memory value unknown",reg(t,wide,false),if wide{8}else{4},coordinate_delta(pc,offset).unwrap_or(UNKNOWN).describe(label))},
@@ -283,7 +318,7 @@ fn conditional_paths(words:&[Word],ends:&[(usize,u64,State)],statements:&mut [St
    for index in target..words.len().min(target+32){
     if statements[index].block!=target_block{break;}if steps>=1024{omitted+=1;break;}steps+=1;
     if steps%16==0&&cancelled(){return Err("Inspection cancelled during conditional path analysis".into());}
-    let w=&words[index];let interpreted=statement(w.4,w.3,w.1,&mut path,label);
+    let w=&words[index];let interpreted=statement(w.4,w.3,w.1,&mut path,label,w.2);
     // Compare only with the original local statement, never an earlier path.
     if interpreted==statements[index].text{continue;}
     let fact=format!("\nConditional path from block {label}0x{block:x}, edge at {label}0x{:x} ({kind}) into block {label}0x{target_block:x}: if those encodings are followed in order, {interpreted}. Other incoming entries remain unknown; this is not a joined or runtime fact.",word.1);
@@ -313,7 +348,7 @@ fn conditional_paths(words:&[Word],ends:&[(usize,u64,State)],statements:&mut [St
   for index in target..words.len().min(target+32){
    if statements[index].block!=target_block{break;}if steps>=1024{omitted+=1;break;}steps+=1;joined_steps+=1;
    if steps%16==0&&cancelled(){return Err("Inspection cancelled during captured-entry interpretation".into());}
-   let w=&words[index];let interpreted=statement(w.4,w.3,w.1,&mut common,label);if interpreted==statements[index].text{continue;}
+   let w=&words[index];let interpreted=statement(w.4,w.3,w.1,&mut common,label,w.2);if interpreted==statements[index].text{continue;}
    let fact=format!("\nCaptured-entry interpretation in block {label}0x{target_block:x}, under its {} captured incoming edges: {interpreted}.",sources.len());
    if statements[index].text.len()+statements[index].path_facts.len()+fact.len()>1600||bytes+fact.len()>24*1024{omitted+=1;continue;}
    bytes+=fact.len();retained+=1;statements[index].path_facts.push_str(&fact);out.line(format!("  At {label}0x{:x}:{}",w.1,fact));
@@ -333,7 +368,7 @@ pub(super) fn analyze(words:&[Word],label:&str,cancelled:&dyn Fn()->bool)->Resul
  for(i,w)in words.iter().enumerate(){if i==0||words[i-1].1.checked_add(4)!=Some(w.1)||terminal(words[i-1].4){starts.insert(w.1);}if let Some(delta)=w.3.and_then(direct){if let Some(v)=coordinate_delta(w.1,delta){if words.binary_search_by_key(&v.bits,|w|w.1).is_ok(){starts.insert(v.bits);}}}}
  // Split possible indirect destinations once, then recompute from unknown block
  // entries. Extra conservative splits cannot create register knowledge.
- let mut state=State::new();for(i,w)in words.iter().enumerate(){if i%16==0&&cancelled(){return Err("Inspection cancelled during instruction analysis".into());}if starts.contains(&w.1){state=State::new();}if let Some(Branch::Register{register,..})=w.3{if let Some(v)=state.read(register,true,false).full(){if v.relative&&words.binary_search_by_key(&v.bits,|w|w.1).is_ok(){starts.insert(v.bits);}}}let _=statement(w.4,w.3,w.1,&mut state,label);}
+ let mut state=State::new();for(i,w)in words.iter().enumerate(){if i%16==0&&cancelled(){return Err("Inspection cancelled during instruction analysis".into());}if starts.contains(&w.1){state=State::new();}if let Some(Branch::Register{register,..})=w.3{if let Some(v)=state.read(register,true,false).full(){if v.relative&&words.binary_search_by_key(&v.bits,|w|w.1).is_ok(){starts.insert(v.bits);}}}let _=statement(w.4,w.3,w.1,&mut state,label,w.2);}
  let reconstruction=reconstruction::reconstruct(words,&starts,label,cancelled)?;
  let limit=OUTPUT.saturating_sub(1800+reconstruction.summary.len()+reconstruction.available_bytes.min(7200));
  let mut out=Text{body:String::from("AArch64 instruction IR, candidate blocks and local register data flow\nScope: captured aligned encoding candidates with source offsets, declared coordinates and local register facts. Each candidate block starts with unknown registers/SP/NZCV; separate captured-entry interpretations retain their incoming-edge conditions. Source coordinates retain their declared address namespace. Graph and local facts share at most512 captured words; the report retains16KiB and96 rows.\n"),rows:0,omitted:0,limit};
@@ -342,12 +377,12 @@ pub(super) fn analyze(words:&[Word],label:&str,cancelled:&dyn Fn()->bool)->Resul
   if i%16==0&&cancelled(){return Err("Inspection cancelled during instruction analysis".into());}
   if starts.contains(&w.1){state=State::new();blocks+=1;block=w.1;out.line(format!("Candidate block {label}0x{:x}: unknown entry registers, stack and flags.",w.1));}
   if !matches!(w.4,Instruction::Unknown){recognized+=1;}
-  let line=statement(w.4,w.3,w.1,&mut state,label);out.line(format!("  IR file offset{}, {label}0x{:x}, word0x{:08x}: {line}.",w.0,w.1,w.2));statements.push(Statement{offset:w.0,address:w.1,word:w.2,block,mnemonic:mnemonic(w.4,w.3),text:line,path_facts:String::new()});
+  let line=statement(w.4,w.3,w.1,&mut state,label,w.2);out.line(format!("  IR file offset{}, {label}0x{:x}, word0x{:08x}: {line}.",w.0,w.1,w.2));statements.push(Statement{offset:w.0,address:w.1,word:w.2,block,mnemonic:mnemonic(w.4,w.3,w.2),text:line,path_facts:String::new()});
   if i+1==words.len()||starts.contains(&words[i+1].1){exits(w,&state,words,label,&mut out);ends.push((i,block,state.clone()));}
  }
  conditional_paths(words,&ends,&mut statements,label,&mut out,cancelled)?;
  let _=writeln!(out.body,"Computed {blocks} candidate blocks over {} captured words; recognized {recognized} supported instruction encodings, {} unclassified; reported {} IR/graph rows, omitted {} rows. Omitted rows are not absent behavior.",words.len(),words.len()-recognized,out.rows,out.omitted);
- out.body.push_str("Supported IR: existing branches, NOP, move-wide immediates, ADR/ADRP, immediate/shifted-register ADD/SUB and register ADC/ADCS/SBC/SBCS with NZCV, immediate/shifted-register logical operations, signed/unsigned bitfield moves, register extraction, conditional selects, integer multiply-add/subtract, signed/unsigned division, variable shifts/rotates, unsigned/unscaled/pre/post-indexed integer loads/stores, integer register pairs, literal integer loads and selected exception encodings. Source-coordinate arithmetic uses checked address bounds; integer arithmetic follows encoded widths.\n");
+ out.body.push_str("Supported IR: existing branches, NOP, move-wide immediates, ADR/ADRP, immediate/shifted-register ADD/SUB and register ADC/ADCS/SBC/SBCS with NZCV, immediate/shifted-register logical operations, signed/unsigned bitfield moves, register extraction, conditional selects, integer multiply-add/subtract, signed/unsigned division, variable shifts/rotates, unsigned/unscaled/pre/post-indexed and register-offset integer loads/stores, sign-extending LDRSB/LDRSH/LDRSW and their unscaled forms, integer register pairs, literal integer loads and selected exception encodings. Source-coordinate arithmetic uses checked address bounds; integer arithmetic follows encoded widths.\n");
  reconstruction.write(&mut out.body,OUTPUT);
  Ok(Analysis{text:out.body,statements})
 }
