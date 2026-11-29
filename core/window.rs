@@ -19,6 +19,7 @@ use raster::{over, with_alpha, Canvas, Glyph, Picture};
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
+const WM_KILLFOCUS: u32 = 0x0008;
 const WM_SETFOCUS: u32 = 0x0007;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
@@ -27,6 +28,7 @@ const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_SETFONT: u32 = 0x0030;
 const WM_SETICON: u32 = 0x0080;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
@@ -51,6 +53,7 @@ const ES_AUTOHSCROLL: u32 = 0x0080;
 const ES_WANTRETURN: u32 = 0x1000;
 const EM_GETLINECOUNT: u32 = 0x00BA;
 const EM_SETSEL: u32 = 0x00B1;
+const EM_GETSEL: u32 = 0x00B0;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 
 #[repr(C)]
@@ -153,10 +156,12 @@ unsafe extern "system" {
     fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, instance: isize, param: *mut u8) -> isize;
     fn DestroyWindow(hwnd: isize) -> i32;
     fn SetFocus(hwnd: isize) -> isize;
+    fn GetFocus() -> isize;
     fn SetCapture(hwnd: isize) -> isize;
     fn ReleaseCapture() -> i32;
     fn TrackMouseEvent(track: *mut Track) -> i32;
     fn LoadCursorW(instance: isize, name: *const u16) -> isize;
+    fn LoadImageW(instance: isize, name: usize, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
     fn SetCursor(cursor: isize) -> isize;
     fn SetTimer(hwnd: isize, id: usize, ms: u32, proc: usize) -> usize;
     fn KillTimer(hwnd: isize, id: usize) -> i32;
@@ -170,6 +175,7 @@ unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(context: isize) -> i32;
     fn RegisterClassExW(class: *const WndClassEx) -> u16;
     fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+    fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn GetDpiForWindow(hwnd: isize) -> u32;
@@ -412,6 +418,10 @@ struct App {
     tick: u32,
     note: String,
     menu: bool,
+    /// One Esc, Back, or menu-close that arrived while a core action was busy. Applied once when that action settles.
+    pending_back: String,
+    /// Last text accepted for each dialog edit. An unfocused control that has moved off this value still holds a user edit.
+    field_sync: BTreeMap<String, String>,
     synced_draft: String,
     draft_lines: i32,
     dpi: u32,
@@ -584,6 +594,37 @@ fn window_text(hwnd: isize) -> String {
 fn set_text(hwnd: isize, value: &str) {
     let text = wide(&value.replace("\r\n", "\n").replace('\n', "\r\n"));
     unsafe { SetWindowTextW(hwnd, text.as_ptr()); }
+}
+
+fn edit_selection(hwnd: isize) -> (usize, isize) {
+    let mut start = 0u32;
+    let mut end = 0u32;
+    unsafe {
+        SendMessageW(hwnd, EM_GETSEL, &mut start as *mut u32 as usize, &mut end as *mut u32 as isize);
+    }
+    (start as usize, end as isize)
+}
+
+/// Write model text into an edit the user is not using.
+/// A focused control keeps its live text, caret, and IME composition across a refresh.
+fn replace_edit(hwnd: isize, value: &str) {
+    if hwnd == 0 {
+        return;
+    }
+    let live = window_text(hwnd);
+    if live == value {
+        return;
+    }
+    let focused = unsafe { GetFocus() } == hwnd;
+    // The user owns a focused control until it gives up focus. A refresh must not
+    // replace the text or move the caret, including when the model is empty or
+    // the edit is in the middle of the value.
+    if focused {
+        return;
+    }
+    let (start, end) = edit_selection(hwnd);
+    set_text(hwnd, value);
+    unsafe { SendMessageW(hwnd, EM_SETSEL, start, end); }
 }
 
 fn invalidate(hwnd: isize) {
@@ -773,6 +814,9 @@ fn tune(app: &mut App) {
 
 unsafe extern "system" fn edit_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
     let result = unsafe { CallWindowProcW(EDIT_PROC.load(Ordering::Relaxed), hwnd, msg, wparam, lparam) };
+    if msg == WM_KILLFOCUS {
+        with_app(|app| commit_field_text(app, hwnd));
+    }
     if msg == WM_PAINT && unsafe { GetWindowTextLengthW(hwnd) } == 0 {
         let hint = HINTS.try_lock().ok().and_then(|hints| hints.get(&hwnd).cloned()).unwrap_or_default();
         if !hint.is_empty() {
@@ -825,10 +869,29 @@ fn drop_fields(app: &mut App) {
     }
 }
 
+/// Copy a dialog field into the model when it gives up focus. The next layout
+/// then reads the typed text instead of the value from before the edit.
+fn commit_field_text(app: &mut App, hwnd: isize) {
+    if hwnd == 0 || hwnd == app.draft {
+        return;
+    }
+    let Some(key) = app.fields.iter().find(|(_, handle, _)| *handle == hwnd).map(|(key, _, _)| key.clone()) else {
+        return;
+    };
+    let live = window_text(hwnd);
+    alter_field(&mut app.ui, &key, |_| live.clone());
+    app.field_sync.insert(key, live);
+}
+
 /// Arrange the scene for the current size and move the text boxes onto it.
 fn place(app: &mut App) {
     let mut memo = std::mem::take(&mut app.memo);
     let page = text(&app.ui, "page");
+    // Remember the offset before compose. An unmeasured pass reports no content
+    // and a scroll of zero; that must not throw away the page the user is reading
+    // or the dialog offset they scrolled to.
+    let kept_page = app.scroll;
+    let kept_modal = app.modal_scroll;
     let mut laid = Scene::default();
     for _ in 0..2 {
         let mut gauge = Gauge { dc: app.canvas, fonts: app.fonts, lines: app.lines, memo: &mut memo };
@@ -848,14 +911,22 @@ fn place(app: &mut App) {
             note: &app.note,
         };
         laid = compose(&view, &mut gauge);
-        let settled = laid.scroll == app.scroll;
-        app.scroll = laid.scroll;
+        // A pass that has not measured the page yet reports no content and a
+        // scroll of zero. Keep the offset the user was reading; the next pass
+        // clamps it once the content has a height.
+        let next = if laid.content <= 0 && kept_page > 0 { kept_page } else { laid.scroll };
+        let settled = next == app.scroll;
+        app.scroll = next;
         if settled {
             break;
         }
     }
     app.memo = memo;
-    app.modal_scroll = app.modal_scroll.clamp(0, laid.modal_span);
+    if laid.modal_span > 0 {
+        app.modal_scroll = kept_modal.clamp(0, laid.modal_span);
+    } else if kept_modal > 0 {
+        app.modal_scroll = kept_modal;
+    }
     unsafe {
         match laid.draft {
             Some(area) => {
@@ -870,13 +941,32 @@ fn place(app: &mut App) {
     for field in &laid.fields {
         let known = app.fields.iter().find(|(key, _, _)| key == &field.key).map(|(_, hwnd, _)| *hwnd);
         let hwnd = match known {
-            Some(hwnd) => hwnd,
+            Some(hwnd) => {
+                let live = window_text(hwnd);
+                let focused = unsafe { GetFocus() } == hwnd;
+                let prior = app.field_sync.get(&field.key).cloned().unwrap_or_else(|| field.value.clone());
+                // Tabbing away leaves the edit unfocused. A scroll then lays the
+                // dialog out again. The model is still the old value unless the
+                // edit was committed, so keep the typed text and store it.
+                if !focused && live != field.value && live != prior {
+                    let key = field.key.clone();
+                    alter_field(&mut app.ui, &key, |_| live.clone());
+                    app.field_sync.insert(key, live);
+                } else {
+                    replace_edit(hwnd, &field.value);
+                    if window_text(hwnd) == field.value {
+                        app.field_sync.insert(field.key.clone(), field.value.clone());
+                    }
+                }
+                hwnd
+            }
             None => {
                 let hwnd = make_edit(app, field.multiline, field.secret, &field.hint);
                 if hwnd == 0 {
                     continue;
                 }
                 set_text(hwnd, &field.value);
+                app.field_sync.insert(field.key.clone(), field.value.clone());
                 app.fields.push((field.key.clone(), hwnd, field.multiline));
                 hwnd
             }
@@ -1157,51 +1247,63 @@ fn caption_for(ui: &Json) -> String {
     if name.is_empty() || name == "RLLM" { "RLLM".to_string() } else { format!("RLLM · {name}") }
 }
 
+/// True while the user owns the draft or a dialog field. A refresh must not
+/// move the caret, drop that control, or jump the scroll offset.
+fn editing(app: &App) -> bool {
+    let focused = unsafe { GetFocus() };
+    focused != 0 && (focused == app.draft || app.fields.iter().any(|(_, hwnd, _)| *hwnd == focused))
+}
+
 /// Take a surface the core rendered. A settled surface ends the action; one
 /// shown on the way (the turn being sent, the reply arriving) does not.
 fn adopt(app: &mut App, ui: Json, settled: bool) {
+    let typing = editing(app);
     let before = (text(&app.ui, "page"), text(&app.ui, "conversation_id"), rows(&app.ui, "messages").len(), identity(&app.ui));
     let draft = text(&ui, "draft");
     app.ui = ui;
-    if draft != app.synced_draft {
-        set_text(app.draft, &draft);
+    replace_edit(app.draft, &draft);
+    if unsafe { GetFocus() } != app.draft || window_text(app.draft) == draft {
         app.synced_draft = draft;
     }
     let page = text(&app.ui, "page");
     let messages = rows(&app.ui, "messages");
-    if page != before.0 || text(&app.ui, "conversation_id") != before.1 {
+    // A navigation the user is not in the middle of typing may start at the top.
+    // A refresh while a field is focused keeps the offset and the focused control.
+    if !typing && (page != before.0 || text(&app.ui, "conversation_id") != before.1) {
         app.scroll = 0;
         app.stick = true;
     }
-    if messages.len() > before.2 && messages.last().map(|message| text(message, "role") == "user").unwrap_or(false) {
+    if !typing && messages.len() > before.2 && messages.last().map(|message| text(message, "role") == "user").unwrap_or(false) {
         app.stick = true;
     }
     let dialog = identity(&app.ui);
     let changed = dialog != before.3;
-    if settled || changed {
+    if changed && !typing {
         drop_fields(app);
-    }
-    if changed {
         app.modal_scroll = 0;
+        app.field_sync.clear();
     }
-    app.menu = false;
+    if !typing && (page != before.0 || changed) {
+        app.menu = false;
+    }
     tune(app);
     let title = wide(&caption_for(&app.ui));
     unsafe { SetWindowTextW(app.frame, title.as_ptr()); }
     place(app);
     app.draft_lines = draft_lines(app);
     place(app);
-    if settled {
+    if settled && !typing {
         unsafe {
+            let focused = GetFocus();
             if !dialog.is_empty() {
-                if let Some((_, hwnd, _)) = app.fields.first() {
-                    if changed {
-                        SetFocus(*hwnd);
+                if changed {
+                    if let Some((_, hwnd, _)) = app.fields.first() {
+                        if focused != *hwnd { SetFocus(*hwnd); }
+                    } else if focused != app.frame {
+                        SetFocus(app.frame);
                     }
-                } else {
-                    SetFocus(app.frame);
                 }
-            } else if page == "chat" {
+            } else if page == "chat" && focused != app.draft && !app.fields.iter().any(|(_, hwnd, _)| *hwnd == focused) {
                 SetFocus(app.draft);
             }
         }
@@ -1217,6 +1319,9 @@ fn launch(action: String) {
                 toast(app, "Cancelling…");
                 place(app);
                 invalidate(app.frame);
+            }
+            if action == "close" || action == "back" || action == "menu:close" {
+                app.pending_back = action;
             }
             return None;
         }
@@ -1277,7 +1382,7 @@ fn finish() {
     if let Ok(mut slot) = SHOWN.lock() {
         *slot = None;
     }
-    with_app(|app| {
+    let pending = with_app(|app| {
         app.busy = false;
         app.tick = 0;
         unsafe { KillTimer(app.frame, 1); }
@@ -1304,7 +1409,11 @@ fn finish() {
                 invalidate(app.frame);
             }
         }
+        std::mem::take(&mut app.pending_back)
     });
+    if let Some(action) = pending.filter(|action| !action.is_empty()) {
+        activate(action);
+    }
 }
 
 /// Actions the window settles itself; everything else goes to the core.
@@ -1318,6 +1427,12 @@ fn activate(action: String) {
         return;
     }
     with_app(|app| {
+        // menu:close is settled here, so it never reaches launch. While a core
+        // action is busy it joins the same pending_back slot as Esc and Back.
+        if action == "menu:close" && app.busy {
+            app.pending_back = action.clone();
+            return;
+        }
         match action.as_str() {
             "menu:open" => app.menu = !app.menu,
             "menu:close" => app.menu = false,
@@ -1561,13 +1676,30 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn dismiss_one(menu: bool, dialog: bool, can_back: bool) {
+    if menu {
+        activate("menu:close".into());
+    } else if dialog {
+        activate("close".into());
+    } else if can_back {
+        activate("back".into());
+    }
+}
+
 /// Keys the window handles before a text box sees them. Returns true when the
 /// key was used.
 fn key(message: &Msg) -> bool {
+    if message.message == WM_KEYUP && message.wparam == 0x1B {
+        return true;
+    }
+    let repeat = (message.lparam & (1 << 30)) != 0;
     let back = (message.message == WM_SYSKEYDOWN && message.wparam == 0x25) || (message.message == WM_XBUTTONUP && (message.wparam >> 16) & 0xFFFF == 1);
     if back {
-        if with_app(|app| super::boolean(&app.ui, "can_navigate_back") || get(&app.ui, "modal") != &Null).unwrap_or(false) {
-            activate("back".into());
+        if message.message != WM_XBUTTONUP && repeat {
+            return true;
+        }
+        if let Some((menu, dialog, can_back)) = with_app(|app| (app.menu, get(&app.ui, "modal") != &Null, super::boolean(&app.ui, "can_navigate_back"))) {
+            dismiss_one(menu, dialog, can_back);
         }
         return true;
     }
@@ -1607,13 +1739,10 @@ fn key(message: &Msg) -> bool {
             false
         }
         0x1B => {
-            if menu {
-                activate("menu:close".into());
-            } else if dialog {
-                activate("close".into());
-            } else if can_back {
-                activate("back".into());
+            if repeat {
+                return true;
             }
+            dismiss_one(menu, dialog, can_back);
             true
         }
         0x09 => {
@@ -1705,7 +1834,15 @@ pub fn icon_file() -> Result<Vec<u8>> {
     Ok(file)
 }
 
+/// The window icon is the embedded icon group, at the size the shell asked for.
+/// A device-dependent bitmap passed to CreateIconIndirect drops the alpha channel
+/// and paints a square, so the resource is loaded first.
 fn emblem(size: i32) -> isize {
+    let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let loaded = unsafe { LoadImageW(instance, 1, 1, size, size, 0) };
+    if loaded != 0 {
+        return loaded;
+    }
     let Some(pixels) = emblem_pixels(size) else { return 0 };
     let mask = vec![0u8; (((size + 15) / 16) * 2 * size) as usize];
     unsafe {
@@ -1906,11 +2043,17 @@ fn capture_pill_proof(app: &mut App, dir: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
+fn create_frame(title_text: &str) -> Result<isize> {
+    let existing = FRAME.load(Ordering::Relaxed);
+    if existing != 0 {
+        let title = wide(title_text);
+        unsafe { SetWindowTextW(existing, title.as_ptr()); }
+        return Ok(existing);
+    }
     unsafe { SetProcessDpiAwarenessContext(-4); }
     picture::start();
     let class_name = wide("RLLM");
-    let title = wide(&caption_for(&ui));
+    let title = wide(title_text);
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
     let cursor = unsafe { LoadCursorW(0, 32512 as *const u16) };
     let class = WndClassEx {
@@ -1929,7 +2072,9 @@ pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
     };
     if unsafe { RegisterClassExW(&class) } == 0 {
         let code = unsafe { GetLastError() };
-        return Err(format!("The desktop window could not be registered ({code})"));
+        if code != 1410 {
+            return Err(format!("The desktop window could not be registered ({code})"));
+        }
     }
     let mut work = Rect { left: 0, top: 0, right: 1280, bottom: 800 };
     unsafe { SystemParametersInfoW(0x30, 0, &mut work, 0); }
@@ -1947,7 +2092,30 @@ pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
     unsafe {
         SendMessageW(frame, WM_SETICON, 1, emblem(48));
         SendMessageW(frame, WM_SETICON, 0, emblem(20));
+        ShowWindow(frame, 5);
     }
+    Ok(frame)
+}
+
+/// The icon and window appear before the saved vault and the first layout.
+/// Creation messages are dispatched here so the frame paints before that work.
+pub fn show_shell() -> Result<()> {
+    let frame = create_frame("RLLM")?;
+    let mut message = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, point_x: 0, point_y: 0 };
+    for _ in 0..64 {
+        if unsafe { PeekMessageW(&mut message, frame, 0, 0, 1) } == 0 {
+            break;
+        }
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    Ok(())
+}
+
+pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
+    let frame = create_frame(&caption_for(&ui))?;
     let dpi = unsafe { GetDpiForWindow(frame) }.max(96);
     let mut area = Rect { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe { GetClientRect(frame, &mut area); }
@@ -1967,6 +2135,8 @@ pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
         tick: 0,
         note: String::new(),
         menu: false,
+        pending_back: String::new(),
+        field_sync: BTreeMap::new(),
         synced_draft: String::new(),
         draft_lines: 1,
         dpi,

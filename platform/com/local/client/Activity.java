@@ -109,6 +109,9 @@ public final class Activity extends android.app.Activity {
     private final Map<String,Integer> pageOffsets=new HashMap<>(),pageSizes=new HashMap<>();
     private LinearLayout currentRoot;
     private int viewportWidth,viewportHeight,insetLeft,insetTop,insetRight,insetBottom;
+    /** Viewport and computed row layout of the tree on screen. Compared with layoutKey so a size change cannot reuse showPage or showRows. */
+    private String builtLayoutKey="";
+    private int builtViewportWidth;
     private Runnable viewportUpdate;
     private AtomicFile vault;
     private String pendingExportTicket;
@@ -175,6 +178,7 @@ public final class Activity extends android.app.Activity {
         }else resizeSoftInputBeforeInsets(getWindow());
         paintSystemBars(surface);
         showSystemBarAppearance(false);
+        armPlatformBack();
     }
     @SuppressWarnings("deprecation")
     private void fitDecorBeforeEdgeToEdge(android.view.Window window){window.setDecorFitsSystemWindows(false);}
@@ -214,20 +218,80 @@ public final class Activity extends android.app.Activity {
     }
     private Object platformBackCallback;
     private boolean platformBackRegistered;
-    private void syncPlatformBack(){
-        if(android.os.Build.VERSION.SDK_INT<33)return;
-        if(platformBackCallback==null)platformBackCallback=(android.window.OnBackInvokedCallback)this::dispatchPlatformBack;
-        android.window.OnBackInvokedCallback callback=(android.window.OnBackInvokedCallback)platformBackCallback;
-        android.window.OnBackInvokedDispatcher dispatcher=getOnBackInvokedDispatcher();
-        if(canNavigateBack&&!platformBackRegistered){dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,callback);platformBackRegistered=true;}
-        else if(!canNavigateBack&&platformBackRegistered){dispatcher.unregisterOnBackInvokedCallback(callback);platformBackRegistered=false;}
+    private long backHandledAt;
+    private boolean backHandling;
+    private final ArrayList<AlertDialog> backLayers=new ArrayList<>();
+    private final ArrayList<Runnable> backCloses=new ArrayList<>();
+    private AlertDialog composerMenuDialog;
+    private final Map<String,Integer> rowScroll=new HashMap<>();
+    private boolean restoringRowScroll;
+    private int historyScrollY;
+    private boolean restoringHistoryScroll;
+    private int monitorScrollY;
+    private boolean restoringMonitorScroll;
+    private ScrollView dialogScroll;
+    private String dialogIdentity="";
+    private int pendingDialogScroll=-1;
+    private String heldFocusKey="";
+    private int heldSelStart,heldSelEnd;
+    private boolean heldIme;
+    /** One callback for the activity lifetime. Registering and clearing it on each page eats the next Back press. */
+    private void armPlatformBack(){
+        if(android.os.Build.VERSION.SDK_INT<33||platformBackRegistered)return;
+        if(android.os.Build.VERSION.SDK_INT>=34)platformBackCallback=new android.window.OnBackAnimationCallback(){
+            public void onBackInvoked(){handleBack();}
+            public void onBackStarted(android.window.BackEvent backEvent){}
+            public void onBackProgressed(android.window.BackEvent backEvent){}
+            public void onBackCancelled(){}
+        };
+        else platformBackCallback=(android.window.OnBackInvokedCallback)this::handleBack;
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,(android.window.OnBackInvokedCallback)platformBackCallback);
+        platformBackRegistered=true;
     }
-    private void dispatchPlatformBack(){if(!closed)dispatch("back");}
+    private void syncPlatformBack(){armPlatformBack();}
     private void releasePlatformBack(){
         if(android.os.Build.VERSION.SDK_INT<33||!platformBackRegistered||platformBackCallback==null)return;
         getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback)platformBackCallback);
         platformBackRegistered=false;
     }
+    /** The focused dialog, menu or page closes once. A second delivery of the same press is ignored. */
+    private void handleBack(){
+        if(closed)return;
+        Runnable layer=topBackLayer();
+        if(layer!=null){acceptBack(layer);return;}
+        if(deviceBrowser!=null){acceptBack(()->deviceBrowser.close());return;}
+        if(canNavigateBack){acceptBack(()->dispatch("back"));return;}
+        acceptBack(this::finish);
+    }
+    private Runnable topBackLayer(){
+        for(int i=backLayers.size()-1;i>=0;i--){
+            AlertDialog layer=backLayers.get(i);
+            if(layer==null||!layer.isShowing()){backLayers.remove(i);backCloses.remove(i);continue;}
+            return backCloses.get(i);
+        }
+        return null;
+    }
+    private int backDepth;
+    private void acceptBack(Runnable close){
+        long now=android.os.SystemClock.uptimeMillis();
+        if(backDepth>0||now-backHandledAt<200)return;
+        backHandledAt=now;backDepth++;backHandling=true;
+        try{close.run();}finally{backDepth--;backHandling=false;backHandledAt=android.os.SystemClock.uptimeMillis();}
+    }
+    /** Dialog windows get the back press ahead of the activity, and they get it before they are shown. */
+    private void ownDialogBack(AlertDialog popup,Runnable close){
+        backLayers.add(popup);backCloses.add(close);
+        popup.setOnKeyListener((d,keyCode,event)->{
+            if(keyCode!=android.view.KeyEvent.KEYCODE_BACK)return false;
+            if(event.getAction()==android.view.KeyEvent.ACTION_UP&&event.getRepeatCount()==0)acceptBack(close);
+            return true;
+        });
+        if(android.os.Build.VERSION.SDK_INT>=33){
+            android.window.OnBackInvokedDispatcher dispatcher=popup.getOnBackInvokedDispatcher();
+            if(dispatcher!=null)dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY,()->acceptBack(close));
+        }
+    }
+    private void showNotice(AlertDialog.Builder builder){AlertDialog popup=builder.create();ownDialogBack(popup,()->popup.dismiss());popup.show();}
     @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);authorizationReturn(intent);requestConversation(intent);}
     @Override protected void onPostResume(){
         super.onPostResume();
@@ -537,11 +601,12 @@ public final class Activity extends android.app.Activity {
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         operations.setAdapter(adapter);body.addView(operations);
         TextView result=label("",14);result.setTextIsSelectable(true);body.addView(result);
-        ScrollView scroll=new ScrollView(this);scroll.addView(body);
+        StableScroll scroll=scroller();scroll.addView(body);
         AlertDialog panel=new AlertDialog.Builder(this).setTitle("Device files").setView(scroll)
             .setPositiveButton("Run",null).setNegativeButton("Close",null).create();
         java.util.concurrent.atomic.AtomicReference<android.os.CancellationSignal> active=new java.util.concurrent.atomic.AtomicReference<>();
         panel.setOnDismissListener(d->{android.os.CancellationSignal signal=active.get();if(signal!=null)signal.cancel();});
+        ownDialogBack(panel,()->panel.dismiss());
         panel.show();
         workers.execute(()->{
             String note;String prefill="";
@@ -573,9 +638,9 @@ public final class Activity extends android.app.Activity {
                     runOnUiThread(()->{if(panel.isShowing()){result.setText(output);run.setEnabled(true);}});
                 });
             };
-            if(operation==3||operation==6)new AlertDialog.Builder(this)
+            if(operation==3||operation==6)showNotice(new AlertDialog.Builder(this)
                 .setTitle(labels[operation]).setMessage(from).setNegativeButton("Cancel",null)
-                .setPositiveButton("Continue",(d,w)->start.run()).show();
+                .setPositiveButton("Continue",(d,w)->start.run()));
             else start.run();
         });
     }
@@ -692,6 +757,7 @@ public final class Activity extends android.app.Activity {
                 .setView(body).setNegativeButton("Up",null).setPositiveButton("Close",null).create();
             current=popup;
             popup.setOnDismissListener(d->{if(current==popup){current=null;if(!replacing){for(android.os.CancellationSignal signal:listingSignals)signal.cancel();finish();}}});
+            ownDialogBack(popup,()->{if(deviceBrowser!=null)deviceBrowser.close();else popup.dismiss();});
             popup.show();
             styleBrowserPopup(popup);
             popup.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v->{String up=parent(currentPath);if(up!=null)show(up);});
@@ -842,11 +908,11 @@ public final class Activity extends android.app.Activity {
                 }
             }catch(Exception problem){deviceNotice("Storage locations could not be listed: "+safe(problem));}
             String[] choices=labels.toArray(new String[0]);
-            new AlertDialog.Builder(Activity.this).setTitle("Storage locations")
+            showNotice(new AlertDialog.Builder(Activity.this).setTitle("Storage locations")
                 .setItems(choices,(dialog,which)->{if(which>=0&&which<volumes.size()){Uri priorTree=treeUri;boolean release=releaseTreeGrant;rootMode=false;useTree=false;temporaryTree=false;providerTree=false;releaseTreeGrant=false;treeUri=null;if(release&&priorTree!=null)try{getContentResolver().releasePersistableUriPermission(priorTree,Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(Exception ignored){}base=volumes.get(which);show("");}})
                 .setNeutralButton("Choose folder…",(dialog,which)->startFolderPicker())
                 .setPositiveButton("Browse providers…",(dialog,which)->startProviderPicker())
-                .setNegativeButton("Close",null).show();
+                .setNegativeButton("Close",null));
         }
 
         private void startProviderPicker(){
@@ -1000,8 +1066,8 @@ public final class Activity extends android.app.Activity {
 
     private void previewSelectedText(DeviceBrowser browser,DeviceBrowserItem item){
         TextView content=label("Loading text…",14);content.setTextColor(ink);content.setTextIsSelectable(true);content.setPadding(dp(16),dp(12),dp(16),dp(12));
-        ScrollView scroll=new ScrollView(this);scroll.setBackgroundColor(surface);scroll.addView(content,new ScrollView.LayoutParams(-1,-2));
-        AlertDialog preview=new AlertDialog.Builder(this).setTitle(item.name).setView(scroll).setPositiveButton("Close",null).create();preview.show();
+        StableScroll scroll=scroller();scroll.setBackgroundColor(surface);scroll.addView(content,new ScrollView.LayoutParams(-1,-2));
+        AlertDialog preview=new AlertDialog.Builder(this).setTitle(item.name).setView(scroll).setPositiveButton("Close",null).create();ownDialogBack(preview,()->preview.dismiss());preview.show();
         try{workers.execute(()->{
             String result;
             try{
@@ -1402,7 +1468,7 @@ public final class Activity extends android.app.Activity {
             // The process promotion is released here, or the app would keep reporting work
             // that no longer runs.
             if(turnActive&&((!effectStarted&&plannedEffect!=null&&plannedEffect.optString("kind").equals("network")&&plannedEffect.optString("purpose").equals("model"))||((action.equals("network_result")||action.equals("failure"))&&extra.optString("purpose").equals("model")))){turnActive=false;finishTurn();}
-            if(ratePaused){String voiceOwner=state==null?"":state.optString("voice_consent");media.pause();VoiceSession.release(this);if(!action.equals("voice_session_stop")&&!voiceOwner.isEmpty())voiceSessionStopped(voiceOwner);Toast.makeText(this,"Operation not completed: "+safe(e),Toast.LENGTH_LONG).show();}else if(!quiet)new AlertDialog.Builder(this).setTitle("Operation not completed").setMessage(safe(e)).setPositiveButton("Close",null).show();}
+            if(ratePaused){String voiceOwner=state==null?"":state.optString("voice_consent");media.pause();VoiceSession.release(this);if(!action.equals("voice_session_stop")&&!voiceOwner.isEmpty())voiceSessionStopped(voiceOwner);Toast.makeText(this,"Operation not completed: "+safe(e),Toast.LENGTH_LONG).show();}else if(!quiet)showNotice(new AlertDialog.Builder(this).setTitle("Operation not completed").setMessage(safe(e)).setPositiveButton("Close",null));}
     }
     private boolean abortMcpOpening(JSONObject effect,boolean committed){
         boolean mcpEffect=effect.optString("kind").equals("network")&&effect.optString("purpose").startsWith("mcp_client_");JSONArray aborted=effect.optJSONArray("mcp_abort_cleanup");effect.remove("mcp_abort_cleanup");if(!committed&&aborted!=null&&!closed)queueMcpCleanup(aborted,android.os.SystemClock.elapsedRealtime()+2000);
@@ -1412,6 +1478,7 @@ public final class Activity extends android.app.Activity {
     }
     private TextView label(String text,int size){TextView v=new TextView(this);v.setText(text);v.setTextSize(size*textScale);v.setTypeface(proseFont);v.setTextColor(ink);v.setPadding(dp(8),dp(3),dp(8),dp(3));return v;}
     private LinearLayout column(){LinearLayout v=new LinearLayout(this);v.setOrientation(LinearLayout.VERTICAL);return v;}
+    private StableScroll scroller(){return new StableScroll(this);}
     private LinearLayout row(){LinearLayout v=new LinearLayout(this);v.setOrientation(LinearLayout.HORIZONTAL);v.setGravity(Gravity.CENTER_VERTICAL);return v;}
     private Button button(String text,Runnable action){Button b=new Button(this);b.setFilterTouchesWhenObscured(true);b.setText(text);b.setTextSize(12*textScale);b.setTypeface(proseFont);b.setAllCaps(false);b.setTextColor(accent);b.setMinHeight(dp(48));b.setPadding(dp(8),0,dp(8),0);b.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf((accent&0x00ffffff)|0x33000000),framed(card,10),null));b.setOnClickListener(v->action.run());return b;}
     /** One pill face for every converted submenu. The corner radius is half the 48dp control. */
@@ -1444,7 +1511,7 @@ public final class Activity extends android.app.Activity {
         next.setEnabled(start+pageSize<labels.size());pager.addView(next,new LinearLayout.LayoutParams(dp(48),dp(48)));main.addView(pager);
     }
     private void showRows(LinearLayout main,JSONArray entries,JSONObject policy,String page,boolean busy)throws JSONException {
-        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(false);scroll.setClipToPadding(false);
+        StableScroll scroll=scroller();scroll.setFillViewport(false);scroll.setClipToPadding(false);
         LinearLayout content=column();int horizontal=Math.max(0,Math.min(24,policy.optInt("horizontal_padding",12))),vertical=Math.max(0,Math.min(12,policy.optInt("vertical_padding",4))),gap=Math.max(0,Math.min(8,policy.optInt("gap",2))),minimum=Math.max(48,Math.min(96,policy.optInt("minimum_height",48)));
         content.setPadding(dp(4),dp(4),dp(4),dp(4));scroll.addView(content,new ScrollView.LayoutParams(-1,-2));
         if(entries!=null)for(int i=0;i<entries.length();i++){
@@ -1452,8 +1519,9 @@ public final class Activity extends android.app.Activity {
             Button control=button(title,()->dispatch(event));control.setTextSize(14*textScale);control.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);control.setSingleLine(false);control.setEllipsize(null);control.setMinHeight(dp(minimum));control.setMinimumHeight(dp(minimum));control.setPadding(dp(horizontal),dp(vertical),dp(horizontal),dp(vertical));control.setContentDescription(title);control.setEnabled(!busy||Arrays.asList("configuration","configuration_export","export_review").contains(event));control.setAlpha(control.isEnabled()?1f:.45f);
             LinearLayout.LayoutParams bounds=new LinearLayout.LayoutParams(-1,-2);bounds.bottomMargin=dp(gap);content.addView(control,bounds);
         }
-        main.addView(scroll,new LinearLayout.LayoutParams(-1,-1));int saved=pageOffsets.containsKey(page)?pageOffsets.get(page):0;
-        scroll.post(()->scroll.scrollTo(0,saved));scroll.setOnScrollChangeListener((view,x,y,oldX,oldY)->pageOffsets.put(page,y));
+        main.addView(scroll,new LinearLayout.LayoutParams(-1,-1));scroll.setTag("row-scroll");int saved=rowScroll.containsKey(page)?rowScroll.get(page):0;
+        if(saved>0)scroll.pin(saved);
+        scroll.setOnScrollChangeListener((view,x,y,oldX,oldY)->{if(!scroll.pinning())rowScroll.put(page,y);});
     }
     private ImageButton icon(String resource,String description,Runnable action){
         ImageButton button=new ImageButton(this);button.setFilterTouchesWhenObscured(true);button.setContentDescription(description);button.setTooltipText(description);button.setImageResource(getResources().getIdentifier(resource,"drawable",getPackageName()));button.setImageTintList(android.content.res.ColorStateList.valueOf(accent));button.setBackground(panel(Color.TRANSPARENT,24));button.setScaleType(ImageView.ScaleType.CENTER_INSIDE);button.setPadding(dp(12),dp(12),dp(12),dp(12));button.setMinimumWidth(dp(48));button.setMinimumHeight(dp(48));button.setOnClickListener(v->action.run());return button;
@@ -1466,7 +1534,31 @@ public final class Activity extends android.app.Activity {
     }
     private void queueViewport(){
         if(currentRoot==null||closed)return;View decor=getWindow().getDecorView();if(viewportUpdate!=null)decor.removeCallbacks(viewportUpdate);
-        viewportUpdate=()->{if(currentRoot==null||closed)return;float density=getResources().getDisplayMetrics().density;int width=Math.round((currentRoot.getWidth()-currentRoot.getPaddingLeft()-currentRoot.getPaddingRight())/density),height=Math.round((currentRoot.getHeight()-currentRoot.getPaddingTop()-currentRoot.getPaddingBottom())/density);if(width<=0||height<=0)return;if(width==viewportWidth&&(dialog!=null||(draft!=null&&draft.hasFocus()))){viewportHeight=height;if(draft!=null){draft.setMaxLines(height<350?1:3);try{applyChatGeometry(layout(new JSONObject().put("page","chat")));}catch(Exception problem){dispatch("viewport");}}return;}if(width!=viewportWidth||height!=viewportHeight){viewportWidth=width;viewportHeight=height;dispatch("viewport");}};decor.postDelayed(viewportUpdate,120);
+        viewportUpdate=()->{
+            if(currentRoot==null||closed)return;
+            float density=getResources().getDisplayMetrics().density;
+            int width=Math.round((currentRoot.getWidth()-currentRoot.getPaddingLeft()-currentRoot.getPaddingRight())/density),height=Math.round((currentRoot.getHeight()-currentRoot.getPaddingTop()-currentRoot.getPaddingBottom())/density);
+            if(width<=0||height<=0)return;
+            // An open dialog keeps its scroll and focus. A one-pixel width flicker from the IME must not rebuild the form. A real rotation still rebuilds, and the new scroll view pins the offset.
+            if(dialog!=null&&dialog.isShowing()){
+                int previous=viewportWidth;
+                boolean turn=previous>0&&Math.abs(width-previous)>dp(48);
+                viewportWidth=width;viewportHeight=height;
+                if(draft!=null)draft.setMaxLines(height<350?1:3);
+                if(!turn&&lastRenderedUi!=null)rememberLayout(lastRenderedUi);
+                if(turn)dispatch("viewport");
+                return;
+            }
+            // A focused composer absorbs a height-only change without a new page. The layout key moves with that height so the next idle render does not throw the tree away.
+            if(width==viewportWidth&&draft!=null&&draft.hasFocus()){
+                viewportHeight=height;
+                draft.setMaxLines(height<350?1:3);
+                try{applyChatGeometry(layout(new JSONObject().put("page","chat")));}catch(Exception problem){dispatch("viewport");return;}
+                if(lastRenderedUi!=null)rememberLayout(lastRenderedUi);
+                return;
+            }
+            if(width!=viewportWidth||height!=viewportHeight){viewportWidth=width;viewportHeight=height;dispatch("viewport");}
+        };decor.postDelayed(viewportUpdate,120);
     }
     private TextView summary(String text,int size,int lines,String description){TextView view=label(text,size);view.setPadding(dp(4),0,dp(4),0);view.setMaxLines(lines);view.setEllipsize(android.text.TextUtils.TruncateAt.END);view.setContentDescription(description);view.setTooltipText(description);return view;}
     private final Map<String,int[]> conversationScroll=new HashMap<>();
@@ -1518,7 +1610,16 @@ public final class Activity extends android.app.Activity {
                     list.setSelectionFromTop(count-1,offset);
                 }else if(prior!=null){list.setSelectionFromTop(Math.min(prior[0],count-1),prior[1]-list.getListPaddingTop());}
             }
-            afterConversationLayout(list,()->{if(!closed&&conversationList==list&&revision==conversationScrollRevision&&conversation.equals(displayedConversation)){conversationWidth=list.getWidth();conversationHeight=list.getHeight();restoringConversation=false;rememberScroll();updateLatestReply();}});
+            afterConversationLayout(list,()->{
+                if(closed||conversationList!=list||revision!=conversationScrollRevision||!conversation.equals(displayedConversation))return;
+                boolean snapped=!follow&&prior!=null&&prior[0]>0&&list.getFirstVisiblePosition()==0&&list.getCount()>prior[0];
+                if(snapped){
+                    list.setSelectionFromTop(Math.min(prior[0],list.getCount()-1),prior[1]-list.getListPaddingTop());
+                    afterConversationLayout(list,()->{if(!closed&&conversationList==list&&revision==conversationScrollRevision&&conversation.equals(displayedConversation)){conversationWidth=list.getWidth();conversationHeight=list.getHeight();restoringConversation=false;rememberScroll();updateLatestReply();}});
+                    return;
+                }
+                conversationWidth=list.getWidth();conversationHeight=list.getHeight();restoringConversation=false;rememberScroll();updateLatestReply();
+            });
         });
     }
     private void renderRate(JSONObject ui)throws Exception{
@@ -1540,10 +1641,233 @@ public final class Activity extends android.app.Activity {
         ((BaseAdapter)conversationList.getAdapter()).notifyDataSetChanged();
         restoreConversation(conversationList,prior,prior==null||prior[2]==1);
     }
+    private void appendKey(StringBuilder out,String value){out.append(value==null?"":value).append('\u001f');}
+    private String modalIdentity(JSONObject modal){
+        if(modal==null)return "";
+        StringBuilder out=new StringBuilder();out.append(modal.optString("title")).append('\u001f');
+        JSONArray definitions=modal.optJSONArray("fields");
+        if(definitions!=null)for(int i=0;i<definitions.length();i++){JSONObject field=definitions.optJSONObject(i);if(field!=null)out.append(field.optString("key")).append('\u001f');}
+        return out.toString();
+    }
+    private void appendModalKey(StringBuilder out,JSONObject modal){
+        if(modal==null){appendKey(out,"");return;}
+        appendKey(out,modal.optString("title"));appendKey(out,modal.optString("presentation"));appendKey(out,modal.optString("close_label"));
+        JSONArray definitions=modal.optJSONArray("fields");
+        if(definitions!=null)for(int i=0;i<definitions.length();i++){
+            JSONObject field=definitions.optJSONObject(i);if(field==null)continue;
+            String kind=field.optString("kind");appendKey(out,field.optString("key"));appendKey(out,kind);appendKey(out,field.optString("label"));
+            if(kind.equals("readonly"))appendKey(out,field.optString("value"));
+            if(kind.equals("choice")){JSONArray options=field.optJSONArray("options");if(options!=null)for(int j=0;j<options.length();j++){JSONObject option=options.optJSONObject(j);if(option==null)continue;appendKey(out,option.optString("value"));appendKey(out,option.optString("label"));}}
+        }
+        JSONArray buttons=modal.optJSONArray("buttons");
+        if(buttons!=null)for(int i=0;i<buttons.length();i++){JSONObject button=buttons.optJSONObject(i);if(button==null)continue;appendKey(out,button.optString("event"));appendKey(out,button.optString("label"));appendKey(out,button.optBoolean("enabled",true)?"1":"0");}
+    }
+    /** Structure that builds views. Typed text, caret, status and token rate stay out so an idle poll can keep the open field. */
+    private String surfaceKey(JSONObject ui){
+        StringBuilder out=new StringBuilder();
+        appendKey(out,ui.optString("page"));appendKey(out,ui.optString("theme"));appendKey(out,ui.optString("title"));
+        appendKey(out,ui.optBoolean("busy")?"1":"0");appendKey(out,ui.optBoolean("can_navigate_back")?"1":"0");
+        appendKey(out,ui.optString("conversation_id"));appendKey(out,ui.optString("connection_label"));appendKey(out,ui.optString("agent_name"));
+        appendKey(out,ui.optString("permission_label"));appendKey(out,ui.optString("server"));appendKey(out,ui.optBoolean("connected_profile")?"1":"0");
+        appendKey(out,ui.optBoolean("capture_active")?"1":"0");appendKey(out,state==null?"":state.optString("dialog"));
+        appendKey(out,deviceRootStatus);appendKey(out,deviceRootEnabled?"1":"0");appendKey(out,deviceRootDetail);
+        appendKey(out,state!=null&&state.optBoolean("mcp_client_resumable")?"1":"0");appendKey(out,state==null?"":state.optString("mcp_client_expected"));
+        JSONObject appearance=ui.optJSONObject("appearance");
+        if(appearance!=null){appendKey(out,String.valueOf(appearance.optInt("scale",100)));appendKey(out,appearance.optString("font"));appendKey(out,appearance.optString("background"));appendKey(out,appearance.optString("wallpaper"));}
+        JSONObject palette=ui.optJSONObject("palette");
+        if(palette!=null){appendKey(out,palette.optString("ink"));appendKey(out,palette.optString("surface"));appendKey(out,palette.optString("card"));appendKey(out,palette.optString("muted"));appendKey(out,palette.optString("accent"));appendKey(out,palette.optString("glass"));appendKey(out,palette.optString("border"));appendKey(out,palette.optString("veil"));}
+        JSONObject rowsLayout=ui.optJSONObject("rows_layout");
+        if(rowsLayout!=null){appendKey(out,rowsLayout.optString("kind"));appendKey(out,String.valueOf(rowsLayout.optInt("minimum_height")));appendKey(out,String.valueOf(rowsLayout.optInt("horizontal_padding")));appendKey(out,String.valueOf(rowsLayout.optInt("vertical_padding")));appendKey(out,String.valueOf(rowsLayout.optInt("gap")));}
+        JSONArray rows=ui.optJSONArray("rows");
+        if(rows!=null)for(int i=0;i<rows.length();i++){JSONObject row=rows.optJSONObject(i);if(row==null)continue;appendKey(out,row.optString("event"));appendKey(out,row.optString("label"));appendKey(out,row.optString("kind"));appendKey(out,row.optString("title"));appendKey(out,row.optString("preview"));appendKey(out,row.optString("detail"));appendKey(out,row.optString("options_event"));appendKey(out,row.optString("delete_event"));}
+        JSONArray messages=ui.optJSONArray("messages");int count=messages==null?0:messages.length();appendKey(out,String.valueOf(count));
+        if(messages!=null)for(int i=0;i<messages.length();i++){JSONObject message=messages.optJSONObject(i);if(message==null)continue;appendKey(out,message.optString("role"));appendKey(out,message.optBoolean("streaming")?"1":"0");JSONArray images=message.optJSONArray("attachments");appendKey(out,String.valueOf(images==null?0:images.length()));}
+        JSONArray menu=ui.optJSONArray("composer_menu");
+        if(menu!=null)for(int i=0;i<menu.length();i++){JSONObject item=menu.optJSONObject(i);if(item==null)continue;appendKey(out,item.optString("event"));appendKey(out,item.optString("label"));appendKey(out,item.optString("icon"));}
+        JSONObject voice=ui.optJSONObject("voice_status");
+        if(voice!=null){appendKey(out,voice.optString("phase"));appendKey(out,voice.optString("label"));appendKey(out,voice.optBoolean("resume_available")?"1":"0");}
+        JSONArray attached=ui.optJSONArray("draft_attachments");
+        if(attached!=null)for(int i=0;i<attached.length();i++){JSONObject item=attached.optJSONObject(i);if(item==null)continue;appendKey(out,item.optString("name"));appendKey(out,String.valueOf(item.optInt("width")));appendKey(out,String.valueOf(item.optInt("height")));}
+        JSONArray artifacts=ui.optJSONArray("service_artifacts");
+        if(artifacts!=null)for(int i=0;i<artifacts.length();i++){JSONObject item=artifacts.optJSONObject(i);if(item==null)continue;appendKey(out,item.optString("name"));appendKey(out,item.optString("kind"));appendKey(out,String.valueOf(item.optLong("bytes")));}
+        appendModalKey(out,ui.optJSONObject("modal"));
+        return out.toString();
+    }
+    /** Viewport size and the layout inputs showPage uses. Snapshotted in builtLayoutKey when the tree is built, because both surface keys are computed against the live viewport. */
+    private String layoutKey(JSONObject ui){
+        StringBuilder out=new StringBuilder();
+        appendKey(out,String.valueOf(viewportWidth));
+        appendKey(out,String.valueOf(viewportHeight));
+        appendKey(out,String.valueOf(lineHeight(10)));
+        appendKey(out,String.valueOf(lineHeight(14)));
+        appendKey(out,String.valueOf(lineHeight(16)));
+        try{
+            JSONObject geometry=layout(ui);
+            appendKey(out,String.valueOf(geometry.optInt("rows")));
+            appendKey(out,String.valueOf(geometry.optInt("preview_lines")));
+            appendKey(out,String.valueOf(geometry.optInt("content_height")));
+            appendKey(out,String.valueOf(geometry.optInt("header_height")));
+            appendKey(out,String.valueOf(geometry.optInt("status_height")));
+            appendKey(out,geometry.optBoolean("short_chat")?"1":"0");
+            appendKey(out,String.valueOf(geometry.optInt("conversation_header_height")));
+        }catch(Exception problem){appendKey(out,"layout-error");}
+        return out.toString();
+    }
+    private void rememberLayout(JSONObject ui){
+        builtLayoutKey=layoutKey(ui);
+        builtViewportWidth=viewportWidth;
+    }
+    private int scrollOffset(View view){
+        if(!(view instanceof ScrollView))return 0;
+        int y=((ScrollView)view).getScrollY();
+        if(view instanceof StableScroll)y=Math.max(y,((StableScroll)view).kept());
+        return Math.max(0,y);
+    }
+    private boolean userTyping(){
+        if(draft!=null&&draft.hasFocus())return true;
+        if(dialog!=null&&dialog.isShowing()){View focused=dialog.getCurrentFocus();return focused instanceof EditText;}
+        return false;
+    }
+    private boolean sameMessageText(JSONArray shown,JSONArray next){
+        int left=shown==null?0:shown.length(),right=next==null?0:next.length();if(left!=right)return false;
+        for(int i=0;i<left;i++){JSONObject a=shown.optJSONObject(i),b=next.optJSONObject(i);if(a==null||b==null)return false;if(!a.optString("content").equals(b.optString("content"))||!a.optString("speaker").equals(b.optString("speaker")))return false;}
+        return true;
+    }
+    private void patchMessages(JSONObject ui)throws Exception{
+        if(conversationList==null||displayedMessages==null||!ui.optString("page").equals("chat"))return;
+        JSONArray next=ui.optJSONArray("messages");if(next==null)next=new JSONArray();
+        if(sameMessageText(displayedMessages,next))return;
+        rememberScroll();int[] prior=conversationScroll.get(displayedConversation);
+        while(displayedMessages.length()>0)displayedMessages.remove(displayedMessages.length()-1);
+        for(int i=0;i<next.length();i++)displayedMessages.put(next.get(i));
+        if(conversationList.getAdapter() instanceof BaseAdapter)((BaseAdapter)conversationList.getAdapter()).notifyDataSetChanged();
+        restoreConversation(conversationList,prior,prior==null||prior[2]==1);
+    }
+    private void patchFields(JSONObject modal)throws Exception{
+        JSONArray definitions=modal==null?null:modal.optJSONArray("fields");if(definitions==null)return;
+        for(int i=0;i<definitions.length();i++){
+            JSONObject field=definitions.getJSONObject(i);String name=field.getString("key"),kind=field.optString("kind"),value=field.optString("value");
+            View view=fields.get(name);if(view==null||view.hasFocus())continue;
+            if(view instanceof EditText){EditText edit=(EditText)view;if(!edit.getText().toString().equals(value))edit.setText(value);}
+            else if(view instanceof CheckBox){boolean checked=value.equals("true");if(((CheckBox)view).isChecked()!=checked)((CheckBox)view).setChecked(checked);}
+            else if(view instanceof Spinner){JSONArray choices=(JSONArray)view.getTag();if(choices==null)continue;int selected=((Spinner)view).getSelectedItemPosition(),updated=selected;for(int j=0;j<choices.length();j++)if(choices.getJSONObject(j).getString("value").equals(value))updated=j;if(updated!=selected)((Spinner)view).setSelection(updated);}
+        }
+    }
+    /** Keep the open tree when the page, dialog, rows, viewport and computed layout did not change. Focus, IME and scroll stay where the user left them. */
+    private boolean patchSurface(JSONObject ui){
+        try{
+            if(currentRoot==null||lastRenderedUi==null||deviceBrowser!=null||ui.optString("page").equals("diagnostics"))return false;
+            boolean showing=dialog!=null&&dialog.isShowing();JSONObject modal=ui.optJSONObject("modal");
+            if(showing!=(modal!=null))return false;
+            if(showing&&!modalIdentity(modal).equals(dialogIdentity))return false;
+            if(!surfaceKey(lastRenderedUi).equals(surfaceKey(ui)))return false;
+            // queueViewport dispatches viewport after a size change. The UI body can be unchanged while rows and previews still belong to the previous size.
+            // A dialog that is still the same form absorbs a layout-key flicker so the scroll view is not rebuilt. A real rotation (width jump) still rebuilds.
+            boolean layoutSame=layoutKey(ui).equals(builtLayoutKey);
+            boolean wide=builtViewportWidth>0&&Math.abs(viewportWidth-builtViewportWidth)>dp(48);
+            if(!layoutSame&&(!(showing&&modalIdentity(modal).equals(dialogIdentity))||wide))return false;
+            JSONArray nextMessages=ui.optJSONArray("messages");int nextCount=nextMessages==null?0:nextMessages.length();
+            if(ui.optString("page").equals("chat")&&nextCount>0&&conversationList==null)return false;
+            if(statusView!=null){String value=ui.optString("visible_status");statusView.setText(value);statusView.setContentDescription(value);statusView.setVisibility(value.isEmpty()?View.GONE:View.VISIBLE);}
+            renderRate(ui);patchMessages(ui);
+            if(draft!=null&&!draft.hasFocus()){String model=ui.optString("draft");if(!draft.getText().toString().equals(model))draft.setText(model);}
+            if(showing)patchFields(modal);
+            if(ui.optString("page").equals("chat"))applyChatGeometry(layout(ui));
+            setTitle("RLLM · "+ui.optString("title"));canNavigateBack=ui.optBoolean("can_navigate_back");lastRenderedUi=ui;rememberLayout(ui);
+            return true;
+        }catch(Exception problem){return false;}
+    }
+    /** While the user is typing, keep the open tree unless the page or the dialog itself changed. Scroll, focus and caret stay on the field they are editing. */
+    private boolean keepWhileTyping(JSONObject ui){
+        if(!userTyping()||currentRoot==null||lastRenderedUi==null||deviceBrowser!=null)return false;
+        if(ui.optString("page").equals("diagnostics"))return false;
+        if(builtViewportWidth>0&&Math.abs(viewportWidth-builtViewportWidth)>dp(48))return false;
+        boolean showing=dialog!=null&&dialog.isShowing();JSONObject modal=ui.optJSONObject("modal");
+        if(showing!=(modal!=null))return false;
+        if(!ui.optString("page").equals(lastRenderedUi.optString("page")))return false;
+        if(showing&&!modalIdentity(modal).equals(dialogIdentity))return false;
+        if(!showing&&!modalIdentity(lastRenderedUi.optJSONObject("modal")).isEmpty())return false;
+        JSONArray nextMessages=ui.optJSONArray("messages");int nextCount=nextMessages==null?0:nextMessages.length();
+        if(ui.optString("page").equals("chat")&&nextCount>0&&conversationList==null)return false;
+        try{
+            if(statusView!=null){String value=ui.optString("visible_status");statusView.setText(value);statusView.setContentDescription(value);statusView.setVisibility(value.isEmpty()?View.GONE:View.VISIBLE);}
+            renderRate(ui);patchMessages(ui);
+            if(draft!=null&&!draft.hasFocus()){String model=ui.optString("draft");if(!draft.getText().toString().equals(model))draft.setText(model);}
+            if(showing)patchFields(modal);
+            if(ui.optString("page").equals("chat"))applyChatGeometry(layout(ui));
+            setTitle("RLLM · "+ui.optString("title"));canNavigateBack=ui.optBoolean("can_navigate_back");lastRenderedUi=ui;rememberLayout(ui);
+            return true;
+        }catch(Exception problem){return false;}
+    }
+    private boolean imeVisible(View view){
+        if(view==null)return false;
+        if(android.os.Build.VERSION.SDK_INT>=30){
+            WindowInsets insets=view.getRootWindowInsets();
+            return insets!=null&&insets.isVisible(WindowInsets.Type.ime());
+        }
+        return imeVisibleBeforeTypes(view);
+    }
+    /** API 26-29 has no WindowInsets.Type.ime. The window uses adjustResize, so the IME is the system inset beyond the stable bars, or the screen covered below the visible frame. */
+    @SuppressWarnings("deprecation")
+    private boolean imeVisibleBeforeTypes(View view){
+        View root=view.getRootView();if(root==null)root=view;
+        WindowInsets insets=root.getRootWindowInsets();
+        if(insets==null)insets=view.getRootWindowInsets();
+        if(insets!=null&&insets.getSystemWindowInsetBottom()>insets.getStableInsetBottom())return true;
+        android.graphics.Rect visible=new android.graphics.Rect();
+        root.getWindowVisibleDisplayFrame(visible);
+        int screen=getResources().getDisplayMetrics().heightPixels;
+        int covered=screen-visible.bottom;
+        return covered>Math.max(dp(120),screen/6);
+    }
+    private void holdFocus(){
+        heldFocusKey="";heldSelStart=0;heldSelEnd=0;heldIme=false;
+        EditText edit=null;String key="";
+        if(draft!=null&&draft.hasFocus()){edit=draft;key="draft";}
+        else if(dialog!=null){View focused=dialog.getCurrentFocus();if(focused instanceof EditText){edit=(EditText)focused;for(Map.Entry<String,View> entry:fields.entrySet())if(entry.getValue()==focused){key=entry.getKey();break;}}}
+        if(edit==null||key.isEmpty())return;
+        heldFocusKey=key;heldSelStart=Math.max(0,edit.getSelectionStart());heldSelEnd=Math.max(heldSelStart,edit.getSelectionEnd());heldIme=imeVisible(edit);
+    }
+    private void restoreHeldFocus(){
+        if(heldFocusKey.isEmpty())return;
+        EditText edit=null;
+        if(heldFocusKey.equals("draft"))edit=draft;
+        else if(fields.get(heldFocusKey) instanceof EditText)edit=(EditText)fields.get(heldFocusKey);
+        if(edit==null)return;
+        edit.requestFocus();int length=edit.length();int start=Math.min(heldSelStart,length),end=Math.min(heldSelEnd,length);
+        if(end>=start)edit.setSelection(start,end);
+        EditText target=edit;int selStart=start,selEnd=end;boolean showIme=heldIme;
+        target.post(()->{
+            if(!target.isAttachedToWindow())return;
+            if(!target.hasFocus())target.requestFocus();
+            int n=target.length();int a=Math.min(selStart,n),b=Math.min(selEnd,n);
+            if(b>=a)target.setSelection(a,b);
+            if(!showIme)return;
+            android.view.inputmethod.InputMethodManager imm=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+            if(imm!=null&&target.isFocused())imm.showSoftInput(target,android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+        });
+    }
+    private void snapshotPageScroll(){
+        if(currentRoot==null)return;
+        View history=currentRoot.findViewWithTag("history-scroll");
+        if(history instanceof ScrollView)historyScrollY=scrollOffset(history);
+        View rows=currentRoot.findViewWithTag("row-scroll");
+        if(rows instanceof ScrollView&&lastRenderedUi!=null)rowScroll.put(lastRenderedUi.optString("page"),scrollOffset(rows));
+        View monitor=currentRoot.findViewWithTag("monitor-scroll");
+        if(monitor instanceof ScrollView)monitorScrollY=scrollOffset(monitor);
+    }
+    private void holdDialogScroll(JSONObject ui){
+        pendingDialogScroll=-1;String next=modalIdentity(ui.optJSONObject("modal"));
+        if(dialogScroll!=null&&!next.isEmpty()&&next.equals(dialogIdentity))pendingDialogScroll=scrollOffset(dialogScroll);
+    }
     private void render(JSONObject ui) throws Exception {
+        holdFocus();
+        if(keepWhileTyping(ui))return;
+        if(patchSurface(ui))return;
+        holdDialogScroll(ui);snapshotPageScroll();
         lastRenderedUi=ui;boolean browserOpen=deviceBrowser!=null;
-        boolean composerFocus=draft!=null&&draft.hasFocus();int selection=draft==null?0:Math.max(0,draft.getSelectionStart());rememberScroll();conversationScrollRevision++;restoringConversation=false;conversationWidth=0;conversationHeight=0;conversationList=null;latestReply=null;displayedMessages=null;statusView=null;chatBanner=null;conversationHeading=null;activeComposer=null;modelFooter=null;composerMenu=null;rateBadge=null;rateValue=null;rateCaption=null;rateDiagram=null;
-        rendering=true;if(!browserOpen&&dialog!=null){dialog.dismiss();dialog=null;}fields.clear();draft=null;composerActions=ui.optJSONArray("composer_menu");
+        rememberScroll();conversationScrollRevision++;restoringConversation=false;conversationWidth=0;conversationHeight=0;conversationList=null;latestReply=null;displayedMessages=null;statusView=null;chatBanner=null;conversationHeading=null;activeComposer=null;modelFooter=null;composerMenu=null;rateBadge=null;rateValue=null;rateCaption=null;rateDiagram=null;
+        rendering=true;if(composerMenuDialog!=null&&composerMenuDialog.isShowing())composerMenuDialog.dismiss();if(!browserOpen&&dialog!=null){dialog.dismiss();dialog=null;dialogScroll=null;}fields.clear();draft=null;composerActions=ui.optJSONArray("composer_menu");
         JSONObject appearance=ui.optJSONObject("appearance");if(appearance==null)appearance=new JSONObject();textScale=Math.max(1f,Math.min(2f,appearance.optInt("scale",100)/100f));proseFont=Typeface.create(appearance.optString("font","sans-serif"),Typeface.NORMAL);
         canNavigateBack=ui.optBoolean("can_navigate_back");JSONObject geometry=layout(ui);String page=ui.optString("page");boolean busy=ui.optBoolean("busy"),dark=ui.optString("theme").equals("dark");
         JSONObject palette=ui.getJSONObject("palette");ink=Color.parseColor(palette.getString("ink"));surface=Color.parseColor(palette.getString("surface"));card=Color.parseColor(palette.getString("card"));muted=Color.parseColor(palette.getString("muted"));accent=Color.parseColor(palette.getString("accent"));glass=Color.parseColor(palette.getString("glass"));border=Color.parseColor(palette.getString("border"));
@@ -1564,7 +1888,7 @@ public final class Activity extends android.app.Activity {
         LinearLayout main=column();main.setTag("workflow");contentSurface.addView(main,new LinearLayout.LayoutParams(-1,0,1));
         if(page.equals("chat")){
             JSONArray messages=ui.optJSONArray("messages");final JSONArray entries=messages==null?new JSONArray():messages;final JSONArray artifacts=ui.optJSONArray("service_artifacts")==null?new JSONArray():ui.optJSONArray("service_artifacts");displayedMessages=entries;displayedConversation=ui.optString("conversation_id");
-            if(entries.length()==0){ScrollView welcome=new ScrollView(this);welcome.setFillViewport(true);LinearLayout intro=column();intro.setGravity(Gravity.CENTER_VERTICAL);intro.setPadding(dp(16),dp(20),dp(16),dp(20));TextView brand=label("Start a conversation",22);brand.setGravity(Gravity.CENTER);brand.setTypeface(proseFont,Typeface.BOLD);intro.addView(brand);TextView help=label(ui.optBoolean("connected_profile")?ui.optString("connection_label"):"Connect any LLM with its URL, model name and optional API key. Your conversations and tools stay here.",15);help.setTextColor(muted);help.setGravity(Gravity.CENTER);intro.addView(help);if(!ui.optBoolean("connected_profile"))intro.addView(button("Connect to LLM",()->dispatch("profile_new")));if(!ui.optBoolean("connected_profile"))intro.addView(button("Workspace",()->dispatch("workspace")));welcome.addView(intro);main.addView(welcome,new LinearLayout.LayoutParams(-1,-1));}
+            if(entries.length()==0){StableScroll welcome=scroller();welcome.setFillViewport(true);LinearLayout intro=column();intro.setGravity(Gravity.CENTER_VERTICAL);intro.setPadding(dp(16),dp(20),dp(16),dp(20));TextView brand=label("Start a conversation",22);brand.setGravity(Gravity.CENTER);brand.setTypeface(proseFont,Typeface.BOLD);intro.addView(brand);TextView help=label(ui.optBoolean("connected_profile")?ui.optString("connection_label"):"Connect any LLM with its URL, model name and optional API key. Your conversations and tools stay here.",15);help.setTextColor(muted);help.setGravity(Gravity.CENTER);intro.addView(help);if(!ui.optBoolean("connected_profile"))intro.addView(button("Connect to LLM",()->dispatch("profile_new")));if(!ui.optBoolean("connected_profile"))intro.addView(button("Workspace",()->dispatch("workspace")));welcome.addView(intro);main.addView(welcome,new LinearLayout.LayoutParams(-1,-1));}
             else{ListView list=new ListView(this);conversationList=list;list.setDivider(null);list.setClipToPadding(false);list.setPadding(0,dp(12),0,dp(12));list.setAdapter(new BaseAdapter(){public int getCount(){return entries.length()+artifacts.length();}public Object getItem(int position){return position<entries.length()?entries.optJSONObject(position):artifacts.optJSONObject(position-entries.length());}public long getItemId(int position){return position;}public View getView(int position,View recycled,android.view.ViewGroup parent){if(position>=entries.length()){final int index=position-entries.length();JSONObject artifact=artifacts.optJSONObject(index);Button file=button("File: "+artifact.optString("name")+" · "+artifact.optString("kind")+" · "+artifact.optLong("bytes")+" bytes",()->dispatch("media_artifact:"+index));file.setContentDescription("Open returned "+artifact.optString("kind")+" file: "+artifact.optString("name"));file.setEnabled(!busy);return file;}JSONObject message=entries.optJSONObject(position);LinearLayout box=column();box.setPadding(dp(12),dp(5),dp(12),dp(5));box.setMinimumHeight(dp(48));boolean user=message.optString("role").equals("user");box.setBackground(user?framed(card,12):panel(Color.TRANSPARENT,0));TextView role=label(message.optString("speaker",user?"You":"Assistant"),12);role.setTextColor(user?muted:accent);role.setTypeface(proseFont,Typeface.BOLD);role.setPadding(dp(8),0,dp(8),0);box.addView(role);TextView body=label(message.optString("content"),16);body.setLineSpacing(dp(3),1f);body.setPadding(dp(8),dp(2),dp(8),dp(2));if(!message.optBoolean("streaming"))box.setOnClickListener(v->dispatch("branch:"+position));box.setOnLongClickListener(v->{((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(android.content.ClipData.newPlainText("Message",message.optString("content")));Toast.makeText(Activity.this,"Message copied",Toast.LENGTH_SHORT).show();return true;});box.addView(body);JSONArray images=message.optJSONArray("attachments");if(images!=null)for(int imageIndex=0;imageIndex<images.length();imageIndex++){JSONObject item=images.optJSONObject(imageIndex);if(item!=null){TextView imageLabel=label("Image: "+item.optString("name")+" · "+item.optInt("width")+"×"+item.optInt("height"),13);imageLabel.setTextColor(muted);box.addView(imageLabel);}}return box;}});FrameLayout viewport=new FrameLayout(this);viewport.addView(list,new FrameLayout.LayoutParams(-1,-1));
                 latestReply=button("Latest ↓",()->restoreConversation(list,null,true));latestReply.setContentDescription("Scroll to latest reply");latestReply.setBackground(framed(card,12));latestReply.setVisibility(View.GONE);
                 FrameLayout.LayoutParams latestBounds=new FrameLayout.LayoutParams(-2,dp(48),Gravity.BOTTOM|Gravity.END);latestBounds.setMargins(dp(8),dp(8),dp(12),dp(8));viewport.addView(latestReply,latestBounds);main.addView(viewport,new LinearLayout.LayoutParams(-1,-1));
@@ -1574,7 +1898,7 @@ public final class Activity extends android.app.Activity {
                 list.setOnScrollListener(new AbsListView.OnScrollListener(){public void onScrollStateChanged(AbsListView view,int scrollState){if(conversationList!=list)return;if(scrollState==SCROLL_STATE_TOUCH_SCROLL){conversationScrollRevision++;restoringConversation=false;}rememberScroll();updateLatestReply();}public void onScroll(AbsListView view,int first,int visible,int total){if(conversationList==list&&!restoringConversation){rememberScroll();updateLatestReply();}}});
                 int[] prior=conversationScroll.get(displayedConversation);restoreConversation(list,prior,prior==null||prior[2]==1||(entries.length()>prior[3]&&entries.optJSONObject(entries.length()-1).optString("role").equals("user")));}
         }else if(page.equals("history")){
-            ScrollView scroll=new ScrollView(this);LinearLayout rows=column();rows.setPadding(dp(6),dp(6),dp(6),dp(6));JSONArray entries=ui.optJSONArray("rows");
+            StableScroll scroll=scroller();scroll.setTag("history-scroll");LinearLayout rows=column();rows.setPadding(dp(6),dp(6),dp(6),dp(6));JSONArray entries=ui.optJSONArray("rows");
             if(entries!=null)for(int i=0;i<entries.length();i++){
                 JSONObject entry=entries.getJSONObject(i);String event=entry.getString("event"),name=entry.getString("label");
                 if(entry.optString("kind").equals("conversation")){
@@ -1590,6 +1914,8 @@ public final class Activity extends android.app.Activity {
             }
             if(entries!=null&&entries.length()==3){TextView empty=label("No conversations. Start a new conversation or restore one from Trash.",15);empty.setTextColor(muted);empty.setPadding(dp(12),dp(12),dp(12),dp(12));rows.addView(empty,0);}
             scroll.addView(rows);main.addView(scroll,new LinearLayout.LayoutParams(-1,-1));
+            if(historyScrollY>0)scroll.pin(historyScrollY);
+            scroll.setOnScrollChangeListener((view,x,y,oldX,oldY)->{if(!scroll.pinning())historyScrollY=y;});
         }else if(page.equals("diagnostics")){
             monitor(main,ui.getJSONObject("monitor"),palette);
         }else if(ui.optJSONObject("rows_layout")!=null&&ui.getJSONObject("rows_layout").optString("kind").equals("list")){
@@ -1622,14 +1948,14 @@ public final class Activity extends android.app.Activity {
         if(busy&&state.optBoolean("mcp_client_resumable")&&state.optString("mcp_client_expected").startsWith("mcp_client_server:"))outer.addView(button("Pause server stream",()->dispatch("mcp_client_pause")),new LinearLayout.LayoutParams(-1,dp(48)));
         if(page.equals("chat"))applyChatGeometry(geometry);
         outer.setOnApplyWindowInsetsListener((view,insets)->{readContentInsets(insets);view.setPadding(dp(8)+insetLeft,insetTop,dp(8)+insetRight,dp(8)+insetBottom);queueViewport();return insets;});
-        setContentView(scene);showSystemBarAppearance(dark);syncPlatformBack();outer.requestApplyInsets();JSONObject modal=ui.optJSONObject("modal");if(!browserOpen&&modal!=null)modal(modal);else if(!browserOpen&&composerFocus&&draft!=null){draft.requestFocus();draft.setSelection(Math.min(selection,draft.length()));}rendering=false;
+        setContentView(scene);showSystemBarAppearance(dark);syncPlatformBack();outer.requestApplyInsets();JSONObject modal=ui.optJSONObject("modal");if(!browserOpen&&modal!=null)modal(modal);restoreHeldFocus();rememberLayout(ui);rendering=false;
     }
     private void composerChoices(View anchor){
         JSONArray actions=composerActions;if(actions==null||actions.length()==0)return;
         LinearLayout card=column();card.setPadding(dp(6),dp(6),dp(6),dp(6));
         AlertDialog menu=new AlertDialog.Builder(this).setView(card).create();
         try{for(int i=0;i<actions.length();i++){JSONObject action=actions.getJSONObject(i);String event=action.getString("event"),label=action.getString("label");LinearLayout row=row();row.setMinimumHeight(dp(48));row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(12),0,dp(12),0);row.setBackground(submenuPillFace());ImageView glyph=new ImageView(this);glyph.setImageResource(getResources().getIdentifier(action.optString("icon"),"drawable",getPackageName()));glyph.setImageTintList(android.content.res.ColorStateList.valueOf(accent));row.addView(glyph,new LinearLayout.LayoutParams(dp(24),dp(24)));TextView name=label(label,16);name.setPadding(dp(12),0,0,0);row.addView(name,new LinearLayout.LayoutParams(0,-2,1));row.setOnClickListener(v->{menu.dismiss();dispatch(event);});LinearLayout.LayoutParams rowBounds=new LinearLayout.LayoutParams(dp(280),dp(48));rowBounds.bottomMargin=dp(6);card.addView(row,rowBounds);}}catch(JSONException problem){return;}
-        menu.setOnCancelListener(d->{});menu.show();if(menu.getWindow()!=null){menu.getWindow().setBackgroundDrawable(panel(surface,12));}
+        composerMenuDialog=menu;ownDialogBack(menu,()->menu.dismiss());menu.setOnDismissListener(d->{if(composerMenuDialog==menu)composerMenuDialog=null;});menu.show();if(menu.getWindow()!=null){menu.getWindow().setBackgroundDrawable(panel(surface,12));}
     }
     private void applyChatGeometry(JSONObject geometry)throws Exception {
         if(chatBanner==null||activeComposer==null||draft==null)return;
@@ -1641,8 +1967,10 @@ public final class Activity extends android.app.Activity {
         draft.setPadding(dp(8),compact?0:dp(10),dp(8),compact?0:dp(10));draft.setMaxLines(compact?1:3);
     }
     private void monitor(LinearLayout parent,JSONObject model,JSONObject palette)throws Exception{
-        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);
+        StableScroll scroll=scroller();scroll.setFillViewport(true);scroll.setTag("monitor-scroll");
         LinearLayout body=column();body.setPadding(dp(2),dp(4),dp(2),dp(12));scroll.addView(body);parent.addView(scroll,new LinearLayout.LayoutParams(-1,-1));
+        if(monitorScrollY>0)scroll.pin(monitorScrollY);
+        scroll.setOnScrollChangeListener((view,x,y,oldX,oldY)->{if(!scroll.pinning())monitorScrollY=y;});
         TextView subtitle=label(model.optString("subtitle"),13);subtitle.setTextColor(muted);subtitle.setPadding(dp(8),dp(8),dp(8),dp(8));body.addView(subtitle);
         body.addView(button(model.optString("range_label","Average over…"),()->dispatch("monitor:range")));
         LinearLayout ranges=row();ranges.setBaselineAligned(false);int selected=model.optInt("window",10);
@@ -1694,11 +2022,12 @@ public final class Activity extends android.app.Activity {
             Button rootControl=button(pending?"Checking Device root":deviceRootEnabled?"Disable Device root":"Enable Device root",
                 ()->rootAccess(!deviceRootEnabled));rootControl.setEnabled(!pending);rootControl.setAlpha(pending?.55f:1f);content.addView(rootControl);
         }
-        ScrollView scroll=new ScrollView(this);scroll.addView(content);
+        StableScroll scroll=scroller();scroll.setTag("dialog-scroll");scroll.addView(content);
         TextView title=label(model.optString("title"),20);title.setTypeface(proseFont,Typeface.BOLD);title.setBackgroundColor(surface);title.setPadding(dp(24),dp(20),dp(24),dp(12));
         AlertDialog.Builder builder=new AlertDialog.Builder(this).setCustomTitle(title).setView(scroll).setNegativeButton(model.optString("close_label","Close"),(d,w)->dispatch("close"));
         if(profileForm){builder.setPositiveButton("Save",(d,w)->dispatch("profile_save"));}
-        dialog=builder.create();dialog.setOnCancelListener(d->{if(!rendering)dispatch("close");});dialog.show();
+        int saved=pendingDialogScroll;pendingDialogScroll=-1;if(saved>0)scroll.pin(saved);
+        dialog=builder.create();dialogScroll=scroll;dialogIdentity=modalIdentity(model);dialog.setOnCancelListener(d->{if(!rendering&&!backHandling)dispatch("close");});ownDialogBack(dialog,()->{if(!rendering)dispatch("close");});dialog.show();
         for(int id:new int[]{AlertDialog.BUTTON_NEGATIVE,AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEUTRAL}){Button control=dialog.getButton(id);if(control!=null){control.setTextColor(accent);control.setMinHeight(dp(48));if(control.getParent() instanceof View)((View)control.getParent()).setBackgroundColor(surface);}}
         if(dialog.getWindow()!=null)prepareDialogWindow(dialog.getWindow());
 
@@ -1795,7 +2124,7 @@ public final class Activity extends android.app.Activity {
         if(kind.equals("wallpaper_picker")){Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);startActivityForResult(intent,47);return;}
         if(kind.equals("app_usage_settings")){
             try{startActivity(new Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS));}
-            catch(android.content.ActivityNotFoundException|SecurityException unavailable){new AlertDialog.Builder(this).setTitle("Usage settings unavailable").setMessage("This Android device has no handler for Usage access settings. Open system Settings manually; no usage observation was started.").setPositiveButton("Close",null).show();}return;
+            catch(android.content.ActivityNotFoundException|SecurityException unavailable){showNotice(new AlertDialog.Builder(this).setTitle("Usage settings unavailable").setMessage("This Android device has no handler for Usage access settings. Open system Settings manually; no usage observation was started.").setPositiveButton("Close",null));}return;
         }
         if(kind.equals("app_observation")){
             final int token=generation;final JSONObject command=new JSONObject(e.toString());
@@ -2405,7 +2734,7 @@ public final class Activity extends android.app.Activity {
         Uri uri=data.getData();
         if(!"content".equals(uri.getScheme())||uri.getAuthority()==null){if(request==41){String failedTicket=documentTicket;documentTicket="";try{dispatch("document_failure",new JSONObject().put("document_ticket",failedTicket).put("error","Choose a document on the device storage; this URI is unsupported"));}catch(JSONException ignored){}}else Toast.makeText(this,"Choose a document on the device storage; this URI is unsupported",Toast.LENGTH_LONG).show();return;}
         if(request==47){try{getContentResolver().takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);dispatch("wallpaper_result",new JSONObject().put("uri",uri.toString()));}catch(Exception e){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}return;}
-        if(request==43){try{DocumentAccess.requireLocalTree(uri);getContentResolver().takePersistableUriPermission(uri,data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION));dispatch("folder_result",new JSONObject().put("uri",uri.toString()));}catch(Exception e){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}return;}
+        if(request==43){try{if(DocumentAccess.provider(uri)&&DocumentsContract.isTreeUri(uri)){DocumentAccess.ProviderShare.acceptProviderTree(getContentResolver(),uri,data.getFlags());}else{DocumentAccess.requireLocalTree(uri);getContentResolver().takePersistableUriPermission(uri,data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION));}dispatch("folder_result",new JSONObject().put("uri",uri.toString()));}catch(Exception e){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}return;}
         if(request!=41&&request!=45&&request!=46)return;
         final int token=request==41?documentGeneration:generation;final String pickedTicket=request==41?documentTicket:"";if(request==41)documentTicket="";
         workers.execute(()->{try{
@@ -2495,7 +2824,7 @@ public final class Activity extends android.app.Activity {
             documentActive(token,signal);
             File folder=DocumentAccess.directTree(this,e.getString("tree"));
             if(folder!=null)return directDeviceRevision(e,folder,()->deviceActive(token,signal,true,false));
-            Uri tree=Uri.parse(e.getString("tree"));DocumentAccess.requireLocalTree(tree);boolean granted=false;
+            Uri tree=Uri.parse(e.getString("tree"));if(!(DocumentAccess.provider(tree)&&DocumentsContract.isTreeUri(tree)))DocumentAccess.requireLocalTree(tree);boolean granted=false;
             for(android.content.UriPermission grant:getContentResolver().getPersistedUriPermissions())if(grant.getUri().equals(tree)&&grant.isReadPermission()&&grant.isWritePermission())granted=true;
             if(!granted)throw new IOException("Grant read and write permission to this device folder");
             String phase=e.getString("phase");JSONObject result=new JSONObject();
@@ -2610,7 +2939,7 @@ public final class Activity extends android.app.Activity {
             File folder=DocumentAccess.directTree(this,e.getString("tree"));
             if(folder!=null)return directDeviceProject(e,folder,name,write,stream,()->deviceActive(token,signal,true,false));
             Uri tree=Uri.parse(e.getString("tree"));
-            DocumentAccess.requireLocalTree(tree);
+            if(!(DocumentAccess.provider(tree)&&DocumentsContract.isTreeUri(tree)))DocumentAccess.requireLocalTree(tree);
             boolean granted=false;for(android.content.UriPermission grant:getContentResolver().getPersistedUriPermissions())if(grant.getUri().equals(tree)&&grant.isReadPermission()&&(!write||grant.isWritePermission()))granted=true;
             if(!granted)throw new IOException("The original device folder grant is unavailable; pending snapshot retained");
             String rootId=DocumentsContract.getTreeDocumentId(tree),match=null;Set<String> ids=new HashSet<>();
@@ -2765,10 +3094,73 @@ public final class Activity extends android.app.Activity {
     boolean voiceForeground(){return !closed&&!ratePaused;}
     void voiceSessionReady(String session){if(!closed)media.backgroundReady(session);}
     void voiceSessionStopped(String session){if(closed||state==null||!state.optString("voice_consent").equals(session))return;media.stopVoice();try{dispatch("voice_session_stop",new JSONObject().put("voice_session",session));}catch(Exception failure){Toast.makeText(this,"Voice stopped",Toast.LENGTH_LONG).show();}}
-    @Override public boolean onKeyDown(int keyCode,android.view.KeyEvent event){if(android.os.Build.VERSION.SDK_INT<33&&keyCode==android.view.KeyEvent.KEYCODE_BACK&&canNavigateBack){dispatch("back");return true;}return super.onKeyDown(keyCode,event);}
+    @Override public boolean onKeyDown(int keyCode,android.view.KeyEvent event){if(keyCode==android.view.KeyEvent.KEYCODE_BACK&&event.getRepeatCount()==0){handleBack();return true;}return super.onKeyDown(keyCode,event);}
+    @SuppressWarnings("deprecation")
+    @Override public void onBackPressed(){handleBack();}
     @Override protected void onPause(){PackageInstall.pause(this);ratePaused=true;boolean background=state!=null&&VoiceSession.owns(this,state.optString("voice_consent"));if(state!=null&&state.optBoolean("voice_open")&&!background&&!media.permissionPending())dispatch("voice_suspend");media.pause(background);preserveInputs();flushPendingSave();uiStale=true;super.onPause();}
     @Override protected void onStop(){flushPendingSave();super.onStop();}
     @Override protected void onResume(){boolean skipRootRefresh=skipNextDeviceRootResumeRefresh;skipNextDeviceRootResumeRefresh=false;ratePaused=false;media.resume();super.onResume();if(!loopArmed){loopArmed=true;rateHandler.postDelayed(loopTick,15000);}if(state!=null&&!closed){if(!skipRootRefresh)refreshDeviceRoot();deliverPendingAnnouncement();announcePendingProtectionLoss();dispatch("phone_access_status");refreshRateClock();openRequestedConversation();}}
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){super.onConfigurationChanged(configuration);viewportWidth=0;viewportHeight=0;queueViewport();}
     @Override protected void onDestroy(){releasePlatformBack();VoiceSession.release(this);TurnService.detach(this);media.close();closed=true;pageDeadline.clear();resolution.close();try{JSONObject expected=state==null?null:state.optJSONObject("web_expected");if(expected!=null&&!expected.optString("capture_token").isEmpty())Core.call(new JSONObject().put("op","capture_document_cancel").put("ticket",expected.getString("capture_token")));}catch(Exception ignored){}try{if(state!=null){Core.call(new JSONObject().put("op","stream_owner_cancel").put("owner",state.optString("mcp_client_expected")));}}catch(Exception ignored){}try{if(state!=null&&state.has("mcp_client_resume_token")&&!state.isNull("mcp_client_resume_token"))Core.call(new JSONObject().put("op","stream_resume_close").put("token",state.get("mcp_client_resume_token")));}catch(Exception ignored){}cleanupWorkers.shutdownNow();for(Socket socket:cleanupConnections)try{socket.close();}catch(IOException ignored){}rateHandler.removeCallbacksAndMessages(null);stopExecution();generation++;cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}try{Core.call(new JSONObject().put("op","cancel_tool"));}catch(Throwable ignored){}deadlines.shutdownNow();workers.shutdownNow();super.onDestroy();}
+
+    /** Scroll view that restores a saved offset after layout and does not jump to the first field while that restore is in progress. */
+    private final class StableScroll extends ScrollView {
+        private int kept;
+        private boolean pinning;
+        private boolean holdFocus;
+        private boolean correcting;
+        private int pinTries;
+        StableScroll(android.content.Context context){super(context);}
+        boolean pinning(){return pinning;}
+        int kept(){return kept;}
+        void pin(int y){
+            if(y<=0)return;
+            kept=y;pinning=true;holdFocus=true;pinTries=0;
+            setFocusable(true);setFocusableInTouchMode(true);
+            setDescendantFocusability(android.view.ViewGroup.FOCUS_BEFORE_DESCENDANTS);
+            scrollTo(0,y);
+        }
+        private int pinTarget(){
+            View child=getChildCount()>0?getChildAt(0):null;
+            if(child==null||child.getHeight()<=0||getHeight()<=0)return -1;
+            int max=Math.max(0,child.getHeight()-(getHeight()-getPaddingTop()-getPaddingBottom()));
+            if(max==0&&kept>0)return -1;
+            return Math.min(kept,max);
+        }
+        private void applyPin(){
+            if(!pinning||correcting)return;
+            int target=pinTarget();
+            if(target<0){
+                if(pinTries++<12)post(this::applyPin);
+                else {pinning=false;kept=Math.max(0,getScrollY());}
+                return;
+            }
+            if(getScrollY()!=target){
+                correcting=true;scrollTo(0,target);correcting=false;
+            }
+            if(getScrollY()==target){pinning=false;kept=getScrollY();}
+            else if(pinTries++<12)post(this::applyPin);
+            else {pinning=false;kept=Math.max(0,getScrollY());}
+        }
+        @Override protected void onLayout(boolean changed,int l,int t,int r,int b){
+            super.onLayout(changed,l,t,r,b);
+            if(pinning)applyPin();
+        }
+        @Override protected boolean onRequestFocusInDescendants(int direction,android.graphics.Rect previouslyFocusedRect){
+            if(holdFocus)return false;
+            return super.onRequestFocusInDescendants(direction,previouslyFocusedRect);
+        }
+        @Override public boolean requestChildRectangleOnScreen(View child,android.graphics.Rect rectangle,boolean immediate){
+            if(pinning)return false;
+            return super.requestChildRectangleOnScreen(child,rectangle,immediate);
+        }
+        @Override protected void onScrollChanged(int x,int y,int oldX,int oldY){
+            super.onScrollChanged(x,y,oldX,oldY);
+            if(pinning&&!correcting){
+                int target=pinTarget();
+                if(target>=0&&y!=target){correcting=true;scrollTo(0,target);correcting=false;return;}
+            }
+            if(!pinning)kept=y;
+        }
+    }
 }
