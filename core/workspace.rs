@@ -117,7 +117,21 @@ fn provider_stopped(st:&mut Json,reason:&str)->Result<Json>{
 fn callback_text<'a>(value:&'a Json,key:&str)->Option<&'a str>{match get(value,key){Str(text)=>Some(text.as_str()),_=>None}}
 pub(super) fn rows()->Vec<Json>{vec![button("Projects","workspace_projects"),button("Storage","workspace_storage"),button("Tools and servers","mcp_client_menu"),button("Investigation","workspace_research"),button("Programs","workspace_programs"),button("Setup","workspace_setup")]}
 pub(super) fn set_access(st:&mut Json,provider:&str,value:bool){let mut access=get(st,"storage_access").clone();if access==Null{access=obj(vec![]);}put(&mut access,provider,Bool(value));put(st,"storage_access",access);}
-pub(super) fn allowed(st:&Json,provider:&str)->bool{get(get(st,"storage_access"),provider)!=&Bool(false)}
+pub(super) fn allowed(st:&Json,provider:&str)->bool{
+ match get(get(st,"storage_access"),provider){
+  Bool(false)=>false,
+  Str(value)=>!matches!(value.to_ascii_lowercase().as_str(),"false"|"0"|"off"|"no"),
+  _=>true,
+ }
+}
+fn access_flag(value:&Json)->Option<bool>{
+ match value{
+  Bool(flag)=>Some(*flag),
+  Str(text)=>match text.to_ascii_lowercase().as_str(){"true"|"1"|"on"|"yes"=>Some(true),"false"|"0"|"off"|"no"=>Some(false),_=>None},
+  _=>None,
+ }
+}
+fn access_choice(inputs:&Json,key:&str,error:&str)->Result<bool>{access_flag(get(inputs,key)).ok_or_else(||error.to_string())}
 pub(super) fn check_tool(st:&Json,tool:&str)->Result<()>{
  let provider=if tool.starts_with("phone_"){"phone"}else if tool.starts_with("drive_"){"network"}else if tool=="mcp"{"mcp"}else{return Ok(())};
  if !allowed(st,provider){return Err(format!("{} access is off in Workspace → Setup → Access permissions",match provider{"phone"=>"Device storage","network"=>"Network storage",_=>"MCP server"}));}Ok(())
@@ -148,8 +162,8 @@ pub(super) fn modal_for(st:&Json)->Option<Json>{
  "workspace_files"=>popup("Project files",vec![],vec![button("Browse files","files"),button("New or edited text file","editor"),button("Read text","reader"),button("Search files","search")]),
  "workspace_storage"=>{let mut buttons=vec![button("Device storage","phone_locations"),button("Network locations","network_locations")];if provider_controls(){buttons.push(button("Document providers","document_providers"));}popup("Storage",vec![],buttons)},
  "phone_locations"=>{let access=crate::host_fs::process_access();let mut buttons=vec![button("Choose device folder","phone_folder"),button("Browse device files","phone_files"),button("Read device text","phone_reader"),button("New device file","phone_editor"),button("Device text revision","phone_update_editor"),button("Last revision","phone_revision_status"),button("Attach selected file to chat","phone_file")];if access.contains("Windows consent prompt"){buttons.insert(0,button("Request administrator access","device_elevation"));}popup("Device storage",vec![field_ui("location","Selected folder",&text(st,"phone_uri"),"readonly"),field_ui("privilege","Device access",&access,"readonly")],buttons)},
- "network_locations"=>popup("Network locations",vec![field_ui("location","Network folder",&endpoint_summary(&text(get(st,"drive"),"url")),"readonly")],vec![button("Browse network files","drive_list"),button("Read network text","drive_reader"),button("New network file","drive_editor"),button("Network text revision","drive_update_editor"),button("New network folder","drive_folder"),button("Copy text to workspace","drive_copy")]),
- "document_providers"=>popup("Document providers",vec![field_ui("account","File access","Choose an installed document provider or a local file in the device file locations. Provider accounts are managed by the selected app.","readonly")],vec![button("Browse provider documents","cloud_browse")]),
+ "network_locations"=>popup("Network locations",vec![field_ui("location","Network folder",&endpoint_summary(&text(get(st,"drive"),"url")),"readonly"),field_ui("forms","Address forms","WebDAV URL, \\\\server\\share, mapped drive Z:\\folder, or smb://server/share.","readonly")],vec![button("Browse network files","drive_list"),button("Read network text","drive_reader"),button("New network file","drive_editor"),button("Network text revision","drive_update_editor"),button("New network folder","drive_folder"),button("Copy text to workspace","drive_copy")]),
+ "document_providers"=>popup("Document providers",vec![field_ui("account","File access","Choose an installed document provider or a local file in the device file locations. Provider accounts are managed by the selected app.","readonly"),field_ui("shares","Network shares","A provider folder is separate from SMB. SMB shares use smb://server/share in Network locations.","readonly")],vec![button("Browse provider documents","cloud_browse")]),
  "workspace_setup"=>{let mut buttons=vec![button(if cfg!(windows){"Device storage"}else{"Device storage and scope"},"phone_access"),button("Network drive connection","drive_edit")];if provider_controls(){buttons.push(button("Document provider access","cloud_setup"));}buttons.extend([button("MCP connections","mcp_client_connections"),button("Edit active MCP connection","mcp_client_settings"),button("Access permissions","workspace_permissions"),button("Default saves","workspace_defaults")]);popup("Setup",vec![],buttons)},
  "workspace_permissions"=>{let mut fields=vec![field_ui("phone","Device storage access",&setting(st,"phone"),"check"),field_ui("network","Network storage access",&setting(st,"network"),"check")];if provider_controls(){fields.push(field_ui("cloud","Document provider access",&setting(st,"cloud"),"check"));}fields.push(field_ui("mcp","MCP server access",&setting(st,"mcp"),"check"));popup("Access permissions",fields,vec![button("Apply permissions","workspace_access_save")])},
  "workspace_defaults"=>popup("Default saves",vec![field_ui("phone_default","Use selected device folder",if boolean(get(st,"drive"),"phone_default"){"true"}else{"false"},"check"),field_ui("autosave","Save completed replies",if boolean(get(st,"drive"),"autosave"){"true"}else{"false"},"check")],vec![button("Apply default saves","workspace_defaults_save")]),
@@ -180,7 +194,7 @@ pub(super) fn back(st:&mut Json)->bool{
  if let Some(previous)=stack.pop(){put(st,"workspace_stack",Arr(stack));put(st,"dialog",previous);return true;}
  if SECTIONS.contains(&current.as_str())||current=="cloud_setup"{put(st,"dialog",Null);return true;}false
 }
-pub(super) fn handles(action:&str)->bool{retired_provider_route(action)||SECTIONS.contains(&action)||["workspace_access_save","workspace_defaults_save","workspace_create","cloud_setup","cloud_browse","cloud_sign_in","cloud_result","cloud_text_result","cloud_release_result","cloud_read","cloud_open","cloud_copy","cloud_disconnect","cloud_cancel","cloud_failure","project_import","archive_accept","archive_reject"].contains(&action)||action.starts_with("workspace_source_access:")||action.starts_with("workspace_select:")}
+pub(super) fn handles(action:&str)->bool{retired_provider_route(action)||SECTIONS.contains(&action)||["workspace_access_save","workspace_defaults_save","workspace_create","drive_save","cloud_setup","cloud_browse","cloud_sign_in","cloud_result","cloud_text_result","cloud_release_result","cloud_read","cloud_open","cloud_copy","cloud_disconnect","cloud_cancel","cloud_failure","project_import","archive_accept","archive_reject"].contains(&action)||action.starts_with("workspace_source_access:")||action.starts_with("workspace_select:")}
 fn plain_directory_name(name:&str)->bool{
  if name.is_empty()||directory_name_too_long(name)||name.chars().any(|c|c.is_control()||c=='/'||c=='\\'){return false;}
  let mut parts=std::path::Path::new(name).components();
@@ -359,13 +373,63 @@ pub(super) fn cloud_response(inputs:&Json)->&Json{if get(inputs,"cloud_response"
 pub(super) fn cloud_expected(st:&Json,action:&str,inputs:&Json)->bool{
  let owner=get(st,"cloud_expected");let phase=text(owner,"phase");!text(owner,"ticket").is_empty()&&text(owner,"ticket")==text(inputs,"ticket")&&get(owner,"root")==get(st,"approval_root")&&get(owner,"identity")==get(st,"approval_root_identity")&&matches!(phase.as_str(),"select"|"read"|"release")&&match action{"cloud_result"=>phase=="select","cloud_text_result"=>phase=="read","cloud_release_result"=>phase=="release","cloud_cancel"|"cloud_failure"=>true,_=>false}
 }
+fn native_share_form(address:&str)->bool{
+ let lower=address.to_ascii_lowercase();
+ let bytes=address.as_bytes();
+ lower.starts_with("smb://")||address.starts_with("\\\\")||address.starts_with("//")||(bytes.len()>=2&&bytes[0].is_ascii_alphabetic()&&bytes[1]==b':'&&(bytes.len()==2||bytes[2]==b'\\'||bytes[2]==b'/'))
+}
+fn save_drive(st:&mut Json,inputs:&Json)->Result<Json>{
+ let address=text(inputs,"url").trim().to_string();
+ let phone_default=if get(inputs,"phone_default")==&Null{boolean(get(st,"drive"),"phone_default")}else{boolean(inputs,"phone_default")};
+ if phone_default&&text(st,"phone_uri").is_empty(){return Err("Grant a device folder before selecting it as default storage".into());}
+ if address.len()>2048||(address.is_empty()&&!phone_default){return Err("Enter a WebDAV address, \\\\server\\share, a mapped drive such as Z:\\folder, or smb://server/share. A granted device folder can be the default instead.".into());}
+ let mut drive=get(st,"drive").clone();
+ if drive==Null{drive=obj(vec![]);}
+ if native_share_form(&address){
+  crate::network::url(&address,true)?;
+  let tls_name=if get(inputs,"tls_name")!=&Null{text(inputs,"tls_name")}else{text(&drive,"tls_name")};
+  if !tls_name.trim().is_empty(){return Err("A certificate hostname applies to HTTPS WebDAV. Clear it before saving a Windows share, mapped drive, or SMB address.".into());}
+  let smb=address.to_ascii_lowercase().starts_with("smb://");
+  if smb{
+   let key=if get(inputs,"key")!=&Null{text(inputs,"key")}else{text(&drive,"key")};
+   if !key.is_empty(){return Err("An access key is for WebDAV. Clear it and use the username and password for an SMB address.".into());}
+   let user=if get(inputs,"user")!=&Null{text(inputs,"user")}else{text(&drive,"user")};
+   let password=if get(inputs,"password")!=&Null{text(inputs,"password")}else{text(&drive,"password")};
+   if user.trim().is_empty()||password.is_empty(){return Err("SMB share needs a username and password".into());}
+  }
+  for key in ["user","password","phone_default","autosave"]{if get(inputs,key)!=&Null{put(&mut drive,key,get(inputs,key).clone());}}
+  if smb{put(&mut drive,"key",s(""));put(&mut drive,"auth_header",s(""));put(&mut drive,"auth_prefix",s(""));}
+  else{for key in ["key","auth_header","auth_prefix"]{if get(inputs,key)!=&Null{put(&mut drive,key,get(inputs,key).clone());}}}
+  put(&mut drive,"plain",Bool(true));
+  put(&mut drive,"tls_name",s(""));
+  put(&mut drive,"oauth_enabled",Bool(false));
+  put(&mut drive,"url",s(&address));
+  let mut manual=drive.clone();
+  put(&mut manual,"oauth_enabled",Bool(false));
+  crate::network::storage_authorization(&manual)?;
+ }else{
+  let address=if address.is_empty(){String::new()}else if address.contains("://"){address}else{format!("{}://{}",if boolean(inputs,"plain"){"http"}else{"https"},address)};
+  if !address.is_empty(){let mut probe=crate::network::wire(&address,boolean(inputs,"plain"),"GET","",vec![])?;crate::network::tls_identity(&mut probe,&text(inputs,"tls_name"))?;}
+  for key in ["tls_name","user","password","key","auth_header","auth_prefix","plain","phone_default","autosave"]{if get(inputs,key)!=&Null{put(&mut drive,key,get(inputs,key).clone());}}
+  put(&mut drive,"url",s(&address));
+  let mut manual=drive.clone();
+  put(&mut manual,"oauth_enabled",Bool(false));
+  crate::network::storage_authorization(&manual)?;
+ }
+ if get(inputs,"access")!=&Null{set_access(st,"network",boolean(inputs,"access"));}
+ put(st,"drive",drive);
+ if !back(st){put(st,"dialog",Null);}
+ put(st,"notice",s("Network storage settings saved"));
+ Ok(Null)
+}
 pub(super) fn event(st:&mut Json,action:&str,inputs:&Json,root:&str)->Result<Json>{
  migrate_saved_routes(st);
  if action=="cloud_release_result"{if !cloud_expected(st,action,inputs){return Ok(Null);}let response=cloud_response(inputs);let mut retained=document_grants(st);if let Arr(released)=get(response,"released"){for item in released{if retained.is_empty(){break;}if let Some(pos)=retained.iter().position(|uri|uri==item){retained.remove(pos);}}}let failed=!retained.is_empty();let notice=if failed{"Some selected document grants could not be released; use Remove selected document grants to retry. Access remains off."}else{"Selected document grants removed; unrelated folder grants retained"};let mut candidate=st.clone();put(&mut candidate,"cloud_grants",Arr(retained));put(&mut candidate,"cloud_expected",Null);put(&mut candidate,"notice",s(notice));put(&mut candidate,"notice_error",Bool(failed));if persisted_bytes(&candidate)>SAVED_STATE_LIMIT.min(PLATFORM_SAVE_LIMIT){put(st,"cloud_expected",Null);return provider_stopped(st,"Document grant update does not fit saved state; the previous grant list is unchanged");}*st=candidate;return Ok(Null);}
- if let Some(provider)=action.strip_prefix("workspace_source_access:"){if !["phone","cloud"].contains(&provider){return Err("Choose a storage source".into());}let required=if provider=="phone"{"phone_access"}else{"cloud_setup"};if text(st,"dialog")!=required{return Err("Open the source setup first".into());}let Bool(value)=get(inputs,"access")else{return Err("Choose the source access toggle".into());};set_access(st,provider,*value);return Ok(obj(vec![("kind",s("storage_policy"))]));}
+ if let Some(provider)=action.strip_prefix("workspace_source_access:"){if !["phone","cloud","network"].contains(&provider){return Err("Choose a storage source".into());}let required=match provider{"phone"=>"phone_access","cloud"=>"cloud_setup",_=>"network_locations"};if text(st,"dialog")!=required{return Err("Open the source setup first".into());}let value=access_choice(inputs,"access","Choose the source access toggle")?;set_access(st,provider,value);return Ok(obj(vec![("kind",s("storage_policy"))]));}
  if SECTIONS.contains(&action)||action=="cloud_setup"||retired_provider_route(action){put(st,"edit",obj(vec![]));put(st,"dialog",s(legacy_route(action)));return Ok(Null);}
  match action{
- "workspace_access_save"=>{if text(st,"dialog")!="workspace_permissions"{return Err("Open source access permissions first".into());}let mut access=obj(vec![]);let mut keys=vec!["phone","network","mcp"];if provider_controls(){keys.insert(2,"cloud");}for key in keys{let Bool(value)=get(inputs,key)else{return Err("Choose each source access toggle".into());};put(&mut access,key,Bool(*value));}if !provider_controls(){if get(get(st,"storage_access"),"cloud")!=&Null{put(&mut access,"cloud",get(get(st,"storage_access"),"cloud").clone());}}put(st,"storage_access",access);put(st,"notice",s("Source access permissions applied; connection settings retained"));return Ok(obj(vec![("kind",s("storage_policy"))]));},
+ "drive_save"=>return save_drive(st,inputs),
+ "workspace_access_save"=>{if text(st,"dialog")!="workspace_permissions"{return Err("Open source access permissions first".into());}let mut access=obj(vec![]);let mut keys=vec!["phone","network","mcp"];if provider_controls(){keys.insert(2,"cloud");}for key in keys{let value=access_choice(inputs,key,"Choose each source access toggle")?;put(&mut access,key,Bool(value));}if !provider_controls(){let cloud=get(get(st,"storage_access"),"cloud");if cloud!=&Null{if let Some(flag)=access_flag(cloud){put(&mut access,"cloud",Bool(flag));}else{put(&mut access,"cloud",cloud.clone());}}}put(st,"storage_access",access);put(st,"notice",s("Source access permissions applied; connection settings retained"));return Ok(obj(vec![("kind",s("storage_policy"))]));},
  "workspace_defaults_save"=>{if text(st,"dialog")!="workspace_defaults"{return Err("Open Default saves first".into());}let phone=boolean(inputs,"phone_default");if phone&&text(st,"phone_uri").is_empty(){return Err("Select a device folder in Setup first".into());}if !phone{drive_root(st)?;}let mut drive=get(st,"drive").clone();if drive==Null{drive=obj(vec![]);}put(&mut drive,"phone_default",Bool(phone));put(&mut drive,"autosave",Bool(boolean(inputs,"autosave")));put(st,"drive",drive);put(st,"notice",s("Default saves applied"));},
  "workspace_create"=>{
  if text(st,"dialog")!="workspace_new"||interaction::locked(st)||get(st,"pending")!=&Null||get(st,"mcp_client_pending")!=&Null||get(st,"project_transfer")!=&Null{return Err("Open New workspace after the current operation finishes".into());}let name=text(inputs,"name").trim().to_string();if name.is_empty()||name.len()>128||name.chars().any(char::is_control){return Err("Enter a workspace name of1–128 UTF-8 bytes".into());}let existing=match get(st,"workspaces"){Arr(items)=>items.as_slice(),_=>&[]};if existing.len()>=32{return Err("The workspace list holds32 locations".into());}let mut list=existing.to_vec();

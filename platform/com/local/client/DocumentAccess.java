@@ -1818,7 +1818,7 @@ final class DocumentAccess {
                     return;
                 }
             }
-            throw new IOException("The selected device folder grant is unavailable");
+            throw new IOException(allowProvider?"The selected document-provider folder grant is unavailable":"The selected device folder grant is unavailable");
         }
 
         private Uri uri(String id) { return DocumentsContract.buildDocumentUriUsingTree(tree,id); }
@@ -3504,5 +3504,70 @@ final class DocumentAccess {
             if(!failed)released.put(value);
         }
         return released;
+    }
+
+    static void requireProviderTree(Uri uri)throws IOException {
+        if(!valid(uri)||!DocumentsContract.isTreeUri(uri))throw new IOException("Choose a valid document-provider folder first");
+        if(localStorageAuthority(uri.getAuthority())||"media".equals(uri.getAuthority()))
+            throw new IOException("Choose a document-provider folder. Device storage stays in device folders.");
+    }
+
+    /** Provider-backed folders. Local device trees stay on requireLocalTree. */
+    static final class ProviderShare {
+        private ProviderShare() {}
+
+        static Intent openTree() {
+            Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION|Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+            return intent;
+        }
+
+        static void acceptProviderTree(ContentResolver resolver,Uri uri,int flags)throws IOException {
+            requireProviderTree(uri);
+            int keep=flags&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            if((keep&Intent.FLAG_GRANT_READ_URI_PERMISSION)==0)throw new IOException("The selected document-provider folder grant is unavailable");
+            resolver.takePersistableUriPermission(uri,keep);
+        }
+
+        static JSONArray list(ContentResolver resolver,Uri uri,CancellationSignal signal)throws Exception {
+            Tree tree=new Tree(resolver,uri,false,signal,()->{},true);
+            return tree.list(tree.root);
+        }
+
+        static byte[] read(ContentResolver resolver,Uri uri,String path,CancellationSignal signal)throws Exception {
+            Tree tree=new Tree(resolver,uri,false,signal,()->{},true);
+            try(InputStream in=tree.input(tree.resolve(path))){
+                ByteArrayOutputStream out=new ByteArrayOutputStream();
+                byte[] buf=new byte[8192];
+                int total=0,n;
+                while((n=in.read(buf))>=0){
+                    total+=n;
+                    if(total>1024*1024)throw new IOException("Provider file exceeds 1 MiB");
+                    out.write(buf,0,n);
+                }
+                return out.toByteArray();
+            }
+        }
+
+        static void writeNew(ContentResolver resolver,Uri uri,String path,byte[] bytes,CancellationSignal signal)throws Exception {
+            if(bytes==null||bytes.length>1024*1024)throw new IOException("Provider file exceeds 1 MiB");
+            int slash=path.lastIndexOf('/');
+            if(slash==path.length()-1)throw new IOException("Enter a file path inside the provider folder");
+            String parentPath=slash<0?"":path.substring(0,slash);
+            String name=slash<0?path:path.substring(slash+1);
+            Tree tree=new Tree(resolver,uri,true,signal,()->{},true);
+            String parent=parentPath.isEmpty()?tree.root:tree.resolve(parentPath);
+            tree.writeFresh(tree.create(parent,name,"text/plain"),new ByteArrayInputStream(bytes));
+        }
+
+        static void mkdir(ContentResolver resolver,Uri uri,String path,CancellationSignal signal)throws Exception {
+            int slash=path.lastIndexOf('/');
+            if(slash==path.length()-1)throw new IOException("Enter a folder name inside the provider folder");
+            String parentPath=slash<0?"":path.substring(0,slash);
+            String name=slash<0?path:path.substring(slash+1);
+            Tree tree=new Tree(resolver,uri,true,signal,()->{},true);
+            String parent=parentPath.isEmpty()?tree.root:tree.resolve(parentPath);
+            tree.create(parent,name,DocumentsContract.Document.MIME_TYPE_DIR);
+        }
     }
 }
