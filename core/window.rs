@@ -190,6 +190,7 @@ unsafe extern "system" {
     fn CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, data: *const u8) -> isize;
     fn SelectObject(hdc: isize, object: isize) -> isize;
     fn DeleteObject(object: isize) -> i32;
+    fn DeleteDC(hdc: isize) -> i32;
     fn BitBlt(dst: isize, x: i32, y: i32, w: i32, h: i32, src: isize, sx: i32, sy: i32, rop: u32) -> i32;
     fn SetTextColor(hdc: isize, color: u32) -> u32;
     fn SetBkColor(hdc: isize, color: u32) -> u32;
@@ -257,6 +258,24 @@ struct OpenFile {
 /// Whether the window is open, so a file can be asked for.
 pub fn showing() -> bool {
     FRAME.load(Ordering::Relaxed) != 0
+}
+
+/// Lay out a saved surface with the real composer and write that report.
+/// `showing` does not call this, and neither does the file-picker check.
+pub fn write_scene_report() -> Result<()> {
+    let source = std::env::var("RLLM_SCENE_UI").map_err(|_| "RLLM_SCENE_UI is not set".to_string())?;
+    let dest = std::env::var("RLLM_SCENE_OUT").map_err(|_| "RLLM_SCENE_OUT is not set".to_string())?;
+    if source.is_empty() || dest.is_empty() {
+        return Err("RLLM_SCENE_UI and RLLM_SCENE_OUT must name files".into());
+    }
+    let report = match std::fs::read_to_string(&source) {
+        Ok(raw) => match super::parse(raw.trim()) {
+            Ok(ui) => scene_report(&ui),
+            Err(error) => format!("scene: ui did not parse: {error}\n"),
+        },
+        Err(error) => format!("scene: ui was not read: {error}\n"),
+    };
+    std::fs::write(&dest, report).map_err(|error| format!("{dest}: {error}"))
 }
 
 /// What the file dialog is asked to offer.
@@ -402,6 +421,11 @@ fn file_dialog(title: &str, filter: &str, name: &str, saving: bool) -> Result<Op
     }
 }
 
+struct VerifyChoice {
+    key: String,
+    expanded: bool,
+}
+
 struct App {
     state: Json,
     ui: Json,
@@ -449,6 +473,10 @@ struct App {
     walls: BTreeMap<String, Vec<Picture>>,
     brush: isize,
     look_key: String,
+    /// Choices for verification sections. A refresh replaces the surface from
+    /// the core, which stores expanded as false, so the open section is kept
+    /// here for as long as that conversation stays open.
+    verify: BTreeMap<String, BTreeMap<usize, VerifyChoice>>,
 }
 
 // The window lives on the thread that created it; the lock only guards against
@@ -883,8 +911,147 @@ fn commit_field_text(app: &mut App, hwnd: isize) {
     app.field_sync.insert(key, live);
 }
 
+fn verification_key(message: &Json) -> String {
+    let section = get(message, "verification_section");
+    if !matches!(section, super::Obj(_)) {
+        return String::new();
+    }
+    let body = text(section, "body");
+    let head: String = body.chars().take(48).collect();
+    format!("{}|{}|{}|{head}", text(message, "role"), text(section, "title"), body.chars().count())
+}
+
+fn apply_verification(ui: &mut Json, choices: &BTreeMap<String, BTreeMap<usize, VerifyChoice>>) {
+    let id = text(ui, "conversation_id");
+    let Some(chosen) = choices.get(&id) else { return };
+    let mut messages = rows(ui, "messages");
+    let mut changed = false;
+    for (index, message) in messages.iter_mut().enumerate() {
+        let Some(choice) = chosen.get(&index) else { continue };
+        if choice.key.is_empty() || verification_key(message) != choice.key {
+            continue;
+        }
+        let section = get(message, "verification_section");
+        if !matches!(section, super::Obj(_)) || super::boolean(section, "expanded") == choice.expanded {
+            continue;
+        }
+        let mut section = section.clone();
+        put(&mut section, "expanded", Bool(choice.expanded));
+        put(message, "verification_section", section);
+        changed = true;
+    }
+    if changed {
+        put(ui, "messages", super::Arr(messages));
+    }
+}
+
+fn toggle_verification(ui: &Json, choices: &mut BTreeMap<String, BTreeMap<usize, VerifyChoice>>, index: usize) {
+    let id = text(ui, "conversation_id");
+    let messages = rows(ui, "messages");
+    let Some(message) = messages.get(index) else { return };
+    let key = verification_key(message);
+    if key.is_empty() {
+        return;
+    }
+    let current = choices.get(&id).and_then(|map| map.get(&index)).filter(|choice| choice.key == key).map(|choice| choice.expanded).unwrap_or_else(|| super::boolean(get(message, "verification_section"), "expanded"));
+    choices.entry(id).or_default().insert(index, VerifyChoice { key, expanded: !current });
+}
+
+fn scene_has(scene: &Scene, needle: &str) -> bool {
+    !needle.is_empty() && scene.items.iter().any(|item| matches!(item, Item::Text { value, .. } if value.contains(needle)))
+}
+
+fn scene_hits(scene: &Scene) -> Vec<String> {
+    scene.hits.iter().filter(|hit| hit.action.starts_with("verify_toggle:")).map(|hit| hit.action.clone()).collect()
+}
+
+fn lay_scene(dc: isize, fonts: &[isize; FONTS], lines: &[i32; FONTS], ui: &Json, memo: &mut BTreeMap<(u64, usize, i32), i32>) -> Scene {
+    let mut gauge = Gauge { dc, fonts: *fonts, lines: *lines, memo };
+    let view = View {
+        ui,
+        profile_form: false,
+        width: 1400,
+        height: 4000,
+        dpi: 96,
+        scroll: 0,
+        stick: false,
+        modal_scroll: 0,
+        page_at: 0,
+        draft_lines: 1,
+        working: false,
+        menu: false,
+        note: "",
+    };
+    compose(&view, &mut gauge)
+}
+
+/// Run the same composer the window paints with, on a memory surface. Collapsed,
+/// then expanded, then again after the surface is replaced the way a refresh does.
+fn scene_report(ui: &Json) -> String {
+    let dc = unsafe { CreateCompatibleDC(0) };
+    if dc == 0 {
+        return "scene: no drawing surface\n".into();
+    }
+    let zoom = match super::number(get(ui, "appearance"), "scale") {
+        0 => 100,
+        value => value.clamp(100, 200) as i32,
+    };
+    let face = wide(&face(ui));
+    let mut fonts = [0isize; FONTS];
+    let mut lines = [16i32; FONTS];
+    for (index, (size, weight)) in FACES.iter().enumerate() {
+        let tall = px(*size, 96) * zoom / 100;
+        fonts[index] = unsafe { CreateFontW(-tall, 0, 0, 0, *weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) };
+        let mut metrics = [0i32; 16];
+        unsafe {
+            let old = SelectObject(dc, fonts[index]);
+            GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, old);
+        }
+        lines[index] = metrics[0].max(tall);
+    }
+    let mut memo = BTreeMap::new();
+    let messages = rows(ui, "messages");
+    let index = messages.iter().position(|message| !verification_key(message).is_empty());
+    let body = index.and_then(|index| messages.get(index)).map(|message| text(get(message, "verification_section"), "body")).unwrap_or_default();
+    let sections = messages.iter().filter(|message| !verification_key(message).is_empty()).count();
+    let mut choices = BTreeMap::new();
+    let collapsed = lay_scene(dc, &fonts, &lines, ui, &mut memo);
+    let mut opened = ui.clone();
+    if let Some(index) = index {
+        toggle_verification(ui, &mut choices, index);
+        apply_verification(&mut opened, &choices);
+    }
+    let expanded = lay_scene(dc, &fonts, &lines, &opened, &mut memo);
+    let mut refreshed = ui.clone();
+    apply_verification(&mut refreshed, &choices);
+    let refresh = lay_scene(dc, &fonts, &lines, &refreshed, &mut memo);
+    for font in fonts {
+        if font != 0 {
+            unsafe { DeleteObject(font); }
+        }
+    }
+    unsafe { DeleteDC(dc); }
+    let line = |name: &str, scene: &Scene| {
+        format!(
+            "{name} hits {} plus {} minus {} body {}\n",
+            scene_hits(scene).join(","),
+            scene_has(scene, "+ Verification"),
+            scene_has(scene, "- Verification"),
+            scene_has(scene, &body)
+        )
+    };
+    format!(
+        "sections {sections}\n{}{}{}",
+        line("collapsed", &collapsed),
+        line("expanded", &expanded),
+        line("refresh", &refresh)
+    )
+}
+
 /// Arrange the scene for the current size and move the text boxes onto it.
 fn place(app: &mut App) {
+    apply_verification(&mut app.ui, &app.verify);
     let mut memo = std::mem::take(&mut app.memo);
     let page = text(&app.ui, "page");
     // Remember the offset before compose. An unmeasured pass reports no content
@@ -1421,7 +1588,7 @@ fn activate(action: String) {
     if action.is_empty() {
         return;
     }
-    let own = matches!(action.as_str(), "menu:open" | "menu:close" | "latest" | "page:prev" | "page:next") || action.starts_with("check:") || action.starts_with("choice:");
+    let own = matches!(action.as_str(), "menu:open" | "menu:close" | "latest" | "page:prev" | "page:next") || action.starts_with("check:") || action.starts_with("choice:") || action.starts_with("verify_toggle:");
     if !own {
         launch(action);
         return;
@@ -1450,6 +1617,8 @@ fn activate(action: String) {
                     alter_field(&mut app.ui, key, |value| if value == "true" { "false".into() } else { "true".into() });
                 } else if let Some((key, value)) = action.strip_prefix("choice:").and_then(|rest| rest.split_once(':')) {
                     alter_field(&mut app.ui, key, |_| value.to_string());
+                } else if let Some(index) = action.strip_prefix("verify_toggle:").and_then(|raw| raw.parse::<usize>().ok()) {
+                    toggle_verification(&app.ui, &mut app.verify, index);
                 }
             }
         }
@@ -2162,6 +2331,7 @@ pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
         walls: BTreeMap::new(),
         brush: 0,
         look_key: String::new(),
+        verify: BTreeMap::new(),
     };
     tune(&mut app);
     app.draft = make_edit(&app, true, false, "Ask anything");

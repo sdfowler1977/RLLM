@@ -6847,6 +6847,7 @@ fn main() {
         || has_flag(&args, "--tls-self-check")
         || has_flag(&args, "--self-continue")
         || has_flag(&args, "--write-icon")
+        || has_flag(&args, "--scene-report")
     {
         attach_parent_console();
     }
@@ -6944,6 +6945,10 @@ fn parse_stdio_request(line: &str) -> Result<Json> {
 }
 
 fn run(args: &[std::ffi::OsString]) -> Result<()> {
+    #[cfg(windows)]
+    if has_flag(args, "--scene-report") {
+        return window::write_scene_report();
+    }
     #[cfg(windows)]
     if let Some(path) = option_path(args, "--write-icon")? {
         return std::fs::write(&path, window::icon_file()?).map_err(|error| format!("{}: {error}", path.display()));
