@@ -69,8 +69,16 @@ struct Transfer {
     open_call: Option<Json>,
     call_input: String,
     call_block: Option<usize>,
+    activity: u64,
 }
 impl Transfer {
+    fn progressed(&mut self) { self.activity = self.activity.saturating_add(1); }
+    fn set_finish_reason(&mut self, reason: &str) {
+        if !reason.is_empty() && self.finish_reason.as_deref() != Some(reason) {
+            self.progressed();
+        }
+        self.finish_reason = Some(reason.to_string());
+    }
     fn request_id(&self)->Result<Json>{super::mcp_identity::captured(self.control.as_ref().ok_or("MCP request binding unavailable")?)?.ok_or("MCP GET has no client request ID".into())}
     fn server_observation(&self)->Json {
         if !self.server_stream { return Null; }
@@ -124,6 +132,7 @@ impl Transfer {
                 if block_kind=="server_tool_use" {return Err("Provider-hosted tool blocks require their configured hosted workflow".into());}
                 if block_kind=="tool_use" {
                     self.open_call=Some(block.clone());self.call_input.clear();self.call_block=Some(index);
+                    self.progressed();
                 }
                 let text=block_kind=="text";
                 if text {
@@ -144,6 +153,7 @@ impl Transfer {
                     let fragment=field(delta,"partial_json")?;
                     self.call_input.try_reserve(fragment.len()).map_err(|_| STREAM_MEMORY)?;
                     self.call_input.push_str(fragment);
+                    if !fragment.is_empty() { self.progressed(); }
                 }
                 else if is_text && ["thinking_delta","signature_delta"].contains(&kind) {return Err("Non-text delta does not belong to a text block".into());}
                 // Other typed deltas are not promoted to generated text or tools.
@@ -172,7 +182,7 @@ impl Transfer {
                 if self.message.is_none() || self.block.is_some() {return Err("Unexpected Messages message delta".into());}
                 self.message_delta=true;
                 let delta=record.get("delta")?;
-                if let Ok(reason)=delta.get("stop_reason") {if reason!=&Null {let reason=reason.text()?;if reason.is_empty() || reason.len()>128 {return Err("Invalid Messages stop reason".into());}self.finish_reason=Some(reason.to_string());}}
+                if let Ok(reason)=delta.get("stop_reason") {if reason!=&Null {let reason=reason.text()?;if reason.is_empty() || reason.len()>128 {return Err("Invalid Messages stop reason".into());}self.set_finish_reason(reason);}}
                 if let Ok(usage)=record.get("usage") {self.message_usage(usage)?;}
             },
             "message_stop" => {
@@ -236,6 +246,7 @@ impl Transfer {
                     if part.get("functionCall").is_ok() {
                         self.flush_content_text()?;
                         self.native_calls.push(part.clone());
+                        self.progressed();
                     }
                 }
             }
@@ -243,7 +254,7 @@ impl Transfer {
                 if reason!=&Null && !reason.text()?.is_empty() && reason.text()?!="FINISH_REASON_UNSPECIFIED" {
                     let reason=reason.text()?;
                     if !["STOP","MAX_TOKENS"].contains(&reason) {return Err(format!("Content response stopped without a supported text completion: {reason}"));}
-                    self.finish_reason=Some(reason.to_string());
+                    self.set_finish_reason(reason);
                 }
             }
         }
@@ -343,6 +354,7 @@ impl Transfer {
         self.cursor_event();Ok(())
     }
     fn append(&mut self, content: &str) -> Result<()> {
+        if !content.is_empty() { self.progressed(); }
         self.text.try_reserve(content.len()).map_err(|_| STREAM_MEMORY)?;
         self.text.push_str(content); Ok(())
     }
@@ -406,8 +418,10 @@ impl Transfer {
             }
             if let Ok(content) = delta.get("content") {if content != &Null {self.append(content.text()?)?;}}
             if delta.get("function_call").is_ok_and(|call| call != &Null){return Err(super::provider_calls::rejected("Legacy streamed function_call is not a supported proposal".into()));}
-            if let Ok(calls)=delta.get("tool_calls"){self.call_fragments.append(calls)?;}
-            if let Ok(reason) = choice.get("finish_reason") {if reason != &Null {self.finish_reason=Some(reason.text()?.to_string());}}
+            if let Ok(calls)=delta.get("tool_calls"){
+                if self.call_fragments.append(calls)? { self.progressed(); }
+            }
+            if let Ok(reason) = choice.get("finish_reason") {if reason != &Null {self.set_finish_reason(reason.text()?);}}
         }
         if let Ok(usage) = record.get("usage") {if matches!(usage,Obj(_)) {self.usage=Some(usage.clone());}}
         Ok(())
@@ -463,6 +477,7 @@ impl Transfer {
             }
             if let Ok(calls)=message.get("tool_calls") {if calls!=&Null {for call in calls.array()? {
                 self.native_calls.push(call.clone());
+                self.progressed();
             }}}
         }
         match record.get("done") {
@@ -1586,6 +1601,7 @@ pub fn operation(v: &Json) -> Result<Json> {
             return Ok(obj(completion));
         }
         let previous = transfer.text.len();
+        let prior_activity = transfer.activity;
         let prior_observation = transfer.server_observation();
         let bytes=network::unbase64(field(v,"data")?)?;
         if let Err(error)=transfer.feed(&bytes) {
@@ -1598,12 +1614,12 @@ pub fn operation(v: &Json) -> Result<Json> {
                 } else {
                     transfer.server_observation()
                 };
-                return Ok(obj(vec![("delta",s("")),("complete",Bool(false)),("error",s(&error)),("cleanup",cleanup),("observation",observation)]));
+                return Ok(obj(vec![("delta",s("")),("complete",Bool(false)),("error",s(&error)),("cleanup",cleanup),("observation",observation),("active",Bool(transfer.activity!=prior_activity))]));
             }
-            return Ok(obj(vec![("delta",s(&transfer.text[previous..])),("complete",Bool(false)),("error",s(&error))]));
+            return Ok(obj(vec![("delta",s(&transfer.text[previous..])),("complete",Bool(false)),("error",s(&error)),("active",Bool(transfer.activity!=prior_activity))]));
         }
         let controls=std::mem::take(&mut transfer.controls);
-        Ok(obj(vec![("delta",s(&transfer.text[previous..])),("complete",Bool(transfer.framed())),("controls",Arr(controls)),("observation",transfer.server_observation())]))
+        Ok(obj(vec![("delta",s(&transfer.text[previous..])),("complete",Bool(transfer.framed())),("controls",Arr(controls)),("observation",transfer.server_observation()),("active",Bool(transfer.activity!=prior_activity))]))
     })();
     if action=="stream_finish"&&result.is_ok()&&sessions.entries.get(&id).map(|t|t.resumable&&!t.cursor.is_empty()&&t.resumes<4&&t.resume_until.map(|u|std::time::Instant::now()<u).unwrap_or(false)).unwrap_or(false){
         let owner=sessions.entries[&id].control.as_ref().unwrap().get("owner")?.clone();return suspend(&mut sessions,id,&owner,false);

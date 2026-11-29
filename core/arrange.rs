@@ -646,6 +646,29 @@ fn dialog(pen: &mut Pen, view: &View, scene: &mut Scene) {
     pen.button([right - size, base, size, high], &close, "close", Style::Ghost, true);
 }
 
+struct VerifyRow {
+    title: String,
+    expanded: bool,
+    body: String,
+    row: i32,
+    body_height: i32,
+}
+
+/// A message carries a verification section only after a parallel check. Other
+/// messages stay the height they had before that section existed.
+fn verify_row(pen: &mut Pen, message: &Json, inner: i32) -> Option<VerifyRow> {
+    let section = get(message, "verification_section");
+    if !matches!(section, crate::Obj(_)) {
+        return None;
+    }
+    let title = caption(&text(section, "title"), "Verification");
+    let expanded = boolean(section, "expanded");
+    let body = text(section, "body");
+    let row = (pen.ruler.line(LABEL) + pen.d(16)).max(pen.d(36));
+    let body_height = if expanded && !body.is_empty() { pen.ruler.height(BODY, &body, inner) } else { 0 };
+    Some(VerifyRow { title, expanded, body, row, body_height })
+}
+
 fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: [i32; 2]) {
     let pal = pen.pal;
     let ui = view.ui;
@@ -756,12 +779,23 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
     let mut blocks = Vec::with_capacity(messages.len());
     let mut total = pen.d(6);
     for message in &messages {
-        let content = text(message, "content");
+        let verify = verify_row(pen, message, inner);
+        let mut content = text(message, "content");
+        // The saved reply may also include the same verification record.
+        if let Some(row) = verify.as_ref().filter(|row| !row.body.is_empty()) {
+            if let Some(reply) = content.strip_suffix(&row.body).and_then(|text| text.strip_suffix("\n\n")) {
+                content.truncate(reply.len());
+            }
+        }
         let shown = if content.is_empty() { "…".to_string() } else { content };
         let body = pen.ruler.height(BODY, &shown, inner);
         let extra = rows(message, "attachments").len() as i32 * (small + pen.d(2));
-        let block = pen.d(10) + role + pen.d(4) + body + extra + pen.d(12);
-        blocks.push((block, body, shown));
+        let verify_extra = verify.as_ref().map_or(0, |row| {
+            let detail = if row.body_height > 0 { pen.d(4) + row.body_height } else { 0 };
+            pen.d(4) + row.row + detail
+        });
+        let block = pen.d(10) + role + pen.d(4) + body + extra + verify_extra + pen.d(12);
+        blocks.push((block, body, shown, verify));
         total += block + gap;
     }
     let files = rows(ui, "service_artifacts");
@@ -773,7 +807,7 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
     pen.clip(Some([window[0], window[1], window[0] + window[2], window[1] + window[3]]));
     let mut y = window[1] + pen.d(6) - scroll;
     for (index, message) in messages.iter().enumerate() {
-        let (block, body, shown) = &blocks[index];
+        let (block, body, shown, verify) = &blocks[index];
         let area = [cx, y, wide, *block];
         if pen.visible(area) {
             let user = text(message, "role") == "user";
@@ -791,6 +825,19 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
                 let name = format!("Image: {} · {}×{}", text(&image, "name"), number(&image, "width"), number(&image, "height"));
                 pen.text([cx + pad, below, inner, small + pen.d(2)], SMALL, pal.muted, &name, 0);
                 below += small + pen.d(2);
+            }
+            if let Some(verify) = verify {
+                let row_y = below + pen.d(4);
+                let row = [cx + pad, row_y, inner, verify.row];
+                pen.fill(row, 8, pal.card);
+                pen.edge(row, 8, pal.border);
+                // Later than the bubble hit, so the control takes the click.
+                pen.hit(row, &format!("verify_toggle:{index}"), 8, true);
+                let mark = if verify.expanded { "-" } else { "+" };
+                pen.text([row[0] + pen.d(10), row_y + pen.d(4), inner - pen.d(20), verify.row - pen.d(8)], LABEL, pal.accent, &format!("{mark} {}", verify.title), 0);
+                if verify.body_height > 0 {
+                    pen.text([cx + pad, row_y + verify.row + pen.d(4), inner, verify.body_height], BODY, pal.ink, &verify.body, WRAP);
+                }
             }
         }
         y += block + gap;

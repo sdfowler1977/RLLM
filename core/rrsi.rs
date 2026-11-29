@@ -70,7 +70,8 @@ const EDIT_KEYS: &[&str] = &[
 ];
 const POLICY_KEYS: &[&str] = &["edit_budget", "noise_floor", "cost_known", "decision"];
 // Optional fields for a candidate pool, its worktree commit, the split scores,
-// and the cost bound recorded with the decision. An older row omits them and still seals.
+// the cost bound recorded with the decision, and notes attached by the two-level
+// harness. An older row omits them and still seals.
 const SPLIT_KEYS: &[&str] = &[
     "pool_status",
     "branch",
@@ -94,6 +95,10 @@ const SPLIT_KEYS: &[&str] = &[
     "accept_reason",
     "reward",
     "budget_penalty",
+    "deliverable",
+    "reflection",
+    "invariant",
+    "domain_scope",
 ];
 /// A control row is sealed with the ledger line and is not a trial.
 /// `stop` is the only marker. The record schema allows it on every row and requires nothing when it is absent.
@@ -338,7 +343,11 @@ fn validate_split(value: &Json) -> Result<()> {
         }
     }
     bounded_row_text(value, "evolve_shape", 80)?;
-    bounded_row_text(value, "ood_shape", 80)
+    bounded_row_text(value, "ood_shape", 80)?;
+    for key in ["deliverable", "reflection", "invariant", "domain_scope"] {
+        bounded_row_text(value, key, 320)?;
+    }
+    Ok(())
 }
 fn edit_keys(sealed: bool) -> Vec<&'static str> {
     let mut keys = EDIT_KEYS.to_vec();
