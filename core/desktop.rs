@@ -3257,6 +3257,353 @@ fn core_event(state: &Json, root: &str, action: &str, inputs: &Json) -> Result<J
     ]))
 }
 
+/// Stop the loopback gateway when the process leaves `run`, including the window and MCP paths.
+struct GatewayOnExit;
+impl Drop for GatewayOnExit {
+    fn drop(&mut self) {
+        gateway_stop();
+    }
+}
+
+struct GatewaySockets {
+    next: std::sync::atomic::AtomicU64,
+    open: std::sync::Mutex<Vec<(u64, TcpStream)>>,
+}
+
+struct GatewaySocketGuard {
+    sockets: std::sync::Arc<GatewaySockets>,
+    id: u64,
+}
+
+impl Drop for GatewaySocketGuard {
+    fn drop(&mut self) {
+        let mut open = match self.sockets.open.lock() {
+            Ok(open) => open,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        open.retain(|(id, _)| *id != self.id);
+    }
+}
+
+impl GatewaySocketGuard {
+    fn track(sockets: &std::sync::Arc<GatewaySockets>, stream: &TcpStream) -> Option<Self> {
+        let copy = stream.try_clone().ok()?;
+        let id = sockets.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut open = match sockets.open.lock() {
+            Ok(open) => open,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        open.push((id, copy));
+        Some(Self { sockets: sockets.clone(), id })
+    }
+}
+
+struct GatewaySlot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for GatewaySlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct GatewayService {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    config: Json,
+    listen: String,
+    port: u16,
+    sockets: std::sync::Arc<GatewaySockets>,
+}
+
+static GATEWAY: std::sync::Mutex<Option<GatewayService>> = std::sync::Mutex::new(None);
+
+fn gateway_lock() -> std::sync::MutexGuard<'static, Option<GatewayService>> {
+    match GATEWAY.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn publish_gateway(state: &mut Json, reply: &mut Json, status: &str, replace_notice: bool) {
+    put(state, "gateway_status", s(status));
+    if !replace_notice {
+        return;
+    }
+    let failed = status != "Stopped" && !status.starts_with("Listening on ");
+    put(state, "notice", s(status));
+    put(state, "notice_error", Bool(failed));
+    if let Obj(fields) = reply {
+        if let Some(ui) = fields.get_mut("ui") {
+            put(ui, "status", s(status));
+            if failed {
+                put(ui, "visible_status", s(status));
+            }
+        }
+    }
+}
+
+fn capture_remaining_ms(effect: &Json) -> i64 {
+    let remaining = number(effect, "remaining_ms");
+    if (1..=120_000).contains(&remaining) {
+        return remaining;
+    }
+    let timeout = number(effect, "timeout_ms");
+    if (1..=120_000).contains(&timeout) {
+        return timeout;
+    }
+    120_000
+}
+
+fn write_gateway_http(stream: &mut TcpStream, value: &Json) -> Result<()> {
+    let text = match value {
+        Str(text) => text.as_str(),
+        _ => field(value, "reply")?,
+    };
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(15))).map_err(|error| error.to_string())?;
+    stream.write_all(text.as_bytes()).map_err(|_| "HTTP peer disconnected".to_string())?;
+    stream.flush().map_err(|_| "HTTP peer disconnected".to_string())?;
+    Ok(())
+}
+
+fn gateway_failure_response(stream: &mut TcpStream, request: bool, message: &str) {
+    let failure = gateway::failure(&obj(vec![
+        ("request", Bool(request)),
+        ("message", s(message)),
+    ]));
+    if let Ok(body) = failure {
+        let _ = write_gateway_http(stream, &body);
+    }
+}
+
+fn gateway_busy(stream: &mut TcpStream) {
+    let body = obj(vec![("error", s("Local connections are busy"))]).string();
+    let message = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.write_all(message.as_bytes());
+}
+
+/// Header and body reads keep a short socket timeout. A2A handling runs only
+/// after those timeouts are cleared, because a blocking observation may take 35 seconds.
+fn gateway_exchange(mut stream: TcpStream, config: &Json) {
+    if let Err(error) = gateway_exchange_routed(&mut stream, config) {
+        gateway_failure_response(&mut stream, error.0, error.1);
+    }
+}
+
+fn gateway_exchange_routed(stream: &mut TcpStream, config: &Json) -> std::result::Result<(), (bool, &'static str)> {
+    stream.set_nonblocking(false).map_err(|_| (true, "Invalid gateway request framing or format."))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(15))).map_err(|_| (true, "Invalid gateway request framing or format."))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut bytes = Vec::with_capacity(1024);
+    while !bytes.ends_with(b"\r\n\r\n") {
+        if bytes.len() >= 16384 || std::time::Instant::now() >= deadline {
+            return Err((true, "Invalid gateway request framing or format."));
+        }
+        let mut byte = [0];
+        if stream.read_exact(&mut byte).is_err() || !byte[0].is_ascii() {
+            return Err((true, "Invalid gateway request framing or format."));
+        }
+        bytes.push(byte[0]);
+    }
+    let header = String::from_utf8(bytes).map_err(|_| (true, "Invalid gateway request framing or format."))?;
+    let admission = gateway::preflight(&obj(vec![("header", s(&header)), ("config", config.clone())]))
+        .map_err(|_| (true, "Invalid gateway request framing or format."))?;
+    if get(&admission, "reply") != &Null {
+        write_gateway_http(stream, &admission).map_err(|_| (true, "Invalid gateway request framing or format."))?;
+        return Ok(());
+    }
+    let size = match get(&admission, "size") {
+        Num(size) => size.parse::<usize>().map_err(|_| (true, "Invalid gateway request framing or format."))?,
+        _ => return Err((true, "Invalid gateway request framing or format.")),
+    };
+    let interim = text(&admission, "interim");
+    if !interim.is_empty() {
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(15))).map_err(|_| (true, "Invalid gateway request framing or format."))?;
+        stream.write_all(interim.as_bytes()).and_then(|_| stream.flush()).map_err(|_| (true, "Invalid gateway request framing or format."))?;
+    }
+    let mut body_bytes = vec![0; size];
+    let mut offset = 0;
+    while offset < size {
+        if std::time::Instant::now() >= deadline {
+            return Err((true, "Invalid gateway request framing or format."));
+        }
+        let read = stream.read(&mut body_bytes[offset..]).map_err(|_| (true, "Invalid gateway request framing or format."))?;
+        if read == 0 {
+            return Err((true, "Invalid gateway request framing or format."));
+        }
+        offset += read;
+    }
+    let body = String::from_utf8(body_bytes).map_err(|_| (true, "Invalid gateway request framing or format."))?;
+    // Processing can outlast the header deadline. Leave the socket blocking with no read timeout.
+    stream.set_read_timeout(None).ok();
+    stream.set_write_timeout(None).ok();
+    let routed = gateway::incoming(&obj(vec![("config", config.clone()), ("header", s(&header)), ("body", s(&body))]))
+        .map_err(|_| (true, "Invalid gateway request framing or format."))?;
+    if get(&routed, "reply") != &Null {
+        write_gateway_http(stream, &routed).map_err(|_| (false, "Gateway upstream request failed. Check server configuration."))?;
+        return Ok(());
+    }
+    if get(&routed, "upstream") == &Null {
+        return Err((true, "Invalid gateway request framing or format."));
+    }
+    let mut upstream = get(&routed, "upstream").clone();
+    if number(&upstream, "limit") == 0 {
+        let limit = number(config, "limit");
+        if limit > 0 {
+            put(&mut upstream, "limit", Num(limit.to_string()));
+        }
+    }
+    let response = match exchange(&upstream, &mut |_| {}) {
+        Ok(response) => response,
+        Err(_) => return Err((false, "Gateway upstream request failed. Check server configuration.")),
+    };
+    let outgoing = gateway::outgoing(&obj(vec![
+        ("protocol", get(&routed, "protocol").clone()),
+        ("model", get(&routed, "model").clone()),
+        ("data", s(&network::b64(&response))),
+    ])).map_err(|_| (false, "Gateway upstream request failed. Check server configuration."))?;
+    write_gateway_http(stream, &outgoing).map_err(|_| (false, "Gateway upstream request failed. Check server configuration."))?;
+    Ok(())
+}
+
+fn gateway_listen(
+    listener: TcpListener,
+    config: Json,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    sockets: std::sync::Arc<GatewaySockets>,
+    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_nonblocking(false);
+                if active.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |count| {
+                    if count < 8 { Some(count + 1) } else { None }
+                }).is_err() {
+                    let mut stream = stream;
+                    gateway_busy(&mut stream);
+                    continue;
+                }
+                let slot = GatewaySlot(active.clone());
+                let config = config.clone();
+                let sockets = sockets.clone();
+                let fallback = stream.try_clone().ok();
+                if std::thread::Builder::new().name("gateway-http".into()).spawn(move || {
+                    let _slot = slot;
+                    let _tracked = GatewaySocketGuard::track(&sockets, &stream);
+                    gateway_exchange(stream, &config);
+                }).is_err() {
+                    if let Some(mut stream) = fallback {
+                        gateway_busy(&mut stream);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock || error.kind() == std::io::ErrorKind::Interrupted => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = a2a::close(&config);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while active.load(std::sync::atomic::Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn gateway_start(config: &Json) -> String {
+    let listen = text(config, "listen");
+    let port = number(config, "port");
+    if listen != "127.0.0.1" && listen != "0.0.0.0" {
+        return "Listen on 127.0.0.1 or 0.0.0.0".into();
+    }
+    if !(1024..=65535).contains(&port) {
+        return "Port must be between 1024 and 65535".into();
+    }
+    let mut guard = gateway_lock();
+    if let Some(service) = guard.as_ref() {
+        if service.thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            return "Already listening; stop before changing configuration".into();
+        }
+    }
+    if guard.is_some() {
+        drop(guard);
+        gateway_stop();
+        guard = gateway_lock();
+    }
+    let address = if listen == "127.0.0.1" {
+        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port as u16))
+    } else {
+        std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port as u16))
+    };
+    let listener = match TcpListener::bind(address) {
+        Ok(listener) => listener,
+        Err(error) => return format!("Gateway stopped: {error}"),
+    };
+    if let Err(error) = listener.set_nonblocking(true) {
+        return format!("Gateway stopped: {error}");
+    }
+    let bound = match listener.local_addr() {
+        Ok(address) => address.port(),
+        Err(error) => return format!("Gateway stopped: {error}"),
+    };
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sockets = std::sync::Arc::new(GatewaySockets {
+        next: std::sync::atomic::AtomicU64::new(1),
+        open: std::sync::Mutex::new(Vec::new()),
+    });
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop_thread = stop.clone();
+    let sockets_thread = sockets.clone();
+    let config_thread = config.clone();
+    let thread = match std::thread::Builder::new().name("gateway-listen".into()).spawn(move || {
+        gateway_listen(listener, config_thread, stop_thread, sockets_thread, active);
+    }) {
+        Ok(thread) => thread,
+        Err(error) => return format!("Gateway stopped: {error}"),
+    };
+    *guard = Some(GatewayService {
+        stop,
+        thread: Some(thread),
+        config: config.clone(),
+        listen: listen.clone(),
+        port: bound,
+        sockets,
+    });
+    format!("Listening on {listen}:{bound}")
+}
+
+fn gateway_stop() -> String {
+    let mut guard = gateway_lock();
+    let Some(mut service) = guard.take() else {
+        return "Stopped".into();
+    };
+    service.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let open = match service.sockets.open.lock() {
+            Ok(open) => open,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for (_, stream) in open.iter() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    let wake = if service.listen == "0.0.0.0" { "127.0.0.1" } else { service.listen.as_str() };
+    let _ = TcpStream::connect((wake, service.port));
+    let thread = service.thread.take();
+    drop(guard);
+    if let Some(thread) = thread {
+        let _ = thread.join();
+    }
+    let _ = a2a::close(&service.config);
+    "Stopped".into()
+}
+
 /// Drive one user action to rest, executing each effect the core returns.
 fn advance(state: &mut Json, root: &str, action: &str, inputs: Json) -> Result<Json> {
     advance_shown(state, root, action, inputs, &mut |_| {})
@@ -3723,7 +4070,13 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
                 }
             },
             // The core already stored the chosen work tree. Do not turn that into a failure.
-            "workspace_selected" | "storage_policy" => return Ok(reply.get("ui")?.clone()),
+            // Selecting a workspace also drops the gateway, matching the Android host.
+            "workspace_selected" => {
+                let status = gateway_stop();
+                put(state, "gateway_status", s(&status));
+                return Ok(reply.get("ui")?.clone());
+            }
+            "storage_policy" => return Ok(reply.get("ui")?.clone()),
             // Review cancel drops the zip the host was holding. The dialog is already closed.
             "archive_clear" => {
                 clear_import();
@@ -3826,6 +4179,50 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
                     inputs = obj(vec![]);
                 }
             },
+            // The listener stays up after this action returns so the next stdio
+            // line can stop it. There is no core callback for start or stop.
+            "gateway_start" => {
+                let status = gateway_start(get(&effect, "config"));
+                publish_gateway(state, &mut reply, &status, true);
+                return Ok(reply.get("ui")?.clone());
+            }
+            "gateway_stop" => {
+                let replace = text(state, "notice") == "Gateway stop requested";
+                let status = gateway_stop();
+                publish_gateway(state, &mut reply, &status, replace);
+                return Ok(reply.get("ui")?.clone());
+            }
+            // Success must not cancel the job: cancel clears the process receipt
+            // that the following tool_result adopts. The returned value is already
+            // the report string, so it is the output text the receipt compares.
+            "capture_document" => {
+                let web_ticket = get(&effect, "web_ticket").clone();
+                let capture_token = text(&effect, "capture_token");
+                let remaining = capture_remaining_ms(&effect);
+                match application::capture_document(&obj(vec![
+                    ("root", s(root)),
+                    ("ticket", s(&capture_token)),
+                    ("remaining_ms", Num(remaining.to_string())),
+                ])) {
+                    Ok(output) => {
+                        action = "tool_result".into();
+                        inputs = obj(vec![
+                            ("purpose", s("web_tool")),
+                            ("web_ticket", web_ticket),
+                            ("output", output),
+                        ]);
+                    }
+                    Err(error) => {
+                        let _ = application::capture_document_cancel(&obj(vec![("ticket", s(&capture_token))]));
+                        action = "failure".into();
+                        inputs = obj(vec![
+                            ("purpose", s("web_tool")),
+                            ("web_ticket", web_ticket),
+                            ("error", s(&error)),
+                        ]);
+                    }
+                }
+            }
             other => {
                 // The core scopes a refused platform service to that operation, so
                 // a service with no Linux binding yet cannot strand the app.
@@ -6945,6 +7342,7 @@ fn parse_stdio_request(line: &str) -> Result<Json> {
 }
 
 fn run(args: &[std::ffi::OsString]) -> Result<()> {
+    let _gateway_on_exit = GatewayOnExit;
     #[cfg(windows)]
     if has_flag(args, "--scene-report") {
         return window::write_scene_report();

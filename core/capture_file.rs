@@ -11,7 +11,19 @@ fn font_source(root:&Path,name:&str,cancelled:&impl Fn()->bool)->Result<(PathBuf
  if !name.trim().is_empty(){let p=path(root,name)?;let bytes=read_held_using(&p,16*1024*1024,cancelled)?;return Ok((p,bytes));}
  #[cfg(target_os="android")]
  {for name in ["/system/fonts/Roboto-Regular.ttf","/system/fonts/NotoSans-Regular.ttf","/system/fonts/DroidSans.ttf"]{if let Ok(p)=Path::new(name).canonicalize(){if let Ok(bytes)=read_held_using(&p,16*1024*1024,cancelled){if font_outline::Face::parse(&bytes).is_ok(){return Ok((p,bytes));}}}}}
+ if let Some(found)=desktop_font(cancelled){return Ok(found);}
  Err("No supported platform TrueType face was available; select a workspace TrueType font for this capture".into())
+}
+fn desktop_font(cancelled:&impl Fn()->bool)->Option<(PathBuf,Vec<u8>)>{
+ let mut candidates:Vec<PathBuf>=Vec::new();
+ #[cfg(windows)]
+ {for key in ["SystemRoot","WINDIR"]{if let Some(root)=std::env::var_os(key){let fonts=PathBuf::from(root).join("Fonts");for name in ["arial.ttf","tahoma.ttf","calibri.ttf","times.ttf","cour.ttf","verdana.ttf","segoeui.ttf","micross.ttf"]{candidates.push(fonts.join(name));}}}}
+ #[cfg(target_os="linux")]
+ {for name in ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf","/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf","/usr/share/fonts/truetype/freefont/FreeSans.ttf","/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf","/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf","/usr/share/fonts/TTF/DejaVuSans.ttf","/usr/share/fonts/dejavu/DejaVuSans.ttf"]{candidates.push(PathBuf::from(name));}}
+ #[cfg(target_os="macos")]
+ {for name in ["/System/Library/Fonts/Supplemental/Arial.ttf","/Library/Fonts/Arial.ttf","/System/Library/Fonts/Supplemental/Times New Roman.ttf","/Library/Fonts/Arial Unicode.ttf"]{candidates.push(PathBuf::from(name));}}
+ for candidate in candidates{let path=candidate.canonicalize().unwrap_or(candidate);if let Ok(bytes)=read_held_using(&path,16*1024*1024,cancelled){if font_outline::Face::parse(&bytes).is_ok(){return Some((path,bytes));}}}
+ None
 }
 
 /// Resolve local document image URLs against the document directory. Network
