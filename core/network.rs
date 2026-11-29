@@ -797,6 +797,17 @@ pub fn decoded(bytes: &[u8]) -> Result<(u16, String)> {
         String::from_utf8(data).map_err(|_| "File or response is not UTF-8 text")?,
     ))
 }
+pub(super) fn http_error_status(message: &str) -> Option<u16> {
+    let rest = message.strip_prefix("HTTP ")?;
+    let digits = rest.get(..3)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || !matches!(rest.as_bytes().get(3), Some(b'.' | b':' | b' '))
+    {
+        return None;
+    }
+    let status = digits.parse::<u16>().ok()?;
+    (100..600).contains(&status).then_some(status)
+}
 pub(super) const MODEL_RESPONSE_ALLOWANCE: &str = "Model response exceeds the current device response allowance";
 
 pub(super) fn decoded_provider_stream(bytes: &[u8]) -> Result<(u16, String)> {

@@ -1330,6 +1330,119 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     harness::attempt(st,index,&endpoint);
     Ok(effect)
 }
+fn model_unavailable(action: &str, inputs: &Json, error: &str) -> bool {
+    if action == "failure" {
+        return true;
+    }
+    if action != "network_result" {
+        return false;
+    }
+    let status = number(inputs, "status");
+    if status == 429 || (500..600).contains(&status) {
+        return true;
+    }
+    if network::http_error_status(error).is_some_and(|status| status == 429 || (500..600).contains(&status)) {
+        return true;
+    }
+    let lower = error.to_ascii_lowercase();
+    [
+        "too many requests",
+        "rate limit",
+        "rate-limit",
+        "rate_limit",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "server overloaded",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+fn model_route_label(st: &Json, index: usize) -> String {
+    let Some(profile) = array(st, "profiles").get(index).cloned() else {
+        return format!("connection {}", index + 1);
+    };
+    let name = text(&profile, "name");
+    let model = text(&profile, "model");
+    match (name.is_empty(), model.is_empty()) {
+        (false, false) => format!("{name} ({model})"),
+        (false, true) => name,
+        (true, false) => model,
+        (true, true) => format!("connection {}", index + 1),
+    }
+}
+fn failover_unavailable_model(
+    st: &mut Json,
+    original: &Json,
+    inputs: &Json,
+    action: &str,
+    error: &str,
+) -> Result<Option<Json>> {
+    if text(inputs, "purpose") != "model" || !model_unavailable(action, inputs, error) {
+        return Ok(None);
+    }
+    let mut retry = original.clone();
+    let current = number(&retry, "request_index");
+    let failed_label = model_route_label(&retry, current);
+    let mut failed = array(&retry, "harness_failed_connections");
+    if !failed
+        .iter()
+        .any(|connection| connection == &Num(current.to_string()))
+    {
+        failed.push(Num(current.to_string()));
+    }
+    put(&mut retry, "harness_failed_connections", Arr(failed));
+    harness::finish_attempt(&mut retry, inputs, "error");
+    put(&mut retry, "model_expected", Null);
+    put(&mut retry, "busy", Bool(false));
+    put(&mut retry, "stream_text", Null);
+    put(&mut retry, "active_tool", Null);
+    put(&mut retry, "hosted_request", Null);
+    put(&mut retry, "hosted_received", Null);
+
+    let parallel_request = get(&retry, "parallel_model_request").clone();
+    if parallel_request != Null {
+        put(&mut retry, "task_run", get(&parallel_request, "task_run").clone());
+    }
+    let next = match harness_rules::model_route(&retry, current) {
+        Ok(next) if next != current => next,
+        Ok(_) => return Ok(None),
+        Err(reason) => {
+            return Err(format!(
+                "Model {failed_label} failed: {error}. No later role pool has a free available seat: {reason}"
+            ));
+        }
+    };
+    let next_label = model_route_label(&retry, next);
+    if parallel_request != Null {
+        put(&mut retry, "task_run", Null);
+    }
+    let effect = if parallel_request != Null {
+        parallel_model(
+            &mut retry,
+            next,
+            &text(&parallel_request, "task"),
+            get(&parallel_request, "agent"),
+        )
+    } else {
+        model_request_at(&mut retry, next, false)
+    }
+    .map_err(|reason| {
+        format!(
+            "Model {failed_label} failed: {error}. Could not start the next available role pool ({next_label}): {reason}"
+        )
+    })?;
+    put(
+        &mut retry,
+        "notice",
+        s(&format!(
+            "Model {failed_label} failed: {error}. Continuing with {next_label} from the next available role pool."
+        )),
+    );
+    put(&mut retry, "notice_error", Bool(false));
+    *st = retry;
+    Ok(Some(effect))
+}
 fn model_effect(st: &mut Json) -> Result<Json> {
     model_effect_at(st, harness::route(st,"primary")?)
 }
@@ -1349,14 +1462,16 @@ pub(crate) fn parallel_plain(st: &Json, connection: usize, task: &str, agent: &J
 pub(crate) fn parallel_model(st: &mut Json, connection: usize, task: &str, agent: &Json) -> Result<Json> {
     put(st, "consult_plain", Bool(true));
     put(st, "pending", Null);
-    put(st, "task_run", obj(vec![
+    let task_run = obj(vec![
         ("mode", s("consult")),
         ("phase", s("parallel_lane")),
         ("task", s(task)),
         ("agent", agent.clone()),
         ("chat", get(st, "active").clone()),
         ("connection", Num(connection.to_string())),
-    ]));
+    ]);
+    put(st, "parallel_model_request", obj(vec![("task", s(task)), ("agent", agent.clone()), ("task_run", task_run.clone())]));
+    put(st, "task_run", task_run);
     let built = model_request_at(st, connection, false);
     put(st, "consult_plain", Bool(false));
     put(st, "task_run", Null);
@@ -1365,12 +1480,14 @@ pub(crate) fn parallel_model(st: &mut Json, connection: usize, task: &str, agent
         Err(error) => {
             put(st, "model_expected", Null);
             put(st, "busy", Bool(false));
+            put(st, "parallel_model_request", Null);
             return Err(error);
         }
     };
     if text(&effect, "purpose") != "model" {
         put(st, "model_expected", Null);
         put(st, "busy", Bool(false));
+        put(st, "parallel_model_request", Null);
         return Err("Parallel model request did not start".into());
     }
     Ok(effect)
@@ -1548,7 +1665,7 @@ pub(crate) fn parallel_stamp(st: &mut Json, banner: &str, record: &Json) {
 fn parallel_failure_inputs(purpose: &str, error: &str) -> Json {
     obj(vec![("purpose", s(purpose)), ("error", s(error))])
 }
-fn parallel_network(st: &mut Json, inputs: &Json, bytes: &[u8]) -> Result<Option<Json>> {
+fn parallel_network(st: &mut Json, original: &Json, inputs: &Json, bytes: &[u8]) -> Result<Option<Json>> {
     let purpose = text(inputs, "purpose");
     if purpose == "parallel_ground" {
         let effect = match network::decoded(bytes) {
@@ -1562,14 +1679,27 @@ fn parallel_network(st: &mut Json, inputs: &Json, bytes: &[u8]) -> Result<Option
     }
     if purpose == "model" && crate::verifier::expects_model(st) {
         put(st, "stream_text", Null);
-        let effect = match network::decoded(bytes) {
+        let (reply, failure) = match network::decoded(bytes) {
             Ok((status, body)) if (200..300).contains(&status) => match super::provider::reply(&text(st, "request_protocol"), &body) {
-                Ok(reply) if !reply.text.trim().is_empty() => crate::verifier::on_model(st, &reply.text)?,
-                Ok(_) => crate::verifier::on_failure(st, &parallel_failure_inputs("model", "empty reply"))?,
-                Err(error) => crate::verifier::on_failure(st, &parallel_failure_inputs("model", &error))?,
+                Ok(reply) if !reply.text.trim().is_empty() => (Some(reply.text), None),
+                Ok(_) => (None, Some("empty reply".to_string())),
+                Err(error) => (None, Some(error)),
             },
-            Ok((status, _)) => crate::verifier::on_failure(st, &parallel_failure_inputs("model", &format!("HTTP {status}")))?,
-            Err(error) => crate::verifier::on_failure(st, &parallel_failure_inputs("model", &error))?,
+            Ok((status, _)) => (None, Some(format!("HTTP {status}"))),
+            Err(error) => (None, Some(error)),
+        };
+        let effect = if let Some(error) = failure {
+            if let Some(next) = failover_unavailable_model(st, original, inputs, "network_result", &error)? {
+                return Ok(Some(next));
+            }
+            put(st, "parallel_model_request", Null);
+            crate::verifier::on_failure(st, &parallel_failure_inputs("model", &error))?
+        } else if let Some(reply) = reply {
+            put(st, "parallel_model_request", Null);
+            crate::verifier::on_model(st, &reply)?
+        } else {
+            put(st, "parallel_model_request", Null);
+            return Err("Verifier model response was not decoded".into());
         };
         return Ok(Some(effect));
     }
@@ -3062,6 +3192,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         if action=="profile_delete_list"{put(&mut st,"dialog",s("profile_delete_list"));return Ok(());}
         if let Some(raw)=action.strip_prefix("profile_delete_review:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}put(&mut st,"profile_delete_index",Num(i.to_string()));put(&mut st,"dialog",s("profile_delete_review"));return Ok(());}
         if let Some(raw)=action.strip_prefix("profile_delete:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if text(&st,"dialog")!="profile_delete_review"||number(&st,"profile_delete_index")!=i{return Err("Confirm deletion from the connection list first".into());}if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}remove_profile(&mut st,i)?;return Ok(());}
+        if matches!(action,"new"|"send"|"loop_due"|"retry"|"regenerate"|"branch_accept"|"conversation_accept"){put(&mut st,"harness_failed_connections",Null);}
         match action {
             "continue_operation_feedback" => {
                 if !CALLER_DRIVES_APPROVAL.with(std::cell::Cell::get) {
@@ -3411,9 +3542,11 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 effect = obj(vec![("kind", s("cancel"))]);
             }
             "failure" => {
+                if text(inputs,"purpose")=="model"{let error=text(inputs,"error");if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}}
                 if crate::verifier::expects_failure(&st, inputs) {
                     put(&mut st, "busy", Bool(false));
                     put(&mut st, "model_expected", Null);
+                    put(&mut st, "parallel_model_request", Null);
                     effect = crate::verifier::on_failure(&mut st, inputs)?;
                     return Ok(());
                 }
@@ -3726,7 +3859,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     ordinary = network::unbase64(encoded).map_err(|e|{if web_callback&&!capture_phase{web_failure_kind=Some("response_encoding");}e})?;
                     &ordinary
                 };
-                if let Some(next) = parallel_network(&mut st, inputs, bytes)? { effect = next; return Ok(()); }
+                if let Some(next) = parallel_network(&mut st, &callback_original, inputs, bytes)? { effect = next; return Ok(()); }
                 if text(inputs,"purpose")=="web_tool" && text(&web_context,"phase")=="resources"{effect=capture_job::resource_result(&mut st,&web_context,&bytes,field(v,"root")?)?;return Ok(());}
                 if text(inputs,"purpose")=="web_tool"{
                     let redirect=web_operation::redirect(&mut st,&web_context,&bytes).map_err(|reason|{
@@ -3750,6 +3883,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             if let Some(next) = adopt_loaded_model(&mut st, &named)? { effect = next; return Ok(()); }
                             return Err(format!("{named} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path."));
                         }
+                        if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,error)?{effect=next;return Ok(());}
                     }
                 }
                 let (status, body) = decoded.map_err(|error| {
@@ -4939,7 +5073,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         put(&mut st,"notice_error",Bool(true));
         if matches!(action,"archive_built"|"artifact_built"){put(&mut st,"busy",Bool(false));put(&mut st,"project_prepare",Null);}
         if action=="profile_save" {put(&mut st,"profile_error",s(&e));}
-        if (action=="network_result" || action=="failure") && text(inputs,"purpose")=="model" {put(&mut st,"hosted_request",Null);harness::finish_attempt(&mut st,inputs,"error");}
+        if (action=="network_result" || action=="failure") && text(inputs,"purpose")=="model" {put(&mut st,"harness_failed_connections",Null);put(&mut st,"hosted_request",Null);put(&mut st,"parallel_model_request",Null);harness::finish_attempt(&mut st,inputs,"error");}
         if mcp_client_callback || (!operation_was_busy && action.starts_with("mcp_client_")) {put(&mut st,"busy",Bool(false));harness::mcp_client_clear(&mut st);}
         if action=="network_result" && text(inputs,"purpose")=="model" {interrupted_reply(&mut st)?;}
         if action=="network_result" && ["saved","saved_verify","saved_probe"].contains(&text(inputs,"purpose").as_str()) && get(&st,"remote_save")!=&Null {
