@@ -9,6 +9,7 @@ import android.os.Looper;
 import android.os.IBinder;
 import android.content.ServiceConnection;
 import android.content.ComponentName;
+import android.content.ContentResolver;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -157,6 +158,11 @@ public final class Activity extends android.app.Activity {
     private boolean sourceAllowed(String source){return source.equals("phone")?phoneStorageAccess:source.equals("network")?networkStorageAccess:source.equals("cloud")?cloudStorageAccess:source.equals("mcp")?mcpStorageAccess:true;}
     private String storageProvider(JSONObject effect){String tool=effect.optString("tool"),kind=effect.optString("kind"),purpose=effect.optString("purpose");if(tool.startsWith("phone_")||kind.equals("phone_revision")||kind.equals("project_phone"))return "phone";if(purpose.startsWith("mcp_client_"))return "mcp";if(purpose.startsWith("project_transfer:")){JSONObject record=state.optJSONObject("project_transfer");return record!=null&&record.optBoolean("phone")?"phone":"network";}if(tool.startsWith("drive_")||purpose.startsWith("drive")||purpose.startsWith("remote_")||purpose.startsWith("storage_")||Arrays.asList("saved","saved_verify","saved_probe","project_saved","project_file","file","listing").contains(purpose))return "network";return "";}
     private boolean providerDocument(Uri uri){return DocumentAccess.provider(uri);}
+    private boolean providerFolder(String value){
+        if(value==null||value.isEmpty())return false;
+        Uri uri=Uri.parse(value);
+        return DocumentAccess.valid(uri)&&DocumentAccess.provider(uri)&&DocumentsContract.isTreeUri(uri);
+    }
     boolean mediaCurrent(JSONObject e){return !closed&&state!=null&&e.optString("root_identity").equals(state.optString("approval_root_identity"))&&e.optString("chat").equals(state.optString("active"));}
     void mediaSourceAccess(Uri uri)throws IOException{documentSourceAccess(uri);}
     private void documentSourceAccess(Uri uri)throws IOException {DocumentAccess.check(uri,phoneStorageAccess,cloudStorageAccess,false);}
@@ -421,10 +427,11 @@ public final class Activity extends android.app.Activity {
             return phoneDirect(requestedTool,requested,absolute,null,absoluteCheck);
         }
         boolean shared=command.optString("phone_scope").equals("shared");
-        File folder=shared&&phoneAccessGranted()?DocumentAccess.primary():
+        boolean providerTree=providerFolder(command.optString("tree"));
+        File folder=providerTree?null:shared&&phoneAccessGranted()?DocumentAccess.primary():
             DocumentAccess.directTree(this,command.optString("tree"));
         if(folder==null){
-            if(shared&&!command.has("tree"))throw new IOException("Device all-files access is unavailable. Choose a permitted device folder.");
+            if(!providerTree&&shared&&!command.has("tree"))throw new IOException("Device all-files access is unavailable. Choose a permitted device folder.");
             return phoneTool(command,token);
         }
         JSONObject args=command.getJSONObject("args");
@@ -724,7 +731,7 @@ public final class Activity extends android.app.Activity {
                 if(!android.provider.DocumentsContract.isTreeUri(pickedTree))throw new IOException("Choose a document-provider folder");
                 useTree=true;treeUri=pickedTree;providerTree=DocumentAccess.provider(pickedTree);base=null;initialPath="";
             }else if(rootMode){base=null;initialPath="/";}
-            else if((limited||!phoneAccessGranted())&&!selected.isEmpty()){
+            else if(!selected.isEmpty()&&(limited||!phoneAccessGranted()||providerFolder(selected))){
                 useTree=true;treeUri=Uri.parse(selected);providerTree=DocumentAccess.provider(treeUri);base=null;initialPath="";
             }else if(limited){throw new IOException("Choose a selected device folder before browsing in selected-folder scope");}
             else if(phoneAccessGranted()){base=DocumentAccess.primary();initialPath="";}
@@ -892,6 +899,7 @@ public final class Activity extends android.app.Activity {
 
         private void readSelectedText(){
             if(selectedItem==null)return;
+            if(providerTree){previewSelectedText(this,selectedItem);return;}
             String path=child(currentPath,selectedItem.name);
             boolean insidePhoneReaderScope=useTree||(!rootMode&&!temporaryTree&&base!=null&&base.equals(DocumentAccess.primary()));
             if(insidePhoneReaderScope){
@@ -3062,7 +3070,42 @@ public final class Activity extends android.app.Activity {
             boolean reading=tool.equals("phone_list")||tool.equals("phone_read")||tool.equals("phone_stat")||tool.equals("phone_search");
             if(!mutating&&!reading)throw new IOException("Unsupported device file tool");
             DocumentAccess.Check check=()->documentActive(token,signal);
-            DocumentAccess.Tree documents=new DocumentAccess.Tree(getContentResolver(),Uri.parse(e.getString("tree")),mutating,signal,check);
+            Uri treeUri=Uri.parse(e.getString("tree"));
+            boolean providerTree=providerFolder(e.optString("tree"));
+            if(providerTree){
+                ContentResolver resolver=getContentResolver();
+                if(tool.equals("phone_list"))return DocumentAccess.ProviderShare.list(resolver,treeUri,path,signal,check).toString(2);
+                if(tool.equals("phone_read")){
+                    byte[] bytes=DocumentAccess.ProviderShare.read(resolver,treeUri,path,signal,check);
+                    return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
+                }
+                if(tool.equals("phone_create")||tool.equals("phone_create_file")||tool.equals("phone_write")||tool.equals("phone_update")||tool.equals("phone_mkdir")||tool.equals("phone_create_folder")){
+                    if(path.isEmpty()||path.endsWith("/"))throw new IOException("Enter a path inside the selected device folder");
+                    int cut=path.lastIndexOf('/');
+                    String name=cut<0?path:path.substring(cut+1);
+                    if(tool.equals("phone_mkdir")||tool.equals("phone_create_folder")){
+                        DocumentAccess.ProviderShare.mkdir(resolver,treeUri,path,signal,check);
+                        return "Created device folder "+name+".";
+                    }
+                    if(tool.equals("phone_create")||tool.equals("phone_create_file")){
+                        if(name.isEmpty()||name.equals(".")||name.equals("..")||name.getBytes(StandardCharsets.UTF_8).length>255||name.indexOf('%')>=0||name.indexOf(':')>=0)
+                            throw new IOException("Choose a plain new filename of at most 255 UTF-8 bytes");
+                        byte[] bytes=devicePayload(args);
+                        DocumentAccess.ProviderShare.writeNew(resolver,treeUri,path,bytes,signal,check);
+                        createdName=name;
+                        byte[] actual=DocumentAccess.ProviderShare.read(resolver,treeUri,path,signal,check);
+                        if(!Arrays.equals(bytes,actual))throw new IOException("Device file readback differs from the requested contents");
+                        return "Created and verified device file "+name+" ("+bytes.length+" bytes).";
+                    }
+                    byte[] bytes=devicePayload(args);
+                    String made=DocumentAccess.ProviderShare.write(resolver,treeUri,path,bytes,signal,check);
+                    if(made!=null)createdName=made;
+                    byte[] actual=DocumentAccess.ProviderShare.read(resolver,treeUri,path,signal,check);
+                    if(!Arrays.equals(bytes,actual))throw new IOException("Device file readback differs from the requested contents");
+                    return "Wrote and verified device file "+name+" ("+bytes.length+" bytes).";
+                }
+            }
+            DocumentAccess.Tree documents=new DocumentAccess.Tree(getContentResolver(),treeUri,mutating,signal,check,providerTree);
             if(tool.equals("phone_list"))return documents.list(documents.resolve(path)).toString(2);
             if(tool.equals("phone_stat"))return documents.describe(documents.resolve(path)).toString(2);
             if(tool.equals("phone_search"))return documents.search(documents.resolve(path),path,args.optString("query"),args.optString("mode")).toString(2);

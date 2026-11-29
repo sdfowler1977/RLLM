@@ -3529,13 +3529,13 @@ final class DocumentAccess {
             resolver.takePersistableUriPermission(uri,keep);
         }
 
-        static JSONArray list(ContentResolver resolver,Uri uri,CancellationSignal signal)throws Exception {
-            Tree tree=new Tree(resolver,uri,false,signal,()->{},true);
-            return tree.list(tree.root);
+        static JSONArray list(ContentResolver resolver,Uri uri,String path,CancellationSignal signal,Check check)throws Exception {
+            Tree tree=new Tree(resolver,uri,false,signal,check,true);
+            return tree.list(tree.resolve(path==null?"":path));
         }
 
-        static byte[] read(ContentResolver resolver,Uri uri,String path,CancellationSignal signal)throws Exception {
-            Tree tree=new Tree(resolver,uri,false,signal,()->{},true);
+        static byte[] read(ContentResolver resolver,Uri uri,String path,CancellationSignal signal,Check check)throws Exception {
+            Tree tree=new Tree(resolver,uri,false,signal,check,true);
             try(InputStream in=tree.input(tree.resolve(path))){
                 ByteArrayOutputStream out=new ByteArrayOutputStream();
                 byte[] buf=new byte[8192];
@@ -3549,23 +3549,45 @@ final class DocumentAccess {
             }
         }
 
-        static void writeNew(ContentResolver resolver,Uri uri,String path,byte[] bytes,CancellationSignal signal)throws Exception {
+        static void writeNew(ContentResolver resolver,Uri uri,String path,byte[] bytes,CancellationSignal signal,Check check)throws Exception {
             if(bytes==null||bytes.length>1024*1024)throw new IOException("Provider file exceeds 1 MiB");
             int slash=path.lastIndexOf('/');
             if(slash==path.length()-1)throw new IOException("Enter a file path inside the provider folder");
             String parentPath=slash<0?"":path.substring(0,slash);
             String name=slash<0?path:path.substring(slash+1);
-            Tree tree=new Tree(resolver,uri,true,signal,()->{},true);
+            Tree tree=new Tree(resolver,uri,true,signal,check,true);
             String parent=parentPath.isEmpty()?tree.root:tree.resolve(parentPath);
-            tree.writeFresh(tree.create(parent,name,"text/plain"),new ByteArrayInputStream(bytes));
+            String id=tree.create(parent,name,"text/plain");
+            try{tree.writeFresh(id,new ByteArrayInputStream(bytes));}
+            catch(Exception problem){throw new IOException("New device document "+name+" may remain incomplete or unverified. Existing documents were not replaced. "+(problem.getMessage()==null?"":problem.getMessage()),problem);}
         }
 
-        static void mkdir(ContentResolver resolver,Uri uri,String path,CancellationSignal signal)throws Exception {
+        /** Replaces an existing provider file, or creates one when the name is absent. Returns the name when this call created it. */
+        static String write(ContentResolver resolver,Uri uri,String path,byte[] bytes,CancellationSignal signal,Check check)throws Exception {
+            if(bytes==null||bytes.length>1024*1024)throw new IOException("Provider file exceeds 1 MiB");
+            int slash=path.lastIndexOf('/');
+            if(slash==path.length()-1)throw new IOException("Enter a file path inside the provider folder");
+            String parentPath=slash<0?"":path.substring(0,slash);
+            String name=slash<0?path:path.substring(slash+1);
+            Tree tree=new Tree(resolver,uri,true,signal,check,true);
+            String parent=parentPath.isEmpty()?tree.root:tree.resolve(parentPath);
+            String existing=tree.child(parent,name);
+            if(existing==null){
+                String id=tree.create(parent,name,"application/octet-stream");
+                try{tree.writeFresh(id,new ByteArrayInputStream(bytes));}
+                catch(Exception problem){throw new IOException("New device document "+name+" may remain incomplete or unverified. Existing documents were not replaced. "+(problem.getMessage()==null?"":problem.getMessage()),problem);}
+                return name;
+            }
+            tree.write(existing,new ByteArrayInputStream(bytes));
+            return null;
+        }
+
+        static void mkdir(ContentResolver resolver,Uri uri,String path,CancellationSignal signal,Check check)throws Exception {
             int slash=path.lastIndexOf('/');
             if(slash==path.length()-1)throw new IOException("Enter a folder name inside the provider folder");
             String parentPath=slash<0?"":path.substring(0,slash);
             String name=slash<0?path:path.substring(slash+1);
-            Tree tree=new Tree(resolver,uri,true,signal,()->{},true);
+            Tree tree=new Tree(resolver,uri,true,signal,check,true);
             String parent=parentPath.isEmpty()?tree.root:tree.resolve(parentPath);
             tree.create(parent,name,DocumentsContract.Document.MIME_TYPE_DIR);
         }
