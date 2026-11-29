@@ -62,6 +62,9 @@ fn rea_question(parts:&[&str])->bool{
  if matches!(command,["what","does",..,"mean"]|["what","does",..,"stand","for"]){return false;}
  if pair("use","rea")||pair("run","rea")||pair("using","rea"){return true;}
  if matches!(command,["reverse","engineer",..]|["disassemble"|"decompile",..]){return true;}
+ // "how does ...", "please recreate ...", "give me a detailed ...", "create a plan ...",
+ // and "recreate in a white room ..." route through REA for any subject, not only code.
+ if pair("how","does")||matches!(command,["recreate",..]|["give","me","a","detailed",..]|["create","a","plan",..]){return true;}
  let artifact=|word:&str|matches!(word,"binary"|"executable"|"exe"|"dll"|"elf"|"macho"|"apk"|"firmware"|"bytecode"|"dex"|"smali"|"wasm"|"pe");
  let subject=parts.windows(2).any(|p| matches!(p[0],"this"|"that"|"my"|"our"|"attached"|"given")&&artifact(p[1]))
   ||parts.iter().any(|v|matches!(*v,"exe"|"dll"|"apk"|"dex"|"smali"|"wasm"));
@@ -75,6 +78,7 @@ fn classify(prompt:&str,attachments:bool)->Mode{
  let command=parts.strip_prefix(&["please"]).unwrap_or(&parts);
  if matches!(command,["investigate"|"diagnose"|"debug"|"troubleshoot",..]|["reverse","engineer",..]|
   ["find","the","root","cause",..]|["figure","out","why",..]|["use"|"run","rea",..]){return Mode::Investigate;}
+ if rea_question(&parts){return Mode::Investigate;}
  let current=parts.iter().any(|v|matches!(*v,"current"|"currently"|"today"|"latest"|"now"|"doing"|"trading"|"close"|"closed"|"quote"));
  let question=matches!(command,["what","is"|"s"|"are",..]|["how","is"|"s"|"are",..]);
  let search_directive=question && (parts.windows(3).any(|p|p==["search","the","web"]||p==["search","the","internet"])
@@ -86,12 +90,14 @@ fn classify(prompt:&str,attachments:bool)->Mode{
     || (current&&parts.len()<=14&&parts.iter().any(|v|matches!(*v,"weather"|"temperature"|"score"|"forecast"|"exchange"|"stock"))){
   return Mode::Lookup;
  }
- if rea_question(&parts){return Mode::Investigate;}
  let one_question=!lower.trim_end_matches(|c:char|c.is_whitespace()||matches!(c,'?'|'!'|'.')).contains(['?','!','.',';','\n']);
  let simple_definition=one_question&&(matches!(command,["what","is"|"s",term @ ..]
     if (1..=5).contains(&term.len())&&!term.iter().any(|word|matches!(*word,
        "this"|"that"|"these"|"those"|"my"|"our"|"your"|"in"|"on"|"from"|"at"|"here"|
        "file"|"link"|"current"|"latest"|"today"|"new"|"price"|"population"|"weather"|"stock"|"next"|"last"|"worth"|"score")))
+    || matches!(command,["what","is"|"s","this"|"that",word] if !matches!(*word,
+       "file"|"link"|"one"|"thing"|"app"|"program"|"code"|"error"|"bug"|"issue"|"problem"|"here"|
+       "binary"|"executable"|"exe"|"dll"|"elf"|"apk"|"firmware"|"dex"|"smali"|"wasm"|"pe"|"macho"))
     || matches!(command,["what","does",term @ ..,"mean"] if (1..=4).contains(&term.len())
        && !term.iter().any(|word|matches!(*word,"this"|"that"|"these"|"those"|"my"|"our")))
     || matches!(command,["how","many","grams"|"milligrams"|"milliliters"|"centimeters","are","in","a"|"an","kilogram"|"gram"|"liter"|"meter"]));
