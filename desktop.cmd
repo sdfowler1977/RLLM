@@ -1,7 +1,8 @@
 @echo off
 rem Builds RLLM for Windows: the ARM64, x64 and x86 desktop executables, RLLM-Setup.exe
 rem (installs the native build for the PC's processor), RLLM-Setup-x64.exe and the
-rem x64 zip. Every executable is signed with the RLLM certificate when it is installed.
+rem x64 zip, plus static musl Linux desktop binaries for x86_64 and aarch64.
+rem Every Windows executable is signed with the RLLM certificate when it is installed.
 rem Each desktop executable embeds desktop.manifest, including longPathAware.
 setlocal
 set "project_dir=%~dp0"
@@ -9,7 +10,11 @@ if "%project_dir:~-1%"=="\" set "project_dir=%project_dir:~0,-1%"
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 rustup target add i686-pc-windows-msvc
 if errorlevel 1 exit /b 1
-set "out=%project_dir%\output\desktop"
+if not "%RLLM_DESKTOP_OUT%"=="" (
+  set "out=%RLLM_DESKTOP_OUT%"
+) else (
+  set "out=%project_dir%\output\desktop"
+)
 set "windows=%project_dir%\platform\windows"
 set "vcvars=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat"
 set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16"
@@ -36,6 +41,7 @@ popd
 if not "%rc_err%"=="0" exit /b 1
 rustc %rust% --crate-name client --crate-type bin -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" "%project_dir%\core\desktop.rs" -o "%out%\RLLM-Desktop.exe"
 if errorlevel 1 exit /b 1
+call :require_icon "%out%\RLLM-Desktop.exe" || exit /b 1
 call :sign "%out%\RLLM-Desktop.exe" || exit /b 1
 endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%"
 
@@ -46,6 +52,7 @@ call "%vcvars%" arm64_amd64 >nul
 if errorlevel 1 exit /b 1
 rustc %rust% --crate-name client --crate-type bin -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" "%project_dir%\core\desktop.rs" -o "%out%\x64\RLLM-Desktop.exe"
 if errorlevel 1 exit /b 1
+call :require_icon "%out%\x64\RLLM-Desktop.exe" || exit /b 1
 call :sign "%out%\x64\RLLM-Desktop.exe" || exit /b 1
 rem The setup is an x64 program so that it starts on both kinds of PC.
 set "RLLM_ARM64=%out%\RLLM-Desktop.exe"
@@ -72,12 +79,21 @@ copy /y "%project_dir%\release\RLLM.cer" "%stage%\RLLM.cer" >nul
 if exist "%out%\RLLM-Windows-x64.zip" del /q "%out%\RLLM-Windows-x64.zip"
 tar -a -c -f "%out%\RLLM-Windows-x64.zip" -C "%out%\package" RLLM-Windows-x64
 if errorlevel 1 exit /b 1
+rem RLLM_SKIP_LINUX=1 leaves an already linked musl pair in place.
+if /I "%RLLM_SKIP_LINUX%"=="1" (
+  echo Skipping the Linux link. Existing linux\x86_64\RLLM-Desktop and linux\aarch64\RLLM-Desktop are unchanged.
+) else (
+  call :build_linux
+  if errorlevel 1 exit /b 1
+)
 echo %out%\RLLM-Desktop.exe
 echo %out%\x64\RLLM-Desktop.exe
 echo %out%\x86\RLLM-Desktop.exe
 echo %out%\RLLM-Setup.exe
 echo %out%\x64\RLLM-Setup-x64.exe
 echo %out%\RLLM-Windows-x64.zip
+echo %out%\linux\x86_64\RLLM-Desktop
+echo %out%\linux\aarch64\RLLM-Desktop
 exit /b 0
 
 :build_x86
@@ -91,6 +107,8 @@ if not exist "%out%\x86" mkdir "%out%\x86"
 rem On 32-bit the pointer-sized window-long import is the long import.
 rustc %rust% --crate-name client --crate-type bin -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" -C link-arg=/ALTERNATENAME:__imp__SetWindowLongPtrW@12=__imp__SetWindowLongW@12 "%project_dir%\core\desktop.rs" -o "%out%\x86\RLLM-Desktop.exe"
 if errorlevel 1 goto :x86_failed
+call :require_icon "%out%\x86\RLLM-Desktop.exe"
+if errorlevel 1 goto :x86_failed
 call :sign "%out%\x86\RLLM-Desktop.exe"
 if errorlevel 1 goto :x86_failed
 endlocal
@@ -98,6 +116,51 @@ exit /b 0
 :x86_failed
 endlocal
 exit /b 1
+
+:build_linux
+setlocal
+set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+set "lld="
+set "sysroot="
+for /f "delims=" %%I in ('rustc --print sysroot') do set "sysroot=%%I"
+for /f "delims=" %%I in ('dir /b /s "%sysroot%\lib\rustlib\rust-lld.exe"') do set "lld=%%I"
+if not exist "%lld%" (
+  echo rust-lld.exe was not found under the Rust sysroot. The Linux desktop target was not linked.
+  endlocal
+  exit /b 1
+)
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+if errorlevel 1 (
+  endlocal
+  exit /b 1
+)
+call :linux_arch x86_64 x86_64-unknown-linux-musl
+if errorlevel 1 (
+  endlocal
+  exit /b 1
+)
+call :linux_arch aarch64 aarch64-unknown-linux-musl
+if errorlevel 1 (
+  endlocal
+  exit /b 1
+)
+endlocal
+exit /b 0
+
+:linux_arch
+if not exist "%out%\linux\%~1" mkdir "%out%\linux\%~1"
+rem Bundled musl has no renameat2. The object performs the syscall and sets errno.
+rustc --edition 2021 --crate-name musl_renameat2 --crate-type lib --emit=obj -C opt-level=2 -C panic=abort -C debug-assertions=off --target %~2 "%windows%\musl_renameat2.rs" -o "%out%\linux\%~1\musl_renameat2.o"
+if errorlevel 1 exit /b 1
+rustc --edition 2021 --crate-name client --crate-type bin --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 -C linker-flavor=ld.lld -C linker="%lld%" -C link-self-contained=yes -C link-arg="%out%\linux\%~1\musl_renameat2.o" --target %~2 "%project_dir%\core\desktop.rs" -o "%out%\linux\%~1\RLLM-Desktop"
+if errorlevel 1 exit /b 1
+echo %out%\linux\%~1\RLLM-Desktop
+exit /b 0
+
+:require_icon
+powershell -NoProfile -ExecutionPolicy Bypass -File "%windows%\Check-Icon.ps1" -Path "%~1"
+if errorlevel 1 exit /b 1
+exit /b 0
 
 :sign
 set "SIGNTOOL=C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\arm64\signtool.exe"

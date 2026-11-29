@@ -1,7 +1,9 @@
 //! Desktop host: the same application core, the window, the transport and the key.
 //! Product logic stays in the core. This file owns the window and the platform work.
-//! The image is a console program so a shell passes the command line and waits.
-//! The interactive path hides that console before the window is created.
+//! On Windows the image is a GUI program, so a double-click does not open a console.
+//! `--stdio` and `--mcp` attach to a parent console when standard output is not
+//! already open, which keeps a redirected pipe on the handles the parent passed.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 include!("lib.rs");
 mod harness_mcp;
 
@@ -379,8 +381,9 @@ impl Vault {
         })?;
         let plain = state_crypto::open(&sealed, &self.key)?;
         let text = String::from_utf8(plain).map_err(|_| "Saved state is not UTF-8".to_string())?;
+        // One parse. The saved vault is the largest synchronous read on the click path.
         match parse(&text)? {
-            Obj(_) => Ok(Some(parse(&text)?)),
+            Obj(fields) => Ok(Some(Obj(fields))),
             _ => Err("Saved state is not an object".into()),
         }
     }
@@ -1080,7 +1083,6 @@ fn read_stream(stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(Excha
                 ended = true;
                 break;
             }
-            if provider { deadline = silence_deadline(); }
             if let Some(limit) = limit {
                 total += read;
                 if total > limit {
@@ -1093,6 +1095,13 @@ fn read_stream(stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(Excha
             said.push_str(delta);
             if get(&part, "error") != &Null {
                 return Err(text(&part, "error"));
+            }
+            // Comments and provider keepalive events carry bytes but no model
+            // progress. Only text, a tool fragment, completion, or a control
+            // moves the idle deadline.
+            let controls_pending = matches!(get(&part, "controls"), Arr(items) if !items.is_empty());
+            if provider && (boolean(&part, "active") || !delta.is_empty() || boolean(&part, "complete") || controls_pending) {
+                deadline = silence_deadline();
             }
             // A server request inside the stream is answered on its own connection.
             // The acknowledgment goes back to the core, and this stream stays open.
@@ -3293,7 +3302,7 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
                         }
                         ExchangeProgress::Retry { failed, limit, delay, idle } => {
                             task_text = None;
-                            let reason = if idle { " after two minutes without response bytes" } else { "" };
+                            let reason = if idle { " after two minutes without model output" } else { "" };
                             let delay = if delay < Duration::from_secs(1) {
                                 format!("{} ms", delay.as_millis())
                             } else {
@@ -6799,8 +6808,59 @@ unsafe extern "C" fn install_directory_lock() {
 #[link_section = ".CRT$XCU"]
 static INSTALL_DIRECTORY_LOCK: unsafe extern "C" fn() = install_directory_lock;
 
+fn jsonl_session() -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut writer = std::io::BufWriter::new(stdout.lock());
+    while let Some(line) = next_line_bounded(&mut reader, 8 * 1024 * 1024)? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let output = match parse(&line) {
+            Ok(value) if field(&value, "op").unwrap_or("") == "self_chain" => match self_build::chain(&value, &|| false) {
+                Ok(text) => obj(vec![("value", s(&text))]),
+                Err(error) => obj(vec![("error", s(&error))]),
+            },
+            Ok(_) => match parse(&envelope(&line)) {
+                Ok(value) => value,
+                Err(error) => obj(vec![("error", s(&error))]),
+            },
+            Err(error) => obj(vec![("error", s(&error))]),
+        };
+        writer
+            .write_all(output.string().as_bytes())
+            .and_then(|_| writer.write_all(b"\n"))
+            .and_then(|_| writer.flush())
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn main() {
     let args = arguments();
+    #[cfg(windows)]
+    if has_flag(&args, "--stdio")
+        || has_flag(&args, "--mcp")
+        || has_flag(&args, "--check")
+        || has_flag(&args, "--jsonl")
+        || has_flag(&args, "--tls-self-check")
+        || has_flag(&args, "--self-continue")
+        || has_flag(&args, "--write-icon")
+    {
+        attach_parent_console();
+    }
+    if has_flag(&args, "--self-continue") {
+        println!("{}", self_build::continuation_report());
+        return;
+    }
+    if has_flag(&args, "--jsonl") {
+        if let Err(error) = jsonl_session() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if has_flag(&args, "--tls-self-check") {
         match tls_client::Client::primitive_self_check() {
             Ok(()) => {
@@ -6908,6 +6968,20 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         let _ = std::fs::remove_dir_all(&scratch);
         return outcome;
     }
+    // The window and its icon are on screen before the vault is opened. Reading
+    // the sealed state and settling resume stay off the path that creates the frame.
+    // The click path paints from the resume surface and does not chase a network
+    // effect, a model list, or a cleanup call. `--stdio` and `--mcp` still settle
+    // effects before their first response.
+    #[cfg(windows)]
+    let (mut state, ui) = if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") {
+        hide_console();
+        window::show_shell()?;
+        startup_window(&vault, &root)?
+    } else {
+        startup(&vault, &root)?
+    };
+    #[cfg(not(windows))]
     let (mut state, ui) = startup(&vault, &root)?;
     if has_flag(args, "--mcp") {
         return harness_mcp::serve(&mut state, &vault, &root);
@@ -6952,6 +7026,14 @@ fn startup(vault: &Vault, root: &str) -> Result<(Json, Json)> {
     let mut state = vault.load()?.unwrap_or(Null);
     let ui = advance(&mut state, root, "resume", Null)?;
     Ok((state, ui))
+}
+
+/// Resume for the visible window. One core step, no model or cleanup request.
+#[cfg(windows)]
+fn startup_window(vault: &Vault, root: &str) -> Result<(Json, Json)> {
+    let state = vault.load()?.unwrap_or(Null);
+    let reply = core_event(&state, root, "resume", &Null)?;
+    Ok((reply.get("state")?.clone(), reply.get("ui")?.clone()))
 }
 
 /// A loopback model peer so the Linux host is verified over a real socket, not a
@@ -7221,6 +7303,20 @@ fn self_test(vault: &Vault, root: &str) -> Result<()> {
     said("the surface still renders after every leg", ui != Null)?;
     println!("desktop self-test: {checks} checks passed");
     Ok(())
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+        fn GetStdHandle(kind: u32) -> isize;
+    }
+    // A redirected pipe is already the standard handle. Attaching would not
+    // replace it, and a double-click has no parent console to attach.
+    let output = unsafe { GetStdHandle(0xFFFF_FFF5) };
+    if output == 0 || output == -1 {
+        unsafe { AttachConsole(0xFFFF_FFFF); }
+    }
 }
 
 #[cfg(windows)]
