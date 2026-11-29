@@ -235,16 +235,10 @@ public final class Activity extends android.app.Activity {
     private String heldFocusKey="";
     private int heldSelStart,heldSelEnd;
     private boolean heldIme;
-    /** One callback for the activity lifetime. Registering and clearing it on each page eats the next Back press. */
+    /** One plain callback for the activity lifetime. An OnBackAnimationCallback is skipped by WindowOnBackInvokedDispatcher when a back-button press has not started the predictive-back animator ("ProgressAnimator was not in progress, skip onBackInvoked"), so the first press does nothing and only the second press runs. A plain callback is invoked on that first press. Registering and clearing the callback on each page also eats the next press, so this stays registered until the activity is destroyed. */
     private void armPlatformBack(){
         if(android.os.Build.VERSION.SDK_INT<33||platformBackRegistered)return;
-        if(android.os.Build.VERSION.SDK_INT>=34)platformBackCallback=new android.window.OnBackAnimationCallback(){
-            public void onBackInvoked(){handleBack();}
-            public void onBackStarted(android.window.BackEvent backEvent){}
-            public void onBackProgressed(android.window.BackEvent backEvent){}
-            public void onBackCancelled(){}
-        };
-        else platformBackCallback=(android.window.OnBackInvokedCallback)this::handleBack;
+        platformBackCallback=(android.window.OnBackInvokedCallback)this::handleBack;
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,(android.window.OnBackInvokedCallback)platformBackCallback);
         platformBackRegistered=true;
     }
@@ -289,6 +283,17 @@ public final class Activity extends android.app.Activity {
         if(android.os.Build.VERSION.SDK_INT>=33){
             android.window.OnBackInvokedDispatcher dispatcher=popup.getOnBackInvokedDispatcher();
             if(dispatcher!=null)dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY,()->acceptBack(close));
+        }
+    }
+    /** A text field inside a back-owned dialog. Back closes that dialog before the IME sees the press, so one press closes a keyboard-held form instead of only dismissing the keyboard. */
+    private final class DialogField extends EditText {
+        DialogField(android.content.Context context){super(context);}
+        @Override public boolean onKeyPreIme(int keyCode,android.view.KeyEvent event){
+            if(keyCode!=android.view.KeyEvent.KEYCODE_BACK)return super.onKeyPreIme(keyCode,event);
+            Runnable layer=topBackLayer();
+            if(layer==null)return super.onKeyPreIme(keyCode,event);
+            if(event.getAction()==android.view.KeyEvent.ACTION_UP&&event.getRepeatCount()==0)acceptBack(layer);
+            return true;
         }
     }
     private void showNotice(AlertDialog.Builder builder){AlertDialog popup=builder.create();ownDialogBack(popup,()->popup.dismiss());popup.show();}
@@ -577,7 +582,7 @@ public final class Activity extends android.app.Activity {
     }
 
     private EditText deviceFileField(LinearLayout body,String hint,String value){
-        EditText field=new EditText(this);
+        EditText field=new DialogField(this);
         field.setHint(hint);field.setContentDescription(hint);field.setText(value);field.setTextColor(ink);
         body.addView(field,new LinearLayout.LayoutParams(-1,-2));return field;
     }
@@ -2011,7 +2016,7 @@ public final class Activity extends android.app.Activity {
             if(kind.equals("choice")){TextView fieldLabel=label(f.optString("label"),12);content.addView(fieldLabel);android.widget.Spinner select=new android.widget.Spinner(this);select.setId(View.generateViewId());fieldLabel.setLabelFor(select.getId());JSONArray choices=f.getJSONArray("options");ArrayList<String> labels=new ArrayList<>();int selected=0;for(int j=0;j<choices.length();j++){JSONObject option=choices.getJSONObject(j);labels.add(option.getString("label"));if(option.getString("value").equals(value))selected=j;}android.widget.ArrayAdapter<String> adapter=new android.widget.ArrayAdapter<String>(this,android.R.layout.simple_spinner_item,labels){public View getView(int p,View v,android.view.ViewGroup g){TextView t=(TextView)super.getView(p,v,g);t.setTextColor(ink);t.setTextSize(14*textScale);t.setTypeface(proseFont);return t;}public View getDropDownView(int p,View v,android.view.ViewGroup g){TextView t=(TextView)super.getDropDownView(p,v,g);t.setTextColor(ink);t.setTypeface(proseFont);t.setTextSize(14*textScale);t.setBackgroundColor(surface);t.setMinHeight(dp(48));return t;}};adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);select.setAdapter(adapter);select.setSelection(selected);select.setTag(choices);select.setContentDescription(f.optString("label"));select.setMinimumHeight(dp(48));content.addView(select,new LinearLayout.LayoutParams(-1,-2));fields.put(name,select);}
             else if(kind.equals("check")){CheckBox c=new CheckBox(this);c.setText(f.optString("label"));c.setTextColor(ink);c.setTypeface(proseFont);c.setTextSize(14*textScale);c.setChecked(value.equals("true"));c.setMinHeight(dp(48));c.setPadding(dp(8),dp(8),dp(8),dp(8));content.addView(c,new LinearLayout.LayoutParams(-1,-2));fields.put(name,c);}
             else{TextView fieldLabel=label(f.optString("label"),12);content.addView(fieldLabel);if(kind.equals("readonly")){TextView t=label(value,13);t.setTextIsSelectable(true);t.setTypeface(proseFont);content.addView(t);}
-                else{EditText e=new EditText(this);e.setId(View.generateViewId());fieldLabel.setLabelFor(e.getId());e.setHint(f.optString("label"));e.setMinHeight(dp(48));e.setTextSize(15*textScale);e.setTypeface(proseFont);e.setTextColor(ink);e.setText(value);if(name.equals("endpoint"))e.setHint("Local IP → http://; explicit https:// is kept");e.setHintTextColor(muted);e.setBackgroundTintList(new android.content.res.ColorStateList(new int[][]{new int[]{android.R.attr.state_focused},new int[]{}},new int[]{accent,muted}));e.setSingleLine(!kind.equals("multiline"));if(kind.equals("secret")){e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);}else if(kind.equals("uri"))e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);else if(kind.equals("number"))e.setInputType(InputType.TYPE_CLASS_NUMBER);else if(kind.equals("multiline")){e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE);e.setMinLines(5);e.setGravity(Gravity.TOP);}content.addView(e,new LinearLayout.LayoutParams(-1,-2));fields.put(name,e);}}
+                else{EditText e=new DialogField(this);e.setId(View.generateViewId());fieldLabel.setLabelFor(e.getId());e.setHint(f.optString("label"));e.setMinHeight(dp(48));e.setTextSize(15*textScale);e.setTypeface(proseFont);e.setTextColor(ink);e.setText(value);if(name.equals("endpoint"))e.setHint("Local IP → http://; explicit https:// is kept");e.setHintTextColor(muted);e.setBackgroundTintList(new android.content.res.ColorStateList(new int[][]{new int[]{android.R.attr.state_focused},new int[]{}},new int[]{accent,muted}));e.setSingleLine(!kind.equals("multiline"));if(kind.equals("secret")){e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);}else if(kind.equals("uri"))e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);else if(kind.equals("number"))e.setInputType(InputType.TYPE_CLASS_NUMBER);else if(kind.equals("multiline")){e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE);e.setMinLines(5);e.setGravity(Gravity.TOP);}content.addView(e,new LinearLayout.LayoutParams(-1,-2));fields.put(name,e);}}
         }
         boolean profileForm=state!=null&&state.optString("dialog").equals("profile");JSONArray actions=model.optJSONArray("buttons");if(actions!=null)for(int i=0;i<actions.length();i++){JSONObject b=actions.getJSONObject(i);String event=b.getString("event");if(profileForm&&event.equals("profile_save"))continue;Button control=button(b.getString("label"),()->{if(event.equals("conversation_export"))export();else if(event.equals("phone_files"))browseDeviceFiles();else dispatch(event);});control.setEnabled(b.optBoolean("enabled",true));control.setAlpha(control.isEnabled()?1f:.45f);if(submenuPills(model)){control.setBackground(submenuPillFace());control.setGravity(Gravity.CENTER);control.setTextColor(accent);control.setSingleLine(false);control.setPadding(dp(16),dp(8),dp(16),dp(8));control.setMinHeight(dp(48));control.setMinimumHeight(dp(48));LinearLayout.LayoutParams actionBounds=new LinearLayout.LayoutParams(-1,-2);actionBounds.setMargins(0,dp(4),0,dp(4));content.addView(control,actionBounds);}else if(model.optString("presentation").equals("list")){control.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);control.setTextColor(ink);control.setPadding(dp(12),dp(8),dp(12),dp(8));control.setMinHeight(dp(48));control.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf((accent&0x00ffffff)|0x33000000),new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT),null));content.addView(control,new LinearLayout.LayoutParams(-1,-2));View line=new View(this);line.setBackgroundColor(border);content.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));}else{control.setPadding(dp(12),dp(8),dp(12),dp(8));LinearLayout.LayoutParams actionBounds=new LinearLayout.LayoutParams(-1,-2);actionBounds.setMargins(0,dp(4),0,dp(4));content.addView(control,actionBounds);}}
         String screen=state==null?"":state.optString("dialog");
