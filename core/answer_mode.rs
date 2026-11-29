@@ -51,9 +51,27 @@ fn clock_kind(parts:&[&str])->Option<bool>{
  }
 }
 fn dow(parts:&[&str])->bool{parts.contains(&"djia")||parts.windows(2).any(|p|p==["dow","jones"]||p==["the","dow"])}
+fn rea_question(parts:&[&str])->bool{
+ let pair=|a:&str,b:&str| parts.windows(2).any(|p| p==[a,b]);
+ let command=parts.strip_prefix(&["please"]).unwrap_or(parts);
+ // Opt-outs and plain "what does … mean/stand for" questions are decided before
+ // any adjacent use/run/using + rea pair, so "avoid using REA" and "what does
+ // using REA mean?" do not take the REA route.
+ if pair("no","rea")||pair("avoid","rea")||pair("without","rea")
+  ||parts.windows(3).any(|p|matches!(p,["not"|"never"|"t"|"without"|"avoid"|"dont"|"no","use"|"run"|"using","rea"])){return false;}
+ if matches!(command,["what","does",..,"mean"]|["what","does",..,"stand","for"]){return false;}
+ if pair("use","rea")||pair("run","rea")||pair("using","rea"){return true;}
+ if matches!(command,["reverse","engineer",..]|["disassemble"|"decompile",..]){return true;}
+ let artifact=|word:&str|matches!(word,"binary"|"executable"|"exe"|"dll"|"elf"|"macho"|"apk"|"firmware"|"bytecode"|"dex"|"smali"|"wasm"|"pe");
+ let subject=parts.windows(2).any(|p| matches!(p[0],"this"|"that"|"my"|"our"|"attached"|"given")&&artifact(p[1]))
+  ||parts.iter().any(|v|matches!(*v,"exe"|"dll"|"apk"|"dex"|"smali"|"wasm"));
+ subject&&(pair("figure","out")||pair("reverse","engineer")||pair("white","room")
+  ||matches!(command,["how","does"|"do"|"to",..]|["what","does",..])
+  ||parts.iter().any(|v|matches!(*v,"disassemble"|"decompile")))
+}
 fn classify(prompt:&str,attachments:bool)->Mode{
- if attachments{return Mode::Adaptive;}
  let lower=prompt.to_lowercase();let parts=words(&lower);
+ if attachments{return if rea_question(&parts){Mode::Investigate}else{Mode::Adaptive};}
  let command=parts.strip_prefix(&["please"]).unwrap_or(&parts);
  if matches!(command,["investigate"|"diagnose"|"debug"|"troubleshoot",..]|["reverse","engineer",..]|
   ["find","the","root","cause",..]|["figure","out","why",..]|["use"|"run","rea",..]){return Mode::Investigate;}
@@ -68,6 +86,7 @@ fn classify(prompt:&str,attachments:bool)->Mode{
     || (current&&parts.len()<=14&&parts.iter().any(|v|matches!(*v,"weather"|"temperature"|"score"|"forecast"|"exchange"|"stock"))){
   return Mode::Lookup;
  }
+ if rea_question(&parts){return Mode::Investigate;}
  let one_question=!lower.trim_end_matches(|c:char|c.is_whitespace()||matches!(c,'?'|'!'|'.')).contains(['?','!','.',';','\n']);
  let simple_definition=one_question&&(matches!(command,["what","is"|"s",term @ ..]
     if (1..=5).contains(&term.len())&&!term.iter().any(|word|matches!(*word,
@@ -83,19 +102,30 @@ fn classify(prompt:&str,attachments:bool)->Mode{
  }
  Mode::Adaptive
 }
-pub(super) fn current(st:&Json)->Mode{
- if get(st,"task_run")!=&Null{return Mode::Investigate;}
+fn bound_turn(st:&Json)->&Json{
  let turn=get(st,"answer_turn");
  let origin=get(st,"harness_native_source");
- if get(turn,"chat")!=get(st,"active")||get(turn,"source")!=get(origin,"id"){return Mode::Adaptive;}
- Mode::from_key(&text(turn,"mode")).unwrap_or(Mode::Adaptive)
+ let source=get(origin,"id");
+ let active=get(st,"active");
+ if source==&Null||get(origin,"chat")!=active||get(turn,"chat")!=active||get(turn,"source")!=source{return &Null;}
+ turn
+}
+pub(super) fn current(st:&Json)->Mode{
+ if get(st,"task_run")!=&Null{return Mode::Investigate;}
+ Mode::from_key(&text(bound_turn(st),"mode")).unwrap_or(Mode::Adaptive)
 }
 pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  let selected=preference(st);
  let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
  else if selected==Mode::Adaptive{classify(prompt,attachments)}else{selected};
+ let lower=prompt.to_lowercase();
+ let parts=words(&lower);
+ let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&rea_question(&parts);
  put(st,"answer_turn",obj(vec![("chat",get(st,"active").clone()),("source",get(get(st,"harness_native_source"),"id").clone()),
-  ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&words(&prompt.to_lowercase()))))]));
+  ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea))]));
+}
+pub(super) fn uses_rea(st:&Json)->bool{
+ get(st,"task_run")==&Null&&boolean(bound_turn(st),"rea")
 }
 pub(super) fn local_clock(st:&Json,prompt:&str,attachments:bool,inputs:&Json)->Option<String>{
  if attachments||!matches!(preference(st),Mode::Adaptive|Mode::Direct){return None;}
