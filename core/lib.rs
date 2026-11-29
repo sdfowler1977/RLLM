@@ -5,6 +5,7 @@ mod host_fs;
 mod adb_client;
 mod self_build;
 mod rea_tool;
+mod rea_investigation;
 mod rrsi;
 mod two_level;
 mod archive;

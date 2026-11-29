@@ -1005,6 +1005,15 @@ fn complete_clock(st:&mut Json,answer:&str)->Result<Json>{
  put(st,"notice",s("Answered using the device clock"));
  if boolean(get(st,"drive"),"autosave"){snapshot(st)}else{Ok(Null)}
 }
+fn complete_investigation(st:&mut Json,answer:&str)->Result<Json>{
+ put(st,"request_model",s("REA"));
+ put(st,"request_agent_name",Null);
+ put(st,"hosted_received",Null);
+ put(st,"telemetry",Null);
+ append(st,"assistant",answer)?;
+ put(st,"notice",s("Investigation view is in the chat. Later steps in this session read the open subject."));
+ if boolean(get(st,"drive"),"autosave"){snapshot(st)}else{Ok(Null)}
+}
 fn proposal_batch_owner(st: &Json) -> Json {
     let run = get(st, "task_run");
     obj(vec![
@@ -3301,6 +3310,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 put(&mut next, "steps", Num("0".into()));
                 if let Some(answer)=answer_mode::local_clock(&next,&draft,has_images,inputs){
                     effect=complete_clock(&mut next,&answer)?;
+                }else if let Some(answer)=crate::rea_investigation::prepare(&mut next,&draft)?{
+                    effect=complete_investigation(&mut next,&answer)?;
                 }else{profile(&next)?;effect=parallel_or_model(&mut next)?;}
                 st=next;
             }
@@ -3317,6 +3328,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 effect=if get(&st,"task_run")==&Null{
                     let question=harness_rules::native_source(&st);
                     if let Some(answer)=clock_reply.then(||answer_mode::local_clock(&st,&question,false,inputs)).flatten(){complete_clock(&mut st,&answer)?}
+                    else if let Some(answer)=crate::rea_investigation::prepare(&mut st,&question)?{complete_investigation(&mut st,&answer)?}
                     else{parallel_or_model(&mut st)?}
                 }else{
                     let index=harness::route(&st,"subagent")?;
@@ -3345,6 +3357,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 let question=text(&messages[index],"content");
                 let request=if let Some(answer)=answer_mode::local_clock(&next,&question,!array(&messages[index],"attachments").is_empty(),inputs){
                     complete_clock(&mut next,&answer)?
+                }else if let Some(answer)=crate::rea_investigation::prepare(&mut next,&question)?{
+                    complete_investigation(&mut next,&answer)?
                 }else{parallel_or_model(&mut next)?};
                 st = next;
                 effect = request;
