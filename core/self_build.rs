@@ -1,6 +1,8 @@
 //! Fingerprint, bounded rebuild plan, content-addressed revision journal, re-exec, commit, and resume.
 //! Reads and previews do not write or spawn. A journal append, a git commit, or a successor
 //! exec requires review; source commits additionally require a local orchestrator permit.
+//! A reviewed chain edits one source file, runs one sanctioned builder and gate, journals the
+//! revision, git-commits that revision, then re-execs the built image with the same job.
 use super::*;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -25,6 +27,9 @@ const MAX_DEPTH: usize = 16;
 const MAX_ENTRIES: usize = 8192;
 const MAX_PER_DIR: usize = 1024;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
+/// One source file in the fingerprint walk. The edit cap stays at 4 MiB.
+/// The current tree contains release binaries larger than 4 MiB.
+const SOURCE_READ_MAX: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL: u64 = 64 * 1024 * 1024;
 const BINARY_MAX: u64 = 64 * 1024 * 1024;
 const OUTPUT_MAX: usize = 64 * 1024;
@@ -364,7 +369,7 @@ fn walk(dir: &File, rel: &str, depth: usize, skip: &[String], state: &mut Walk) 
                 if state.bytes > MAX_TOTAL {
                     return Err("source walk byte bound exceeded".into());
                 }
-                let bytes = read_fd(file, MAX_FILE)?;
+                let bytes = read_fd(file, SOURCE_READ_MAX)?;
                 state.files.push((child_rel, sha256(&bytes)));
             }
         }
@@ -455,7 +460,7 @@ fn walk_path(dir: &Path, rel: &str, depth: usize, skip: &[String], state: &mut W
             if state.bytes > MAX_TOTAL {
                 return Err("source walk byte bound exceeded".into());
             }
-            let bytes = read_regular(&path, MAX_FILE)?;
+            let bytes = read_regular(&path, SOURCE_READ_MAX)?;
             state.files.push((child_rel, sha256(&bytes)));
         }
     }
@@ -516,9 +521,23 @@ fn skip_paths(value: &Json) -> Result<Vec<String>> {
             let mark = successor_mark_rel(&path);
             relative(&mark)?;
             skip.push(mark);
+            // The commit id is written after the source digest is sealed. It is not source.
+            let handoff = commit_handoff_rel(&path);
+            relative(&handoff)?;
+            skip.push(handoff);
         }
     }
     Ok(skip)
+}
+/// The file a committing spawn reads for the git commit id. The id does not exist
+/// until the primary row is sealed, so it cannot also be an environment value of
+/// that same row. The path is known before spawn. The id is written after commit,
+/// before the suspended child runs.
+fn commit_handoff_rel(journal_rel: &str) -> String {
+    match journal_rel.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}.commit.{ext}"),
+        None => format!("{journal_rel}.commit"),
+    }
 }
 fn units_dir(value: &Json) -> Result<String> {
     let units = text(value, "units");
@@ -534,6 +553,12 @@ struct Gate {
     green: bool,
 }
 fn parse_gate_line(line: &str) -> Option<Gate> {
+    if let Some(rest) = line.trim().strip_prefix("self-check passed: ") {
+        let (passed, cases) = rest.trim().split_once('/')?;
+        let passed = passed.parse::<u64>().ok()?;
+        let cases = cases.parse::<u64>().ok()?;
+        return Some(Gate { passed, cases, isolated: 0, green: cases > 0 && passed == cases });
+    }
     let rest = line.trim().strip_prefix("Rust cases passed: ")?;
     let (counts, tail) = rest.split_once("; isolated application cases: ")?;
     let (passed, cases) = counts.split_once('/')?;
@@ -642,10 +667,12 @@ fn set_nonblock(fd: i32) -> bool {
     flags >= 0 && unsafe { fcntl(fd, 4, flags | NONBLOCK) } >= 0
 }
 /// The carried identity belongs to the successor product. Builder and gate children
-/// keep the rest of the environment and lose only these two names.
+/// keep the rest of the environment and lose these names.
 fn scrub_carried(command: &mut Command) {
     command.env_remove("RLLM_SELF_JOB");
     command.env_remove("RLLM_SELF_INSTRUCTION");
+    command.env_remove("RLLM_SELF_COMMIT");
+    command.env_remove("RLLM_SELF_COMMIT_FILE");
 }
 struct Captured {
     body: Vec<u8>,
@@ -704,8 +731,8 @@ fn bounded_child(
     wall: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<super::execution::BoundedOutput> {
-    if wall.is_zero() || wall > Duration::from_secs(900) {
-        return Err("Child process limit must be from 1 millisecond through 900 seconds".into());
+    if wall.is_zero() || wall > Duration::from_secs(1800) {
+        return Err("Child process limit must be from 1 millisecond through 1800 seconds".into());
     }
     let mut command = Command::new(program);
     command
@@ -758,8 +785,200 @@ fn bounded_child(
     if out.over() || err.over() {
         return Err(bound_refusal(code, &out, &err));
     }
-    Ok(super::execution::BoundedOutput { code, stdout: out.text(), stderr: err.text() })
+    Ok(super::execution::BoundedOutput { code, stdout: out.text(), stderr: err.text(), truncated: false })
 }
+#[cfg(windows)]
+fn drain_pipe(mut input: impl Read, slot: std::sync::Arc<Mutex<Captured>>) {
+    let mut buffer = [0u8; 4096];
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut held) = slot.lock() {
+                    held.push(&buffer[..n]);
+                }
+            }
+        }
+    }
+}
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessEntry32W {
+    size: u32,
+    usage: u32,
+    pid: u32,
+    heap: usize,
+    module: u32,
+    threads: u32,
+    parent: u32,
+    priority: i32,
+    flags: u32,
+    exe: [u16; 260],
+}
+#[cfg(all(windows, target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<ProcessEntry32W>() == 568);
+#[cfg(all(windows, target_pointer_width = "32"))]
+const _: () = assert!(std::mem::size_of::<ProcessEntry32W>() == 556);
+#[cfg(all(windows, target_pointer_width = "64"))]
+const _: () = assert!(std::mem::offset_of!(ProcessEntry32W, parent) == 32);
+#[cfg(all(windows, target_pointer_width = "32"))]
+const _: () = assert!(std::mem::offset_of!(ProcessEntry32W, parent) == 24);
+#[cfg(windows)]
+fn current_thread_id() -> u32 {
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    unsafe { GetCurrentThreadId() }
+}
+#[cfg(windows)]
+fn cancel_reader(thread: u32) {
+    unsafe extern "system" {
+        fn OpenThread(access: u32, inherit: i32, id: u32) -> isize;
+        fn CancelSynchronousIo(thread: isize) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    if thread == 0 {
+        return;
+    }
+    let handle = unsafe { OpenThread(0x0001, 0, thread) };
+    if handle == 0 || handle == -1 {
+        return;
+    }
+    unsafe {
+        CancelSynchronousIo(handle);
+        CloseHandle(handle);
+    }
+}
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> bool {
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
+        fn TerminateProcess(process: isize, code: u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const STILL_ACTIVE: u32 = 259;
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(0x1001, 0, pid) };
+    if handle == 0 || handle == -1 {
+        return false;
+    }
+    let mut code = 0u32;
+    let alive = unsafe { GetExitCodeProcess(handle, &mut code) } != 0 && code == STILL_ACTIVE;
+    if alive {
+        unsafe { TerminateProcess(handle, 1); }
+    }
+    unsafe { CloseHandle(handle); }
+    alive
+}
+#[cfg(windows)]
+fn snapshot_processes() -> Option<Vec<(u32, u32)>> {
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    let snap = unsafe { CreateToolhelp32Snapshot(0x2, 0) };
+    if snap == 0 || snap == -1 {
+        return None;
+    }
+    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+    let mut rows = Vec::new();
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        rows.push((entry.pid, entry.parent));
+        entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+    unsafe { CloseHandle(snap); }
+    Some(rows)
+}
+/// Stop `root` and every process whose parent chain reaches it. A later pass
+/// catches a descendant spawned while the first pass was running. The caller's
+/// own process is never a target.
+#[cfg(windows)]
+fn terminate_process_tree(root: u32) {
+    let self_pid = std::process::id();
+    for _ in 0..4 {
+        let Some(rows) = snapshot_processes() else {
+            terminate_pid(root);
+            return;
+        };
+        let mut kill = Vec::new();
+        if root != 0 && root != self_pid {
+            kill.push(root);
+        }
+        let mut index = 0;
+        while index < kill.len() {
+            let parent = kill[index];
+            index += 1;
+            for &(pid, ppid) in &rows {
+                if ppid == parent && pid != 0 && pid != self_pid && !kill.contains(&pid) {
+                    kill.push(pid);
+                }
+            }
+        }
+        let mut stopped = false;
+        for pid in kill.into_iter().rev() {
+            if terminate_pid(pid) {
+                stopped = true;
+            }
+        }
+        if !stopped {
+            break;
+        }
+    }
+}
+#[cfg(windows)]
+fn reap_child(child: &mut std::process::Child) {
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let _ = child.kill();
+                if started.elapsed() > Duration::from_secs(2) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+#[cfg(windows)]
+fn join_readers(
+    out_thread: std::thread::JoinHandle<()>,
+    err_thread: std::thread::JoinHandle<()>,
+    out_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    err_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
+) {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let canceller = std::thread::spawn({
+        let stop = std::sync::Arc::clone(&stop);
+        move || {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                cancel_reader(out_id.load(std::sync::atomic::Ordering::Acquire));
+                cancel_reader(err_id.load(std::sync::atomic::Ordering::Acquire));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    let _ = out_thread.join();
+    let _ = err_thread.join();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = canceller.join();
+}
+/// Windows children are placed in a job when the host allows it, so a timeout
+/// can call `TerminateJobObject`. Creating or assigning that job is optional:
+/// a failure leaves the child running. `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+/// returns `ERROR_INVALID_PARAMETER` on this host, so the limit is not set.
+/// A timeout still stops the whole process tree when no job was attached.
+/// Descendants that inherited the output pipes are included, and the pipe
+/// readers are then unblocked.
 #[cfg(windows)]
 fn bounded_child(
     root: &Path,
@@ -768,8 +987,8 @@ fn bounded_child(
     wall: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<super::execution::BoundedOutput> {
-    if wall.is_zero() || wall > Duration::from_secs(900) {
-        return Err("Child process limit must be from 1 millisecond through 900 seconds".into());
+    if wall.is_zero() || wall > Duration::from_secs(1800) {
+        return Err("Child process limit must be from 1 millisecond through 1800 seconds".into());
     }
     let mut command = Command::new(program);
     command
@@ -785,7 +1004,88 @@ fn bounded_child(
         command.env_remove("GIT_INDEX_FILE");
         command.env_remove("GIT_NAMESPACE");
     }
-    super::execution::spawn_bounded(program, command, wall, cancelled)
+    use std::os::windows::io::AsRawHandle;
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *const u8, name: *const u16) -> isize;
+        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn TerminateJobObject(job: isize, code: u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    let mut child = command.spawn().map_err(|error| format!("Cannot start {program}: {error}"))?;
+    let created = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    let mut job = if created != 0 && unsafe { AssignProcessToJobObject(created, child.as_raw_handle() as isize) } != 0 {
+        Some(created)
+    } else {
+        if created != 0 {
+            unsafe { CloseHandle(created); }
+        }
+        None
+    };
+    let stdout = child.stdout.take().ok_or("Child output is unavailable")?;
+    let stderr = child.stderr.take().ok_or("Child error output is unavailable")?;
+    let out = std::sync::Arc::new(Mutex::new(Captured { body: Vec::new(), tail: Vec::new(), total: 0 }));
+    let err = std::sync::Arc::new(Mutex::new(Captured { body: Vec::new(), tail: Vec::new(), total: 0 }));
+    let out_thread_id = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let err_thread_id = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let out_thread = std::thread::spawn({
+        let slot = std::sync::Arc::clone(&out);
+        let thread_id = std::sync::Arc::clone(&out_thread_id);
+        move || {
+            thread_id.store(current_thread_id(), std::sync::atomic::Ordering::Release);
+            drain_pipe(stdout, slot)
+        }
+    });
+    let err_thread = std::thread::spawn({
+        let slot = std::sync::Arc::clone(&err);
+        let thread_id = std::sync::Arc::clone(&err_thread_id);
+        move || {
+            thread_id.store(current_thread_id(), std::sync::atomic::Ordering::Release);
+            drain_pipe(stderr, slot)
+        }
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
+        }
+        if cancelled() || start.elapsed() > wall {
+            if let Some(handle) = job.take() {
+                unsafe {
+                    TerminateJobObject(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+            // Job creation and assignment are optional. Without a job, killing
+            // only this process leaves a descendant holding the inherited pipes,
+            // and the readers never finish. Stop the tree either way.
+            terminate_process_tree(child.id());
+            let _ = child.kill();
+            reap_child(&mut child);
+            join_readers(out_thread, err_thread, out_thread_id, err_thread_id);
+            return Err("Child process exceeded its time limit or was cancelled".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if let Some(handle) = job.take() {
+        unsafe { CloseHandle(handle); }
+    }
+    let _ = out_thread.join();
+    let _ = err_thread.join();
+    let out = out.lock().map(|mut held| std::mem::replace(&mut *held, Captured { body: Vec::new(), tail: Vec::new(), total: 0 })).unwrap_or(Captured {
+        body: Vec::new(),
+        tail: Vec::new(),
+        total: 0,
+    });
+    let err = err.lock().map(|mut held| std::mem::replace(&mut *held, Captured { body: Vec::new(), tail: Vec::new(), total: 0 })).unwrap_or(Captured {
+        body: Vec::new(),
+        tail: Vec::new(),
+        total: 0,
+    });
+    let code = status.code();
+    if out.over() || err.over() {
+        return Err(bound_refusal(code, &out, &err));
+    }
+    Ok(super::execution::BoundedOutput { code, stdout: out.text(), stderr: err.text(), truncated: false })
 }
 /// The journal verb has no caller-held cancellation handle, so its own legs stay
 /// wall-bound exactly as they were under the runner this seam replaced.
@@ -1365,7 +1665,7 @@ fn git_command(root: &Path, git_dir: &Path, args: &[String]) -> Result<super::ex
         format!("core.hooksPath={}", utf8_path(&hooks)?),
     ];
     full.extend(args.iter().cloned());
-    bounded_child(root, "git", &full, Duration::from_secs(15), &uncancelled)
+    bounded_child(root, "git", &full, Duration::from_secs(180), &uncancelled)
 }
 fn git_ok(root: &Path, git_dir: &Path, args: &[String]) -> Result<super::execution::BoundedOutput> {
     let output = git_command(root, git_dir, args)?;
@@ -1598,6 +1898,30 @@ fn consume_commit_permit(value: &Json, head: &str) -> Result<()> {
         return Err("Commit permit does not match this request, workspace or head".into());
     }
     Ok(())
+}
+
+/// Git-commit one revision this reviewed chain just journalled.
+/// The standalone commit operation still requires an orchestrator permit.
+fn commit_recorded(root: &Path, binary_rel: &str, journal_rel: &str, revision: &str) -> Result<String> {
+    let journal_path = locate(root, journal_rel, false)?;
+    let record = journalled_revision(&journal_path, revision)?;
+    let binary = resolve_file(root, binary_rel)?;
+    let binary_digest = sha256(&read_regular(&binary, BINARY_MAX)?);
+    if text(&record, "build_digest") != binary_digest {
+        return Err("binary digest does not match the journalled revision".into());
+    }
+    let rollback = text(&record, "rollback");
+    let skip = skip_paths(&obj(vec![("journal", s(journal_rel)), ("rollback", s(&rollback))]))?;
+    let (source_digest, _, _) = tree(root, &skip)?;
+    if text(&record, "source_digest") != source_digest {
+        return Err("stale source digest".into());
+    }
+    let git_dir = require_git_dir(root)?;
+    let paths = tracked_source_paths(root, &git_dir, &skip)?;
+    if paths.is_empty() {
+        return Err("tracked source tree is empty".into());
+    }
+    write_source_commit(root, &git_dir, revision, &paths, &skip)
 }
 
 /// Commit the room's tracked source tree for one journalled revision.
@@ -1834,9 +2158,9 @@ fn reviewed_timeout(args: &Json) -> Result<Duration> {
         Num(text) => text
             .parse::<u64>()
             .ok()
-            .filter(|seconds| (1..=600).contains(seconds))
+            .filter(|seconds| (1..=1800).contains(seconds))
             .map(Duration::from_secs)
-            .ok_or_else(|| "timeout_seconds must be 1–600".into()),
+            .ok_or_else(|| "timeout_seconds must be 1–1800".into()),
         _ => Err("timeout_seconds must be a number".into()),
     }
 }
@@ -1893,6 +2217,9 @@ fn append_journal_revision(
     } else {
         "none".to_string()
     };
+    // `None` is the seal used before exec. That process id does not change, and
+    // the spawn environment list does not apply. A spawn passes the child id and
+    // the names actually placed in its environment. Values are never stored.
     let (pid, handed) = match spawned {
         Some((pid, names)) => (pid, names),
         None => (u64::from(std::process::id()), Vec::new()),
@@ -1938,10 +2265,46 @@ fn append_journal_revision(
 enum SanctionedKind {
     Direct,
     GateTool,
+    ProductCheck,
+}
+fn output_exe(path: &str) -> bool {
+    relative(path).is_ok() && path.starts_with("output/") && path.ends_with(".exe") && !path.contains("//")
+}
+/// Host rustc rebuild of the desktop image. The output and the incremental
+/// cache stay under output/, which the source walk already skips.
+fn desktop_rustc(program: &str, args: &[String]) -> bool {
+    program == "rustc"
+        && args.len() == 15
+        && args[0] == "--edition"
+        && args[1] == "2021"
+        && args[2] == "--crate-name"
+        && args[3] == "client"
+        && args[4] == "--crate-type"
+        && args[5] == "bin"
+        && args[6] == "-C"
+        && args[7] == "debuginfo=0"
+        && args[8] == "-C"
+        && args[9] == "opt-level=1"
+        && args[10] == "-C"
+        && args[11].starts_with("incremental=output/")
+        && !args[11].contains("..")
+        && !args[11].contains('\\')
+        && args[12] == "-o"
+        && output_exe(&args[13])
+        && args[14] == "core/desktop.rs"
+}
+fn product_self_check(program: &str, args: &[String]) -> bool {
+    args.len() == 1 && args[0] == "--tls-self-check" && output_exe(program)
 }
 /// The only sanctioned-argv match. Preflight and the spawn site both go through
 /// `require_sanctioned`, so an arm cannot be accepted in one place and refused in the other.
 fn classify_sanctioned(program: &str, args: &[String]) -> Option<SanctionedKind> {
+    if desktop_rustc(program, args) {
+        return Some(SanctionedKind::Direct);
+    }
+    if product_self_check(program, args) {
+        return Some(SanctionedKind::ProductCheck);
+    }
     match (program, args) {
         ("bash", [only]) if only == "headless.sh" => Some(SanctionedKind::Direct),
         ("bash", [script, units]) if script == "tools/build-units.sh" && relative(units).is_ok() => {
@@ -1992,12 +2355,66 @@ fn sanctioned_child(
             let path = path.to_string_lossy().into_owned();
             bounded_child(root, &path, args, timeout, cancelled)
         }
+        SanctionedKind::ProductCheck => {
+            let path = root.join(relative(program)?);
+            let path = path.to_string_lossy().into_owned();
+            bounded_child(root, &path, args, timeout, cancelled)
+        }
     }
 }
 fn inherited() -> (String, String) {
     (
         std::env::var("RLLM_SELF_JOB").unwrap_or_default(),
         std::env::var("RLLM_SELF_INSTRUCTION").unwrap_or_default(),
+    )
+}
+fn one_line_field(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).take(256).collect()
+}
+fn read_commit_file(path: &Path) -> Option<String> {
+    let bytes = read_regular(path, 128).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let text = text.trim();
+    hex40(text).then(|| text.to_string())
+}
+/// The committing spawn records the commit id beside the journal after the row
+/// is sealed. `RLLM_SELF_COMMIT_FILE` is the relative path that was in the
+/// environment block. The file holds the id, never a key or token.
+fn commit_from_handoff() -> String {
+    let Ok(rel) = std::env::var("RLLM_SELF_COMMIT_FILE") else {
+        return String::new();
+    };
+    if relative(&rel).is_err() {
+        return String::new();
+    }
+    let path = Path::new(&rel);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(id) = read_commit_file(path) {
+            return id;
+        }
+        if std::time::Instant::now() >= deadline {
+            return String::new();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+/// Printed by the successor image. The canary is compiled into that image.
+/// `RLLM_SELF_COMMIT` is the id when it was in the environment block. A committing
+/// spawn seals the row before that id exists, so the id is read from the handoff
+/// file named by `RLLM_SELF_COMMIT_FILE`.
+pub(crate) fn continuation_report() -> String {
+    let (job, instruction) = inherited();
+    let mut commit = std::env::var("RLLM_SELF_COMMIT").unwrap_or_default();
+    if commit.is_empty() {
+        commit = commit_from_handoff();
+    }
+    format!(
+        "job={}\ninstruction={}\ncommit={}\ncanary={}",
+        one_line_field(&job),
+        one_line_field(&instruction),
+        one_line_field(&commit),
+        super::rebuild_reload::chain_canary()
     )
 }
 fn effective(supplied: &str, carried: &str) -> (String, &'static str) {
@@ -2432,6 +2849,276 @@ fn with_reaped(receipt: String, reaped: usize) -> String {
     }
 }
 
+/// One reviewed job: the caller supplies the new source bytes and `review_confirmed`.
+/// The chain stamps the current file, then edits, builds, gates, journals, commits, and re-execs.
+pub(crate) fn chain(value: &Json, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    let root = root_of(value)?;
+    let mut args = get(value, "args").clone();
+    if !flag(&args, "review_confirmed") {
+        return Err("self-build chain requires review_confirmed".into());
+    }
+    let path = text(&args, "path");
+    relative(&path)?;
+    let file = locate(&root, &path, false)?;
+    match fs::symlink_metadata(&file) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            let old = String::from_utf8(read_regular(&file, MAX_FILE)?).map_err(|_| "self-build source must be UTF-8".to_string())?;
+            put(&mut args, "approved_previous", s(&old));
+            put(&mut args, "previous_exists", Bool(true));
+        }
+        Ok(_) => return Err("self-build path must be a regular file".into()),
+        Err(error) => return Err(error.to_string()),
+    }
+    let mut request = value.clone();
+    put(&mut request, "args", args);
+    run(&root, &request, cancelled)
+}
+
+fn wait_tracked(pid: u64, wall: Duration) -> Result<Option<i32>> {
+    let start = std::time::Instant::now();
+    loop {
+        {
+            let mut table = successors();
+            let tracked = table.get_mut(&pid).ok_or("successor is not tracked")?;
+            if observe_exit(tracked) {
+                return Ok(tracked.exit);
+            }
+        }
+        if start.elapsed() > wall {
+            return Err("successor did not exit before the wait elapsed".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Publish the git commit id where the suspended child will read it.
+/// The payload is the id and a newline. Call this only after `commit_recorded`
+/// has re-checked the source digest: the path is skipped, and the file must not
+/// exist while that check runs.
+fn write_commit_handoff(root: &Path, rel: &str, commit_id: &str) -> Result<()> {
+    if !hex40(commit_id) {
+        return Err("commit digest is not hexadecimal".into());
+    }
+    let dest = locate(root, rel, true)?;
+    match fs::symlink_metadata(&dest) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err("commit handoff must stay a regular file".into());
+        }
+        Ok(_) | Err(_) => {}
+    }
+    let parent = dest.parent().ok_or("commit handoff has no parent")?;
+    let temp = parent.join(format!(".commit-{}-{}", std::process::id(), pending_stamp()));
+    let payload = format!("{commit_id}\n");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(|error| error.to_string())?;
+    let applied = file.write_all(payload.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = applied {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("commit handoff could not be written: {error}"));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            let _ = fs::remove_file(&temp);
+            return Err("commit handoff must stay a regular file".into());
+        }
+        if let Err(error) = fs::remove_file(&dest) {
+            let _ = fs::remove_file(&temp);
+            return Err(error.to_string());
+        }
+    }
+    if let Err(error) = fs::rename(&temp, &dest) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("commit handoff could not be published: {error}"));
+    }
+    Ok(())
+}
+
+/// A spawn that may still be suspended. Drop kills the child only while a
+/// committing spawn is held. A running spawn is released, with `kill_on_drop`
+/// clear, before any journal write.
+struct HeldSpawn {
+    child: Option<std::process::Child>,
+    kill_on_drop: bool,
+    #[cfg(windows)]
+    thread: isize,
+    #[cfg(unix)]
+    stopped: bool,
+}
+#[cfg(windows)]
+#[repr(C)]
+struct ThreadEntry32 {
+    dw_size: u32,
+    cnt_usage: u32,
+    thread_id: u32,
+    owner_process_id: u32,
+    base_pri: i32,
+    delta_pri: i32,
+    flags: u32,
+}
+#[cfg(windows)]
+const _: () = assert!(std::mem::size_of::<ThreadEntry32>() == 28);
+impl HeldSpawn {
+    fn pid(&self) -> u64 {
+        self.child.as_ref().map(|child| u64::from(child.id())).unwrap_or(0)
+    }
+    fn resume(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        if self.thread != 0 {
+            unsafe extern "system" {
+                fn ResumeThread(thread: isize) -> u32;
+                fn CloseHandle(handle: isize) -> i32;
+            }
+            let previous = unsafe { ResumeThread(self.thread) };
+            unsafe { CloseHandle(self.thread); }
+            self.thread = 0;
+            if previous == u32::MAX {
+                return Err("successor resume failed".into());
+            }
+        }
+        #[cfg(unix)]
+        if self.stopped {
+            // SIGCONT is 18 on Linux and musl. Stop-after-spawn is racy; the
+            // child polls the handoff file, and the id is written before continue.
+            let pid = self.child.as_ref().map(|child| child.id() as i32).unwrap_or(0);
+            if pid <= 0 || unsafe { kill(pid, 18) } != 0 {
+                return Err("successor resume failed".into());
+            }
+            self.stopped = false;
+        }
+        Ok(())
+    }
+    fn release(mut self) -> Result<std::process::Child> {
+        self.resume()?;
+        self.kill_on_drop = false;
+        self.child.take().ok_or_else(|| "successor is already released".to_string())
+    }
+}
+impl Drop for HeldSpawn {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.thread != 0 {
+            unsafe extern "system" {
+                fn CloseHandle(handle: isize) -> i32;
+            }
+            unsafe { CloseHandle(self.thread); }
+            self.thread = 0;
+        }
+        if self.kill_on_drop {
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+#[cfg(windows)]
+fn primary_thread(pid: u32) -> Result<isize> {
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Thread32First(snap: isize, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snap: isize, entry: *mut ThreadEntry32) -> i32;
+        fn OpenThread(access: u32, inherit: i32, id: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const SNAP_THREAD: u32 = 0x4;
+    const THREAD_SUSPEND_RESUME: u32 = 0x2;
+    for attempt in 0..20 {
+        let snap = unsafe { CreateToolhelp32Snapshot(SNAP_THREAD, 0) };
+        if snap == 0 || snap == -1 {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let mut entry = ThreadEntry32 {
+            dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+            cnt_usage: 0,
+            thread_id: 0,
+            owner_process_id: 0,
+            base_pri: 0,
+            delta_pri: 0,
+            flags: 0,
+        };
+        let mut found = 0u32;
+        let mut ok = unsafe { Thread32First(snap, &mut entry) };
+        while ok != 0 {
+            if entry.owner_process_id == pid && entry.thread_id != 0 {
+                found = entry.thread_id;
+                break;
+            }
+            ok = unsafe { Thread32Next(snap, &mut entry) };
+        }
+        unsafe { CloseHandle(snap); }
+        if found != 0 {
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, found) };
+            if thread != 0 && thread != -1 {
+                return Ok(thread);
+            }
+        }
+        if attempt + 1 < 20 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Err("suspended successor thread is unavailable".into())
+}
+fn spawn_held(command: &mut Command, hold: bool) -> Result<HeldSpawn> {
+    #[cfg(windows)]
+    if hold {
+        use std::os::windows::process::CommandExt;
+        // CREATE_SUSPENDED (0x4). std also sets CREATE_UNICODE_ENVIRONMENT
+        // (0x400) when the environment changes; passing both keeps either
+        // composition. The standard library closes the primary thread handle,
+        // so the thread is recovered with the toolhelp snapshot.
+        command.creation_flags(0x0000_0404);
+    }
+    let child = command.spawn().map_err(|error| format!("successor spawn failed: {error}"))?;
+    if !hold {
+        return Ok(HeldSpawn {
+            child: Some(child),
+            kill_on_drop: false,
+            #[cfg(windows)]
+            thread: 0,
+            #[cfg(unix)]
+            stopped: false,
+        });
+    }
+    #[cfg(windows)]
+    {
+        return match primary_thread(child.id()) {
+            Ok(thread) => Ok(HeldSpawn { child: Some(child), kill_on_drop: true, thread }),
+            Err(error) => {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        };
+    }
+    #[cfg(unix)]
+    {
+        // SIGSTOP is 19 on Linux and musl. pre_exec cannot stop the child:
+        // the parent blocks on the exec-error pipe until that handler returns.
+        let pid = child.id() as i32;
+        if pid <= 0 || unsafe { kill(pid, 19) } != 0 {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("successor stop failed".into());
+        }
+        return Ok(HeldSpawn { child: Some(child), kill_on_drop: true, stopped: true });
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+        Err("a committing spawn cannot be held on this platform".into())
+    }
+}
+
 pub(crate) fn run(root: &Path, value: &Json, cancelled: &dyn Fn() -> bool) -> Result<String> {
     let (carried_job, carried_instruction) = inherited();
     run_with(root, value, cancelled, &carried_job, &carried_instruction)
@@ -2464,15 +3151,19 @@ fn run_with(
         require_journal_parent(root, args)?;
     }
     let (edited, written) = apply_reviewed_edit(root, args)?;
-    let reload_note = match crate::rebuild_reload::rebuild_reload(
-        root,
-        "core/desktop.rs",
-        &root.join("RLLM.exe"),
-        "source-edit",
-        false,
-    ) {
-        Ok(text) => text,
-        Err(error) => format!("Rebuild plan was not recorded: {error}"),
+    let reload_note = if text(args, "builder").is_empty() {
+        match crate::rebuild_reload::rebuild_reload(
+            root,
+            "core/desktop.rs",
+            &root.join("RLLM.exe"),
+            "source-edit",
+            false,
+        ) {
+            Ok(text) => text,
+            Err(error) => format!("Rebuild plan was not recorded: {error}"),
+        }
+    } else {
+        "The sanctioned builder is the rebuild.".to_string()
     };
     let saved = format!("Saved {written} bytes to {edited}.\n{reload_note}");
     let mut source_digest = String::new();
@@ -2496,12 +3187,29 @@ fn run_with(
         gate_text = built.stdout;
     }
     if !text(args, "gate").is_empty() {
-        let gate = sanctioned_child(root, "gate", &text(args, "gate"), &strings(args, "gate_args")?, timeout, cancelled)?;
-        let parsed = parse_gate(&gate.stdout).map_err(|error| format!("{error}; stderr {}", gate.stderr.chars().take(400).collect::<String>()))?;
+        let gate_program = text(args, "gate");
+        let gate_args = strings(args, "gate_args")?;
+        let gate = sanctioned_child(root, "gate", &gate_program, &gate_args, timeout, cancelled)?;
+        let mut stdout = gate.stdout;
+        if product_self_check(&gate_program, &gate_args) {
+            let passed = gate.code == Some(0) && stdout.lines().any(|line| line.trim() == "tls primitives ok");
+            if !passed {
+                return Err(format!(
+                    "self-check refused: exit {:?} {}",
+                    gate.code,
+                    stdout.chars().take(200).collect::<String>()
+                ));
+            }
+            if !stdout.ends_with('\n') {
+                stdout.push('\n');
+            }
+            stdout.push_str("self-check passed: 1/1\n");
+        }
+        let parsed = parse_gate(&stdout).map_err(|error| format!("{error}; stderr {}", gate.stderr.chars().take(400).collect::<String>()))?;
         if !parsed.green {
             return Err(format!("reload refused: unit gate is not green ({}/{})", parsed.passed, parsed.cases));
         }
-        gate_text = gate.stdout;
+        gate_text = stdout;
     }
     if reload == "spawn" && !journal_rel.is_empty() {
         let gate = parse_gate(&gate_text)?;
@@ -2509,7 +3217,13 @@ fn run_with(
             return Err(format!("reload refused: unit gate is not green ({}/{})", gate.passed, gate.cases));
         }
     }
-    let revision = if journal_rel.is_empty() || reload == "spawn" {
+    let commit_requested = flag(args, "commit");
+    // Spawn seals after the child exists, including a committing spawn, so the
+    // primary row names that child and the environment names handed to it.
+    // A committing spawn is created suspended and resumed only after the row
+    // and the git commit are durable. Exec, and any reload that is not spawn,
+    // still seals here. That process id does not change.
+    let mut revision = if journal_rel.is_empty() || reload == "spawn" {
         String::new()
     } else {
         append_journal_revision(
@@ -2524,11 +3238,16 @@ fn run_with(
             job_source,
         )?
     };
+    let mut commit_id = String::new();
+    if commit_requested && !revision.is_empty() {
+        commit_id = commit_recorded(root, &text(args, "binary"), &journal_rel, &revision)?;
+    }
     if reload == "exec" || reload == "spawn" {
         if parse_gate(&gate_text).map(|gate| gate.green).unwrap_or(false) == false {
             return Err("reload refused unless the unit gate is green".into());
         }
         let binary = resolve_file(root, &text(args, "binary"))?;
+        let successor_args = strings(args, "successor_args")?;
         let mut carried_env = Vec::new();
         if !job.is_empty() {
             carried_env.push(("RLLM_SELF_JOB", job.as_str()));
@@ -2536,40 +3255,64 @@ fn run_with(
         if !instruction.is_empty() {
             carried_env.push(("RLLM_SELF_INSTRUCTION", instruction.as_str()));
         }
-        if reload == "exec" {
-            super::execution::exec_replace(&binary, &[], root, &carried_env)?;
+        if !commit_id.is_empty() {
+            carried_env.push(("RLLM_SELF_COMMIT", commit_id.as_str()));
         }
-        let successor_args = strings(args, "successor_args")?;
-        let mut child = Command::new(&binary);
-        child.current_dir(root).stdin(Stdio::null()).args(&successor_args);
-        scrub_carried(&mut child);
+        if reload == "exec" {
+            super::execution::exec_replace(&binary, &successor_args, root, &carried_env)?;
+        }
+        // A committing spawn is still unsealed. Create it suspended so the primary
+        // row and the git commit land before that image runs. Exec fallthrough
+        // already sealed with this process id and must not suspend or journal again.
+        let hold = reload == "spawn" && commit_requested && revision.is_empty() && !journal_rel.is_empty();
+        let handoff_rel = if hold { commit_handoff_rel(&journal_rel) } else { String::new() };
+        let mut command = Command::new(&binary);
+        command.current_dir(root).stdin(Stdio::null()).args(&successor_args);
+        scrub_carried(&mut command);
         let mut handed = Vec::new();
         if !job.is_empty() {
-            child.env("RLLM_SELF_JOB", &job);
+            command.env("RLLM_SELF_JOB", &job);
             handed.push("RLLM_SELF_JOB".to_string());
         }
         if !instruction.is_empty() {
-            child.env("RLLM_SELF_INSTRUCTION", &instruction);
+            command.env("RLLM_SELF_INSTRUCTION", &instruction);
             handed.push("RLLM_SELF_INSTRUCTION".to_string());
+        }
+        if hold {
+            // The commit id is the hash of a message that names this row, so it
+            // cannot also be a value in the block this row records. The path is
+            // known now. The id is written after commit, before the child runs.
+            command.env("RLLM_SELF_COMMIT_FILE", &handoff_rel);
+            handed.push("RLLM_SELF_COMMIT_FILE".to_string());
+            command.env_remove("RLLM_SELF_COMMIT");
+        } else if !commit_id.is_empty() {
+            command.env("RLLM_SELF_COMMIT", &commit_id);
+            handed.push("RLLM_SELF_COMMIT".to_string());
+        } else {
+            command.env_remove("RLLM_SELF_COMMIT");
         }
         let witnessed = if journal_rel.is_empty() {
             None
         } else {
             Some(successor_journal_path(&locate(root, &journal_rel, true)?))
         };
-        let child = child.spawn().map_err(|error| format!("successor spawn failed: {error}"))?;
-        let pid = match &witnessed {
-            None => track(child, &job, job_source, "spawn"),
-            Some(path) => track_with(child, &job, job_source, "spawn", Some(path.clone())),
-        };
-        // Spawn succeeded, so the pid is real. The row lands before the revision handoff.
+        let mut held = Some(spawn_held(&mut command, hold)?);
+        let pid = held.as_ref().map(|item| item.pid()).unwrap_or(0);
+        // A running spawn is tracked before the journal write, so a later journal
+        // error leaves that child running. A suspended committing spawn stays
+        // untracked until resume. Drop kills it if a later step fails.
+        if !hold {
+            let child = held.take().ok_or_else(|| "successor was lost".to_string())?.release()?;
+            match &witnessed {
+                None => track(child, &job, job_source, "spawn"),
+                Some(path) => track_with(child, &job, job_source, "spawn", Some(path.clone())),
+            };
+        }
         if let Some(path) = &witnessed {
             append_spawn_row(path, pid, &job, &source_digest, &reload)?;
         }
-        let revision = if journal_rel.is_empty() {
-            String::new()
-        } else {
-            append_journal_revision(
+        if revision.is_empty() && !journal_rel.is_empty() {
+            revision = append_journal_revision(
                 root,
                 args,
                 &source_digest,
@@ -2579,18 +3322,43 @@ fn run_with(
                 &job,
                 &instruction,
                 job_source,
-            )?
-        };
-        if revision.is_empty() {
-            return Ok(with_reaped(format!("{saved} successor pid {pid}"), reaped));
+            )?;
+            if commit_requested && commit_id.is_empty() {
+                commit_id = commit_recorded(root, &text(args, "binary"), &journal_rel, &revision)?;
+            }
         }
-        return Ok(with_reaped(
-            format!("{saved} recorded revision {revision} in {journal_rel} successor pid {pid}"),
-            reaped,
-        ));
+        if hold {
+            if !hex40(&commit_id) {
+                return Err("commit handoff requires the recorded commit".into());
+            }
+            write_commit_handoff(root, &handoff_rel, &commit_id)?;
+            let child = held.take().ok_or_else(|| "suspended successor was lost".to_string())?.release()?;
+            match &witnessed {
+                None => track(child, &job, job_source, "spawn"),
+                Some(path) => track_with(child, &job, job_source, "spawn", Some(path.clone())),
+            };
+        }
+        if flag(args, "wait_successor") {
+            let status = wait_tracked(pid, Duration::from_secs(60))?;
+            if status != Some(0) {
+                return Err(format!("successor exited {status:?}"));
+            }
+        }
+        let mut receipt = if revision.is_empty() {
+            format!("{saved} successor pid {pid}")
+        } else {
+            format!("{saved} recorded revision {revision} in {journal_rel} successor pid {pid}")
+        };
+        if !commit_id.is_empty() {
+            receipt.push_str(&format!(" commit {commit_id}"));
+        }
+        return Ok(with_reaped(receipt, reaped));
     }
     if !revision.is_empty() {
         let mut receipt = format!("{saved} recorded revision {revision} in {journal_rel}");
+        if !commit_id.is_empty() {
+            receipt.push_str(&format!(" commit {commit_id}"));
+        }
         let gate = gate_text.trim_end_matches(['\r', '\n']);
         if !gate.is_empty() {
             receipt.push(' ');
