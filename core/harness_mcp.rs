@@ -142,6 +142,16 @@ fn tool_definitions() -> Vec<Json> {
         tool("agent_task", "Start a new conversation on the named saved connection and return the answer or pending review.", &[("name", "Exact saved connection name"), ("task", "The task text")], vec![
             ("mode", obj(vec![("type", s("string")), ("enum", Arr(MODES.iter().map(|mode| s(mode)).collect())), ("description", s("Optional permission mode for this task. Saved tool limits and review rules still apply."))])),
         ]),
+        tool(
+            "rea",
+            "Call the configured REA core and return that core's own result. action list returns every live tool. action schema with name returns one description and inputSchema. action catalog returns the raw tools/list result. A call is name plus arguments.",
+            &[],
+            vec![
+                ("action", obj(vec![("type", s("string")), ("description", s("list, schema, catalog, or omit for a named call"))])),
+                ("name", obj(vec![("type", s("string")), ("description", s("REA tool name"))])),
+                ("arguments", obj(vec![("type", s("object")), ("description", s("Arguments object the REA tool accepts"))])),
+            ],
+        ),
     ];
     tools.extend(super::apk_build::TOOLS.iter().map(|name| package_tool(name)));
     tools
@@ -217,6 +227,9 @@ fn call(state: &mut Json, vault: &Vault, root: &str, params: &Json, report: &mut
             ]),
         });
     }
+    if name == "rea" {
+        return Ok(rea_result(&bound_rea_request(state, args)));
+    }
     let content = match name.as_str() {
         "connections" => vec![text_content(&connections(state))],
         "agent_task" => {
@@ -241,6 +254,34 @@ fn call(state: &mut Json, vault: &Vault, root: &str, params: &Json, report: &mut
 
 fn text_content(text: &str) -> Json {
     obj(vec![("type", s("text")), ("text", s(text))])
+}
+
+/// The executable is the saved state path, or empty so resolve uses `RLLM_REA_BIN`.
+/// A path on the tool arguments is removed before the call.
+fn bound_rea_request(state: &Json, args: &Json) -> Json {
+    let configured = s(&text(state, "rea_binary"));
+    if !matches!(args, Obj(_)) {
+        return obj(vec![("rea_binary", configured), ("args", args.clone())]);
+    }
+    let mut request = args.clone();
+    if let Obj(fields) = &mut request {
+        fields.remove("rea_binary");
+    }
+    put(&mut request, "rea_binary", configured);
+    request
+}
+
+fn rea_result(request: &Json) -> Json {
+    match crate::rea_tool::operation(request) {
+        Ok(value) => obj(vec![
+            ("content", Arr(vec![text_content(value.text().unwrap_or(""))])),
+            ("isError", Bool(false)),
+        ]),
+        Err(error) => obj(vec![
+            ("content", Arr(vec![text_content(&error)])),
+            ("isError", Bool(true)),
+        ]),
+    }
 }
 
 fn connections(state: &Json) -> String {
@@ -294,6 +335,7 @@ fn agent_task(state: &mut Json, vault: &Vault, root: &str, args: &Json, report: 
         return Err(stop_reason(&next));
     }
     super::application::mark_agent_task(&mut next);
+    put(&mut next, super::application::DESKTOP_TASK_UNFINISHED, Null);
     *state = next;
     let permissions = mode.map(|mode| SavedPermissions::override_for_task(state, index, mode));
     let mut progress = Progress::new(state, report);
@@ -570,17 +612,22 @@ fn final_reply(state: &Json) -> Result<String> {
     if get(state, "pending") != &Null || boolean(state, "busy") || boolean(state, "notice_error") {
         return Err(stop_reason(state));
     }
+    let unfinished = text(state, super::application::DESKTOP_TASK_UNFINISHED);
+    if !unfinished.is_empty() { return Err(unfinished); }
     let Some(message) = active_messages(state).last().filter(|message| text(message, "role") == "assistant"
         && !boolean(message, "interrupted") && !boolean(message, "tool_format_error")) else {
         return Err(stop_reason(state));
     };
     let raw = text(message, "content");
-    let reply = super::application::task_visible_reply(&raw).trim();
+    if super::application::task_narration(&raw) && !super::application::task_marked_complete(&raw) {
+        return Err("The connection stopped on a progress update before a final answer. A text reply ends the task only when the work is finished. End that report with a line that is exactly TASK_COMPLETE, or call the next tool.".into());
+    }
+    let reply = super::application::task_final_text(&raw);
     if reply.is_empty() { return Err(stop_reason(state)); }
-    if leaked_tool_text(reply) {
+    if leaked_tool_text(&reply) {
         return Err("The connection stopped on a tool request before a final answer".into());
     }
-    Ok(reply.to_owned())
+    Ok(reply)
 }
 
 fn leaked_tool_text(reply: &str) -> bool {

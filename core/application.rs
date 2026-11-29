@@ -4695,7 +4695,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 effect = pending;
                 put(&mut effect, "kind", s("tool"));
-                if active_tool=="rea" && text(&effect,"rea_binary").is_empty() && !text(&st,"rea_binary").is_empty() {
+                if active_tool=="rea" {
                     put(&mut effect, "rea_binary", s(&text(&st,"rea_binary")));
                 }
                 if text(&effect, "tool").starts_with("phone_") {
@@ -5342,7 +5342,7 @@ fn phone_snapshot_result(st: &mut Json, output: &str) -> Result<Json> {
 }
 fn validate_tool(v: &Json) -> Result<()> {
     if text(v, "tool") == "rea" {
-        return Ok(());
+        return crate::rea_tool::validate_proposal(v);
     }
     if text(v,"tool")==workspace_command::TOOL { return workspace_command::validate(get(v,"args")); }
     if text(v,"tool")=="service"{return services::validate_args(get(v,"args"));}
@@ -5658,8 +5658,9 @@ fn tool_access(v:&Json,inspection_access:operation::InspectionAccess)->Result<Js
     if !super::execution::scoped_token(inspection_access.cancellation_token){super::execution::reset();}
     validate_tool(v)?;
     if text(v, "tool") == "rea" {
-        let text = crate::rea_tool::invoke(&text(v, "rea_binary"), get(v, "args"))?;
-        return Ok(s(&text));
+        // Approval stored the state path here. Empty lets resolve use RLLM_REA_BIN.
+        let output = crate::rea_tool::invoke(&text(v, "rea_binary"), get(v, "args"))?;
+        return Ok(s(&output));
     }
     let root = PathBuf::from(field(v, "root")?);
     if inspection_access.root_identity.is_none(){fs::create_dir_all(&root).map_err(|e| e.to_string())?;}

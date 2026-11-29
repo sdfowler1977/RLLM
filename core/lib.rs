@@ -4,6 +4,7 @@ mod host_fs;
 #[path = "adb_client.rs"]
 mod adb_client;
 mod self_build;
+mod rea_tool;
 mod rrsi;
 mod two_level;
 mod archive;
@@ -1116,6 +1117,7 @@ fn operation(input: &str) -> Result<Json> {
         "self_commit" => self_build::commit(&v),
         "self_resume" => self_build::resume(&v),
         "self_chain" => self_build::chain(&v, &|| false).map(|text| s(&text)),
+        "rea" => rea_tool::operation(&v),
         "two_level" => two_level_operation(&v),
         "turn" => turn_operation(&v),
         _ => Err("Unknown operation".into()),
