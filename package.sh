@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 project_dir=$(cd "$(dirname "$0")" && pwd)
+REA_CORE=${REA_CORE:-C:/Users/sdfow/AppData/Local/Cursor/AgentStores/cursor_agent_stores/u406651632/files/cursor-rea/core/service.rs}
+if [[ ! -f "$REA_CORE" ]]; then
+  printf '%s\n' "REA core was not found at $REA_CORE. Set REA_CORE to the REA clone's core/service.rs." >&2
+  exit 1
+fi
 # Keep the existing package and RLLM name. The user authorized the retained
 # replacement signer; subsequent builds must reuse this exact identity.
 CLIENT_VARIANT=${CLIENT_VARIANT:-lab}
@@ -218,7 +223,8 @@ fi
 ndk_bin="$CLIENT_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 for item in 'aarch64-linux-android arm64-v8a' 'x86_64-linux-android x86_64'; do
  read -r target abi <<< "$item"
- "$CLIENT_RUST/bin/rustc" --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "$project_dir=RLLM" --target "$target" -C opt-level=z -C codegen-units=1 -C panic=abort "$project_dir/core/lib.rs" -o "$out/lib-$abi.a"
+ "$CLIENT_RUST/bin/rustc" --edition=2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "$project_dir=RLLM" --target "$target" -C opt-level=z -C codegen-units=1 -C panic=abort "$REA_CORE" -o "$out/librea-$abi.rlib"
+ "$CLIENT_RUST/bin/rustc" --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "$project_dir=RLLM" --target "$target" -C opt-level=z -C codegen-units=1 -C panic=abort --extern rea_native="$out/librea-$abi.rlib" "$project_dir/core/lib.rs" -o "$out/lib-$abi.a"
  "$ndk_bin/${target}26-clang" -shared -fPIC -Oz "$project_dir/platform/jni/bridge.c" "$out/lib-$abi.a" -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 -Wl,-z,relro,-z,now -ldl -lm -llog -o "$out/stage/lib/$abi/libclient.so"
  "$ndk_bin/llvm-strip" --strip-unneeded "$out/stage/lib/$abi/libclient.so"
 done

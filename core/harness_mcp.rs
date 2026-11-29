@@ -144,7 +144,7 @@ fn tool_definitions() -> Vec<Json> {
         ]),
         tool(
             "rea",
-            "Call the configured REA core and return that core's own result. action list returns every live tool. action schema with name returns one description and inputSchema. action catalog returns the raw tools/list result. A call is name plus arguments.",
+            "Call the native REA core compiled into this process and return that core's own result. No external REA executable is required. action list returns every live tool. action schema with name returns one description and inputSchema. action catalog returns the raw tools/list result. A call is name plus arguments.",
             &[],
             vec![
                 ("action", obj(vec![("type", s("string")), ("description", s("list, schema, catalog, or omit for a named call"))])),

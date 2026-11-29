@@ -15,6 +15,11 @@ if not defined CLIENT_ANDROID set "CLIENT_ANDROID=%project_dir%\tooling\platform
 if not defined CLIENT_TOOLS set "CLIENT_TOOLS=%project_dir%\tooling\windows\android-15"
 if not defined CLIENT_NDK set "CLIENT_NDK=%project_dir%\tooling\windows\android-ndk-r28c"
 if not defined CLIENT_SIGNING_DIR set "CLIENT_SIGNING_DIR=%project_dir%\private"
+if not defined REA_CORE set "REA_CORE=C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\service.rs"
+if not exist "%REA_CORE%" (
+  echo REA core was not found at %REA_CORE%. Set REA_CORE to the REA clone's core\service.rs.
+  goto :refused
+)
 set "PATH=%USERPROFILE%\.cargo\bin;%CLIENT_JDK%\bin;%PATH%"
 set "JAVA_HOME=%CLIENT_JDK%"
 set "tools=%project_dir%\output\windows-tools"
@@ -53,7 +58,8 @@ if %CLIENT_VERSION_CODE% GTR 2100000000 (
   goto :refused
 )
 
-set "out=%project_dir%\output\android-%CLIENT_VARIANT%-%CLIENT_VERSION_CODE%"
+if not defined RLLM_ANDROID_OUT set "RLLM_ANDROID_OUT=%project_dir%\output"
+set "out=%RLLM_ANDROID_OUT%\android-%CLIENT_VARIANT%-%CLIENT_VERSION_CODE%"
 if exist "%out%" (
   echo Output directory %out% already exists; a version code names one build.
   goto :refused
@@ -90,7 +96,9 @@ if /i not "%CLIENT_UNSIGNED%"=="1" (
 set "ndk_bin=%CLIENT_NDK%\toolchains\llvm\prebuilt\windows-x86_64\bin"
 for %%i in ("aarch64-linux-android arm64-v8a" "x86_64-linux-android x86_64") do (
   for /f "tokens=1,2" %%a in (%%i) do (
-    rustc --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort "%project_dir%\core\lib.rs" -o "%out%\lib-%%b.a"
+    rustc --edition=2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort "%REA_CORE%" -o "%out%\librea-%%b.rlib"
+    if errorlevel 1 goto :failed
+    rustc --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort --extern rea_native="%out%\librea-%%b.rlib" "%project_dir%\core\lib.rs" -o "%out%\lib-%%b.a"
     if errorlevel 1 goto :failed
     call "%ndk_bin%\%%a26-clang.cmd" -shared -fPIC -Oz "%project_dir%\platform\jni\bridge.c" "%out%\lib-%%b.a" -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 -Wl,-z,relro,-z,now -ldl -lm -llog -o "%out%\stage\lib\%%b\libclient.so"
     if errorlevel 1 goto :failed
