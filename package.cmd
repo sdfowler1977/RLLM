@@ -74,6 +74,20 @@ if /i "%CLIENT_VARIANT%"=="lab" set "resource_package=--custom-package %base_pac
 "%tools%\manifest.exe" --render %CLIENT_VARIANT% %CLIENT_VERSION_CODE% "%project_dir%\AndroidManifest.xml" "%manifest%"
 if errorlevel 1 goto :refused
 
+rem Stage the pinned ML Kit AAR graph in an isolated build directory. The
+rem custom packager still owns resource linking, dexing and APK assembly.
+set "ANDROID_HOME=%out%\aicore-sdk"
+set "ANDROID_SDK_ROOT=%ANDROID_HOME%"
+set "GRADLE_USER_HOME=%out%\gradle-home"
+mkdir "%ANDROID_HOME%\platforms" "%ANDROID_HOME%\build-tools"
+mklink /J "%ANDROID_HOME%\platforms\android-35" "%CLIENT_ANDROID%" >nul
+if errorlevel 1 goto :failed
+mklink /J "%ANDROID_HOME%\build-tools\35.0.0" "%CLIENT_TOOLS%" >nul
+if errorlevel 1 goto :failed
+call "%project_dir%\platform\aicore-stage\gradlew.bat" -p "%project_dir%\platform\aicore-stage" --project-cache-dir "%out%\gradle-project-cache" --no-daemon -PrllmManifest="%manifest%" -PrllmStageDir="%out%\aicore-stage" -PrllmBuildDir="%out%\gradle-build" stageAicore
+if errorlevel 1 goto :failed
+set "manifest=%out%\aicore-stage\AndroidManifest.xml"
+
 if /i not "%CLIENT_UNSIGNED%"=="1" (
   if not defined CLIENT_KEYSTORE set "CLIENT_KEYSTORE=%CLIENT_SIGNING_DIR%\rllm.p12"
   if not defined CLIENT_KEY_ALIAS set "CLIENT_KEY_ALIAS=rllm"
@@ -109,24 +123,45 @@ for %%i in ("aarch64-linux-android arm64-v8a" "x86_64-linux-android x86_64") do 
 
 "%CLIENT_TOOLS%\aapt2.exe" compile --dir "%project_dir%\res" -o "%out%\resources.zip"
 if errorlevel 1 goto :failed
-mkdir "%out%\pack-notices"
-copy /y "%project_dir%\notices\monitor-MIT.txt" "%out%\pack-notices\" >nul
-copy /y "%project_dir%\notices\rust-stdlib.txt" "%out%\pack-notices\" >nul
-"%CLIENT_TOOLS%\aapt2.exe" link -o "%out%\resources.apk" -I "%CLIENT_ANDROID%\android.jar" --manifest "%manifest%" %resource_package% -A "%out%\pack-notices" --java "%out%\gen" "%out%\resources.zip"
+set resource_inputs="%out%\resources.zip"
+for /d %%r in ("%out%\aicore-stage\res\*") do (
+  set "resource_zip=%out%\resources-%%~nxr.zip"
+  "%CLIENT_TOOLS%\aapt2.exe" compile --dir "%%~fr" -o "!resource_zip!"
+  if errorlevel 1 goto :failed
+  set resource_inputs=!resource_inputs! "!resource_zip!"
+)
+mkdir "%out%\pack-assets"
+copy /y "%project_dir%\notices\monitor-MIT.txt" "%out%\pack-assets\" >nul
+copy /y "%project_dir%\notices\rust-stdlib.txt" "%out%\pack-assets\" >nul
+if exist "%out%\aicore-stage\assets" xcopy /e /i /y "%out%\aicore-stage\assets\*" "%out%\pack-assets\" >nul
+"%CLIENT_TOOLS%\aapt2.exe" link -o "%out%\resources.apk" -I "%CLIENT_ANDROID%\android.jar" --manifest "%manifest%" %resource_package% -A "%out%\pack-assets" --java "%out%\gen" !resource_inputs!
 if errorlevel 1 goto :failed
 rem javac argument files treat a backslash as an escape, so the list uses forward slashes.
 (for /f "delims=" %%f in ('dir /s /b /a-d "%project_dir%\platform\*.java" "%out%\gen\*.java"') do (
   set "source=%%f"
   echo(!source:\=/!
 )) > "%out%\sources.txt"
-"%CLIENT_JDK%\bin\javac.exe" --release 8 -encoding UTF-8 -cp "%CLIENT_ANDROID%\android.jar" -d "%out%\classes" @"%out%\sources.txt"
+"%CLIENT_JDK%\bin\javac.exe" --release 8 -encoding UTF-8 -cp "%CLIENT_ANDROID%\android.jar;%out%\aicore-stage\jars\*" -d "%out%\classes" @"%out%\sources.txt"
 if errorlevel 1 goto :failed
 "%CLIENT_JDK%\bin\jar.exe" cf "%out%\classes.jar" -C "%out%\classes" .
 if errorlevel 1 goto :failed
-call "%CLIENT_TOOLS%\d8.bat" --lib "%CLIENT_ANDROID%\android.jar" --min-api 26 --output "%out%\dex" "%out%\classes.jar"
+set "d8_args=%out%\d8.args"
+(
+  echo(--lib
+  echo(!CLIENT_ANDROID!\android.jar
+  echo(--min-api
+  echo(26
+  echo(--output
+  echo(!out!\dex
+  echo(!out!\classes.jar
+  for %%j in ("%out%\aicore-stage\jars\*.jar") do echo(%%~fj
+) > "%d8_args%"
+rem d8.bat parses %1 before forwarding to Java, so keep the response-file path unquoted here.
+call "%CLIENT_TOOLS%\d8.bat" @%d8_args%
 if errorlevel 1 goto :failed
 copy /y "%out%\resources.apk" "%out%\package.apk" >nul
 copy /y "%out%\dex\classes.dex" "%out%\stage\classes.dex" >nul
+if exist "%out%\aicore-stage\lib" xcopy /e /i /y "%out%\aicore-stage\lib\*" "%out%\stage\lib\" >nul
 for %%p in (classes.dex lib\arm64-v8a\libclient.so lib\x86_64\libclient.so) do (
   if not exist "%out%\stage\%%p" (
     echo Missing APK payload: %%p

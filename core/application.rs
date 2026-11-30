@@ -351,6 +351,7 @@ fn model_picker(st: &Json) -> Json {
     let mut buttons = vec![button("Add a new LLM", "profile_new")];
     for (i, p) in array(st, "profiles").iter().enumerate() {
         if !super::provider::allows(p, "primary") { continue; }
+        if text(p,"protocol")=="aicore"&&(!cfg!(target_os="android")||text(st,"aicore_status")!="AVAILABLE"){continue;}
         let streams=super::provider::streams(p);
         buttons.push(button(&format!("{}{} · {} · {} · {streams} stream{}", if selected == Some(i) {"Current: "} else {""}, interaction::connection_label(p), text(p,"model"), super::provider::role_label(p), if streams==1{""}else{"s"}), &format!("chat_model:{i}")));
     }
@@ -707,7 +708,7 @@ fn ui(st: &Json) -> Json {
  "agent_settings"=>agent_settings_menu(),
  "storage_settings"=>workspace::modal_for(&{let mut current=st.clone();put(&mut current,"dialog",s("workspace_setup"));current}).unwrap_or(Null),
  "instruction_settings"=>menu("Instructions and preferences",vec![button("Global instructions","instructions"),button("Investigation preferences","investigation_preferences"),button("Saved refinement","refinement_review")]),
- "connections"=>menu("LLM connections",vec![button("Choose or add an LLM","chat_models"),button("Edit current connection","profile_edit"),button("Sign in to Grok","oauth_grok"),button("Connection authorization","oauth_settings"),button("Optional model-list check","connection_test"),button("Connection details","configuration"),button("Export configuration","configuration_export")]),
+ "connections"=>{let mut buttons=vec![button("Choose or add an LLM","chat_models"),button("Edit current connection","profile_edit"),button("Sign in to Grok","oauth_grok"),button("Connection authorization","oauth_settings"),button("Optional model-list check","connection_test"),button("Connection details","configuration"),button("Export configuration","configuration_export")];if cfg!(target_os="android"){buttons.push(button("Check AICore device status","aicore_check"));}menu("LLM connections",buttons)},
  "services"=>menu("Network services",vec![button("Voice and microphone","voice_settings"),button("Service connections","service_connections"),button("MCP connections","mcp_client_connections"),button("Web access","web_settings"),button("Device API gateway","gateway_edit")]),
  "observability"=>menu("Diagnostics",vec![button("Device observations","diagnostics"),button("App inspection","apps_view"),button("Calculated record","server_monitor"),button("Features","capabilities")]),
  "configuration"=>modal("Configuration",vec![field_ui("server","Model server address",&endpoint_summary(&text(&p,"endpoint")),"readonly"),field_ui("detail","Current configuration",&text(&out,"detail"),"readonly"),field_ui("notice","Operation status",&text(st,"notice"),"readonly"),field_ui("fields","Profile fields",if p==Null {"0"}else{"9"},"readonly"),field_ui("budget","Configured memory budget",&format!("{} bytes; measured resource inputs: {}",number(get(st,"policy"),"budget_bytes"),boolean(get(st,"policy"),"measured")),"readonly"),field_ui("rate","Last reply measurements",&telemetry_summary(get(st,"telemetry")),"readonly")],{let mut buttons=vec![button("Apply profile settings","profile_edit"),button("Export configuration","configuration_export")];if get(st,"export_pending")!=&Null{buttons.push(button("Review saved export","export_review"));}buttons}),
@@ -725,7 +726,8 @@ fn ui(st: &Json) -> Json {
  "profile"=>harness::connection_form(st),
  "server_monitor"|"server_monitor_settings"=>remote_monitor::modal(st),
  "hosted_details"=>modal("Hosted search protocol history",vec![field_ui("raw","Raw provider blocks and citations (untrusted data)",&get(&current,"hosted_responses").string(),"readonly")],vec![]),
- "formats"=>modal("API format",vec![],vec![button("Chat completions · /v1/chat/completions","format:chat"),button("Server chat · /api/chat","format:local"),button("Messages · /v1/messages","format:messages"),button("Generate content · model endpoint","format:content")]),
+ "formats"=>{let mut buttons=vec![button("Chat completions · /v1/chat/completions","format:chat"),button("Server chat · /api/chat","format:local"),button("Messages · /v1/messages","format:messages"),button("Generate content · model endpoint","format:content")];if cfg!(target_os="android")&&text(st,"aicore_status")=="AVAILABLE"{buttons.push(button("AICore (On-Device) · Gemini Nano","format:aicore"));}modal("API format",vec![],buttons)},
+ "aicore_status"=>{let availability=text(st,"aicore_status");let mut fields=vec![field_ui("availability","Gemini Nano availability",if availability.is_empty(){"Not checked"}else{&availability},"readonly"),field_ui("device_note","Setup","Enable Developer mode, enable AICore in Android settings, and download the AICore model before using this provider.","readonly"),field_ui("result","Latest AICore result",&text(st,"aicore_detail"),"readonly")];let mut buttons=vec![button("Check availability","aicore_check")];if availability=="DOWNLOADABLE"{buttons.push(button("Download AICore model","aicore_download"));}if availability=="AVAILABLE"{buttons.push(button("Warm up Gemini Nano","aicore_warmup"));}buttons.push(button("Close","close"));modal("AICore (On-Device)",fields,buttons)},
  "drive"=>{let d=get(st,"drive");let header=text(d,"auth_header");let prefix=if get(d,"auth_prefix")==&Null{"Bearer".to_string()}else{text(d,"auth_prefix")};modal("Network drive connection",vec![field_ui("url","WebDAV folder URL, port and share path",&text(d,"url"),"uri"),field_ui("tls_name","Certificate DNS hostname",&text(d,"tls_name"),"text"),field_ui("user","Username",&text(d,"user"),"text"),field_ui("password","Password",&text(d,"password"),"secret"),field_ui("key","Access key/token (optional; overrides username/password)",&text(d,"key"),"secret"),field_ui("auth_header","Key/token header name",if header.is_empty(){"Authorization"}else{&header},"text"),field_ui("auth_prefix","Header value prefix (empty sends the raw key)",&prefix,"text"),field_ui("auth_status","Current saved method",&if boolean(d,"oauth_enabled"){network::storage_authorization(d).map(|_|"Storage authorization active; manual credentials retained".to_string()).unwrap_or_else(|e|e)}else if !text(d,"key").is_empty(){"Key/token header active; username/password retained".into()}else if !text(d,"user").is_empty(){"Username/password credentials active".into()}else{"No network credentials configured".into()},"readonly"),field_ui("plain","Allow HTTP on this LAN or VPN",if boolean(d,"plain"){"true"}else{"false"},"check"),field_ui("access","Allow network storage access",if workspace::allowed(st,"network"){"true"}else{"false"},"check")],vec![button("Save network connection","drive_save"),button("Connection authorization","storage_oauth_settings")])},
  "remote_save_review"=>{let r=get(st,"remote_save");modal("Pending remote save",vec![field_ui("target","Destination",&endpoint_summary(&text(r,"target")),"readonly"),field_ui("phase","Verification state",&text(r,"phase"),"readonly"),field_ui("warning","Status","Not reported as saved until an exact GET readback matches the encrypted pending snapshot.","readonly")],vec![button("Verify existing destination","remote_save_verify"),button("Retry save (verify before creating)","remote_save_retry"),button("Discard pending snapshot","remote_save_discard")])},
  "resources"=>{let r=get(st,"resources");let percent=text(r,"percent");modal("Resources and mode",vec![field_ui("performance","Performance mode",if boolean(r,"performance"){"true"}else{"false"},"check"),field_ui("percent","Performance memory limit: 50–95% of measured heap",if percent.is_empty(){"75"}else{&percent},"text"),field_ui("local","Pause remote model requests (keep file tools available)",if text(st,"capability_mode")=="local"{"true"}else{"false"},"check"),field_ui("fallback","Use next compatible profile if connection fails before sending",if boolean(r,"fallback"){"true"}else{"false"},"check"),field_ui("measurement","Current policy",&get(st,"policy").string(),"readonly")],vec![button("Apply and stop gateway","resources_save")])},
@@ -1279,10 +1281,72 @@ fn orchestrated_model_call(st: &Json) -> bool {
             .iter()
             .any(|pool| get(pool,"enabled")!=&Bool(false) && get(pool,"archived")!=&Bool(true))
 }
+fn track_aicore_effect(st:&mut Json,effect:&Json,target:&str){put(st,"aicore_expected_handle",get(effect,"handle").clone());put(st,"aicore_expected_target",s(target));}
+fn aicore_control_effect(st:&mut Json,operation:&str,target:&str)->Result<Json>{
+    #[cfg(target_os="android")]
+    {let effect=super::aicore::control_effect(operation)?;track_aicore_effect(st,&effect,target);put(st,"busy",Bool(true));put(st,"notice",s(match operation{"download"=>"Downloading the AICore model on this device…","warmup"=>"Warming up Gemini Nano on this device…",_=>"Checking AICore model availability on this device…"}));Ok(effect)}
+    #[cfg(not(target_os="android"))]
+    {let _=(st,operation,target);Err(super::provider::AICORE_UNAVAILABLE.into())}
+}
+fn aicore_result(st:&mut Json,inputs:&Json)->Result<Json>{
+    let handle=text(inputs,"handle").parse::<i64>().map_err(|_|"Invalid AICore callback handle")?;
+    if get(st,"aicore_expected_handle")!=&Num(handle.to_string()){return Ok(Null);}
+    let event=text(inputs,"event");let target=text(st,"aicore_expected_target");
+    if event=="progress"{
+        let progress=parse(&text(inputs,"text")).unwrap_or(Null);let completed=number(&progress,"completed_bytes");let total=number(&progress,"total_bytes");
+        let detail=if total>0{format!("AICore model download: {completed} of {total} bytes")}else{format!("AICore model download: {completed} bytes received")};
+        put(st,"aicore_detail",s(&detail));put(st,"notice",s(&detail));return Ok(Null);
+    }
+    if event=="download_done"{
+        put(st,"aicore_detail",s("Model download completed; checking device availability."));
+        return aicore_control_effect(st,"check_status","download_refresh");
+    }
+    if event=="warmup_done"{
+        put(st,"aicore_expected_handle",Null);put(st,"aicore_expected_target",Null);put(st,"busy",Bool(false));
+        put(st,"aicore_detail",s("Gemini Nano warm-up completed. No conversation was sent."));put(st,"notice",s("Gemini Nano warm-up completed on this device."));put(st,"dialog",s("aicore_status"));return Ok(Null);
+    }
+    put(st,"aicore_expected_handle",Null);put(st,"aicore_expected_target",Null);put(st,"busy",Bool(false));
+    if event=="status"{
+        let report=parse(&text(inputs,"text"))?;let availability=text(&report,"availability");
+        let status=if ["AVAILABLE","DOWNLOADABLE","DOWNLOADING","UNAVAILABLE"].contains(&availability.as_str()){availability}else{"UNAVAILABLE".to_string()};
+        let features=format!("Device status: {status}. Separate system instructions: {}; function calling: {}.",if boolean(&report,"system_prompt"){"supported"}else{"unavailable"},if boolean(&report,"function_calling"){"supported"}else{"unavailable"});
+        put(st,"aicore_status",s(&status));put(st,"aicore_detail",s(&features));
+        let notice=if status=="AVAILABLE"{"Gemini Nano is available on this device. This check sent no prompt and did not generate a reply.".to_string()}else{format!("Gemini Nano status is {status}. Enable Developer mode, enable AICore, and download the AICore model before using this provider.")};
+        put(st,"notice",s(&notice));
+    }else{
+        let error=if !text(inputs,"error").is_empty(){text(inputs,"error")}else{text(inputs,"text")};
+        put(st,"aicore_status",s("ERROR"));put(st,"aicore_detail",s(&error));put(st,"notice",s(&error));
+    }
+    put(st,"dialog",s(match target.as_str(){"profile_new"=>"profile","profile_edit" if text(st,"aicore_status")=="AVAILABLE"||text(get(st,"edit"),"protocol")!="aicore"=>"profile","formats"=>"formats","chat_models"=>"chat_models",_=>"aicore_status"}));
+    Ok(Null)
+}
+#[cfg(target_os="android")]
+fn aicore_model_effect(st:&mut Json,index:usize,route_seat:Option<Json>,p:&Json,active:&Json,messages:&[Json],body:Json)->Result<Json>{
+    let bytes=crate::generation::content_bytes(messages)?;
+    let response_policy=super::resources::policy(get(st,"device"),get(st,"resources"),st.string().len());
+    if number(&response_policy,"response_bytes")<65536{return Err(format!("Model response allowance is {} bytes; 64 KiB is required. Adjust Resources or reduce conversation data.",number(&response_policy,"response_bytes")));}
+    let reminder=crate::generation::integer(p,"compaction_bytes",8*1024*1024)?.map(|n|bytes>=n).unwrap_or(false);
+    tool_format::request_context(st,p,active);
+    let mut effect=super::aicore::start_effect(body)?;
+    let ticket=now();put(&mut effect,"model_ticket",s(&ticket));put(&mut effect,"orchestrated",Bool(orchestrated_model_call(st)));
+    put(&mut effect,"stream",Bool(true));put(&mut effect,"stream_protocol",s("aicore"));put(&mut effect,"limit",Num((2*1024*1024).to_string()));
+    put(st,"aicore_expected_handle",get(&effect,"handle").clone());put(st,"aicore_expected_target",s("model"));
+    put(st,"harness_report_retry",Bool(boolean(st,"harness_report_retry_prepare")));put(st,"harness_report_retry_prepare",Null);
+    put(st,"format_retry_request",Bool(boolean(st,"format_correction_prepare")));put(st,"format_correction_prepare",Null);put(st,"format_pending",Null);
+    put(st,"model_expected",s(&ticket));put(st,"stream_text",Null);put(st,"request_index",Num(index.to_string()));
+    put(st,"request_model",s(&text(p,"model")));put(st,"request_protocol",s("aicore"));put(st,"request_chat",get(st,"active").clone());
+    put(st,"request_hosted_search",Bool(false));put(st,"request_hosted_mode",Bool(false));put(st,"hosted_received",Null);put(st,"hosted_request",Null);
+    put(st,"context_reminder",if reminder{s(&format!("{bytes} UTF-8 conversation bytes reached the compaction reminder. Compact explicitly before sending a longer on-device replay."))}else{Null});
+    put(st,"busy",Bool(true));put(st,"notice",s(if reminder{"Waiting for Gemini Nano. Compaction reminder reached."}else{"Waiting for Gemini Nano on this device…"}));
+    put(st,"web_answer_binding",Null);put(st,"web_answer_prepare",Null);
+    if let Some(seat)=route_seat{let id=get(&seat,"id").clone();let mut seats=array(st,"harness_route_seats");if !seats.iter().any(|existing|get(existing,"id")==&id){seats.push(seat);}put(st,"harness_route_seats",Arr(seats));put(st,"model_route_seat_id",id.clone());put(&mut effect,"model_route_seat_id",id);}
+    let seat_id=get(st,"model_route_seat_id").clone();save_parallel_lane_route(st,&seat_id);
+    Ok(effect)
+}
 fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json> {
     release_model_route_seat(st);
-    harness_rules::refresh(st);inquiry::ensure_task(st);let route=select_model_route_for_request(st,index)?;let Some((index,route_seat))=route else{put(st,"harness_route_waiting",obj(vec![("fallback",Num(index.to_string()))]));put(st,"busy",Bool(true));put(st,"notice",s("All applicable model seats are occupied; this request is retained until a seat is released."));return Ok(Null);};put(st,"harness_route_waiting",Null);let selected=array(st,"profiles").get(index).cloned().ok_or("Server profile unavailable")?;harness_rules::check(st,"model",&obj(vec![("endpoint",get(&selected,"endpoint").clone())]),false)?;
-    if text(st, "capability_mode") == "local" {
+    harness_rules::refresh(st);inquiry::ensure_task(st);let route=select_model_route_for_request(st,index)?;let Some((index,route_seat))=route else{put(st,"harness_route_waiting",obj(vec![("fallback",Num(index.to_string()))]));put(st,"busy",Bool(true));put(st,"notice",s("All applicable model seats are occupied; this request is retained until a seat is released."));return Ok(Null);};put(st,"harness_route_waiting",Null);let selected=array(st,"profiles").get(index).cloned().ok_or("Server profile unavailable")?;let selected_aicore=text(&selected,"protocol")=="aicore";if !selected_aicore{harness_rules::check(st,"model",&obj(vec![("endpoint",get(&selected,"endpoint").clone())]),false)?;}
+    if text(st, "capability_mode") == "local" && !selected_aicore {
         return Err("Remote model requests are paused. Resume them in Settings → Resources and operating mode, or save a server profile.".into());
     }
     if !refreshed{if let Some(effect)=oauth::model_refresh(st,index,false)?{return Ok(effect);}}
@@ -1393,6 +1457,12 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         tools.sort();tools.dedup();super::provider_calls::declare(&mut body,&protocol,&tools)?;
     }
     generation::apply(&p,&mut body,&messages)?;
+    if protocol=="aicore" {
+        #[cfg(target_os="android")]
+        { return aicore_model_effect(st,index,route_seat,&p,&active,&messages,body); }
+        #[cfg(not(target_os="android"))]
+        { return Err(super::provider::AICORE_UNAVAILABLE.into()); }
+    }
     if responses{super::hosted_search::responses_body(&mut body)?;}
     if hosted {
         let quick=answer_mode::current(st)==answer_mode::Mode::Lookup;
@@ -1535,6 +1605,7 @@ fn failover_unavailable_model(
     action: &str,
     error: &str,
 ) -> Result<Option<Json>> {
+    if text(original,"request_protocol")=="aicore" { return Ok(None); }
     if text(inputs, "purpose") != "model"
         || !orchestrated_model_call(original)
         || !model_unavailable(action, inputs, error)
@@ -3269,6 +3340,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         if media::handles(action){effect=media::event(&mut st,action,inputs)?;return Ok(());}
         if service_callback {effect=services::result(&mut st,action,inputs)?;return Ok(());}
         if metadata_callback {effect=model_metadata::result(&mut st,action,inputs);return Ok(());}
+        if action=="aicore_result" {effect=aicore_result(&mut st,inputs)?;return Ok(());}
         if action=="project_recovered"{project_store::recover(&mut st,inputs);return Ok(());}
         if action=="project_cleared"{effect=project_store::stage_event(&mut st,action,inputs)?;return Ok(());}
         if action=="artifact_failed"{effect=project_store::artifact_failure(&mut st,inputs);return Ok(());}
@@ -3756,6 +3828,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     return Err(format!("Network update outcome is unknown: {}. The prior contents were saved at {}. Read the target before retrying.", text(inputs, "error"), text(get(&st, "drive_revision"), "backup")));
                 }
                 if text(inputs, "purpose") == "model"
+                    && text(&st,"request_protocol")!="aicore"
                     && !boolean(&st,"request_hosted_search")
                     && get(&callback_original,"web_answer_binding")==&Null
                     && !boolean(&callback_original,"web_answer_only")
@@ -3819,29 +3892,37 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             "connection_test" => {
                 let p=profile(&st)?;effect=super::provider::probe(&p)?;
                 put(&mut st,"busy",Bool(true));put(&mut st,"dialog",Null);
-                put(&mut st,"notice",s(&format!("Checking {}",endpoint_summary(&text(&p,"endpoint")))));
+                if text(&p,"protocol")=="aicore"{track_aicore_effect(&mut st,&effect,"connection_test");put(&mut st,"notice",s("Checking AICore availability on this device; no prompt will be sent."));}
+                else{put(&mut st,"notice",s(&format!("Checking {}",endpoint_summary(&text(&p,"endpoint")))));}
             }
-            "chat_models" => put(&mut st,"dialog",s("chat_models")),
+            "aicore_check" => {put(&mut st,"dialog",s("aicore_status"));effect=aicore_control_effect(&mut st,"check_status","aicore_status")?;}
+            "aicore_download" => {if text(&st,"aicore_status")!="DOWNLOADABLE"{return Err("AICore model download is available only when this device reports DOWNLOADABLE. Check status after enabling AICore.".into());}put(&mut st,"dialog",s("aicore_status"));effect=aicore_control_effect(&mut st,"download","download")?;}
+            "aicore_warmup" => {if text(&st,"aicore_status")!="AVAILABLE"{return Err("Warm-up requires an AICore model reported AVAILABLE on this device.".into());}put(&mut st,"dialog",s("aicore_status"));effect=aicore_control_effect(&mut st,"warmup","warmup")?;}
+            "chat_models" => {if cfg!(target_os="android"){effect=aicore_control_effect(&mut st,"check_status","chat_models")?;}else{put(&mut st,"dialog",s("chat_models"));}},
             "profile_new" => {
                 put(&mut st, "edit", obj(vec![("protocol", s("chat"))]));
                 put(&mut st, "edit_index", Num("9999".into()));
-                put(&mut st, "dialog", s("profile"));
+                if cfg!(target_os="android"){put(&mut st,"dialog",Null);effect=aicore_control_effect(&mut st,"check_status","profile_new")?;}
+                else{put(&mut st,"dialog",s("profile"));}
             }
             "profile_edit" => {
                 let p = profile(&st).unwrap_or(obj(vec![("protocol",s("chat"))]));
                 let i = harness::route(&st,"primary").unwrap_or(9999);
                 put(&mut st, "edit", p);
                 put(&mut st, "edit_index", Num(i.to_string()));
-                put(&mut st, "dialog", s("profile"));
+                if cfg!(target_os="android"){put(&mut st,"dialog",Null);effect=aicore_control_effect(&mut st,"check_status","profile_edit")?;}
+                else{put(&mut st,"dialog",s("profile"));}
             }
             "generation"|"profile_generation"=>{let e=generation::migrated(get(&st,"edit"));put(&mut st,"edit",e);put(&mut st,"dialog",s("generation"));},
             "profile_generation_reset"=>{let mut e=get(&st,"edit").clone();for key in ["thinking","reasoning","output_tokens","output_field","output_parameter","context_tokens","thinking_tokens","context_bytes","compaction_bytes","local_context_tokens"]{put(&mut e,key,s(""));}put(&mut st,"edit",e);},
             "generation_apply"=>{generation::validate(get(&st,"edit"))?;put(&mut st,"dialog",s("profile"));},
             "profile_save" => {
                 put(&mut st,"hosted_request",Null);put(&mut st,"hosted_received",Null);put(&mut st,"request_hosted_search",Bool(false));put(&mut st,"request_hosted_mode",Bool(false));
+                if text(get(&st,"edit"),"protocol")=="aicore"&&!cfg!(target_os="android"){return Err(super::provider::AICORE_UNAVAILABLE.into());}
+                if text(get(&st,"edit"),"protocol")=="aicore"&&text(&st,"aicore_status")!="AVAILABLE"{return Err("AICore can be saved only when the device status check reports AVAILABLE. Enable AICore and download its model, then check again.".into());}
                 generation::validate(get(&st,"edit"))?;
                 let mut p = super::provider::normalized(get(&st, "edit"))?;
-                put(&mut p,"hosted_identity",super::hosted_search::identity()?);let binding=super::hosted_search::binding(&p);put(&mut p,"hosted_binding",binding);
+                if text(&p,"protocol")!="aicore"{put(&mut p,"hosted_identity",super::hosted_search::identity()?);let binding=super::hosted_search::binding(&p);put(&mut p,"hosted_binding",binding);}
                 let mut list = array(&st, "profiles");
                 let i = number(&st, "edit_index");
                 let selected = if i < list.len() {
@@ -3865,7 +3946,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     put(&mut st, "notice", s("Sub-agent connection saved. It is used only when another model delegates to it, never as the chat model."));
                 }
             }
-            "formats" => put(&mut st, "dialog", s("formats")),
+            "formats" => {if cfg!(target_os="android"){effect=aicore_control_effect(&mut st,"check_status","formats")?;}else{put(&mut st,"dialog",s("formats"));}},
             "drive_edit" => put(&mut st, "dialog", s("drive")),
             "drive_save" => {
                 let address=text(inputs,"url").trim().to_string();
@@ -4051,7 +4132,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         format!("{error} Previous contents were saved at {}. The requested update is not confirmed.", text(get(&st, "drive_revision"), "backup"))
                     } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.", named_model_status(&st,&error))} else if text(inputs,"purpose").starts_with("mcp_client_") {harness::mcp_client_http_error(&st,&bytes,&error)} else { error }
                 })?;
-                if text(inputs,"purpose")=="model"&&(200..300).contains(&status){let connection=number(&st,"request_index");harness_rules::mark_connection_succeeded(&mut st,connection);}
+                if text(inputs,"purpose")=="model"&&(200..300).contains(&status)&&text(&st,"request_protocol")!="aicore"{let connection=number(&st,"request_index");harness_rules::mark_connection_succeeded(&mut st,connection);}
                 if text(inputs,"purpose")=="model" && !(200..300).contains(&status) {
                     let error=format!("HTTP {status}");
                     if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}
@@ -5111,6 +5192,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     if i >= array(&st, "profiles").len() {
                         return Err("Profile not found".into());
                     }
+                    if text(&array(&st,"profiles")[i],"protocol")=="aicore"&&!cfg!(target_os="android"){return Err(super::provider::AICORE_UNAVAILABLE.into());}
+                    if text(&array(&st,"profiles")[i],"protocol")=="aicore"&&text(&st,"aicore_status")!="AVAILABLE"{return Err("AICore is not currently available on this device. Check AICore status before selecting the profile.".into());}
                     select_primary(&mut st, i)?;
                     put(&mut st,"dialog",Null);
                     put(&mut st, "notice", s(""));
@@ -5127,7 +5210,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     put(&mut st, "pending", Null);
                     put(&mut st, "proposal_batches", Null);
                 } else if let Some(format) = action.strip_prefix("format:") {
-                    if !["chat", "local", "messages", "content"].contains(&format) {
+                    if format=="aicore"&&!cfg!(target_os="android"){return Err(super::provider::AICORE_UNAVAILABLE.into());}
+                    if format=="aicore"&&text(&st,"aicore_status")!="AVAILABLE"{return Err("AICore is not currently available; check device status before selecting this format.".into());}
+                    if !["chat", "local", "messages", "content", "aicore"].contains(&format) {
                         return Err("Unknown format".into());
                     }
                     let mut e = get(&st, "edit").clone();

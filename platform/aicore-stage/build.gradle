@@ -1,0 +1,126 @@
+plugins {
+    id 'com.android.library' version '8.13.2'
+}
+
+def inputManifest = providers.gradleProperty('rllmManifest').orNull
+def outputStage = providers.gradleProperty('rllmStageDir').orNull
+def outputBuild = providers.gradleProperty('rllmBuildDir').orNull
+if (!inputManifest) throw new GradleException('Pass -PrllmManifest=<rendered application manifest>')
+if (!outputStage) throw new GradleException('Pass -PrllmStageDir=<output staging directory>')
+if (outputBuild) layout.buildDirectory.set(file(outputBuild))
+def manifestText = file(inputManifest).getText('UTF-8')
+def packageMatcher = manifestText =~ /<manifest\b[^>]*\bpackage=["']([^"']+)["']/
+if (!packageMatcher.find()) throw new GradleException("The rendered manifest has no package: ${inputManifest}")
+def appNamespace = packageMatcher.group(1)
+
+android {
+    namespace appNamespace
+    compileSdk 35
+    defaultConfig {
+        minSdk 26
+        targetSdk 35
+    }
+    buildFeatures { buildConfig false }
+    sourceSets {
+        main {
+            manifest.srcFile(inputManifest)
+            java.setSrcDirs([])
+            res.setSrcDirs([])
+            assets.setSrcDirs([])
+        }
+    }
+}
+
+dependencyLocking { lockAllConfigurations() }
+
+dependencies {
+    implementation('com.google.mlkit:genai-prompt:1.0.0-beta5') {
+        version { strictly '1.0.0-beta5' }
+        // The pinned Guava artifact contains ListenableFuture already; staging
+        // the POM's standalone copy would make D8 reject duplicate classes.
+        exclude group: 'com.google.guava', module: 'listenablefuture'
+    }
+    constraints {
+        implementation('com.google.android.datatransport:transport-api:2.2.1') { version { strictly '2.2.1' } }
+        implementation('com.google.android.datatransport:transport-backend-cct:2.3.3') { version { strictly '2.3.3' } }
+        implementation('com.google.android.datatransport:transport-runtime:2.2.6') { version { strictly '2.2.6' } }
+        implementation('com.google.android.gms:play-services-basement:18.9.0') { version { strictly '18.9.0' } }
+        implementation('com.google.android.gms:play-services-tasks:18.2.0') { version { strictly '18.2.0' } }
+        implementation('com.google.firebase:firebase-encoders:16.1.0') { version { strictly '16.1.0' } }
+        implementation('com.google.firebase:firebase-encoders-json:17.1.0') { version { strictly '17.1.0' } }
+        implementation('com.google.guava:listenablefuture:1.0') { version { strictly '1.0' } }
+        implementation('com.google.mlkit:common:18.11.0') { version { strictly '18.11.0' } }
+        implementation('com.google.mlkit:genai-common:1.0.0-beta5') { version { strictly '1.0.0-beta5' } }
+        implementation('com.google.mlkit:genai-schema:1.0.0-alpha2') { version { strictly '1.0.0-alpha2' } }
+        implementation('org.jetbrains.kotlin:kotlin-stdlib:2.4.0') { version { strictly '2.4.0' } }
+        implementation('org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0') { version { strictly '1.11.0' } }
+        implementation('org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.11.0') { version { strictly '1.11.0' } }
+        implementation('org.jetbrains.kotlinx:kotlinx-coroutines-reactive:1.11.0') { version { strictly '1.11.0' } }
+    }
+}
+
+tasks.register('stageAicore') {
+    dependsOn('processDebugManifest')
+    doLast {
+        File stage = file(outputStage)
+        File jars = new File(stage, 'jars')
+        File resources = new File(stage, 'res')
+        File assets = new File(stage, 'assets')
+        File nativeLibs = new File(stage, 'lib')
+        File manifests = new File(stage, 'manifests')
+        [jars, resources, assets, nativeLibs, manifests].each { it.mkdirs() }
+
+        def artifacts = configurations.debugRuntimeClasspath.resolvedConfiguration.resolvedArtifacts
+                .toList().sort { it.moduleVersion.id.toString() }
+        def coordinates = []
+        artifacts.each { artifact ->
+            def id = artifact.moduleVersion.id
+            String module = ([id.group, id.name, id.version].join('-')).replaceAll('[^A-Za-z0-9_.-]', '_')
+            File source = artifact.file
+            coordinates << "${id.group}:${id.name}:${id.version} (${source.name})"
+            if (source.name.endsWith('.aar')) {
+                def archive = new java.util.zip.ZipFile(source)
+                try {
+                    archive.entries().each { entry ->
+                        if (entry.directory) return
+                        String name = entry.name
+                        if (name == 'classes.jar' || (name.startsWith('libs/') && name.endsWith('.jar'))) {
+                            String jarName = name == 'classes.jar' ? "${module}-classes.jar" : "${module}-${name.substring(5).replace('/', '_')}"
+                            File destination = new File(jars, jarName)
+                            destination.withOutputStream { output -> archive.getInputStream(entry).withCloseable { input -> output << input } }
+                        } else if (name == 'AndroidManifest.xml') {
+                            File destination = new File(manifests, "${module}.xml")
+                            destination.withOutputStream { output -> archive.getInputStream(entry).withCloseable { input -> output << input } }
+                        } else if (name.startsWith('res/')) {
+                            String relative = name.substring(4)
+                            File destination = new File(new File(resources, module), relative)
+                            destination.parentFile.mkdirs()
+                            destination.withOutputStream { output -> archive.getInputStream(entry).withCloseable { input -> output << input } }
+                        } else if (name.startsWith('assets/')) {
+                            String relative = name.substring(7)
+                            File destination = new File(assets, relative)
+                            destination.parentFile.mkdirs()
+                            destination.withOutputStream { output -> archive.getInputStream(entry).withCloseable { input -> output << input } }
+                        } else if (name.startsWith('jni/')) {
+                            String relative = name.substring(4)
+                            File destination = new File(nativeLibs, relative)
+                            destination.parentFile.mkdirs()
+                            destination.withOutputStream { output -> archive.getInputStream(entry).withCloseable { input -> output << input } }
+                        }
+                    }
+                } finally {
+                    archive.close()
+                }
+            } else if (source.name.endsWith('.jar')) {
+                File destination = new File(jars, "${module}.jar")
+                java.nio.file.Files.copy(source.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
+
+        File manifestRoot = new File(layout.buildDirectory.get().asFile, 'intermediates/merged_manifest')
+        def merged = fileTree(manifestRoot).matching { include '**/AndroidManifest.xml' }.files.toList().sort { it.path }
+        if (merged.isEmpty()) throw new GradleException("Manifest merger output was not found under ${manifestRoot}")
+        java.nio.file.Files.copy(merged.first().toPath(), new File(stage, 'AndroidManifest.xml').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        new File(stage, 'runtime-dependencies.txt').setText(coordinates.join('\n') + '\n', 'UTF-8')
+    }
+}

@@ -204,6 +204,13 @@ case "$CLIENT_VARIANT" in
   ;;
  *) printf '%s\n' 'Unknown CLIENT_VARIANT' >&2; exit 2 ;;
 esac
+android_sdk="$out/aicore-sdk"
+mkdir -p "$android_sdk/platforms" "$android_sdk/build-tools"
+ln -s "$CLIENT_ANDROID" "$android_sdk/platforms/android-35"
+ln -s "$CLIENT_TOOLS" "$android_sdk/build-tools/35.0.0"
+export ANDROID_HOME="$android_sdk" ANDROID_SDK_ROOT="$android_sdk" GRADLE_USER_HOME="$out/gradle-home"
+bash "$project_dir/platform/aicore-stage/gradlew" -p "$project_dir/platform/aicore-stage" --project-cache-dir "$out/gradle-project-cache" --no-daemon -PrllmManifest="$manifest" -PrllmStageDir="$out/aicore-stage" -PrllmBuildDir="$out/gradle-build" stageAicore
+manifest="$out/aicore-stage/AndroidManifest.xml"
 expected_certificate="${CLIENT_EXPECTED_CERT_SHA256:-}"
 if [[ "$CLIENT_VARIANT" == lab ]]; then
  expected_certificate=ba3d016eb002221f6305378f9efe9b7dd9531a525bad8044cedd2cf63a3dbbd5
@@ -229,13 +236,26 @@ for item in 'aarch64-linux-android arm64-v8a' 'x86_64-linux-android x86_64'; do
  "$ndk_bin/llvm-strip" --strip-unneeded "$out/stage/lib/$abi/libclient.so"
 done
 "$CLIENT_TOOLS/aapt2" compile --dir "$project_dir/res" -o "$out/resources.zip"
-mkdir -p "$out/pack-notices"
-cp "$project_dir/notices/monitor-MIT.txt" "$project_dir/notices/rust-stdlib.txt" "$out/pack-notices/"
-"$CLIENT_TOOLS/aapt2" link -o "$out/resources.apk" -I "$CLIENT_ANDROID/android.jar" --manifest "$manifest" "${resource_package[@]}" -A "$out/pack-notices" --java "$out/gen" "$out/resources.zip"
+resource_inputs=("$out/resources.zip")
+for resource_dir in "$out/aicore-stage/res"/*; do
+ [[ -d "$resource_dir" ]] || continue
+ resource_zip="$out/resources-$(basename "$resource_dir").zip"
+ "$CLIENT_TOOLS/aapt2" compile --dir "$resource_dir" -o "$resource_zip"
+ resource_inputs+=("$resource_zip")
+done
+mkdir -p "$out/pack-assets"
+cp "$project_dir/notices/monitor-MIT.txt" "$project_dir/notices/rust-stdlib.txt" "$out/pack-assets/"
+if [[ -d "$out/aicore-stage/assets" ]]; then cp -R "$out/aicore-stage/assets/." "$out/pack-assets/"; fi
+"$CLIENT_TOOLS/aapt2" link -o "$out/resources.apk" -I "$CLIENT_ANDROID/android.jar" --manifest "$manifest" "${resource_package[@]}" -A "$out/pack-assets" --java "$out/gen" "${resource_inputs[@]}"
 find "$project_dir/platform" "$out/gen" -name '*.java' -print > "$out/sources.txt"
-"$CLIENT_JDK/bin/javac" --release 8 -cp "$CLIENT_ANDROID/android.jar" -d "$out/classes" @"$out/sources.txt"
+"$CLIENT_JDK/bin/javac" --release 8 -cp "$CLIENT_ANDROID/android.jar:$out/aicore-stage/jars/*" -d "$out/classes" @"$out/sources.txt"
 "$CLIENT_JDK/bin/jar" cf "$out/classes.jar" -C "$out/classes" .
-"$CLIENT_TOOLS/d8" --lib "$CLIENT_ANDROID/android.jar" --min-api 26 --output "$out/dex" "$out/classes.jar"
+if [[ -d "$out/aicore-stage/lib" ]]; then cp -R "$out/aicore-stage/lib/." "$out/stage/lib/"; fi
+dex_inputs=("$out/classes.jar")
+while IFS= read -r dependency_jar; do dex_inputs+=("$dependency_jar"); done < <(find "$out/aicore-stage/jars" -type f -name '*.jar' -print | LC_ALL=C sort)
+d8_args=(--lib "$CLIENT_ANDROID/android.jar" --min-api 26 --output "$out/dex" "${dex_inputs[@]}")
+printf '%s\n' "${d8_args[@]}" > "$out/d8.args"
+"$CLIENT_TOOLS/d8" "@$out/d8.args"
 cp "$out/resources.apk" "$out/package.apk"
 cp "$out/dex/classes.dex" "$out/stage/classes.dex"
 # zip can succeed while skipping missing inputs; require each runtime payload.

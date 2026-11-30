@@ -21,6 +21,8 @@ mod provider_calls;
 mod hosted_search;
 mod attachments;
 mod generation;
+#[cfg(target_os = "android")]
+mod aicore;
 mod resources;
 mod stream;
 mod state_crypto;
@@ -499,6 +501,8 @@ fn request(v: &Json) -> Result<Json> {
     let mut messages = Vec::new();
     let mut system = Vec::new();
     let mut contents = Vec::new();
+    let mut aicore_roles = Vec::new();
+    let mut aicore_texts = Vec::new();
     for m in source {
         let role = field(m, "role")?;
         let content = field(m, "content")?;
@@ -522,6 +526,10 @@ fn request(v: &Json) -> Result<Json> {
                 ),
                 ("parts", Arr(vec![obj(vec![("text", s(content))])])),
             ]));
+            if protocol == "aicore" {
+                aicore_roles.push(s(role));
+                aicore_texts.push(s(content));
+            }
         }
     }
     let body_result: Result<Json> = match protocol {
@@ -555,11 +563,27 @@ fn request(v: &Json) -> Result<Json> {
             }
             Ok(obj(fields))
         }
+        #[cfg(target_os = "android")]
+        "aicore" => {
+            if attachments::encoded_bytes(source)? > 0 {
+                return Err("AICore supports text only; remove image attachments before sending.".into());
+            }
+            Ok(obj(vec![
+                ("roles", Arr(aicore_roles)),
+                ("texts", Arr(aicore_texts)),
+                ("system_instruction", s(&system.join("\n\n"))),
+                ("generation", obj(vec![])),
+            ]))
+        }
+        #[cfg(not(target_os = "android"))]
+        "aicore" => Err(provider::AICORE_UNAVAILABLE.into()),
         _ => Err("Unknown API format".into()),
     };
     let mut body = body_result?;
-    provider::apply_attachments(&mut body, source, protocol)?;
-    hosted_search::wire(&mut body, source, protocol)?;
+    if protocol != "aicore" {
+        provider::apply_attachments(&mut body, source, protocol)?;
+        hosted_search::wire(&mut body, source, protocol)?;
+    }
     let options = v.get("generation").unwrap_or(&Null);
     generation::apply(&mut body, options, protocol, source)?;
     Ok(body)
@@ -1056,6 +1080,10 @@ fn operation(input: &str) -> Result<Json> {
     let v = parse(input)?;
     match field(&v, "op")? {
         "stream_open" | "stream_feed" | "stream_finish" | "stream_close" | "stream_control_ack" | "stream_control_probe" | "stream_abandon" | "stream_suspend" | "stream_resume" | "stream_resume_close" | "stream_resume_probe" | "stream_resume_summary" | "stream_prepare" | "stream_open_cleanup" | "stream_owner_cancel" => stream::operation(&v),
+        #[cfg(target_os = "android")]
+        "aicore_poll" | "aicore_close" | "aicore_cancel" => aicore::operation(&v),
+        #[cfg(not(target_os = "android"))]
+        "aicore_poll" | "aicore_close" | "aicore_cancel" => Err(provider::AICORE_UNAVAILABLE.into()),
         "mcp_cleanup_response" => mcp_lifecycle::response(&v),
         "mcp_cleanup_plan" => mcp_lifecycle::plan(v.get("context")?,field(v.get("context")?,"session")?,false),
         "phone_revision_check" => document::operation(&v),
@@ -1186,4 +1214,24 @@ pub unsafe extern "C" fn client_free(ptr: *mut c_char) {
     if !ptr.is_null() {
         drop(CString::from_raw(ptr));
     }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "C" fn client_aicore_on_token(handle: i64, utf16: *const u16, units: usize, event_kind: i32) {
+    let _ = std::panic::catch_unwind(|| {
+        if utf16.is_null() && units != 0 {
+            aicore::callback_error(handle, "Invalid AICore UTF-16 callback buffer");
+            return;
+        }
+        if units > aicore::MAX_CALLBACK_UTF16_UNITS {
+            aicore::callback_error(handle, "AICore callback exceeded its text limit");
+            return;
+        }
+        let units = if units == 0 { &[][..] } else { std::slice::from_raw_parts(utf16, units) };
+        match String::from_utf16(units) {
+            Ok(text) => aicore::on_token(handle, text, event_kind),
+            Err(_) => aicore::callback_error(handle, "AICore returned invalid UTF-16 text"),
+        }
+    });
 }

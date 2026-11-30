@@ -14,14 +14,23 @@ pub fn validate(p:&Json,protocol:&str)->Result<()> {
  "chat"=>["","chat_none","chat_minimal","chat_low","chat_medium","chat_high","chat_xhigh","chat_max"].contains(&r),
  "local"=>["","local_on","local_off"].contains(&r),
  "messages"=>["","messages_adaptive","messages_adaptive_low","messages_adaptive_medium","messages_adaptive_high"].contains(&r),
- "content"=>["","content_low","content_high"].contains(&r),_=>false};
+  "content"=>["","content_low","content_high"].contains(&r),
+  "aicore"=>["","default"].contains(&r),_=>false};
  if !valid{return Err("Reasoning selection is not supported by this API type. Return to Thinking and context and choose Server default or a supported capability.".into())}
- let output=integer(p,"output_tokens",i32::MAX as usize)?;
+ let output=integer(p,"output_tokens",if protocol=="aicore"{512}else{i32::MAX as usize})?;
+ if protocol=="aicore" {
+  let temperature=value(p,"temperature")?;
+  if !temperature.is_empty() {
+   let parsed=temperature.parse::<f32>().map_err(|_|"AICore temperature must be between 0 and 1")?;
+   if !parsed.is_finite()||!(0.0..=1.0).contains(&parsed){return Err("AICore temperature must be between 0 and 1".into());}
+  }
+  integer(p,"top_k",64)?;
+ }
  let parameter=value(p,"output_parameter")?;
  if protocol=="chat" {
   if !["","max_tokens","max_completion_tokens"].contains(&parameter){return Err("Choose the output parameter supported by this chat server".into())}
   if output.is_some()&&parameter.is_empty(){return Err("Confirm the chat server's supported output parameter before setting an output limit".into())}
- }else if !parameter.is_empty(){return Err("Clear the chat-only output parameter after changing API type".into())}
+  }else if !parameter.is_empty(){return Err("Clear the chat-only output parameter after changing API type".into())}
  let context=integer(p,"context_bytes",8*1024*1024)?;
  let threshold=integer(p,"compaction_bytes",8*1024*1024)?;
  if let (Some(c),Some(t))=(context,threshold){if t>=c{return Err("Compaction reminder must be below the context byte budget".into())}}
@@ -40,6 +49,7 @@ pub fn apply(body:&mut Json,p:&Json,protocol:&str,messages:&[Json])->Result<()> 
  "chat"=>{if let Some(n)=output{set(body,value(p,"output_parameter")?,Num(n.to_string()));}if let Some(effort)=r.strip_prefix("chat_"){set(body,"reasoning_effort",s(effort));}},
  "local"=>{let mut options=obj(vec![]);if let Some(n)=output{set(&mut options,"num_predict",Num(n.to_string()));}if let Some(n)=integer(p,"local_context_tokens",i32::MAX as usize)?{set(&mut options,"num_ctx",Num(n.to_string()));}if options!=obj(vec![]){set(body,"options",options);}if !r.is_empty(){set(body,"think",Bool(r=="local_on"));}},
  "messages"=>{if let Some(n)=output{set(body,"max_tokens",Num(n.to_string()));}if !r.is_empty(){set(body,"thinking",obj(vec![("type",s("adaptive"))]));if let Some(effort)=r.strip_prefix("messages_adaptive_"){set(body,"output_config",obj(vec![("effort",s(effort))]));}}},
- "content"=>{let mut config=obj(vec![]);if let Some(n)=output{set(&mut config,"maxOutputTokens",Num(n.to_string()));}if let Some(level)=r.strip_prefix("content_"){set(&mut config,"thinkingConfig",obj(vec![("thinkingLevel",s(level))]));}if config!=obj(vec![]){set(body,"generationConfig",config);}},_=>{}
+  "content"=>{let mut config=obj(vec![]);if let Some(n)=output{set(&mut config,"maxOutputTokens",Num(n.to_string()));}if let Some(level)=r.strip_prefix("content_"){set(&mut config,"thinkingConfig",obj(vec![("thinkingLevel",s(level))]));}if config!=obj(vec![]){set(body,"generationConfig",config);}},
+  "aicore"=>{let mut config=obj(vec![("max_output_tokens",Num(output.unwrap_or(512).to_string()))]);if let Some(v)=value(p,"temperature")?.parse::<f32>().ok(){set(&mut config,"temperature",Num(v.to_string()));}if let Some(v)=integer(p,"top_k",64)?{set(&mut config,"top_k",Num(v.to_string()));}set(body,"generation",config);},_=>{}
  }Ok(())
 }

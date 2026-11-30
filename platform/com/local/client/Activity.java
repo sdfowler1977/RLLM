@@ -96,6 +96,7 @@ public final class Activity extends android.app.Activity {
     private final Deadline pageDeadline=new Deadline();
     private final Resolution resolution=new Resolution();
     private volatile int generation=0;
+    private volatile long activeAiCoreHandle;
     private volatile String appOwner="";
     private AlertDialog dialog;
     private DeviceBrowser deviceBrowser;
@@ -2089,6 +2090,15 @@ public final class Activity extends android.app.Activity {
         String host=command.getString("host");int port=command.getInt("port");Socket raw=new Socket();raw.connect(new InetSocketAddress(host,port),15000);raw.setSoTimeout(120000);Socket connection=raw;
         try{if(command.optBoolean("tls")){SSLSocket tls=(SSLSocket)((SSLSocketFactory)SSLSocketFactory.getDefault()).createSocket(raw,command.optString("tls_host",host),port,true);SSLParameters params=tls.getSSLParameters();params.setEndpointIdentificationAlgorithm("HTTPS");if(command.has("tls_host"))params.setServerNames(Collections.singletonList(new SNIHostName(command.getString("tls_host"))));tls.setSSLParameters(params);tls.startHandshake();connection=tls;}connection.getOutputStream().write(command.getString("wire").getBytes(StandardCharsets.ISO_8859_1));connection.getOutputStream().flush();ByteArrayOutputStream got=new ByteArrayOutputStream();byte[] buffer=new byte[8192];int n;while((n=connection.getInputStream().read(buffer))!=-1){if(got.size()+n>8*1024*1024)throw new IOException("Parallel reply exceeds 8 MiB");got.write(buffer,0,n);}return got.toByteArray();}finally{try{connection.close();}catch(IOException ignored){}}
     }
+    private JSONObject exchangeWireResult(JSONObject command){
+        Socket raw=null,connection=null;boolean sent=false;
+        try{
+            String host=command.getString("host");int port=command.getInt("port");raw=new Socket();raw.connect(new InetSocketAddress(host,port),15000);raw.setSoTimeout(120000);connection=raw;
+            if(command.optBoolean("tls")){SSLSocket tls=(SSLSocket)((SSLSocketFactory)SSLSocketFactory.getDefault()).createSocket(raw,command.optString("tls_host",host),port,true);SSLParameters params=tls.getSSLParameters();params.setEndpointIdentificationAlgorithm("HTTPS");if(command.has("tls_host"))params.setServerNames(Collections.singletonList(new SNIHostName(command.getString("tls_host"))));tls.setSSLParameters(params);tls.startHandshake();connection=tls;}
+            sent=true;connection.getOutputStream().write(command.getString("wire").getBytes(StandardCharsets.ISO_8859_1));connection.getOutputStream().flush();ByteArrayOutputStream got=new ByteArrayOutputStream();byte[] buffer=new byte[8192];int n;while((n=connection.getInputStream().read(buffer))!=-1){if(got.size()+n>8*1024*1024)throw new IOException("Parallel reply exceeds 8 MiB");got.write(buffer,0,n);}return new JSONObject().put("ok",true).put("sent",true).put("data",Base64.encodeToString(got.toByteArray(),Base64.NO_WRAP));
+        }catch(Exception problem){try{return new JSONObject().put("ok",false).put("sent",sent).put("error",safe(problem));}catch(JSONException impossible){return new JSONObject();}}
+        finally{if(connection!=null)try{connection.close();}catch(IOException ignored){}if(raw!=null&&raw!=connection)try{raw.close();}catch(IOException ignored){}}
+    }
     private void installApk(String chat, Uri document, String workspace, String path){
         try{
             workers.execute(()->{
@@ -2130,6 +2140,7 @@ public final class Activity extends android.app.Activity {
     private void effect(JSONObject e) throws Exception {
         if(media.handle(e))return;
         String kind=e.getString("kind");
+        if(kind.equals("aicore")){startAiCoreEffect(e);return;}
         if(kind.equals("apk_install")){
             String chat=e.getString("chat");
             if(e.has("path")){
@@ -2147,7 +2158,28 @@ public final class Activity extends android.app.Activity {
             }
             return;
         }
-        if(kind.equals("parallel")){final JSONObject job=new JSONObject(e.toString());final int token=++generation;workers.execute(()->{JSONArray results=new JSONArray();try{JSONArray requests=job.getJSONArray("requests");if(requests.length()>8)throw new IOException("Too many parallel requests");for(int i=0;i<requests.length()&&alive(token);i++){try{results.put(new JSONObject().put("ok",true).put("data",Base64.encodeToString(exchangeWire(requests.getJSONObject(i)),Base64.NO_WRAP)));}catch(Exception problem){results.put(new JSONObject().put("ok",false).put("error",safe(problem)));}}JSONObject extra=new JSONObject().put("purpose","parallel").put("consult",job.optString("consult")).put("results",results);runOnUiThread(()->{if(!closed)dispatch("parallel_result",extra);});}catch(Exception problem){runOnUiThread(()->{if(!closed)try{dispatch("failure",new JSONObject().put("purpose","parallel").put("error",safe(problem)));}catch(Exception ignored){}});}});return;}
+        if(kind.equals("parallel")){final JSONObject job=new JSONObject(e.toString());final int token=++generation;workers.execute(()->{
+            ExecutorService lanes=null;
+            try{
+                JSONArray requests=job.getJSONArray("requests");if(requests.length()>8)throw new IOException("Too many parallel requests");
+                JSONArray results=new JSONArray();for(int i=0;i<requests.length();i++)results.put(i,JSONObject.NULL);
+                if(requests.length()>0){
+                    lanes=Executors.newFixedThreadPool(Math.min(8,requests.length()));
+                    ArrayList<Future<JSONObject>> pending=new ArrayList<>();
+                    for(int i=0;i<requests.length();i++){final JSONObject request;try{request=requests.getJSONObject(i);}catch(Exception problem){pending.add(lanes.submit(()->new JSONObject().put("ok",false).put("sent",false).put("error",safe(problem))));continue;}pending.add(lanes.submit(()->{
+                        if(!alive(token))return new JSONObject().put("ok",false).put("sent",false).put("error","Parallel request was interrupted");
+                        return exchangeWireResult(request);
+                    }));}
+                    for(int i=0;i<pending.size();i++){
+                        try{results.put(i,pending.get(i).get());}
+                        catch(InterruptedException interrupted){Thread.currentThread().interrupt();results.put(i,new JSONObject().put("ok",false).put("sent",true).put("error","Parallel request was interrupted"));}
+                        catch(ExecutionException problem){results.put(i,new JSONObject().put("ok",false).put("sent",true).put("error",safe(problem.getCause()==null?problem:problem.getCause())));}
+                    }
+                }
+                if(alive(token)){JSONObject extra=new JSONObject().put("purpose","parallel").put("consult",job.optString("consult")).put("results",results);runOnUiThread(()->{if(!closed)dispatch("parallel_result",extra);});}
+            }catch(Exception problem){runOnUiThread(()->{if(!closed)try{dispatch("failure",new JSONObject().put("purpose","parallel").put("error",safe(problem)));}catch(Exception ignored){}});}
+            finally{if(lanes!=null)lanes.shutdownNow();}
+        });return;}
         if(kind.equals("storage_policy")){if(!sourceAllowed(activeStorageProvider)){for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}for(android.os.CancellationSignal signal:documentSignals)signal.cancel();}return;}
         if(kind.equals("workspace_selected")){stopService(new Intent(this,Gateway.class));return;}
         if(kind.equals("microphone_permissions")){startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.fromParts("package",getPackageName(),null)));return;}
@@ -2169,7 +2201,7 @@ public final class Activity extends android.app.Activity {
         if(kind.equals("gateway_start")){if(android.os.Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},45);startForegroundService(new Intent(this,Gateway.class).putExtra("config",e.getJSONObject("config").toString()));return;}
         if(kind.equals("gateway_stop")){stopService(new Intent(this,Gateway.class));return;}
         if(kind.equals("mcp_pause")){mcpPauseOwner=e.getString("owner");for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}return;}
-        if(kind.equals("cancel")){if(e.optBoolean("voice_only"))media.stopVoice();else media.cancel();pageDeadline.clear();mcpPauseOwner="";JSONObject pending=state.optJSONObject("export_pending");if(pending!=null)cancelledExports.add(pending.optString("ticket"));stopExecution();generation++;TurnService.abort();cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}Core.call(new JSONObject().put("op","cancel_tool"));return;}
+        if(kind.equals("cancel")){cancelAiCore();if(e.optBoolean("voice_only"))media.stopVoice();else media.cancel();pageDeadline.clear();mcpPauseOwner="";JSONObject pending=state.optJSONObject("export_pending");if(pending!=null)cancelledExports.add(pending.optString("ticket"));stopExecution();generation++;TurnService.abort();cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}Core.call(new JSONObject().put("op","cancel_tool"));return;}
         if(kind.equals("wallpaper_picker")){Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);startActivityForResult(intent,47);return;}
         if(kind.equals("app_usage_settings")){
             try{startActivity(new Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS));}
@@ -2254,6 +2286,122 @@ public final class Activity extends android.app.Activity {
             if(token==generation&&!closed)dispatch("failure",localResult(e,new JSONObject()).put("error","Local operation worker is unavailable; no operation was started"));
         }
     }
+    private void startAiCoreEffect(JSONObject effect)throws Exception {
+        final long handle=effect.getLong("handle");
+        final int token=++generation;
+        final long started=android.os.SystemClock.elapsedRealtime();
+        final long deadline=started+120000;
+        final boolean model="model".equals(effect.optString("purpose"));
+        activeAiCoreHandle=handle;
+        if(model)startRateClock(token,effect.optString("model_ticket"),started);
+        workers.execute(()->{
+            boolean complete=false;
+            try{
+                if(model){
+                    long[] metrics={0,-1,-1,-1};JSONObject result=new JSONObject();
+                    byte[] response=readStream(new AiCoreInputStream(handle,token,deadline),token,2*1024*1024,"aicore",started,deadline,metrics,effect.optString("model_ticket"),null,result);
+                    result.put("purpose","model").put("model_ticket",effect.optString("model_ticket"))
+                            .put("status",200).put("sent",true).put("received_bytes",response.length)
+                            .put("data",Base64.encodeToString(response,Base64.NO_WRAP));
+                    addMeasurements(result,started,metrics);complete=true;
+                    if(token==generation&&!closed)runOnUiThread(()->{if(!closed&&token==generation){activeAiCoreHandle=0;try{dispatch("network_result",result);}catch(Exception problem){fatal(safe(problem));}}});
+                }else{
+                    while(true){
+                        networkActive(token,deadline);
+                        JSONObject polled=(JSONObject)Core.call(new JSONObject().put("op","aicore_poll").put("handle",handle));
+                        String event=polled.optString("event","pending");
+                        if("pending".equals(event)){Thread.sleep(50);continue;}
+                        JSONObject delivered=new JSONObject().put("purpose",effect.optString("purpose"))
+                                .put("operation",effect.optString("operation")).put("handle",handle)
+                                .put("event",event).put("text",polled.optString("text"));
+                        if(token==generation&&!closed)runOnUiThread(()->{if(!closed&&token==generation)try{dispatch("aicore_result",delivered);}catch(Exception problem){fatal(safe(problem));}});
+                        if("status".equals(event)||"error".equals(event)||"download_done".equals(event)||"warmup_done".equals(event)){complete=true;break;}
+                    }
+                }
+            }catch(Throwable problem){
+                if(token==generation&&!closed){
+                    String callback=model?"failure":"aicore_result";
+                    try{
+                        JSONObject failed=new JSONObject().put("purpose",model?"model":effect.optString("purpose"))
+                                .put("operation",effect.optString("operation")).put("handle",handle)
+                                .put("event","error").put("error",safe(problem)).put("sent",true)
+                                .put("model_ticket",effect.optString("model_ticket"));
+                        runOnUiThread(()->{if(!closed&&token==generation){activeAiCoreHandle=0;try{dispatch(callback,failed);}catch(Exception ignored){}}});
+                    }catch(JSONException ignored){}
+                }
+            }finally{
+                if(activeAiCoreHandle==handle)activeAiCoreHandle=0;
+                try{Core.call(new JSONObject().put("op",complete?"aicore_close":"aicore_cancel").put("handle",handle));}catch(Exception ignored){}
+            }
+        });
+    }
+
+    private void cancelAiCore(){long handle=activeAiCoreHandle;activeAiCoreHandle=0;if(handle!=0)try{Core.call(new JSONObject().put("op","aicore_cancel").put("handle",handle));}catch(Exception ignored){}}
+
+    private final class AiCoreInputStream extends InputStream {
+        private final long handle;
+        private final int token;
+        private final long deadline;
+        private byte[] current;
+        private int offset;
+        private boolean opened;
+        private boolean finished;
+        AiCoreInputStream(long handle,int token,long deadline){this.handle=handle;this.token=token;this.deadline=deadline;}
+        @Override public int read()throws IOException {byte[] one=new byte[1];int count=read(one,0,1);return count<0?-1:one[0]&255;}
+        @Override public int read(byte[] output,int start,int length)throws IOException {
+            if(output==null)throw new NullPointerException("output");
+            if(start<0||length<0||length>output.length-start)throw new IndexOutOfBoundsException();
+            if(length==0)return 0;
+            while(current==null||offset>=current.length){
+                if(finished)return -1;
+                if(!opened){current="HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n".getBytes(StandardCharsets.US_ASCII);opened=true;offset=0;break;}
+                current=nextFrame();offset=0;
+            }
+            int count=Math.min(length,current.length-offset);System.arraycopy(current,offset,output,start,count);offset+=count;return count;
+        }
+        private byte[] nextFrame()throws IOException {
+            while(true){
+                try{
+                    networkActive(token,deadline);
+                    JSONObject polled=(JSONObject)Core.call(new JSONObject().put("op","aicore_poll").put("handle",handle));
+                    String event=polled.optString("event","pending");
+                    if("pending".equals(event)){Thread.sleep(40);continue;}
+                    if("chunk".equals(event))return frame(sse(chunk(new JSONObject().put("content",polled.optString("text")))));
+                    if("function".equals(event)){
+                        JSONObject call=new JSONObject(polled.optString("text"));
+                        JSONObject tool=new JSONObject().put("index",call.optInt("index",0)).put("id",call.optString("id"))
+                                .put("type","function").put("function",call.getJSONObject("function"));
+                        JSONObject delta=new JSONObject().put("tool_calls",new JSONArray().put(tool));
+                        return frame(sse(chatDelta(delta,null)));
+                    }
+                    if("complete".equals(event)){
+                        JSONObject metadata=new JSONObject(polled.optString("text"));String reason=metadata.optString("finish_reason","stop");
+                        String ending=sse(chatDelta(new JSONObject(),reason))+"data: [DONE]\n\n";
+                        byte[] chunk=frame(ending);byte[] tail="0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+                        ByteArrayOutputStream all=new ByteArrayOutputStream(chunk.length+tail.length);all.write(chunk);all.write(tail);finished=true;return all.toByteArray();
+                    }
+                    if("error".equals(event))throw new IOException(polled.optString("text","AICore generation failed"));
+                    throw new IOException("Unexpected AICore generation event: "+event);
+                }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new IOException("AICore generation was interrupted",interrupted);}
+                catch(JSONException invalid){throw new IOException("AICore returned an invalid streaming event",invalid);}
+                catch(Exception problem){if(problem instanceof IOException)throw(IOException)problem;throw new IOException(safe(problem),problem);}
+            }
+        }
+        private JSONObject chunk(JSONObject delta)throws JSONException{return chatDelta(delta,null);}
+        private JSONObject chatDelta(JSONObject delta,String finish)throws JSONException {
+            JSONObject choice=new JSONObject().put("index",0).put("delta",delta);
+            if(finish!=null)choice.put("finish_reason",finish);
+            return new JSONObject().put("choices",new JSONArray().put(choice));
+        }
+        private String sse(JSONObject data){return "data: "+data.toString()+"\n\n";}
+        private byte[] frame(String payload)throws IOException {
+            byte[] body=payload.getBytes(StandardCharsets.UTF_8);
+            ByteArrayOutputStream framed=new ByteArrayOutputStream(body.length+32);
+            framed.write((Integer.toHexString(body.length)+"\r\n").getBytes(StandardCharsets.US_ASCII));
+            framed.write(body);framed.write("\r\n".getBytes(StandardCharsets.US_ASCII));return framed.toByteArray();
+        }
+    }
+
     private int networkActive(int token,long until)throws IOException {if(!alive(token))throw new IOException("Cancelled");return Deadline.remaining(until,android.os.SystemClock.elapsedRealtime());}
     /**
      * The end-to-end bound of one transport. A model turn is bound by the window
@@ -3181,11 +3329,11 @@ public final class Activity extends android.app.Activity {
     @Override public boolean onKeyDown(int keyCode,android.view.KeyEvent event){if(keyCode==android.view.KeyEvent.KEYCODE_BACK&&event.getRepeatCount()==0){handleBack();return true;}return super.onKeyDown(keyCode,event);}
     @SuppressWarnings("deprecation")
     @Override public void onBackPressed(){handleBack();}
-    @Override protected void onPause(){PackageInstall.pause(this);ratePaused=true;boolean background=state!=null&&VoiceSession.owns(this,state.optString("voice_consent"));if(state!=null&&state.optBoolean("voice_open")&&!background&&!media.permissionPending())dispatch("voice_suspend");media.pause(background);preserveInputs();flushPendingSave();uiStale=true;super.onPause();}
+    @Override protected void onPause(){PackageInstall.pause(this);ratePaused=true;if(activeAiCoreHandle!=0)try{dispatch("cancel");}catch(Throwable ignored){cancelAiCore();}boolean background=state!=null&&VoiceSession.owns(this,state.optString("voice_consent"));if(state!=null&&state.optBoolean("voice_open")&&!background&&!media.permissionPending())dispatch("voice_suspend");media.pause(background);preserveInputs();flushPendingSave();uiStale=true;super.onPause();}
     @Override protected void onStop(){flushPendingSave();super.onStop();}
     @Override protected void onResume(){boolean skipRootRefresh=skipNextDeviceRootResumeRefresh;skipNextDeviceRootResumeRefresh=false;ratePaused=false;media.resume();super.onResume();if(!loopArmed){loopArmed=true;rateHandler.postDelayed(loopTick,15000);}if(state!=null&&!closed){if(!skipRootRefresh)refreshDeviceRoot();deliverPendingAnnouncement();announcePendingProtectionLoss();dispatch("phone_access_status");refreshRateClock();openRequestedConversation();}}
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){super.onConfigurationChanged(configuration);viewportWidth=0;viewportHeight=0;queueViewport();}
-    @Override protected void onDestroy(){releasePlatformBack();VoiceSession.release(this);TurnService.detach(this);media.close();closed=true;pageDeadline.clear();resolution.close();try{JSONObject expected=state==null?null:state.optJSONObject("web_expected");if(expected!=null&&!expected.optString("capture_token").isEmpty())Core.call(new JSONObject().put("op","capture_document_cancel").put("ticket",expected.getString("capture_token")));}catch(Exception ignored){}try{if(state!=null){Core.call(new JSONObject().put("op","stream_owner_cancel").put("owner",state.optString("mcp_client_expected")));}}catch(Exception ignored){}try{if(state!=null&&state.has("mcp_client_resume_token")&&!state.isNull("mcp_client_resume_token"))Core.call(new JSONObject().put("op","stream_resume_close").put("token",state.get("mcp_client_resume_token")));}catch(Exception ignored){}cleanupWorkers.shutdownNow();for(Socket socket:cleanupConnections)try{socket.close();}catch(IOException ignored){}rateHandler.removeCallbacksAndMessages(null);stopExecution();generation++;cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}try{Core.call(new JSONObject().put("op","cancel_tool"));}catch(Throwable ignored){}deadlines.shutdownNow();workers.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){releasePlatformBack();VoiceSession.release(this);TurnService.detach(this);media.close();cancelAiCore();closed=true;pageDeadline.clear();resolution.close();try{JSONObject expected=state==null?null:state.optJSONObject("web_expected");if(expected!=null&&!expected.optString("capture_token").isEmpty())Core.call(new JSONObject().put("op","capture_document_cancel").put("ticket",expected.getString("capture_token")));}catch(Exception ignored){}try{if(state!=null){Core.call(new JSONObject().put("op","stream_owner_cancel").put("owner",state.optString("mcp_client_expected")));}}catch(Exception ignored){}try{if(state!=null&&state.has("mcp_client_resume_token")&&!state.isNull("mcp_client_resume_token"))Core.call(new JSONObject().put("op","stream_resume_close").put("token",state.get("mcp_client_resume_token")));}catch(Exception ignored){}cleanupWorkers.shutdownNow();for(Socket socket:cleanupConnections)try{socket.close();}catch(IOException ignored){}rateHandler.removeCallbacksAndMessages(null);stopExecution();generation++;cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}try{Core.call(new JSONObject().put("op","cancel_tool"));}catch(Throwable ignored){}deadlines.shutdownNow();workers.shutdownNow();super.onDestroy();}
 
     /** Scroll view that restores a saved offset after layout and does not jump to the first field while that restore is in progress. */
     private final class StableScroll extends ScrollView {

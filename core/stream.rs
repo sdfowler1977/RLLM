@@ -1514,7 +1514,8 @@ pub fn operation(v: &Json) -> Result<Json> {
         if sessions.entries.len() >= 4 { return Err("Too many active reply streams".into()); }
         let id = sessions.next; sessions.next = id.checked_add(1).ok_or("Stream identifier exhausted")?;
         let protocol=v.get("protocol").and_then(Json::text).unwrap_or("local");
-        if !["local","chat","mcp","mcp_server","messages","content"].contains(&protocol) {return Err("Unsupported incremental API format".into());}
+        if protocol=="aicore"&&!cfg!(target_os="android"){return Err(super::provider::AICORE_UNAVAILABLE.into());}
+        if !["local","chat","mcp","mcp_server","messages","content"].contains(&protocol) && !(cfg!(target_os="android")&&protocol=="aicore") {return Err("Unsupported incremental API format".into());}
         let control=if protocol=="mcp"||protocol=="mcp_server" {match v.get("mcp_control") {Ok(context)=>{
             let endpoint=field(context,"endpoint")?;network::url(endpoint,endpoint.starts_with("http://"))?;
             if endpoint.len()>8192||field(context,"key")?.len()>8192||field(context,"owner")?.is_empty()||field(context,"owner")?.len()>256||!super::mcp_schema::VERSIONS.contains(&field(context,"version")?){return Err("Invalid MCP control binding".into());}

@@ -61,6 +61,10 @@ Start an investigation by telling the assistant what to examine; the editable pl
 
 The app includes four provider formats, incremental replies, user agent/skill settings, file inspection/comparison, typed binary evidence, web search/page capture, reviewed reconstruction/experiments, WebDAV storage, encrypted history and local MCP/A2A access.
 
+### AICore (On-Device)
+
+On supported Android devices, RLLM can use Gemini Nano through Android AICore. Before selecting **AICore (On-Device)**, enable **Developer mode**, enable **AICore** in Android settings, and download the **AICore model**. RLLM checks device availability before offering the connection; availability varies by device and model state.
+
 Use **Config → Network services → MCP connections** to save and switch servers. Discovery, calls and streams use the active connection. Use **Web access → Always allow built-in web search** to allow built-in searches without per-query prompts. Tap a compact web result or tool request in conversation to see its details. The plus menu opens with **New conversation**.
 
 The separately supplied signed APK matches this source; its SHA-256 is recorded in PUBLICATION-MANIFEST.json. Build instructions are in [docs/BUILD.md](docs/BUILD.md), command behavior in [docs/COMMANDS.md](docs/COMMANDS.md), and recorded validation in [verification/RESULTS.json](verification/RESULTS.json).

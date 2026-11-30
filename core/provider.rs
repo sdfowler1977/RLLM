@@ -1,6 +1,7 @@
 use super::*;
 /// Provider metadata describes interruption; generated prose cannot set it.
 pub const EMPTY_REPLY:&str="Server returned no text response";
+pub const AICORE_UNAVAILABLE:&str="AICore (On-Device) is available only in Android builds.";
 pub(super) const DOCUMENT_MEMORY: &str = "Insufficient memory to complete the provider document";
 
 pub(super) fn append_document_text(out: &mut String, text: &str) -> Result<()> {
@@ -182,7 +183,7 @@ fn write_stream_value(out: &mut String, value: &Json) -> Result<()> {
 }
 pub struct Reply {pub text:String,pub stop_reason:Option<String>,pub interrupted:bool,pub proposal:Option<Json>}
 pub(super) fn limit_reason(protocol:&str,reason:&str)->bool{
- match protocol{"chat"|"local"=>reason=="length","messages"=>matches!(reason,"max_tokens"|"model_context_window_exceeded"),"content"=>reason=="MAX_TOKENS","responses"=>reason=="max_tokens",_=>false}
+ match protocol{"chat"|"local"|"aicore"=>reason=="length"||protocol=="aicore"&&reason=="MAX_TOKENS","messages"=>matches!(reason,"max_tokens"|"model_context_window_exceeded"),"content"=>reason=="MAX_TOKENS","responses"=>reason=="max_tokens",_=>false}
 }
 fn stop(value:&Json,key:&str)->Option<String>{
  // Missing or unknown optional metadata never gates an otherwise valid text
@@ -198,13 +199,15 @@ pub fn reply(protocol:&str,source:&str)->Result<Reply>{
 }
 
 pub(super) fn stream_reply(protocol: &str, body: &mut Json) -> Result<Reply> {
+ if protocol=="aicore"&&!cfg!(target_os="android"){return Err(AICORE_UNAVAILABLE.into());}
  if let Ok(error)=body.get("error"){if error!=&Null{
      let mut message=String::from("Server error: ");
      write_stream_value(&mut message,error)?;
      return Err(message);
  }}
- stream::adopt_namespaced_calls(protocol,body);
- let (text,reason)=match protocol{
+ let wire_protocol=if protocol=="aicore" {"chat"}else{protocol};
+ stream::adopt_namespaced_calls(wire_protocol,body);
+ let (text,reason)=match wire_protocol{
   "chat"=>{let choice=super::provider_calls::choice(body)?;(visible(choice.get("message")?,"content")?,stop(choice,"finish_reason"))},
   "local"=>(visible(body.get("message")?,"content")?,stop(body,"done_reason")),
   "responses"=>{let (text,reason)=hosted_search::responses_text(body)?;(text,Some(reason))},
@@ -221,9 +224,9 @@ pub(super) fn stream_reply(protocol: &str, body: &mut Json) -> Result<Reply> {
   _=>return Err("Unknown API format".into())
  };
  let interrupted=reason.as_ref().is_some_and(|reason|limit_reason(protocol,reason));
- let proposal=if interrupted||protocol=="responses"{None}else{super::provider_calls::proposal(protocol,body)?};
+ let proposal=if interrupted||wire_protocol=="responses"{None}else{super::provider_calls::proposal(wire_protocol,body)?};
  if text.trim().is_empty()&&!interrupted&&proposal.is_none(){return Err(EMPTY_REPLY.into());}
- if proposal.is_some() && match protocol{"chat"=>reason.as_deref()!=Some("tool_calls"),"messages"=>reason.as_deref()!=Some("tool_use"),"content"=>reason.as_deref()!=Some("STOP"),"local"=>body.get("done")!=Ok(&Bool(true)),_=>false}{return Err("Tool proposal has no completed provider turn".into());}
+ if proposal.is_some() && match wire_protocol{"chat"=>reason.as_deref()!=Some("tool_calls"),"messages"=>reason.as_deref()!=Some("tool_use"),"content"=>reason.as_deref()!=Some("STOP"),"local"=>body.get("done")!=Ok(&Bool(true)),_=>false}{return Err("Tool proposal has no completed provider turn".into());}
  Ok(Reply{text,stop_reason:reason,interrupted,proposal})
 }
 
@@ -391,6 +394,12 @@ fn normalize_speech(p: &Json) -> Result<Json> {
 }
 pub fn normalized(p: &Json) -> Result<Json> {
     let protocol = text(p, "protocol");
+    if protocol == "aicore" {
+        #[cfg(target_os = "android")]
+        { return normalize_aicore(p); }
+        #[cfg(not(target_os = "android"))]
+        { return Err(AICORE_UNAVAILABLE.into()); }
+    }
     if protocol == "speech" { return normalize_speech(p); }
     if !["chat", "local", "messages", "content"].contains(&protocol) {
         return Err("Choose an API format".into());
@@ -459,6 +468,23 @@ pub fn normalized(p: &Json) -> Result<Json> {
     application::generation::validate(&out)?;
     Ok(out)
 }
+#[cfg(target_os = "android")]
+fn normalize_aicore(p: &Json) -> Result<Json> {
+    if text(p,"key").len()>8192||text(p,"name").len()>128{return Err("Profile field exceeds its size limit".into());}
+    let mut out=p.clone();
+    if let Obj(fields)=&mut out {
+        fields.0.retain(|(key,_)| !key.starts_with("oauth_") && !matches!(key.as_str(),"endpoint"|"key"|"auth_header"|"auth_prefix"|"plain"|"hosted_search"|"hosted_search_enabled"|"hosted_identity"|"hosted_binding"|"streams"|"model"|"name"));
+        fields.insert("protocol".into(),s("aicore"));
+        fields.insert("model".into(),s("Gemini Nano"));
+        let name=text(p,"name").trim();
+        fields.insert("name".into(),s(if name.is_empty(){"AICore (On-Device)"}else{name}));
+        fields.insert("hosted_search".into(),s("off"));
+        fields.insert("agent_role".into(),s("both"));
+        fields.insert("streams".into(),Num("1".into()));
+    }
+    application::generation::validate(&out)?;
+    Ok(out)
+}
 /// Derive the selected transport without changing the saved connection.
 /// Only the standard method suffix changes; custom proxy paths stay intact.
 pub fn content_endpoint(endpoint:&str, streaming:bool)->Result<String> {
@@ -481,6 +507,12 @@ pub fn content_endpoint(endpoint:&str, streaming:bool)->Result<String> {
     Ok(if fields.is_empty(){path}else{format!("{path}?{}",fields.join("&"))})
 }
 pub fn authorization(p: &Json) -> Result<Option<(String, String)>> {
+    if text(p,"protocol")=="aicore" {
+        #[cfg(target_os = "android")]
+        { return Ok(None); }
+        #[cfg(not(target_os = "android"))]
+        { return Err(AICORE_UNAVAILABLE.into()); }
+    }
     if p.get("oauth_enabled")==Ok(&Bool(true)){return application::oauth::authorization(p);}
     let key = text(p, "key");
     if key.is_empty() {
@@ -501,6 +533,12 @@ pub fn authorization(p: &Json) -> Result<Option<(String, String)>> {
 }
 /// Probe the selected server without adding chat messages or sending prompts.
 pub fn probe(p: &Json) -> Result<Json> {
+    if text(p,"protocol")=="aicore" {
+        #[cfg(target_os = "android")]
+        { return super::aicore::status_effect("connection_test"); }
+        #[cfg(not(target_os = "android"))]
+        { return Err(AICORE_UNAVAILABLE.into()); }
+    }
     let endpoint=text(p,"endpoint");
     let (suffix,replacement)=match text(p,"protocol") {
         "local" => ("/api/chat","/api/tags"),
@@ -531,6 +569,7 @@ pub fn probe_result(p:&Json,body:&str)->Result<String> {
 pub fn apply_attachments(body:&mut Json,source:&[Json],protocol:&str)->Result<()> {
     let encoded=attachments::encoded_bytes(source)?;
     if encoded==0{return Ok(());}
+    if protocol=="aicore"{return Err("AICore supports text only; remove image attachments before sending.".into());}
     if !["chat","local","messages","content"].contains(&protocol){return Err("This API cannot transport image attachments".into());}
     // Work transactionally so a malformed projection cannot partially replace text.
     let mut next=body.clone();
