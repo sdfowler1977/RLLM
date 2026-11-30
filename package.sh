@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 project_dir=$(cd "$(dirname "$0")" && pwd)
-REA_CORE=${REA_CORE:-C:/Users/sdfow/AppData/Local/Cursor/AgentStores/cursor_agent_stores/u406651632/files/cursor-rea/core/service.rs}
+REA_CORE=${REA_CORE:-/mnt/c/Users/sdfow/AppData/Local/Cursor/AgentStores/cursor_agent_stores/u406651632/files/cursor-rea/core/service.rs}
 if [[ ! -f "$REA_CORE" ]]; then
   printf '%s\n' "REA core was not found at $REA_CORE. Set REA_CORE to the REA clone's core/service.rs." >&2
   exit 1

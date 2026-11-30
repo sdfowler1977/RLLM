@@ -5,6 +5,10 @@ rem tooling\platform) and signs only with the identity package.sh requires.
 setlocal EnableDelayedExpansion
 set "project_dir=%~dp0"
 if "%project_dir:~-1%"=="\" set "project_dir=%project_dir:~0,-1%"
+set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+call :check_toolchain
+if errorlevel 1 exit /b 1
+if /i "%~1"=="--check-toolchain" exit /b 0
 if not defined CLIENT_VARIANT set "CLIENT_VARIANT=lab"
 if /i not "%CLIENT_VARIANT%"=="lab" if /i not "%CLIENT_VARIANT%"=="main" (
   echo Only the existing main or Lab application can be built.
@@ -20,7 +24,7 @@ if not exist "%REA_CORE%" (
   echo REA core was not found at %REA_CORE%. Set REA_CORE to the REA clone's core\service.rs.
   goto :refused
 )
-set "PATH=%USERPROFILE%\.cargo\bin;%CLIENT_JDK%\bin;%PATH%"
+set "PATH=%CLIENT_JDK%\bin;%PATH%"
 set "JAVA_HOME=%CLIENT_JDK%"
 set "tools=%project_dir%\output\windows-tools"
 
@@ -233,4 +237,31 @@ set "digest="
 for /f "skip=1 delims=" %%h in ('certutil -hashfile "%~1" SHA256') do if not defined digest set "digest=%%h"
 set "name=%~1"
 echo(!digest: =!  !name:%project_dir%\=!
+exit /b 0
+
+:check_toolchain
+set "toolchain_file=%project_dir%\docs\TOOLCHAIN.json"
+if not exist "%toolchain_file%" (
+  echo Toolchain pin file is missing: %toolchain_file% 1>&2
+  exit /b 1
+)
+set "toolchain_version="
+for /f "tokens=2 delims=:," %%V in ('findstr /C:"rustc_version" "%toolchain_file%"') do set "toolchain_version=%%~V"
+set "toolchain_version=%toolchain_version: =%"
+set "toolchain_version=%toolchain_version:"=%"
+if not defined toolchain_version (
+  echo Toolchain pin file has no rustc_version: %toolchain_file% 1>&2
+  exit /b 1
+)
+set "active_version="
+for /f "tokens=1,2" %%A in ('rustc --version 2^>nul') do if "%%A"=="rustc" set "active_version=%%B"
+if not defined active_version (
+  echo Could not read the active rustc version; docs/TOOLCHAIN.json requires rustc %toolchain_version%. 1>&2
+  exit /b 1
+)
+if not "%active_version%"=="%toolchain_version%" (
+  echo Rust toolchain mismatch: docs/TOOLCHAIN.json requires rustc %toolchain_version%; found rustc %active_version%. 1>&2
+  exit /b 1
+)
+echo Pinned Rust toolchain OK: rustc %active_version%.
 exit /b 0

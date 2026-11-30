@@ -1,34 +1,35 @@
 {
   "version": 1,
+  "rustc_version": "1.100.1",
   "purpose": "Official development toolchain downloads and checksums for reproducible builds.",
   "tools": [
     {
       "component": "rustc",
       "target": "x86_64-unknown-linux-gnu",
-      "url": "https://static.rust-lang.org/dist/rustc-1.99.1-x86_64-unknown-linux-gnu.tar.xz",
-      "sha256": "2ff05ff9c08a90861e7f6e4065b40a8b87463b4576186fd613871c3e37f2091f",
-      "bytes": 84098960
+      "url": "https://static.rust-lang.org/dist/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+      "sha256": "e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e",
+      "bytes": 84930740
     },
     {
       "component": "rust-std",
       "target": "x86_64-unknown-linux-gnu",
-      "url": "https://static.rust-lang.org/dist/rust-std-1.99.1-x86_64-unknown-linux-gnu.tar.xz",
-      "sha256": "109b074225bf5b9ea3820890876bfdf4ed161adbfaf94b2b4b5984c85ee5d958",
-      "bytes": 31563228
+      "url": "https://static.rust-lang.org/dist/rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+      "sha256": "27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1",
+      "bytes": 31378852
     },
     {
       "component": "rust-std",
       "target": "aarch64-linux-android",
-      "url": "https://static.rust-lang.org/dist/rust-std-1.99.1-aarch64-linux-android.tar.xz",
-      "sha256": "7463b06bb5f734c02d3bac967538b4de4da910fb90668398bc21b10b5620e35d",
-      "bytes": 30404588
+      "url": "https://static.rust-lang.org/dist/rust-std-1.100.1-aarch64-linux-android.tar.xz",
+      "sha256": "d9daf1a486f35c2fa586ec6404c523bdbb45fc5de4bb491a7e5f8c0f6b798e64",
+      "bytes": 30172736
     },
     {
       "component": "rust-std",
       "target": "x86_64-linux-android",
-      "url": "https://static.rust-lang.org/dist/rust-std-1.99.1-x86_64-linux-android.tar.xz",
-      "sha256": "48132cd1f40a8112345ead45e8483495ab48285f152100f3ae1b1190bed4d8d4",
-      "bytes": 30216248
+      "url": "https://static.rust-lang.org/dist/rust-std-1.100.1-x86_64-linux-android.tar.xz",
+      "sha256": "2d102317b894f02d8624bec3905b17d7b6025e689b1cd8f697fa1eaedd7e84b5",
+      "bytes": 29988096
     },
     {
       "component": "buildtools",

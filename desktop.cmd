@@ -1,4 +1,11 @@
 @echo off
+setlocal
+set "project_dir=%~dp0"
+if "%project_dir:~-1%"=="\" set "project_dir=%project_dir:~0,-1%"
+set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+call :check_toolchain
+if errorlevel 1 exit /b 1
+if /i "%~1"=="--check-toolchain" exit /b 0
 rem Builds RLLM for Windows: the ARM64, x64 and x86 desktop executables, RLLM-Setup.exe
 rem (installs the native build for the PC's processor), RLLM-Setup-x64.exe and the
 rem x64 zip, plus static musl Linux desktop binaries for x86_64 and aarch64.
@@ -9,10 +16,6 @@ if not exist "%REA_CORE%" (
   echo REA core was not found at %REA_CORE%. Set REA_CORE to the REA clone's core\service.rs.
   exit /b 1
 )
-setlocal
-set "project_dir=%~dp0"
-if "%project_dir:~-1%"=="\" set "project_dir=%project_dir:~0,-1%"
-set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 rustup target add i686-pc-windows-msvc
 if errorlevel 1 exit /b 1
 if not "%RLLM_DESKTOP_OUT%"=="" (
@@ -185,3 +188,30 @@ if errorlevel 1 (
 )
 "%SIGNTOOL%" sign /fd SHA256 /n "RLLM" /tr http://timestamp.digicert.com /td SHA256 /q "%~1"
 exit /b %errorlevel%
+
+:check_toolchain
+set "toolchain_file=%project_dir%\docs\TOOLCHAIN.json"
+if not exist "%toolchain_file%" (
+  echo Toolchain pin file is missing: %toolchain_file% 1>&2
+  exit /b 1
+)
+set "toolchain_version="
+for /f "tokens=2 delims=:," %%V in ('findstr /C:"rustc_version" "%toolchain_file%"') do set "toolchain_version=%%~V"
+set "toolchain_version=%toolchain_version: =%"
+set "toolchain_version=%toolchain_version:"=%"
+if not defined toolchain_version (
+  echo Toolchain pin file has no rustc_version: %toolchain_file% 1>&2
+  exit /b 1
+)
+set "active_version="
+for /f "tokens=1,2" %%A in ('rustc --version 2^>nul') do if "%%A"=="rustc" set "active_version=%%B"
+if not defined active_version (
+  echo Could not read the active rustc version; docs/TOOLCHAIN.json requires rustc %toolchain_version%. 1>&2
+  exit /b 1
+)
+if not "%active_version%"=="%toolchain_version%" (
+  echo Rust toolchain mismatch: docs/TOOLCHAIN.json requires rustc %toolchain_version%; found rustc %active_version%. 1>&2
+  exit /b 1
+)
+echo Pinned Rust toolchain OK: rustc %active_version%.
+exit /b 0
