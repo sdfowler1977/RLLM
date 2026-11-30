@@ -569,7 +569,7 @@ pub fn probe_result(p:&Json,body:&str)->Result<String> {
 pub fn apply_attachments(body:&mut Json,source:&[Json],protocol:&str)->Result<()> {
     let encoded=attachments::encoded_bytes(source)?;
     if encoded==0{return Ok(());}
-    if protocol=="aicore"{return Err("AICore supports text only; remove image attachments before sending.".into());}
+    if protocol=="aicore"{return Err("AICore image attachments must use its native image-input request path.".into());}
     if !["chat","local","messages","content"].contains(&protocol){return Err("This API cannot transport image attachments".into());}
     // Work transactionally so a malformed projection cannot partially replace text.
     let mut next=body.clone();

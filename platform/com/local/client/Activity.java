@@ -2367,6 +2367,7 @@ public final class Activity extends android.app.Activity {
                     String event=polled.optString("event","pending");
                     if("pending".equals(event)){Thread.sleep(40);continue;}
                     if("chunk".equals(event))return frame(sse(chunk(new JSONObject().put("content",polled.optString("text")))));
+                    if("thought".equals(event))return frame(sse(chatDelta(new JSONObject().put("reasoning_content",polled.optString("text")),null)));
                     if("function".equals(event)){
                         JSONObject call=new JSONObject(polled.optString("text"));
                         JSONObject tool=new JSONObject().put("index",call.optInt("index",0)).put("id",call.optString("id"))
@@ -2706,7 +2707,7 @@ public final class Activity extends android.app.Activity {
             if(control!=null)try{JSONArray cleanup=(JSONArray)Core.call(new JSONObject().put("op",control.has("resume_token")||control.has("admission_token")?"stream_open_cleanup":"mcp_cleanup_plan").put("context",control));if(!closed)queueMcpCleanup(cleanup,Math.min(started+120000,android.os.SystemClock.elapsedRealtime()+2000));}catch(Exception ignored){}
             throw problem;
         }
-        StringBuilder text=new StringBuilder();int published=0,total=0;long previous=0,serverPublished=0;JSONObject serverObservation=null;boolean serverDirty=false,finished=false,cleanupHandled=false,originalRead=false;
+        StringBuilder text=new StringBuilder();StringBuilder thoughtProcess=new StringBuilder();int published=0,total=0;long previous=0,serverPublished=0;JSONObject serverObservation=null;boolean serverDirty=false,finished=false,cleanupHandled=false,originalRead=false;
         try{
             byte[] buffer=new byte[8192];int count=-2;
             while(true){
@@ -2715,6 +2716,7 @@ public final class Activity extends android.app.Activity {
                 total+=count;if(total>Math.min(2*1024*1024,limit))throw new IOException("Stream exceeds the current response memory budget");
                 JSONObject part=(JSONObject)Core.call(new JSONObject().put("op","stream_feed").put("id",id).put("data",Base64.encodeToString(Arrays.copyOf(buffer,count),Base64.NO_WRAP)));
                 text.append(part.optString("delta"));long now=android.os.SystemClock.elapsedRealtime();if(metrics[2]<0&&text.length()>0)metrics[2]=now-started;
+                thoughtProcess.append(part.optString("thought_delta"));
                 if(protocol.equals("mcp_server")&&part.optJSONObject("observation")!=null){serverObservation=part.getJSONObject("observation");serverDirty=true;if(now-serverPublished>=250){mcpServerProgress(token,serverObservation,control.getString("owner"));serverPublished=now;serverDirty=false;}}
                 if(part.has("error")){JSONArray cleanup=part.optJSONArray("cleanup");if(cleanup!=null&&!closed){queueMcpCleanup(cleanup,Math.min(started+120000,android.os.SystemClock.elapsedRealtime()+2000));cleanupHandled=true;}throw new IOException(part.getString("error"));}
                 boolean complete=part.optBoolean("complete");JSONArray controls=part.optJSONArray("controls");
@@ -2731,6 +2733,7 @@ public final class Activity extends android.app.Activity {
                 try{JSONObject paused=(JSONObject)Core.call(new JSONObject().put("op","stream_suspend").put("id",id).put("owner",control.getString("owner")));finished=true;return Base64.decode(paused.getString("data"),Base64.NO_WRAP);}finally{mcpPauseOwner="";}
             }
             JSONObject complete=(JSONObject)Core.call(new JSONObject().put("op","stream_finish").put("id",id).put("eof",count==-1));finished=true;
+            result.put("thought_process",complete.optString("thought_process",thoughtProcess.toString()));
             byte[] response=Base64.decode(complete.getString("data"),Base64.NO_WRAP);
             if(complete.optBoolean("mcp_catalog_changed"))result.put("mcp_catalog_changed",true);
             return response;

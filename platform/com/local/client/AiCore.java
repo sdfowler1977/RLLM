@@ -1,6 +1,9 @@
 package com.local.client;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.util.Base64;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -54,8 +57,11 @@ final class AiCore {
     private static final int FUNCTION = 5;
     private static final int DOWNLOAD_DONE = 6;
     private static final int WARMUP_DONE = 7;
+    private static final int THOUGHT = 8;
     private static final int MAX_INPUT_TOKENS = 3000;
-    private static final int MAX_OUTPUT_TOKENS = 512;
+    private static final int MAX_OUTPUT_TOKENS = 4096;
+    private static final int MAX_IMAGE_BYTES = 128 * 1024;
+    private static final int MAX_IMAGES = 10;
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "rllm-aicore");
         thread.setDaemon(true);
@@ -198,13 +204,23 @@ final class AiCore {
     }
 
     private static void generate(long handle, AtomicBoolean active, byte[] bytes) {
+        List<Bitmap> bitmaps = new ArrayList<>();
         try {
             if (!isActive(handle, active)) return;
             JSONObject input = decode(bytes);
             JSONArray roles = input.getJSONArray("roles");
             JSONArray texts = input.getJSONArray("texts");
+            JSONArray imageTurns = input.optJSONArray("images");
+            JSONObject generation = input.optJSONObject("generation");
+            boolean enableThinking = generation != null && generation.optBoolean("enable_thinking", false);
             if (roles.length() == 0 || roles.length() != texts.length() || roles.length() > 2000) {
                 throw new IOException("AICore requires the complete ordered conversation; no turns were removed.");
+            }
+            if (enableThinking && roles.length() > 1) {
+                throw new IOException("AICore thinking mode supports single-turn requests only; this request contains multiple turns. No conversation turns were removed.");
+            }
+            if (imageTurns != null && imageTurns.length() != roles.length()) {
+                throw new IOException("AICore image rows must align with every conversation turn.");
             }
 
             GenerativeModelFutures client = client();
@@ -213,6 +229,8 @@ final class AiCore {
             boolean systemFeature = features.contains(Feature.SYSTEM_PROMPT);
             String system = input.optString("system_instruction", "");
             List<Content> contents = new ArrayList<>();
+            int imageBytes = 0;
+            int imageCount = 0;
             int firstUser = -1;
             for (int i = 0; i < roles.length(); i++) {
                 String role = roles.getString(i);
@@ -226,10 +244,37 @@ final class AiCore {
                 } else {
                     throw new IOException("AICore conversation roles must be user or assistant.");
                 }
+                Content.Builder content = new Content.Builder().role(sdkRole);
+                JSONArray turnImages = imageTurns == null ? null : imageTurns.getJSONArray(i);
+                if (turnImages != null && turnImages.length() > 0 && sdkRole != Content.Role.USER) {
+                    throw new IOException("AICore images may only be attached to user turns.");
+                }
+                if (turnImages != null) for (int j = 0; j < turnImages.length(); j++) {
+                    JSONObject image = turnImages.getJSONObject(j);
+                    String mime = image.getString("mime");
+                    if (!"image/png".equals(mime) && !"image/jpeg".equals(mime)) {
+                        throw new IOException("AICore images must use image/png or image/jpeg.");
+                    }
+                    byte[] raw = Base64.decode(image.getString("data"), Base64.NO_WRAP);
+                    int declaredBytes = image.getInt("bytes");
+                    if (raw.length == 0 || raw.length != declaredBytes) {
+                        throw new IOException("AICore image byte count does not match its data.");
+                    }
+                    imageBytes += raw.length;
+                    imageCount++;
+                    if (imageCount > MAX_IMAGES || imageBytes > MAX_IMAGE_BYTES) {
+                        throw new IOException("AICore images exceed ten images or the 128 KiB raw image budget.");
+                    }
+                    Bitmap bitmap = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                    if (bitmap == null) throw new IOException("AICore could not decode an input image.");
+                    bitmaps.add(bitmap);
+                    content.image(bitmap);
+                }
                 if (!systemFeature && !system.isEmpty() && i == firstUser) {
                     text = system + "\n\n--- Conversation ---\n" + text;
                 }
-                contents.add(new Content.Builder().role(sdkRole).text(text).build());
+                content.text(text);
+                contents.add(content.build());
             }
             if (!systemFeature && !system.isEmpty() && firstUser < 0) {
                 throw new IOException("This device lacks separate system-instruction support and the replayed conversation has no user turn to carry the instruction.");
@@ -237,9 +282,9 @@ final class AiCore {
             GenerateContentRequest.Builder builder = new GenerateContentRequest.Builder(contents);
             if (systemFeature && !system.isEmpty()) builder.setSystemInstruction(new SystemInstruction(system));
 
-            JSONObject generation = input.optJSONObject("generation");
+            builder.setEnableThinking(enableThinking);
             int outputTokens = generation == null ? MAX_OUTPUT_TOKENS : generation.optInt("max_output_tokens", MAX_OUTPUT_TOKENS);
-            if (outputTokens < 1 || outputTokens > MAX_OUTPUT_TOKENS) throw new IOException("AICore output-token limit must be 1–512.");
+            if (outputTokens < 1 || outputTokens > MAX_OUTPUT_TOKENS) throw new IOException("AICore output-token limit must be 1–4096.");
             builder.setMaxOutputTokens(outputTokens);
             if (generation != null && generation.has("temperature")) {
                 double temperature = generation.getDouble("temperature");
@@ -272,6 +317,7 @@ final class AiCore {
             if (!isActive(handle, active)) return;
 
             StringBuilder streamed = new StringBuilder();
+            StringBuilder streamedThoughts = new StringBuilder();
             Set<String> emittedCalls = Collections.synchronizedSet(new HashSet<>());
             AtomicInteger callIndex = new AtomicInteger();
             StreamingCallback stream = new StreamingCallback() {
@@ -279,6 +325,11 @@ final class AiCore {
                     if (!isActive(handle, active) || value == null || value.isEmpty()) return;
                     synchronized (streamed) { streamed.append(value); }
                     emit(handle, active, value, CHUNK);
+                }
+                @Override public void onNewThought(String value) {
+                    if (!isActive(handle, active) || value == null || value.isEmpty()) return;
+                    synchronized (streamedThoughts) { streamedThoughts.append(value); }
+                    emit(handle, active, value, THOUGHT);
                 }
                 @Override public void onNewFunctionCall(FunctionCall call) {
                     if (!isActive(handle, active) || call == null) return;
@@ -298,11 +349,25 @@ final class AiCore {
             REQUESTS.put(handle, future);
             Futures.addCallback(future, new FutureCallback<GenerateContentResponse>() {
                 @Override public void onSuccess(GenerateContentResponse response) {
-                    if (!isActive(handle, active)) return;
                     try {
+                        if (!isActive(handle, active)) return;
                         List<Candidate> candidates = response.getCandidates();
                         if (candidates == null || candidates.isEmpty()) throw new IOException("AICore returned no candidate.");
                         Candidate candidate = candidates.get(0);
+                        StringBuilder finalThoughts = new StringBuilder();
+                        List<Candidate> thoughtProcess = response.getThoughtProcess();
+                        if (thoughtProcess != null) for (Candidate thought : thoughtProcess) {
+                            if (thought != null && thought.getText() != null) finalThoughts.append(thought.getText());
+                        }
+                        String seenThoughts;
+                        synchronized (streamedThoughts) { seenThoughts = streamedThoughts.toString(); }
+                        String fullThoughts = finalThoughts.toString();
+                        if (fullThoughts.startsWith(seenThoughts)) {
+                            String suffix = fullThoughts.substring(seenThoughts.length());
+                            if (!suffix.isEmpty()) emit(handle, active, suffix, THOUGHT);
+                        } else if (seenThoughts.isEmpty() && !fullThoughts.isEmpty()) {
+                            emit(handle, active, fullThoughts, THOUGHT);
+                        }
                         String finalText = candidate.getText() == null ? "" : candidate.getText();
                         String seen;
                         synchronized (streamed) { seen = streamed.toString(); }
@@ -327,13 +392,20 @@ final class AiCore {
                         terminal(handle, active, new JSONObject().put("finish_reason", finish).toString(), COMPLETE);
                     } catch (Throwable problem) {
                         terminalError(handle, active, problem);
+                    } finally {
+                        recycleBitmaps(bitmaps);
                     }
                 }
-                @Override public void onFailure(Throwable problem) { terminalError(handle, active, problem); }
+                @Override public void onFailure(Throwable problem) { recycleBitmaps(bitmaps); terminalError(handle, active, problem); }
             }, MoreExecutors.directExecutor());
         } catch (Throwable problem) {
+            recycleBitmaps(bitmaps);
             terminalError(handle, active, problem);
         }
+    }
+
+    private static void recycleBitmaps(List<Bitmap> bitmaps) {
+        for (Bitmap bitmap : bitmaps) if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
     }
 
     private static List<FunctionDeclaration> declarations(JSONArray tools) throws Exception {

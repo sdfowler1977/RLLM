@@ -13,6 +13,7 @@ const CHUNK_HEADER_TOO_LONG: &str = "Stream chunk header exceeds limit";
 #[derive(Default)]
 struct Transfer {
     chat: bool,
+    aicore: bool,
     mcp: bool,
     mcp_event_stream: bool,
     server_stream: bool,
@@ -63,6 +64,7 @@ struct Transfer {
     first_line: bool,
     finish_reason: Option<String>,
     usage: Option<Json>,
+    thought_text: String,
     call_fragments: super::provider_calls::Fragments,
     native_calls: Vec<Json>,
     text_part_start: usize,
@@ -358,6 +360,13 @@ impl Transfer {
         self.text.try_reserve(content.len()).map_err(|_| STREAM_MEMORY)?;
         self.text.push_str(content); Ok(())
     }
+    fn append_thought(&mut self, content: &str) -> Result<()> {
+        let size = self.thought_text.len().checked_add(content.len()).ok_or("AICore thought size overflow")?;
+        if size > 512 * 1024 { return Err("AICore thought process exceeds the 512 KiB response limit".into()); }
+        if !content.is_empty() { self.progressed(); }
+        self.thought_text.try_reserve(content.len()).map_err(|_| STREAM_MEMORY)?;
+        self.thought_text.push_str(content); Ok(())
+    }
     fn event(&mut self) -> Result<()> {
         let data = std::mem::take(&mut self.event);
         let event_name = std::mem::take(&mut self.event_name);
@@ -415,6 +424,11 @@ impl Transfer {
                 if !empty{return Err("Choice data followed its completion".into());}
                 if let Ok(reason)=choice.get("finish_reason") {if reason!=&Null && reason.text()?!=completed{return Err("Choice completion reason changed after completion".into());}}
                 continue;
+            }
+            if self.aicore {
+                if let Ok(thought) = delta.get("reasoning_content") {
+                    if thought != &Null { self.append_thought(thought.text()?)?; }
+                }
             }
             if let Ok(content) = delta.get("content") {if content != &Null {self.append(content.text()?)?;}}
             if delta.get("function_call").is_ok_and(|call| call != &Null){return Err(super::provider_calls::rejected("Legacy streamed function_call is not a supported proposal".into()));}
@@ -1542,7 +1556,7 @@ pub fn operation(v: &Json) -> Result<Json> {
             let context=v.get("mcp_control")?;let token=match context.get("admission_token")?{Num(n)=>n.parse::<u64>().map_err(|_|"Invalid MCP opening ticket")?,_=>return Err("Invalid MCP opening ticket".into())};
             if sessions.openings.get(&token)!=Some(context){return Err("MCP GET opening was cancelled, consumed or changed".into());}sessions.openings.remove(&token);
         }
-        sessions.entries.insert(id,Transfer{resumable,cursor,resume_until,resumes,retry_ms,control,server_stream:protocol=="mcp_server",chat:protocol!="local",mcp:protocol=="mcp"||protocol=="mcp_server",messages:protocol=="messages",content:protocol=="content",..Transfer::default()}); return Ok(Num(id.to_string()));
+        sessions.entries.insert(id,Transfer{resumable,cursor,resume_until,resumes,retry_ms,control,server_stream:protocol=="mcp_server",aicore:protocol=="aicore",chat:protocol!="local",mcp:protocol=="mcp"||protocol=="mcp_server",messages:protocol=="messages",content:protocol=="content",..Transfer::default()}); return Ok(Num(id.to_string()));
     }
     let id = match v.get("id")? { Num(n)=>n.parse::<u64>().map_err(|_| "Invalid stream identifier")?, _=>return Err("Invalid stream identifier".into()) };
     if action=="stream_suspend" {return suspend(&mut sessions,id,v.get("owner")?,true);}
@@ -1596,12 +1610,14 @@ pub fn operation(v: &Json) -> Result<Json> {
                 provider_completion_data(&header, &body)?
             };
             let mut completion=vec![("data",Str(data))];
+            if transfer.aicore { completion.push(("thought_process",s(&transfer.thought_text))); }
             if !transfer.server_stream && transfer.tool_changes>0 {
                 completion.push(("mcp_catalog_changed",Bool(true)));
             }
             return Ok(obj(completion));
         }
         let previous = transfer.text.len();
+        let previous_thought = transfer.thought_text.len();
         let prior_activity = transfer.activity;
         let prior_observation = transfer.server_observation();
         let bytes=network::unbase64(field(v,"data")?)?;
@@ -1617,10 +1633,14 @@ pub fn operation(v: &Json) -> Result<Json> {
                 };
                 return Ok(obj(vec![("delta",s("")),("complete",Bool(false)),("error",s(&error)),("cleanup",cleanup),("observation",observation),("active",Bool(transfer.activity!=prior_activity))]));
             }
-            return Ok(obj(vec![("delta",s(&transfer.text[previous..])),("complete",Bool(false)),("error",s(&error)),("active",Bool(transfer.activity!=prior_activity))]));
+            let mut fields=vec![("delta",s(&transfer.text[previous..])),("complete",Bool(false)),("error",s(&error)),("active",Bool(transfer.activity!=prior_activity))];
+            if transfer.aicore { fields.push(("thought_delta",s(&transfer.thought_text[previous_thought..]))); }
+            return Ok(obj(fields));
         }
         let controls=std::mem::take(&mut transfer.controls);
-        Ok(obj(vec![("delta",s(&transfer.text[previous..])),("complete",Bool(transfer.framed())),("controls",Arr(controls)),("observation",transfer.server_observation()),("active",Bool(transfer.activity!=prior_activity))]))
+        let mut fields=vec![("delta",s(&transfer.text[previous..])),("complete",Bool(transfer.framed())),("controls",Arr(controls)),("observation",transfer.server_observation()),("active",Bool(transfer.activity!=prior_activity))];
+        if transfer.aicore { fields.push(("thought_delta",s(&transfer.thought_text[previous_thought..]))); }
+        Ok(obj(fields))
     })();
     if action=="stream_finish"&&result.is_ok()&&sessions.entries.get(&id).map(|t|t.resumable&&!t.cursor.is_empty()&&t.resumes<4&&t.resume_until.map(|u|std::time::Instant::now()<u).unwrap_or(false)).unwrap_or(false){
         let owner=sessions.entries[&id].control.as_ref().unwrap().get("owner")?.clone();return suspend(&mut sessions,id,&owner,false);

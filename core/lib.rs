@@ -501,8 +501,12 @@ fn request(v: &Json) -> Result<Json> {
     let mut messages = Vec::new();
     let mut system = Vec::new();
     let mut contents = Vec::new();
+    #[cfg(target_os = "android")]
     let mut aicore_roles = Vec::new();
+    #[cfg(target_os = "android")]
     let mut aicore_texts = Vec::new();
+    #[cfg(target_os = "android")]
+    let mut aicore_images = Vec::new();
     for m in source {
         let role = field(m, "role")?;
         let content = field(m, "content")?;
@@ -526,9 +530,17 @@ fn request(v: &Json) -> Result<Json> {
                 ),
                 ("parts", Arr(vec![obj(vec![("text", s(content))])])),
             ]));
+            #[cfg(target_os = "android")]
             if protocol == "aicore" {
                 aicore_roles.push(s(role));
                 aicore_texts.push(s(content));
+                let images = aicore::images(m)?;
+                aicore_images.push(Arr(images.iter().map(|image| obj(vec![
+                    ("name", image.get("name").unwrap_or(&Null).clone()),
+                    ("mime", image.get("mime").unwrap_or(&Null).clone()),
+                    ("bytes", image.get("bytes").unwrap_or(&Null).clone()),
+                    ("data", image.get("data").unwrap_or(&Null).clone()),
+                ])).collect()));
             }
         }
     }
@@ -565,12 +577,11 @@ fn request(v: &Json) -> Result<Json> {
         }
         #[cfg(target_os = "android")]
         "aicore" => {
-            if attachments::encoded_bytes(source)? > 0 {
-                return Err("AICore supports text only; remove image attachments before sending.".into());
-            }
+            aicore::encoded_bytes(source)?;
             Ok(obj(vec![
                 ("roles", Arr(aicore_roles)),
                 ("texts", Arr(aicore_texts)),
+                ("images", Arr(aicore_images)),
                 ("system_instruction", s(&system.join("\n\n"))),
                 ("generation", obj(vec![])),
             ]))

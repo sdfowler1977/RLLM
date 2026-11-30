@@ -6,6 +6,10 @@ use std::sync::{Mutex, OnceLock};
 pub const MAX_CALLBACK_UTF16_UNITS: usize = 128 * 1024;
 const MAX_HANDLES: usize = 16;
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
+// Raw image bytes use a 128 KiB budget. Base64 is about 171 KiB, leaving room
+// for text and tools under the existing 256 KiB serialized request ceiling.
+const MAX_IMAGE_BYTES: usize = 128 * 1024;
+const MAX_IMAGES: usize = 10;
 const MAX_QUEUE_PER_HANDLE: usize = 512 * 1024;
 const MAX_QUEUE_TOTAL: usize = 2 * 1024 * 1024;
 const ERROR_RESERVE: usize = MAX_HANDLES * 64;
@@ -18,10 +22,49 @@ const PROGRESS: i32 = 4;
 const FUNCTION: i32 = 5;
 const DOWNLOAD_DONE: i32 = 6;
 const WARMUP_DONE: i32 = 7;
+const THOUGHT: i32 = 8;
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static CALLBACKS: OnceLock<Mutex<Callbacks>> = OnceLock::new();
 const QUEUE_LIMIT_ERROR: &str = "AICore callback queue exceeded its bounded memory limit";
+
+pub fn images(message: &Json) -> Result<Vec<Json>> {
+    let list = match message.get("attachments") {
+        Ok(value) => value.array()?,
+        Err(_) => return Ok(Vec::new()),
+    };
+    if list.len() > MAX_IMAGES {
+        return Err("AICore accepts at most ten images in one replay".into());
+    }
+    if !list.is_empty() && field(message, "role")? != "user" {
+        return Err("AICore images may only be attached to user turns".into());
+    }
+    list.iter().map(attachments::image).collect()
+}
+
+pub fn encoded_bytes(messages: &[Json]) -> Result<usize> {
+    let mut image_count = 0usize;
+    let mut image_bytes = 0usize;
+    let mut encoded_bytes = 0usize;
+    for message in messages {
+        for image in images(message)? {
+            image_count = image_count.checked_add(1).ok_or("AICore image count overflow")?;
+            if image_count > MAX_IMAGES {
+                return Err("AICore accepts at most ten images in one replay".into());
+            }
+            let bytes = match image.get("bytes")? {
+                Num(value) => value.parse::<usize>().map_err(|_| "Invalid AICore image byte count")?,
+                _ => return Err("Invalid AICore image byte count".into()),
+            };
+            image_bytes = image_bytes.checked_add(bytes).ok_or("AICore image byte count overflow")?;
+            if image_bytes > MAX_IMAGE_BYTES {
+                return Err("AICore images exceed the 128 KiB raw image budget; reduce image size or remove images".into());
+            }
+            encoded_bytes = encoded_bytes.checked_add(field(&image, "data")?.len()).ok_or("AICore encoded image size overflow")?;
+        }
+    }
+    Ok(encoded_bytes)
+}
 
 struct Callback {
     kind: i32,
@@ -75,12 +118,17 @@ fn event_name(kind: i32) -> Option<&'static str> {
         FUNCTION => Some("function"),
         DOWNLOAD_DONE => Some("download_done"),
         WARMUP_DONE => Some("warmup_done"),
+        THOUGHT => Some("thought"),
         _ => None,
     }
 }
 
 fn terminal(kind: i32) -> bool {
-    matches!(kind, COMPLETE | ERROR | STATUS | DOWNLOAD_DONE | WARMUP_DONE)
+    match kind {
+        COMPLETE | ERROR | STATUS | DOWNLOAD_DONE | WARMUP_DONE => true,
+        CHUNK | PROGRESS | FUNCTION | THOUGHT => false,
+        _ => false,
+    }
 }
 
 pub fn callback_error(handle: i64, message: &str) {
@@ -121,14 +169,46 @@ pub fn on_token(handle: i64, text: String, kind: i32) {
 fn preflight(body: &Json) -> Result<()> {
     let roles = body.get("roles")?.array()?;
     let texts = body.get("texts")?.array()?;
+    let generation = body.get("generation").unwrap_or(&Null);
+    let has_images = body.get("images").is_ok();
+    let empty_images = Vec::new();
+    let images = if has_images { body.get("images")?.array()? } else { &empty_images };
     if roles.is_empty() || roles.len() != texts.len() || roles.len() > 2000 {
         return Err("AICore requires the complete ordered conversation with 1–2000 user/model turns".into());
     }
+    if roles.len() > 1 && matches!(generation.get("enable_thinking"), Ok(Bool(true))) {
+        return Err("AICore thinking mode supports single-turn requests only; this request contains multiple turns. No conversation turns were removed".into());
+    }
+    if has_images && images.len() != roles.len() {
+        return Err("AICore image rows must align with every conversation turn".into());
+    }
     let mut estimate = roles.len().checked_mul(4).ok_or("AICore context estimate overflow")?;
-    for (role, content) in roles.iter().zip(texts) {
+    let mut image_bytes = 0usize;
+    let mut image_count = 0usize;
+    for (index, (role, content)) in roles.iter().zip(texts).enumerate() {
         let role = role.text()?;
         if !["user", "assistant"].contains(&role) {
             return Err("AICore conversation roles must be user or assistant".into());
+        }
+        let empty: &[Json] = &[];
+        let turn_images = if has_images { images[index].array()? } else { empty };
+        if !turn_images.is_empty() && role != "user" {
+            return Err("AICore images may only be attached to user turns".into());
+        }
+        for image in turn_images {
+            let image = attachments::image(image)?;
+            let bytes = match image.get("bytes")? {
+                Num(value) => value.parse::<usize>().map_err(|_| "Invalid AICore image byte count")?,
+                _ => return Err("Invalid AICore image byte count".into()),
+            };
+            image_count = image_count.checked_add(1).ok_or("AICore image count overflow")?;
+            if image_count > MAX_IMAGES {
+                return Err("AICore accepts at most ten images in one replay".into());
+            }
+            image_bytes = image_bytes.checked_add(bytes).ok_or("AICore image byte count overflow")?;
+            if image_bytes > MAX_IMAGE_BYTES {
+                return Err("AICore images exceed the 128 KiB raw image budget; reduce image size or remove images".into());
+            }
         }
         let content = content.text()?;
         if content.len() > 1024 * 1024 {
@@ -152,11 +232,27 @@ fn preflight(body: &Json) -> Result<()> {
     if estimate > MAX_CONTEXT_ESTIMATE {
         return Err(format!("Replayed AICore context is estimated at {estimate} tokens, above RLLM's 3000-token input budget. No turns were trimmed; compact the conversation explicitly."));
     }
-    let generation = body.get("generation").unwrap_or(&Null);
     if let Ok(output) = generation.get("max_output_tokens") {
         let output = output.text()?.parse::<usize>().map_err(|_| "Invalid AICore output-token limit")?;
-        if !(1..=512).contains(&output) {
-            return Err("AICore output-token limit must be 1–512".into());
+        if !(1..=4096).contains(&output) {
+            return Err("AICore output-token limit must be 1–4096".into());
+        }
+    }
+    if let Ok(temperature) = generation.get("temperature") {
+        let temperature = temperature.text()?.parse::<f32>().map_err(|_| "Invalid AICore temperature")?;
+        if !temperature.is_finite() || !(0.0..=1.0).contains(&temperature) {
+            return Err("AICore temperature must be between 0 and 1".into());
+        }
+    }
+    if let Ok(top_k) = generation.get("top_k") {
+        let top_k = top_k.text()?.parse::<usize>().map_err(|_| "Invalid AICore top K")?;
+        if !(1..=64).contains(&top_k) {
+            return Err("AICore top K must be between 1 and 64".into());
+        }
+    }
+    if let Ok(enable_thinking) = generation.get("enable_thinking") {
+        if !matches!(enable_thinking, Bool(_)) {
+            return Err("AICore enable_thinking must be a boolean".into());
         }
     }
     if body.string().len() > MAX_REQUEST_BYTES {
