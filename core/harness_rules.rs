@@ -2,16 +2,57 @@
 use super::*;
 const MAX_ROWS:usize=64;
 const MAX_TEXT:usize=8192;
-fn policy(st:&Json)->Json{get(st,"harness_policy").clone()}
+fn policy(st:&Json)->Json{
+ let mut p=get(st,"harness_policy").clone();
+ // Policy schema 1 rows predate canonical roles, sub-roles and paid tiers.
+ // Fill their defaults in this read projection; persisted data changes only
+ // when the user next saves the policy.
+ if let Obj(_)=&p{
+  if let Arr(mut pools)=get(&p,"pools").clone(){
+   for pool in &mut pools{
+    let (role,sub_role)=normalize_role_binding_read(&text(pool,"role"),&text(pool,"sub_role"));
+    put(pool,"role",s(&role));
+    put(pool,"sub_role",s(&sub_role));
+    if get(pool,"paid_last_resort")==&Null{put(pool,"paid_last_resort",Bool(false));}
+     if number(pool,"count")==0{put(pool,"count",Num("1".into()));}
+   }
+   put(&mut p,"pools",Arr(pools));
+  }
+ }
+ p
+}
 fn rows(st:&Json,key:&str)->Vec<Json>{array(&policy(st),key)}
 fn enabled(r:&Json)->bool{get(r,"enabled")!=&Bool(false)&&get(r,"archived")!=&Bool(true)}
 fn id()->Result<String>{static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);let n=SERIAL.try_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|x|x.checked_add(1)).map_err(|_|"Harness identity counter exhausted")?;Ok(format!("{}-{n}",now()))}
 fn choice(key:&str,label:&str,value:&str,options:&[(&str,&str)])->Json{interaction::choice(key,label,value,options)}
 fn active(st:&Json)->Json{if get(st,"task_run")==&Null{harness::active_agent(st)}else{get(get(st,"task_run"),"agent").clone()}}
-fn role(st:&Json)->String{
- if text(get(st,"task_run"),"mode")=="compact"{return "nonwrite".into();}
- let r=text(&active(st),"role");if r.is_empty()||r=="any"{if get(st,"task_run")==&Null{"orchestrator".into()}else{"any".into()}}else{r}
+fn canonical_role(role:&str)->String{match role.trim().to_ascii_lowercase().as_str(){""=>String::new(),"any"=>"any".into(),"orchestrator"=>"orchestrator".into(),"builder"|"coding"=>"builder".into(),"auditor"|"nonwrite"=>"auditor".into(),"researcher"=>"researcher".into(),other=>other.into()}}
+fn normalize_role_binding_read(role:&str,sub_role:&str)->(String,String){
+ let (base,embedded)=role.split_once(':').unwrap_or((role,""));
+ let sub=if sub_role.trim().is_empty(){embedded}else{sub_role};
+ let base=canonical_role(base);(if base.is_empty(){"any".into()}else{base},sub.trim().to_string())
 }
+pub(super) fn normalize_role_binding(role:&str,sub_role:&str)->Result<(String,String)>{
+ let embedded=role.split_once(':').map(|(_,sub)|sub.trim()).unwrap_or("");
+ if !embedded.is_empty()&&!sub_role.trim().is_empty()&&embedded!=sub_role.trim(){return Err("Use one matching Role:Sub value".into());}
+ let (base,sub)=normalize_role_binding_read(role,sub_role);
+ if !["any","orchestrator","builder","auditor","researcher"].contains(&base.as_str()){return Err("Choose Orchestrator, Builder, Auditor, Researcher, or any role".into());}
+ if sub.len()>128||sub.contains('\0')||sub.contains(':')||sub.chars().any(char::is_control){return Err("Sub-role must be at most 128 UTF-8 bytes without control characters or a colon".into());}
+ if base=="any"&&!sub.is_empty(){return Err("The any role cannot have a sub-role".into());}
+ Ok((base,sub))
+}
+pub(super) fn role_binding_label(role:&str,sub_role:&str)->String{
+ let (base,sub)=normalize_role_binding_read(role,sub_role);
+ let label=match base.as_str(){"builder"=>"Builder","auditor"=>"Auditor","researcher"=>"Researcher","orchestrator"=>"Orchestrator","any"=>"Any",_=>base.as_str()};
+ if sub.is_empty(){label.to_string()}else{format!("{label}:{sub}")}
+}
+fn requested_binding(st:&Json)->(String,String){
+ if text(get(st,"task_run"),"mode")=="compact"{return("auditor".into(),String::new());}
+ let agent=active(st);let (mut role,sub)=normalize_role_binding_read(&text(&agent,"role"),&text(&agent,"sub_role"));
+ if role.is_empty()||role=="any"{role=if get(st,"task_run")==&Null{"orchestrator".into()}else{"any".into()};}
+ (role,sub)
+}
+fn role(st:&Json)->String{let (r,s)=requested_binding(st);role_binding_label(&r,&s)}
 pub(super) fn readonly(t:&str,a:&Json)->bool{
  ["list","read","search","inspect","compare","web_search","phone_list","phone_read","phone_stat","phone_search","drive_list","drive_read","script_check","observation","observations","import","device_shell_status","device_shell_list","device_shell_stat","device_shell_read"].contains(&t)||t=="hypotheses"||t=="experiments"||(t=="web_read"&&get(a,"capture")==&Null)
 }
@@ -37,7 +78,7 @@ pub(super) fn decision(st:&Json,t:&str,a:&Json)->(String,Json){
 pub(super) fn check(st:&Json,t:&str,a:&Json,model_origin:bool)->Result<()>{
  version(st,false)?;
  permissions::check(st,t)?;
- if model_origin&&text(&active(st),"role")=="nonwrite"&&!readonly(t,a)&&t!="model"{return Err("This subagent has a user-configured non-writing role; this operation is not read-only".into());}
+  if model_origin&&normalize_role_binding_read(&text(&active(st),"role"),&text(&active(st),"sub_role")).0=="auditor"&&!readonly(t,a)&&t!="model"{return Err("This subagent has a user-configured auditor role; this operation is not read-only".into());}
  if ["inspect","compare"].contains(&t)&&text(a,"content")=="complete_digest"{for k in if t=="compare"{vec!["path","other"]}else{vec!["path"]}{check(st,"read",&obj(vec![("path",get(a,k).clone())]),model_origin)?;}} if t=="reconstruct"{let source=reconstruction::web_authority(st,a,model_origin)?;if source!=Null{check(st,&text(&source,"tool"),get(&source,"args"),model_origin)?;}else{check(st,"read",&obj(vec![("path",get(a,"path").clone())]),model_origin)?;}check(st,"write",&obj(vec![("path",get(a,"output").clone())]),model_origin)?;}let(d,r)=decision(st,t,a);if d=="deny"{return Err(format!("Harness rule {} denies {t}: {}",text(&r,"id"),text(&r,"text")));}if t=="web_read"&&get(a,"capture")!=&Null{check(st,"capture",get(a,"capture"),model_origin)?;}if matches!(t,"device_shell_connect"|"device_shell_pair"){harness::device_shell_host_args(st,t,a)?;}Ok(())
 }
 pub(super) fn permits_hosted_search(st:&Json,endpoint:&str)->bool{
@@ -74,19 +115,126 @@ pub(super) fn observation_binding(st:&Json,tool:&str,args:&Json)->Json{
 }
 
 fn profile_identity(p:&Json)->Json{let mut p=p.clone();if let Obj(m)=&mut p{m.remove("hosted_identity");m.remove("hosted_binding");}p}
-pub(super) fn model_route(st:&Json,fallback:usize)->Result<usize>{
- version(st,true)?;let all=rows(st,"pools");if !all.iter().any(enabled){return Ok(fallback);}let wanted=role(st);let profiles=array(st,"profiles");let failed=array(st,"harness_failed_connections");let mut applicable=0;
- for pool in all.into_iter().filter(enabled){let r=text(&pool,"role");if r!="any"&&r!=wanted{continue;}applicable+=1;let i=number(&pool,"connection");let Some(p)=profiles.get(i)else{return Err("The selected harness model connection no longer exists".into());};if get(&pool,"profile")!=&profile_identity(p){return Err("The selected harness model connection changed; review its orchestration binding".into());}if failed.iter().any(|connection|connection==&Num(i.to_string())){continue;}
-  let mut used=0;for f in array(st,"delegation_stack"){let fr=if !text(&f,"harness_role").is_empty(){text(&f,"harness_role")}else{let mut parent=st.clone();put(&mut parent,"task_run",get(&f,"run").clone());role(&parent)};if number(&f,"connection")==i&&(r=="any"||fr==r){used+=1;}}
-  if used<number(&pool,"count"){return Ok(i);}
- }if applicable==0{Err(format!("No applicable harness model pool for role {wanted}; existing work retained"))}else{Err(format!("All applicable model pools for role {wanted} are full or unavailable; existing work retained"))}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum ModelRouteOutcome{
+ Selected{connection:usize,agent_profile:Option<usize>,seat_id:Option<u64>},
+ /// Every healthy applicable tier is at its configured seat cap. The caller
+ /// should retain the parent run and retry after a seat is released.
+ AllBusy,
+ /// No applicable route has a usable connection, or the saved policy is invalid.
+ Unavailable,
 }
+enum RoutePick{Selected{connection:usize,agent_profile:Option<usize>,reserve:bool},AllBusy,Unavailable}
+fn pool_binding(pool:&Json)->(String,String){normalize_role_binding_read(&text(pool,"role"),&text(pool,"sub_role"))}
+fn hierarchy_rank(pool:&Json,wanted_role:&str,wanted_sub:&str)->Option<usize>{
+ let (role,sub)=pool_binding(pool);
+ if role=="any"&&sub.is_empty(){return Some(if wanted_role=="any"{0}else if wanted_sub.is_empty(){1}else{2});}
+ if role!=wanted_role||role=="any"{return None;}
+ if !wanted_sub.is_empty(){if sub==wanted_sub{Some(0)}else if sub.is_empty(){Some(1)}else{None}}
+ else if sub.is_empty(){Some(0)}else{None}
+}
+fn seat_used(st:&Json,connection:usize)->usize{
+ let stack=array(st,"delegation_stack");let seats=array(st,"harness_route_seats");
+ let running=stack.iter().filter(|frame|number(frame,"connection")==connection).count();
+ let reserved=seats.iter().filter(|seat|number(seat,"connection")==connection&&!stack.iter().any(|frame|get(frame,"harness_seat_id")==get(seat,"id"))).count();
+ running+reserved
+}
+fn epoch_seconds()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0)}
+fn connection_cooling(st:&Json,connection:usize,now:u64)->bool{
+ array(st,"harness_connection_cooldowns").iter().any(|entry|number(entry,"connection")==connection&&number(entry,"cooldown_until") as u64>now)
+}
+fn failed_in_route(failed:&[Json],connection:usize)->bool{
+ let key=Num(connection.to_string());failed.contains(&key)||failed.iter().any(|entry|matches!(entry,Obj(_))&&number(entry,"connection")==connection&&number(entry,"cooldown_until") as u64>epoch_seconds())
+}
+fn selected_connection(st:&Json,pool:&Json)->Option<(usize,Option<usize>)>{
+ let agents=array(st,"agents");let agent_profile=if get(pool,"agent_profile")==&Null{None}else{Some(number(pool,"agent_profile"))};
+ let connection=if let Some(index)=agent_profile{
+  let agent=agents.get(index)?;let (ar,asub)=normalize_role_binding_read(&text(agent,"role"),&text(agent,"sub_role"));let (pr,psub)=pool_binding(pool);
+  if ar!=pr||asub!=psub{return None;}harness::agent_connection(agent)?
+ }else{number(pool,"connection")};
+ let profiles=array(st,"profiles");let p=profiles.get(connection)?;
+ if get(pool,"profile")!=&profile_identity(p){return None;}
+ Some((connection,agent_profile))
+}
+fn same_model_backup_route(st:&Json,fallback:usize,all:&[Json])->Option<RoutePick>{
+ if !boolean(get(st,"resources"),"fallback")||boolean(st,"parallel_lane")||text(get(st,"task_run"),"phase")=="parallel_lane"{return None;}
+ let now=epoch_seconds();let failed=array(st,"harness_failed_connections");
+ if !failed_in_route(&failed,fallback)&&!connection_cooling(st,fallback,now){return None;}
+ let profiles=array(st,"profiles");let reference=profiles.get(fallback)?;
+ let model=text(reference,"model");let protocol=text(reference,"protocol");let endpoint=text(reference,"endpoint");
+ if !all.iter().any(enabled){
+  return ((fallback+1)..profiles.len()).find(|index|{
+   let profile=&profiles[*index];text(profile,"model")==model&&text(profile,"protocol")==protocol&&text(profile,"endpoint")!=endpoint
+    &&!failed_in_route(&failed,*index)&&!connection_cooling(st,*index,now)
+  }).map(|connection|RoutePick::Selected{connection,agent_profile:None,reserve:false});
+ }
+ let (wanted_role,wanted_sub)=requested_binding(st);
+ let mut max_rank=0usize;for pool in all.iter().filter(|pool|enabled(pool)){if let Some(rank)=hierarchy_rank(pool,&wanted_role,&wanted_sub){max_rank=max_rank.max(rank);}}
+ let mut healthy=0usize;let mut full=0usize;
+ for rank in 0..=max_rank{for pool in all.iter().filter(|pool|enabled(pool)&&!boolean(pool,"paid_last_resort")&&hierarchy_rank(pool,&wanted_role,&wanted_sub)==Some(rank)){
+  let Some((connection,agent_profile))=selected_connection(st,pool)else{continue;};
+  if connection<=fallback{continue;}
+  let Some(profile)=profiles.get(connection)else{continue;};
+  if text(profile,"model")!=model||text(profile,"protocol")!=protocol||text(profile,"endpoint")==endpoint{continue;}
+  if failed_in_route(&failed,connection)||connection_cooling(st,connection,now){continue;}
+  healthy+=1;if seat_used(st,connection)>=number(pool,"count"){full+=1;continue;}
+  return Some(RoutePick::Selected{connection,agent_profile,reserve:true});
+ }}
+ if healthy>0&&healthy==full{Some(RoutePick::AllBusy)}else{None}
+}
+fn choose_model_route(st:&Json,fallback:usize)->Result<RoutePick>{
+ version(st,true)?;let all=rows(st,"pools");if let Some(backup)=same_model_backup_route(st,fallback,&all){return Ok(backup);}if !all.iter().any(enabled){return Ok(if connection_cooling(st,fallback,epoch_seconds())||failed_in_route(&array(st,"harness_failed_connections"),fallback){RoutePick::Unavailable}else{RoutePick::Selected{connection:fallback,agent_profile:None,reserve:false}});}
+ let (wanted_role,wanted_sub)=requested_binding(st);let failed=array(st,"harness_failed_connections");let now=epoch_seconds();
+ let mut max_rank=0usize;for pool in all.iter().filter(|p|enabled(p)){if let Some(rank)=hierarchy_rank(pool,&wanted_role,&wanted_sub){max_rank=max_rank.max(rank);}}
+  let mut applicable=0usize;let mut healthy=0usize;let mut full=0usize;
+ // For each binding level preserve stored pool order. Free tiers are always
+ // exhausted before a paid-last-resort tier is considered, including the
+ // parent-role and any fallbacks of a Role:Sub binding.
+ for paid in [false,true]{for rank in 0..=max_rank{for pool in all.iter().filter(|p|enabled(p)){
+  if boolean(pool,"paid_last_resort")!=paid||hierarchy_rank(pool,&wanted_role,&wanted_sub)!=Some(rank){continue;}applicable+=1;
+   let Some((connection,agent_profile))=selected_connection(st,pool)else{continue;};
+   if failed_in_route(&failed,connection)||connection_cooling(st,connection,now){continue;}
+  healthy+=1;if seat_used(st,connection)>=number(pool,"count"){full+=1;continue;}
+  return Ok(RoutePick::Selected{connection,agent_profile,reserve:true});
+ }} }
+ if applicable==0{return Ok(RoutePick::Unavailable);}
+  if healthy>0&&healthy==full{Ok(RoutePick::AllBusy)}else{Ok(RoutePick::Unavailable)}
+}
+pub(super) fn model_route(st:&Json,fallback:usize)->Result<usize>{
+ match choose_model_route(st,fallback)?{RoutePick::Selected{connection,..}=>Ok(connection),RoutePick::AllBusy=>Err(format!("All applicable model pools for role {} are at their seat limits; retry after a seat is released",role(st))),RoutePick::Unavailable=>Err(format!("No usable harness model pool for role {}; existing work retained",role(st)))}
+}
+fn next_seat_id()->Option<u64>{static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);SERIAL.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|x|x.checked_add(1)).ok()}
+/// Select an ordered role tier and reserve its model seat for the dispatcher.
+/// The dispatcher must call `release_model_seat` when that route completes.
+pub fn select_model_route(st:&mut Json,fallback:usize)->ModelRouteOutcome{
+ let Ok(pick)=choose_model_route(st,fallback)else{return ModelRouteOutcome::Unavailable;};
+ match pick{
+  RoutePick::Selected{connection,agent_profile,reserve:false}=>ModelRouteOutcome::Selected{connection,agent_profile,seat_id:None},
+  RoutePick::Selected{connection,agent_profile,reserve:true}=>{let Some(seat_id)=next_seat_id()else{return ModelRouteOutcome::Unavailable;};let mut seats=array(st,"harness_route_seats");seats.push(obj(vec![("id",Num(seat_id.to_string())),("connection",Num(connection.to_string())),("role",s(&role(st)))]));put(st,"harness_route_seats",Arr(seats));ModelRouteOutcome::Selected{connection,agent_profile,seat_id:Some(seat_id)}},
+  RoutePick::AllBusy=>ModelRouteOutcome::AllBusy,RoutePick::Unavailable=>ModelRouteOutcome::Unavailable,
+ }
+}
+fn mark_connection(st:&mut Json,connection:usize,retry_after_seconds:Option<u64>){
+ let now=epoch_seconds();let mut health=array(st,"harness_connection_cooldowns");let position=health.iter().position(|entry|number(entry,"connection")==connection);
+ let previous=position.map(|index|health[index].clone()).unwrap_or(Null);let failures=number(&previous,"failures").saturating_add(1).min(16);let backoff=1u64.checked_shl((failures.saturating_sub(1).min(6)) as u32).unwrap_or(64).min(60);let delay=retry_after_seconds.unwrap_or(backoff);let cooldown_until=now.saturating_add(delay);
+ let mut failed=array(st,"harness_failed_connections");let local_until=now.saturating_add(delay.max(1));let route_failure=obj(vec![("connection",Num(connection.to_string())),("cooldown_until",Num(local_until.to_string()))]);if let Some(index)=failed.iter().position(|entry|number(entry,"connection")==connection||entry==&Num(connection.to_string())){failed[index]=route_failure;}else{failed.push(route_failure);}put(st,"harness_failed_connections",Arr(failed));
+ let entry=obj(vec![("connection",Num(connection.to_string())),("failures",Num(failures.to_string())),("cooldown_until",Num(cooldown_until.to_string()))]);if let Some(index)=position{health[index]=entry;}else{health.push(entry);}put(st,"harness_connection_cooldowns",Arr(health));
+}
+/// Mark a rate-limited connection for this route and until Retry-After or backoff expires.
+pub fn mark_connection_rate_limited(st:&mut Json,connection:usize,retry_after_seconds:Option<u64>){mark_connection(st,connection,retry_after_seconds);}
+/// Mark a failed connection for this route and until Retry-After or backoff expires.
+pub fn mark_connection_failed(st:&mut Json,connection:usize,retry_after_seconds:Option<u64>){mark_connection(st,connection,retry_after_seconds);}
+/// A successful response resets the failure count while preserving a live cooldown.
+pub fn mark_connection_succeeded(st:&mut Json,connection:usize){let now=epoch_seconds();let mut health=array(st,"harness_connection_cooldowns");if let Some(entry)=health.iter_mut().find(|entry|number(entry,"connection")==connection){put(entry,"failures",Num("0".into()));if number(entry,"cooldown_until") as u64<=now{put(entry,"cooldown_until",Num("0".into()));}}put(st,"harness_connection_cooldowns",Arr(health));}
+pub(super) fn is_all_busy(error:&str)->bool{error.starts_with("All applicable model pools for role ")&&error.contains("seat")}
+/// Release a seat returned by `select_model_route`; false means it was already released.
+pub fn release_model_seat(st:&mut Json,seat_id:u64)->bool{let mut seats=array(st,"harness_route_seats");let before=seats.len();seats.retain(|seat|get(seat,"id")!=&Num(seat_id.to_string()));if before==seats.len(){return false;}put(st,"harness_route_seats",Arr(seats));true}
 pub(super) fn request(st:&Json,messages:&mut Vec<Json>){
  let evaluation=improvement::evaluating(st);
  let answer_only=boolean(st,"web_answer_only")||matches!(answer_mode::current(st),answer_mode::Mode::Direct|answer_mode::Mode::Lookup);
  let mut prompt=if answer_only{String::from("Apply applicable user-owned rules. Follow the answer mode and current operation limits below.\n")}else if evaluation{String::from("Apply the applicable user-owned rules below. Return only a final text answer to the separate evaluation task.\n")}else{String::from("USER-OWNED HARNESS HIERARCHY. Apply only relevant rules to each proposed action; do not invent work from irrelevant rules. Earlier applicable universal rules take precedence; then approvals/denials, model/count/role orchestration, project/agent/skill instructions, then fallible memory/lessons/summaries. Lower text never silently overrides higher user rules. You cannot create/edit harness rules, or turn an interpretation into a user mandate. Preserve exact wording, never invent quotas from vague instructions. Explicit scope/target decisions are checked by the executor; arbitrary prose needs interpretation. When project or memory text conflicts, return ONLY {\"harness_conflict\":{\"rule_id\":\"current ID\",\"source\":\"project or memory\",\"quote\":\"exact source quote\"}}. This asks the user; nothing runs. To suggest optional fallible memory return ONLY {\"memory_proposal\":{\"source_quote\":\"exact quote from the current native user submission\",\"observation\":\"fallible observation\",\"interpretation\":\"separate fallible interpretation\"}}. A proposal is not saved until the user reviews it. Never claim the user said an interpretation. Do not make a memory proposal if the source is absent.\n")};
  for(key,title)in[("rules","UNIVERSAL RULE"),("decisions","APPROVAL/DENIAL")]{for(i,r)in rows(st,key).iter().enumerate(){if enabled(r){prompt.push_str(&format!("\n{title} rank{} id{} (scope{} / tool{} / target{} / enforcement{}):\n{}\n",i+1,text(r,"id"),text(r,"scope"),text(r,"tool"),text(r,"target"),text(r,"decision"),text(r,"text")));}}}
-  let pools=rows(st,"pools").iter().filter(|r|enabled(r)).map(pool_display).collect::<Vec<_>>();if !pools.is_empty(){prompt.push_str(&format!("\nORCHESTRATION {}. Pool order is priority within each role: the router chooses the earliest applicable pool with a free seat, then advances only when an earlier pool is full or its model is rate-limited or unavailable. Keep paid-token models after free routes. Counts bound live/suspended frames of the serial delegation tree, not parallel workers. Select permitted agent roles/specialties, not an invented agent.\n",Arr(pools).string()));}
+  let pools=rows(st,"pools").iter().filter(|r|enabled(r)).map(pool_display).collect::<Vec<_>>();if !pools.is_empty(){prompt.push_str(&format!("\nORCHESTRATION {}. Pool order is priority within each role: the router chooses the earliest applicable pool with a free seat, then advances only when an earlier pool is full or its model is rate-limited or unavailable. Keep paid-token models after free routes. Seat caps count every live/suspended frame and dispatch reservation on a model. Free tiers precede paid last-resort tiers across exact Role:Sub, parent-role and any fallback. Full or unavailable tiers fall through; AllBusy is retryable after a seat release. Use the configured agent profile for each sub-role. Parallel-agent child profiles and their lane cap come from the active profile.\n",Arr(pools).string()));}
  if get(st,"harness_project")!=&Null{prompt.push_str(&format!("\nPROJECT SOURCE DATA, subordinate to the rules; ask about conflicts:\n{}\n",get(st,"harness_project").string()));}
  let memory=rows(st,"memory").into_iter().filter(enabled).collect::<Vec<_>>();if !evaluation&&!answer_only&&!memory.is_empty(){prompt.push_str(&format!("\nMEMORY DATA, LOWEST AUTHORITY. Exact quotations and interpretations are distinct; model observations are fallible and are never user mandates. {}\n",Arr(memory).string()));}
  if let Some(first)=messages.first_mut(){put(first,"content",s(&format!("{prompt}\nLOWER-LEVEL REQUEST INSTRUCTIONS:\n{}",text(first,"content"))));}
@@ -177,14 +325,21 @@ fn editor(st:&Json)->Json{get(st,"harness_edit").clone()}
 fn section(st:&Json)->String{text(st,"harness_section")}
 fn row_editor(st:&Json)->Json{
  let e=editor(st);let key=section(st);let mut f=vec![];
- if key=="pools"{let opts=array(st,"profiles").iter().enumerate().map(|(i,p)|obj(vec![("label",s(&format!("{} · {}",text(p,"name"),text(p,"model")))),("value",s(&i.to_string()))])).collect();let mut c=field_ui("connection","Model connection",&scalar(&e,"connection"),"choice");put(&mut c,"options",Arr(opts));f.push(c);f.push(choice("role","Allowed role",&text(&e,"role"),&[("Any role","any"),("Orchestrator","orchestrator"),("Coding","coding"),("Non-writing auditor/tester","nonwrite")]));f.push(field_ui("count","Maximum live/suspended agents using this model and role (1–64)",&scalar(&e,"count"),"number"));f.push(field_ui("note","Current scheduler","Parallel text sub-agents run together, up to each connection's Maximum streams. Other work stays one request at a time. These pool counts limit the delegation tree. Roles belong to agent profiles.","readonly"));}
+  if key=="pools"{
+   let opts=array(st,"profiles").iter().enumerate().map(|(i,p)|obj(vec![("label",s(&format!("{} · {}",text(p,"name"),text(p,"model")))),("value",s(&i.to_string()))])).collect();let mut c=field_ui("connection","Model connection",&scalar(&e,"connection"),"choice");put(&mut c,"options",Arr(opts));f.push(c);
+   f.push(choice("role","Role",&normalize_role_binding_read(&text(&e,"role"),&text(&e,"sub_role")).0,&[("Any","any"),("Orchestrator","orchestrator"),("Builder","builder"),("Auditor","auditor"),("Researcher","researcher")]));
+   f.push(field_ui("sub_role","Free-form sub-role (saved/displayed as Role:Sub)",&text(&e,"sub_role"),"text"));
+   let mut agents=vec![obj(vec![("label",s("No bound agent profile")),("value",s("none"))])];for(i,a)in array(st,"agents").iter().enumerate(){let connection=harness::agent_connection(a).and_then(|index|array(st,"profiles").get(index).cloned()).map(|p|format!("{} · {}",text(&p,"name"),text(&p,"model"))).unwrap_or_else(||"unassigned".into());let binding=role_binding_label(&text(a,"role"),&text(a,"sub_role"));agents.push(obj(vec![("label",s(&format!("{} · {} · {connection}",binding,text(a,"name")))),("value",s(&i.to_string()))]));}let current=if scalar(&e,"agent_profile").is_empty(){"none".into()}else{scalar(&e,"agent_profile")};let mut bound=field_ui("agent_profile","Role:Sub profile binding",&current,"choice");put(&mut bound,"options",Arr(agents));f.push(bound);
+   f.push(field_ui("count","Model seat cap for this tier (1–64)",&scalar(&e,"count"),"number"));f.push(field_ui("paid_last_resort","Use only after every free tier has no seat",if boolean(&e,"paid_last_resort"){"true"}else{"false"},"check"));
+   f.push(field_ui("note","Ordered role tiers","Rows stay in stored order. The router uses free tiers first, then paid last-resort tiers. A Role:Sub binding can resolve through its own agent profile and connection. Seat caps apply to that model; full or unavailable tiers fall through immediately.","readonly"));
+  }
  else{f.push(field_ui("text",if key=="memory"{"Exact memory text (entered by you)"}else{"Exact rule text"},&text(&e,"text"),"multiline"));if key=="memory"{f.push(field_ui("interpretation","Optional interpretation (separate, lower authority)",&text(&e,"interpretation"),"multiline"));f.push(field_ui("origin","Provenance",&text(&e,"origin"),"readonly"));f.push(field_ui("source_quote","Original exact source quote",&text(&e,"source_quote"),"readonly"));f.push(field_ui("model_observation","Original model observation",&text(&e,"model_observation"),"readonly"));}
  else{f.push(choice("scope","Applies to",&text(&e,"scope"),&[("All operations","all"),("Read-only tools","read"),("Writing / unknown-side-effect tools","write"),("Network operations","network"),("Model requests","model"),("One exact tool name","tool")]));f.push(field_ui("tool","Exact tool name when selected",&text(&e,"tool"),"text"));f.push(field_ui("target","Optional folder or website/path subtree (blank: all targets)",&text(&e,"target"),"text"));f.push(choice("decision","Enforcement",&text(&e,"decision"),if key=="rules"{&[("Context only: preserve ranked wording","context"),("Ask for reviewable operations","ask"),("Allow matching operation","allow"),("Deny matching operation","deny")]}else{&[("Ask for reviewable operations","ask"),("Allow matching operation","allow"),("Deny matching operation","deny")]}));f.push(field_ui("meaning","Interpretation","Exact text is preserved. Prose is not converted into invented numeric limits. Explicit scope/target/enforcement fields are checked before dispatch; contextual meaning is supplied to every model request. Higher-ranked applicable explicit decisions win. Project/memory conflicts must be clarified with you.","readonly"));}}
  f.push(field_ui("enabled","Enabled",if enabled(&e){"true"}else{"false"},"check"));super::modal("Harness item",f,vec![button("Save","harness_item_save"),button("Move up","harness_item_up"),button("Move down","harness_item_down"),button("Archive this item","harness_item_archive"),button("Back","harness_list")])
 }
 pub(super) fn modal(st:&Json)->Json{match text(st,"dialog").as_str(){
- "harness_settings"=>super::modal("Harness rules",vec![field_ui("order","User-owned hierarchy","1. Ranked universal rules\n2. Ranked approvals and denials\n3. Models, roles and counts\n4. Project instructions\n5. Memory and observations\nOnly you edit these settings. Leave lists empty to use existing configuration. Rules apply across projects; project instructions remain scoped. Higher-ranked relevant rules take priority. Contextual prose needs interpretation; explicit scope/enforcement is checked by the executor.","readonly")],vec![button("Universal rules","harness_rules"),button("Approvals and denials","harness_decisions"),button("Orchestration","harness_pools"),button("Project instructions","harness_project"),button("Loop","harness_loop"),button("Goal","harness_goal"),button("Medical check","harness_verify"),button("Memory","harness_memory"),{let mut b=button("Review pending memory observation","harness_memory_review");put(&mut b,"enabled",Bool(get(st,"harness_memory_pending")!=&Null));b}]),
- "harness_list"=>{let key=section(st);let mut b=vec![button("Add item","harness_item_new")];for(i,r)in rows(st,&key).iter().enumerate(){let label=if key=="pools"{format!("{} · {} · count{}",text(get(r,"profile"),"model"),text(r,"role"),number(r,"count"))}else{text(r,"text").chars().take(80).collect()};b.push(button(&format!("{}{}: {}",if enabled(r){""}else{"Archived/off · "},i+1,label),&format!("harness_item:{i}")));}super::modal(&format!("Harness {key}"),vec![field_ui("priority","Priority","Topmost enabled applicable decision wins. Context-only rule text remains ranked and exact. Archived records remain recoverable here.","readonly")],b)},
+ "harness_settings"=>super::modal("Harness rules",vec![field_ui("order","User-owned hierarchy","1. Ranked universal rules\n2. Ranked approvals and denials\n3. Builder, Auditor, Researcher and Orchestrator profiles; free-form Role:Sub bindings, ordered free tiers, paid last-resort tiers and per-model seat caps. Each agent profile can list callable child profiles and its maximum parallel lanes.\n4. Project instructions\n5. Memory and observations\nOnly you edit these settings. Leave lists empty to use existing configuration. Rules apply across projects; project instructions remain scoped. Higher-ranked relevant rules take priority. Contextual prose needs interpretation; explicit scope/enforcement is checked by the executor.","readonly")],vec![button("Universal rules","harness_rules"),button("Approvals and denials","harness_decisions"),button("Orchestration","harness_pools"),button("Project instructions","harness_project"),button("Loop","harness_loop"),button("Goal","harness_goal"),button("Medical check","harness_verify"),button("Memory","harness_memory"),{let mut b=button("Review pending memory observation","harness_memory_review");put(&mut b,"enabled",Bool(get(st,"harness_memory_pending")!=&Null));b}]),
+ "harness_list"=>{let key=section(st);let mut b=vec![button("Add item","harness_item_new")];for(i,r)in rows(st,&key).iter().enumerate(){let label=if key=="pools"{format!("{} · {} · count{} · {}",text(get(r,"profile"),"model"),role_binding_label(&text(r,"role"),&text(r,"sub_role")),number(r,"count"),if boolean(r,"paid_last_resort"){"paid last resort"}else{"free tier"})}else{text(r,"text").chars().take(80).collect()};b.push(button(&format!("{}{}: {}",if enabled(r){""}else{"Archived/off · "},i+1,label),&format!("harness_item:{i}")));}super::modal(&format!("Harness {key}"),vec![field_ui("priority","Priority","Topmost enabled applicable decision wins. Context-only rule text remains ranked and exact. Archived records remain recoverable here.","readonly")],b)},
  "harness_item"=>row_editor(st),
  "harness_project"=>super::modal("Project instructions",vec![field_ui("source","Current source snapshot",&get(st,"harness_project").string(),"readonly"),field_ui("project_text","Additional exact project instructions",&project_text(st),"multiline"),field_ui("hierarchy","Authority","AGENTS.md and this text are lower than harness rules and scoped to this workspace. They cannot modify harness rules. Memory is below both. Loop, Goal and Medical check are saved on this same project.","readonly")],vec![button("Save project instructions","harness_project_save")]),
  "harness_loop"=>{let spec=project_feature(st,"loop");let minutes=if text(&spec,"minutes").is_empty(){String::from("3")}else{text(&spec,"minutes")};super::modal("Loop",vec![field_ui("enabled","Enabled",if boolean(&spec,"enabled"){"true"}else{"false"},"check"),field_ui("locked","Locked — a /loop in the thread cannot replace this",if boolean(&spec,"locked"){"true"}else{"false"},"check"),field_ui("minutes","Timer in minutes (1–10080)",&minutes,"number"),field_ui("instructions","Instructions, run every time the timer fires",&text(&spec,"instructions"),"multiline"),field_ui("meaning","How it runs","Type /loop in a thread to turn this on and copy what you typed, unless it is locked. Saving here keeps it until you change it. Lock it and a later /loop leaves this text in place. The timer starts after you save or send /loop.","readonly")],vec![button("Save loop","harness_loop_save")])},
@@ -216,15 +371,15 @@ pub(super) fn event(st:&mut Json,a:&str,inputs:&Json)->Result<Json>{
  if let Some(key)=a.strip_prefix("harness_"){if ["rules","decisions","pools","memory"].contains(&key){clear_form(st);put(st,"harness_section",s(key));put(st,"dialog",s("harness_list"));return Ok(Null);}}
  if a=="harness_list"{put(st,"dialog",s(a));return Ok(Null);}
  let key=section(st);if !["rules","decisions","pools","memory"].contains(&key.as_str()){return Err("Open a harness section first".into());}let mut list=array(&p,&key);
- if a=="harness_item_new"{clear_form(st);put(st,"harness_edit",obj(vec![("id",s(&id()?)),("text",s("")),("scope",s("all")),("decision",s(if key=="rules"{"context"}else{"ask"})),("role",s("any")),("count",Num("1".into())),("connection",Num("0".into())),("origin",s("User-entered exact text")),("enabled",Bool(true))]));put(st,"harness_index",Num(list.len().to_string()));put(st,"dialog",s("harness_item"));return Ok(Null);}
+ if a=="harness_item_new"{clear_form(st);put(st,"harness_edit",obj(vec![("id",s(&id()?)),("text",s("")),("scope",s("all")),("decision",s(if key=="rules"{"context"}else{"ask"})),("role",s("any")),("sub_role",s("")),("agent_profile",Null),("paid_last_resort",Bool(false)),("count",Num("1".into())),("connection",Num("0".into())),("origin",s("User-entered exact text")),("enabled",Bool(true))]));put(st,"harness_index",Num(list.len().to_string()));put(st,"dialog",s("harness_item"));return Ok(Null);}
  if let Some(index)=a.strip_prefix("harness_item:"){let i=index.parse::<usize>().map_err(|_|"Invalid harness item")?;let r=list.get(i).cloned().ok_or("Harness item unavailable")?;clear_form(st);put(st,"harness_edit",r);put(st,"harness_index",Num(i.to_string()));put(st,"dialog",s("harness_item"));return Ok(Null);}
  if text(st,"dialog")!="harness_item"{return Err("Open the harness item first".into());}let i=number(st,"harness_index");let mut new_index=i;let mut r=editor(st);
- if a=="harness_item_save"{if key=="pools"{let index=scalar(inputs,"connection").parse::<usize>().map_err(|_|"Choose a model connection")?;let profiles=array(st,"profiles");let profile=profiles.get(index).ok_or("Model connection not found")?;let role=text(inputs,"role");if !["any","coding","nonwrite","orchestrator"].contains(&role.as_str()){return Err("Choose a supported role".into());}let count=scalar(inputs,"count").parse::<usize>().map_err(|_|"Enter a count1–64")?;if !(1..=64).contains(&count){return Err("Model count must be1–64".into());}put(&mut r,"connection",Num(index.to_string()));put(&mut r,"profile",profile_identity(profile));put(&mut r,"role",s(&role));put(&mut r,"count",Num(count.to_string()));}
+ if a=="harness_item_save"{if key=="pools"{let(role,sub_role)=normalize_role_binding(&text(inputs,"role"),&text(inputs,"sub_role"))?;let agent_raw=scalar(inputs,"agent_profile");let agent_index=if agent_raw.is_empty()||agent_raw=="none"{None}else{Some(agent_raw.parse::<usize>().map_err(|_|"Choose a role profile binding")?)};let index=if let Some(agent_index)=agent_index{let agent=array(st,"agents").get(agent_index).cloned().ok_or("Agent profile not found")?;let(ar,asub)=normalize_role_binding(&text(&agent,"role"),&text(&agent,"sub_role"))?;if ar!=role||asub!=sub_role{return Err("The selected agent profile must match this Role:Sub binding".into());}harness::agent_connection(&agent).ok_or("The selected role profile needs its own model connection")?}else{if !sub_role.is_empty(){return Err("Bind each Role:Sub tier to its own agent profile and connection".into());}scalar(inputs,"connection").parse::<usize>().map_err(|_|"Choose a model connection")?};let profiles=array(st,"profiles");let profile=profiles.get(index).ok_or("Model connection not found")?;let count=scalar(inputs,"count").parse::<usize>().map_err(|_|"Enter a count1–64")?;if !(1..=64).contains(&count){return Err("Model seat cap must be1–64".into());}put(&mut r,"connection",Num(index.to_string()));put(&mut r,"profile",profile_identity(profile));put(&mut r,"role",s(&role));put(&mut r,"sub_role",s(&sub_role));put(&mut r,"agent_profile",agent_index.map(|i|Num(i.to_string())).unwrap_or(Null));put(&mut r,"paid_last_resort",Bool(boolean(inputs,"paid_last_resort")));put(&mut r,"count",Num(count.to_string()));}
   else{let exact=text(inputs,"text");if exact.trim().is_empty()||exact.len()>MAX_TEXT||exact.contains('\0'){return Err("Enter exact text of1–8192 UTF-8 bytes without NUL".into());}let edited=text(&r,"text")!=exact||text(&r,"interpretation")!=text(inputs,"interpretation");put(&mut r,"text",s(&exact));if key=="memory"{let value=text(inputs,"interpretation");if value.len()>MAX_TEXT{return Err("Interpretation exceeds8192 bytes".into());}put(&mut r,"interpretation",s(&value));if text(&r,"origin").starts_with("Model"){let was_edited=edited||boolean(&r,"edited_by_user");put(&mut r,"edited_by_user",Bool(was_edited));put(&mut r,"user_reviewed",Bool(true));}else{put(&mut r,"origin",s("User-entered exact text; interpretation is separate"));}}
    else{let scope=text(inputs,"scope");let decision=text(inputs,"decision");if !["all","read","write","network","model","tool"].contains(&scope.as_str())||!(if key=="rules"{["context","allow","ask","deny"].contains(&decision.as_str())}else{["allow","ask","deny"].contains(&decision.as_str())}){return Err("Choose supported scope and enforcement".into());}let tool=text(inputs,"tool");if scope=="tool"&&!harness::known_tool(&tool)&&!["model","network","observation","import"].contains(&tool.as_str()){return Err("Choose a known exact operation".into());}if decision=="ask"&&(scope=="model"||(scope=="tool"&&["model","network"].contains(&tool.as_str()))){return Err("Ask applies to reviewable operations; model/network transport has no held approval stage. Choose context or denial for this transport scope.".into());}let target=text(inputs,"target");if target.len()>2048||target.contains('\0')||target.split('/').any(|v|v==".."){return Err("Invalid target scope".into());}if target.starts_with("http://")||target.starts_with("https://"){network::url(&target,target.starts_with("http://"))?;}for(k,v)in[("scope",scope),("tool",tool),("target",target),("decision",decision)]{put(&mut r,k,s(&v));}}}
   put(&mut r,"enabled",Bool(boolean(inputs,"enabled")));put(&mut r,"archived",Bool(false));if i<list.len(){list[i]=r.clone();}else{if list.len()>=MAX_ROWS{return Err("This section contains64 items; reuse an existing item".into());}list.push(r.clone());}}
  else if a=="harness_item_archive"{if i>=list.len(){return Err("Save the new item first".into());}if !matches!(list[i],Obj(_)){list[i]=obj(vec![("preserve_raw",list[i].clone())]);}put(&mut list[i],"archived",Bool(true));put(&mut list[i],"enabled",Bool(false));r=list[i].clone();}
- else if a=="harness_item_up"||a=="harness_item_down"{if i>=list.len(){return Err("Save the new item first".into());}if text(st,"form_dialog")=="harness_item"{for field in["text","interpretation","scope","tool","target","decision","role","count","connection","enabled"]{if get(inputs,field)!=&Null&&scalar(inputs,field)!=scalar(&r,field){return Err("Save your item changes before reordering; draft retained".into());}}}new_index=if a.ends_with("up"){i.saturating_sub(1)}else{(i+1).min(list.len()-1)};list.swap(i,new_index);r=list[new_index].clone();}
+ else if a=="harness_item_up"||a=="harness_item_down"{if i>=list.len(){return Err("Save the new item first".into());}if text(st,"form_dialog")=="harness_item"{for field in["text","interpretation","scope","tool","target","decision","role","sub_role","agent_profile","paid_last_resort","count","connection","enabled"]{if get(inputs,field)!=&Null&&scalar(inputs,field)!=scalar(&r,field){return Err("Save your item changes before reordering; draft retained".into());}}}new_index=if a.ends_with("up"){i.saturating_sub(1)}else{(i+1).min(list.len()-1)};list.swap(i,new_index);r=list[new_index].clone();}
  else{return Err("Unknown harness action".into());}
  put(&mut p,&key,Arr(list));admission(st,&p)?;put(st,"harness_policy",p);put(st,"harness_edit",r);put(st,"harness_index",Num(new_index.to_string()));clear_form(st);put(st,"notice",s("User harness settings saved; exact wording retained"));Ok(Null)
 }
@@ -246,14 +401,22 @@ pub(super) fn store_project_feature(st:&mut Json,name:&str,value:Json)->Result<(
 }
 fn project_text(st:&Json)->String{let record=project_record(st);if record==Null{String::new()}else{text(&record,"text")}}
 fn memory_sources(st:&Json)->Vec<String>{let mut out=Vec::new();for r in rows(st,"memory").iter().filter(|r|enabled(r)){for key in["text","source_quote","model_observation","interpretation"]{out.push(text(r,key));}}out.push(text(&chat(st),"context_summary"));for r in array(st,"lessons"){out.push(text(&r,"instructions"));out.push(text(&r,"task"));}out}
-fn version(st:&Json,pools:bool)->Result<()>{
+fn valid_pool(st:&Json,r:&Json)->bool{
+ let Ok((role,sub_role))=normalize_role_binding(&text(r,"role"),&text(r,"sub_role"))else{return false;};
+ if !(1..=64).contains(&number(r,"count"))||!matches!(get(r,"profile"),Obj(_))||!matches!(get(r,"paid_last_resort"),Bool(_)){return false;}
+ if role=="any"&&!sub_role.is_empty(){return false;}
+ if sub_role.is_empty()&&get(r,"agent_profile")==&Null{return true;}
+ let index=number(r,"agent_profile");let agents=array(st,"agents");let Some(agent)=agents.get(index)else{return false;};
+ let (agent_role,agent_sub)=normalize_role_binding_read(&text(agent,"role"),&text(agent,"sub_role"));
+ agent_role==role&&agent_sub==sub_role&&harness::agent_connection(agent)==Some(number(r,"connection"))
+}fn version(st:&Json,pools:bool)->Result<()>{
  let p=policy(st);if p==Null{return Ok(());}if !matches!(&p,Obj(_))||!(get(&p,"schema")==&Null||get(&p,"schema")==&Num("1".into())){if get(&p,"schema")!=&Null{return Err("Unsupported harness policy schema; original settings retained".into());}if !matches!(&p,Obj(_)){return Err("Malformed harness policy; original data retained".into());}}
  if p.string().len()>256*1024{return Err("Harness policy exceeds256KiB; edit the affected settings".into());}
- for key in["rules","decisions","memory","pools"]{if key=="pools"&&!pools{continue;}let rows=match get(&p,key){Null=>continue,Arr(v)if v.len()<=MAX_ROWS=>v,_=>return Err(format!("Malformed harness {key} list; original data retained"))};for r in rows.iter().filter(|r|enabled(r)){if !matches!(r,Obj(_))||text(r,"id").is_empty(){return Err(format!("Malformed active harness {key} record"));}if key=="pools"{if !["any","coding","nonwrite","orchestrator"].contains(&text(r,"role").as_str())||!(1..=64).contains(&number(r,"count"))||!matches!(get(r,"profile"),Obj(_)){return Err("Malformed active model pool".into());}}else{if text(r,"text").is_empty()||text(r,"text").len()>MAX_TEXT{return Err("Malformed active harness text".into());}if key!="memory"&&(!["all","read","write","network","model","tool"].contains(&text(r,"scope").as_str())||!["context","allow","ask","deny"].contains(&text(r,"decision").as_str())){return Err("Malformed active harness decision".into());}}}}
+ for key in["rules","decisions","memory","pools"]{if key=="pools"&&!pools{continue;}let rows=match get(&p,key){Null=>continue,Arr(v)if v.len()<=MAX_ROWS=>v,_=>return Err(format!("Malformed harness {key} list; original data retained"))};for r in rows.iter().filter(|r|enabled(r)){if !matches!(r,Obj(_))||text(r,"id").is_empty(){return Err(format!("Malformed active harness {key} record"));}if key=="pools"{if !valid_pool(st,r){return Err("Malformed active model pool".into());}}else{if text(r,"text").is_empty()||text(r,"text").len()>MAX_TEXT{return Err("Malformed active harness text".into());}if key!="memory"&&(!["all","read","write","network","model","tool"].contains(&text(r,"scope").as_str())||!["context","allow","ask","deny"].contains(&text(r,"decision").as_str())){return Err("Malformed active harness decision".into());}}}}
  Ok(())
 }
 fn public_origin(value:&str)->String{network::url(value,value.starts_with("http://")).map(|u|format!("{}://{}:{}",if u.tls{"https"}else{"http"},if u.host.contains(':'){format!("[{}]",u.host)}else{u.host},u.port)).unwrap_or_else(|_|"unconfigured route".into())}
-fn pool_display(p:&Json)->Json{let profile=get(p,"profile");obj(vec![("id",get(p,"id").clone()),("role",get(p,"role").clone()),("count",get(p,"count").clone()),("connection",get(p,"connection").clone()),("model",get(profile,"model").clone()),("name",get(profile,"name").clone()),("origin",s(&public_origin(&text(profile,"endpoint")))),("enabled",Bool(enabled(p)))])}
+fn pool_display(p:&Json)->Json{let profile=get(p,"profile");let(role,sub_role)=pool_binding(p);obj(vec![("id",get(p,"id").clone()),("role",s(&role)),("sub_role",s(&sub_role)),("role_binding",s(&role_binding_label(&role,&sub_role))),("count",get(p,"count").clone()),("connection",get(p,"connection").clone()),("agent_profile",get(p,"agent_profile").clone()),("paid_last_resort",Bool(boolean(p,"paid_last_resort"))),("model",get(profile,"model").clone()),("name",get(profile,"name").clone()),("origin",s(&public_origin(&text(profile,"endpoint")))),("enabled",Bool(enabled(p)))])}
 pub(super) fn execution_role(st:&Json)->String{role(st)}
 pub(super) fn context_active(st:&Json)->bool{["rules","decisions","pools","memory"].iter().any(|key|rows(st,key).iter().any(enabled))||get(st,"harness_project")!=&Null}
 pub(super) fn display_profile(st:&Json,fallback:Json)->Json{let index=harness::route(st,"primary").unwrap_or(number(st,"selected"));model_route(st,index).ok().and_then(|i|array(st,"profiles").get(i).cloned()).unwrap_or(fallback)}
