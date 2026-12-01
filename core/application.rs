@@ -3149,13 +3149,15 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         for p in &mut profiles {let endpoint=text(p,"endpoint");if text(p,"protocol")=="local"&&endpoint.trim_end_matches('/').ends_with("/v1"){let mut migrated=p.clone();put(&mut migrated,"protocol",s("chat"));if let Ok(valid)=super::provider::normalized(&migrated){*p=valid;}}}
         put(&mut st,"profiles",Arr(profiles));put(&mut st,"connection_revision",Num("1".into()));
     }
-    let inputs = get(v, "inputs");
+    let mut inputs_owned=get(v,"inputs").clone();
+    let requested_action=field(v,"action")?;
+    if matches!(requested_action,"network_result"|"failure")&&text(&inputs_owned,"purpose")=="model"&&text(&st,"request_protocol")=="aicore"&&get(&st,"aicore_expected_handle")!=&Null&&get(&st,"aicore_expected_handle")==get(&inputs_owned,"handle")&&!text(&st,"model_expected").is_empty(){put(&mut inputs_owned,"model_ticket",s(&text(&st,"model_expected")));}
+    let inputs = &inputs_owned;
     let callback_original=st.clone();
     let observation_descriptor=get(get(&st,"operation_expected"),"observation").clone();
     let experiment_descriptor=get(get(&st,"operation_expected"),"experiment").clone();
     let observation_format=boolean(get(&st,"operation_expected"),"observation_format");
     approval_rules::namespace(&mut st,&text(v,"root"));harness_rules::identity_refresh(&mut st);
-    let requested_action = field(v, "action")?;
     if cfg!(target_os="android") && requested_action=="apk_install_result" {
         // This can arrive while the user is in another chat or a turn is running.
         let mut captured=obj(vec![]);
@@ -3293,7 +3295,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     if matches!(action,"model_progress"|"rate_tick") || (matches!(action,"network_result"|"failure") && text(inputs,"purpose")=="model") {
         let hosted_stale=boolean(&st,"request_hosted_search") && (get(get(&st,"hosted_request"),"owner")!=&hosted_owner(&st) || array(&st,"profiles").get(number(get(&st,"hosted_request"),"index"))!=Some(get(get(&st,"hosted_request"),"profile")));
         let expected=text(&st,"model_expected");if hosted_stale||expected.is_empty()||expected!=text(inputs,"model_ticket"){let display=ui(&callback_original);return Ok(obj(vec![("state",callback_original),("ui",display),("effect",Null)]));}
-        if !matches!(action,"model_progress"|"rate_tick"){put(&mut st,"model_expected",Null);}
+        if !matches!(action,"model_progress"|"rate_tick"){put(&mut st,"model_expected",Null);if text(&st,"request_protocol")=="aicore"{put(&mut st,"busy",Bool(false));put(&mut st,"aicore_expected_handle",Null);put(&mut st,"aicore_expected_target",Null);}}
     }
     if matches!(action,"cancel"|"resume"){delegation::interrupted(&mut st);inquiry::forget(&mut st);put(&mut st,"hosted_request",Null);put(&mut st,"hosted_received",Null);}
     if matches!(action,"cancel"|"resume"){put(&mut st,"request_hosted_search",Bool(false));put(&mut st,"request_hosted_mode",Bool(false));put(&mut st,"model_expected",Null);tool_format::clear(&mut st);}

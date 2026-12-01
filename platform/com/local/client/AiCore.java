@@ -5,6 +5,7 @@ import com.google.mlkit.common.MlKit;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.util.Base64;
+import android.util.Log;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -59,10 +60,11 @@ final class AiCore {
     private static final int DOWNLOAD_DONE = 6;
     private static final int WARMUP_DONE = 7;
     private static final int THOUGHT = 8;
-    // Google documents Prompt API text input as under 4,000 tokens. Rust targets
-    // 3,500 estimated tokens; this exact SDK count enforces the real boundary.
+    // Google documents Prompt API input as under 4,000 tokens. Rust uses a
+    // conservative first projection; this SDK count enforces the exact boundary.
     private static final int MAX_INPUT_TOKENS = 3999;
     private static final int MAX_OUTPUT_TOKENS = 4096;
+    private static final int FALLBACK_OUTPUT_TOKENS = 256;
     private static final int MAX_IMAGE_BYTES = 128 * 1024;
     private static final int MAX_IMAGES = 10;
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor(r -> {
@@ -322,16 +324,28 @@ final class AiCore {
             }
 
             GenerateContentRequest request = builder.build();
-            int inputTokens = Futures.getUnchecked(client.countTokens(request)).getTotalTokens();
-            int runtimeLimit = Futures.getUnchecked(client.getTokenLimit());
-            if (inputTokens > MAX_INPUT_TOKENS) {
+            int inputTokens = -1;
+            int runtimeLimit = -1;
+            boolean tokenAccountingAvailable = false;
+            try {
+                inputTokens = Futures.getUnchecked(client.countTokens(request)).getTotalTokens();
+                runtimeLimit = Futures.getUnchecked(client.getTokenLimit());
+                tokenAccountingAvailable = true;
+            } catch (Throwable budgetFailure) {
+                Log.w("RLLM-AICore", "Prompt token budget APIs unavailable; using fixed output cap", budgetFailure);
+            }
+            if (inputTokens > MAX_INPUT_TOKENS) throw new IOException("AICORE_EXACT_COUNT:" + inputTokens);
+            // AICore defines getTokenLimit as the combined input/output window.
+            // Reuse Rust's exact-count compaction path if an available window
+            // leaves no token for output; never submit an over-limit request.
+            if (tokenAccountingAvailable && runtimeLimit <= inputTokens) {
                 throw new IOException("AICORE_EXACT_COUNT:" + inputTokens);
             }
-            if (runtimeLimit <= inputTokens) throw new IOException("AICore reports no remaining generation capacity after the input. Reduce the current message or system instructions.");
-            // The API's runtime token limit includes both prompt and generated
-            // output on some devices. Reserve what remains and cap the output
-            // request instead of rejecting an otherwise usable chat turn.
-            outputTokens = Math.min(outputTokens, runtimeLimit - inputTokens);
+            if (tokenAccountingAvailable) {
+                outputTokens = Math.max(1, Math.min(outputTokens, runtimeLimit - inputTokens));
+            } else {
+                outputTokens = Math.min(outputTokens, FALLBACK_OUTPUT_TOKENS);
+            }
             builder.setMaxOutputTokens(outputTokens);
             request = builder.build();
             if (!isActive(handle, active)) return;
@@ -400,6 +414,9 @@ final class AiCore {
                             throw new IOException("AICore streamed text did not match its completed candidate; the reply was not accepted.");
                         }
                         List<FunctionCall> calls = candidate.getFunctionCalls();
+                        if ((calls == null || calls.isEmpty()) && finalText.trim().isEmpty()) {
+                            throw new IOException("AICore returned an empty response.");
+                        }
                         if (calls != null) for (FunctionCall call : calls) {
                             JSONObject encoded = functionCall(call);
                             String key = callKey(call, encoded);

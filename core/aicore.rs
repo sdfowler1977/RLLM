@@ -13,11 +13,12 @@ const MAX_IMAGES: usize = 10;
 const MAX_QUEUE_PER_HANDLE: usize = 512 * 1024;
 const MAX_QUEUE_TOTAL: usize = 2 * 1024 * 1024;
 const ERROR_RESERVE: usize = MAX_HANDLES * 64;
-// Prompt API documents text input under 4,000 tokens. Keep 500 tokens of
-// input margin for tokenizer variance and tool serialization; generation
-// reserves its output independently and is clamped to the device limit.
-const MAX_CONTEXT_ESTIMATE: usize = 3500;
+// Rust uses this conservative estimate only to choose a first projection.
+// Android validates every serialized request with the actual AICore tokenizer
+// and runtime token limit before calling generateContent.
+const MAX_CONTEXT_ESTIMATE: usize = 2400;
 const MAX_MODEL_INPUT_TOKENS: usize = 4000;
+const MAX_PROJECTION_LEVEL: usize = 18;
 const MEMORY_SUMMARY_MAX_CHARS: usize = 1800;
 const MEMORY_SUMMARY_MAX_MESSAGES: usize = 24;
 const MEMORY_SUMMARY_MESSAGE_CHARS: usize = 180;
@@ -99,6 +100,26 @@ fn single_turn_messages_level(messages: &[Json], level: usize) -> Result<Vec<Jso
         .collect();
     let current_message = messages[current_index].clone();
 
+    if level > 6 {
+        let pressure = level - 6;
+        let current_limit = (4096usize >> pressure.min(12)).max(32);
+        let mut minimal = Vec::new();
+        let system_text=systems.iter().map(|system|field(system,"content").unwrap_or("")).collect::<Vec<_>>().join("\n");
+        if !system_text.is_empty() {
+            let limit=(1024usize >> pressure.min(10)).max(32);
+            minimal.push(obj(vec![("role",s("system")),("content",s(&compact_excerpt(&system_text,limit)))]));
+        }
+        let summary = rolling_summary(&conversation, (512usize >> pressure.min(9)).max(32), 8, (96usize >> pressure.min(7)).max(16));
+        if !summary.is_empty() { minimal.push(obj(vec![("role",s("system")),("content",s(&summary))])); }
+        let mut current = current_message.clone();
+        if let Obj(fields)=&mut current {
+            let content=field(&current_message,"content")?;
+            fields.insert("content".into(),s(&compact_excerpt(content,current_limit)));
+            if pressure>=8 { fields.remove("attachments"); }
+        }
+        minimal.push(current);
+        return Ok(minimal);
+    }
     // First move the oldest verbatim tail entries into the rolling summary;
     // if needed, then halve summary limits until the current request fits.
     let mut tail_count = VERBATIM_TAIL_MESSAGES.saturating_sub(level).min(conversation.len());
@@ -404,20 +425,16 @@ fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
         let source = source.to_vec();
         let mut selected = None;
         let mut selected_level = minimum_level.min(6);
-        for level in minimum_level.min(6)..=6 {
+        for level in minimum_level.min(MAX_PROJECTION_LEVEL)..=MAX_PROJECTION_LEVEL {
             let projected = if level == 0 { single_turn_messages(&source)? } else { single_turn_messages_level(&source, level)? };
             let estimate = estimate_messages(&projected)?;
             selected = Some(projected.clone());
             selected_level = level;
-            if estimate.saturating_add(tool_tokens) <= MAX_CONTEXT_ESTIMATE {
+            if estimate.saturating_add(tool_tokens) <= MAX_CONTEXT_ESTIMATE || level==MAX_PROJECTION_LEVEL {
                 break;
             }
         }
         if let Some(projected) = selected {
-            let projected_turns = projected.iter().filter(|message| field(message, "role") != Ok("system")).count();
-            let source_systems = source.iter().filter(|message| field(message, "role") == Ok("system")).count();
-            let projected_systems = projected.iter().filter(|message| field(message, "role") == Ok("system")).count();
-            if projected_turns == 1 && projected_systems == source_systems { selected_level = 6; }
             apply_projection(body, &projected)?;
         }
         if let Obj(fields) = body { fields.insert("projection_level".into(), Num(selected_level.to_string())); }
@@ -433,8 +450,8 @@ fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
     if roles.is_empty() || roles.len() != texts.len() || roles.len() > 2000 {
         return Err("AICore requires the complete ordered conversation with 1–2000 user/model turns".into());
     }
-    if !matches!(generation.get("enable_thinking"), Ok(Bool(true))) {
-        return Err("Gemini Nano thinking is always enabled for AICore generation".into());
+    if !matches!(generation.get("enable_thinking"), Ok(Bool(true)|Bool(false))) {
+        return Err("AICore thinking must be set to a boolean".into());
     }
     if has_images && images.len() != roles.len() {
         return Err("AICore image rows must align with every conversation turn".into());
@@ -494,7 +511,7 @@ fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
     }
     if let Ok(limit) = body.get("context_bytes_limit") {
         let limit = generation_number(limit, "AICore context byte budget")?.parse::<usize>().map_err(|_| "Invalid AICore context byte budget")?;
-        if projected_bytes > limit {
+        if projected_bytes > limit && body.get("source_messages").is_err() {
             return Err(format!("Projected AICore request has {projected_bytes} UTF-8 text plus encoded image bytes, above this connection's {limit}-byte context budget."));
         }
     }
@@ -616,7 +633,7 @@ pub fn operation(v: &Json) -> Result<Json> {
                     let mut body = entry.retry_body.clone()?;
                     let level;
                     let mut tools_omitted_now = false;
-                    if entry.retry_level < 6 {
+                    if entry.retry_level < MAX_PROJECTION_LEVEL {
                         entry.retry_level += 1;
                         level = entry.retry_level;
                     } else if body.get("tools").map(|tools| tools.string().chars().any(|ch| !ch.is_whitespace() && ch != '[' && ch != ']')).unwrap_or(false) {
@@ -652,7 +669,7 @@ pub fn operation(v: &Json) -> Result<Json> {
                         return Ok(obj(vec![("event", s("error")), ("text", s("AICore exact-count retry could not be scheduled."))]));
                     }
                     release(handle);
-                    return Ok(obj(vec![("event", s("error")), ("text", s("AICore input could not be compacted to fit the configured request budget."))]));
+                    return Ok(obj(vec![("event", s("error")), ("text", s("AICore could not schedule the compacted request."))]));
                 }
                 drop(state);
                 release(handle);
