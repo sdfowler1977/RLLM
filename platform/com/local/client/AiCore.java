@@ -316,10 +316,7 @@ final class AiCore {
             }
 
             List<FunctionDeclaration> declarations = declarations(input.optJSONArray("tools"));
-            if (!declarations.isEmpty()) {
-                if (!features.contains(Feature.FUNCTION_CALLING)) {
-                    throw new IOException("This AICore model does not support function calling required by the selected structured tool format.");
-                }
+            if (!declarations.isEmpty() && features.contains(Feature.FUNCTION_CALLING)) {
                 builder.setTools(declarations);
             }
 

@@ -95,9 +95,25 @@ fn single_turn_messages_level(messages: &[Json], level: usize) -> Result<Vec<Jso
         .filter(|message| field(message, "role") == Ok("system"))
         .cloned()
         .collect();
-    let conversation: Vec<&Json> = messages[..current_index].iter()
+    let conversation: Vec<Json> = messages[..current_index].iter()
         .filter(|message| matches!(field(message, "role"), Ok("user" | "assistant")))
+        .map(|message| {
+            // AICore replays the canonical conversation as user/model text. Keep
+            // completed function-call turns legible even though the Android
+            // Prompt API history format is projected to plain chat messages.
+            if field(message, "role") == Ok("assistant") && message.get("content").unwrap_or(&Null) == &Null {
+                let calls = message.get("tool_calls").and_then(Json::array).map_or(&[][..], |items| items.as_slice());
+                let rendered = calls.iter().map(|call| {
+                    let function = call.get("function").unwrap_or(&Null);
+                    format!("{}({})", field(function, "name").unwrap_or("tool"), field(function, "arguments").unwrap_or("{}"))
+                }).collect::<Vec<_>>().join("\n");
+                let mut projected = (*message).clone();
+                if let Obj(fields) = &mut projected { fields.insert("content".into(), s(&format!("Requested operation(s):\n{rendered}"))); }
+                projected
+            } else { (*message).clone() }
+        })
         .collect();
+    let conversation_refs: Vec<&Json> = conversation.iter().collect();
     let current_message = messages[current_index].clone();
 
     if level > 6 {
@@ -109,7 +125,7 @@ fn single_turn_messages_level(messages: &[Json], level: usize) -> Result<Vec<Jso
             let limit=(1024usize >> pressure.min(10)).max(32);
             minimal.push(obj(vec![("role",s("system")),("content",s(&compact_excerpt(&system_text,limit)))]));
         }
-        let summary = rolling_summary(&conversation, (512usize >> pressure.min(9)).max(32), 8, (96usize >> pressure.min(7)).max(16));
+        let summary = rolling_summary(&conversation_refs, (512usize >> pressure.min(9)).max(32), 8, (96usize >> pressure.min(7)).max(16));
         if !summary.is_empty() { minimal.push(obj(vec![("role",s("system")),("content",s(&summary))])); }
         let mut current = current_message.clone();
         if let Obj(fields)=&mut current {
@@ -130,7 +146,7 @@ fn single_turn_messages_level(messages: &[Json], level: usize) -> Result<Vec<Jso
         let mut message_chars = (MEMORY_SUMMARY_MESSAGE_CHARS >> level.min(5)).max(24);
         loop {
             let mut result = systems.clone();
-            let summary = rolling_summary(&conversation[..summary_end], max_chars, max_messages, message_chars);
+            let summary = rolling_summary(&conversation_refs[..summary_end], max_chars, max_messages, message_chars);
             if !summary.is_empty() { result.push(obj(vec![("role", s("system")), ("content", s(&summary))])); }
             let tail = &conversation[summary_end..];
             let mut promoted = Vec::new();
@@ -169,7 +185,7 @@ fn single_turn_messages_level(messages: &[Json], level: usize) -> Result<Vec<Jso
     // hard stop; the local transcript remains complete in either case.
     let mut minimal = systems;
     if level < 6 {
-        let summary = rolling_summary(&conversation, 48 >> level.min(1), 2, 24 >> level.min(1));
+        let summary = rolling_summary(&conversation_refs, 48 >> level.min(1), 2, 24 >> level.min(1));
         if !summary.is_empty() { minimal.push(obj(vec![("role", s("system")), ("content", s(&summary))])); }
     }
     minimal.push(current_message.clone());
@@ -180,6 +196,28 @@ fn single_turn_messages_level(messages: &[Json], level: usize) -> Result<Vec<Jso
         .collect();
     last_resort.push(current_message);
     Ok(last_resort)
+}
+
+/// Add the native web operations to the chat-shaped function catalog consumed
+/// by the ML Kit Prompt API. The Rust harness still performs every operation.
+pub fn declare_web_tools(body: &mut Json, available: &[String]) -> Result<()> {
+    let mut tools = body.get("tools").and_then(Json::array).cloned().unwrap_or_default();
+    let mut add = |name: &str, description: &str, permission: &str, argument: &str| {
+        if !available.iter().any(|tool| tool == permission) { return; }
+        let parameters = obj(vec![
+            ("type", s("object")),
+            ("properties", obj(vec![(argument, obj(vec![("type", s("string")), ("description", s(description))]))])),
+            ("required", Arr(vec![s(argument)])),
+            ("additionalProperties", Bool(false)),
+        ]);
+        tools.push(obj(vec![("type", s("function")), ("function", obj(vec![
+            ("name", s(name)), ("description", s(description)), ("parameters", parameters),
+        ]))]));
+    };
+    add("web_search", "Search the live web for current information. The harness performs the search and returns source results.", "web_search", "query");
+    add("web_fetch", "Fetch and read a specific public web page URL. The harness performs the fetch and returns page content.", "web_read", "url");
+    if let Obj(fields) = body { fields.insert("tools".into(), Arr(tools)); Ok(()) }
+    else { Err("Invalid AICore request body".into()) }
 }
 
 fn same_image(left: &Json, right: &Json) -> bool {

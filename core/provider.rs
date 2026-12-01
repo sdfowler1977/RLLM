@@ -2,6 +2,20 @@ use super::*;
 /// Provider metadata describes interruption; generated prose cannot set it.
 pub const EMPTY_REPLY:&str="Server returned no text response";
 pub const AICORE_UNAVAILABLE:&str="AICore (On-Device) is available only in Android builds.";
+
+fn normalize_aicore_web_calls(proposal: Json) -> Result<Json> {
+    let mut calls = match proposal { Arr(items) => items, single => vec![single] };
+    for call in &mut calls {
+        if text(call, "tool") == "web_fetch" {
+            let args = call.get("args").unwrap_or(&Null);
+            if !matches!(args, Obj(fields) if fields.len() == 1 && fields.contains_key("url")) {
+                return Err("AICore web_fetch requires only a url string".into());
+            }
+            if let Obj(fields) = call { fields.insert("tool".into(), s("web_read")); }
+        }
+    }
+    Ok(if calls.len() == 1 { calls.remove(0) } else { Arr(calls) })
+}
 pub(super) const DOCUMENT_MEMORY: &str = "Insufficient memory to complete the provider document";
 
 pub(super) fn append_document_text(out: &mut String, text: &str) -> Result<()> {
@@ -225,6 +239,7 @@ pub(super) fn stream_reply(protocol: &str, body: &mut Json) -> Result<Reply> {
  };
  let interrupted=reason.as_ref().is_some_and(|reason|limit_reason(protocol,reason));
  let proposal=if interrupted||wire_protocol=="responses"{None}else{super::provider_calls::proposal(wire_protocol,body)?};
+ let proposal=if protocol=="aicore"{proposal.map(|value|normalize_aicore_web_calls(value)).transpose()?}else{proposal};
  if text.trim().is_empty()&&!interrupted&&proposal.is_none(){return Err(EMPTY_REPLY.into());}
  if proposal.is_some() && match wire_protocol{"chat"=>reason.as_deref()!=Some("tool_calls"),"messages"=>reason.as_deref()!=Some("tool_use"),"content"=>reason.as_deref()!=Some("STOP"),"local"=>body.get("done")!=Ok(&Bool(true)),_=>false}{return Err("Tool proposal has no completed provider turn".into());}
  Ok(Reply{text,stop_reason:reason,interrupted,proposal})
@@ -479,7 +494,7 @@ fn normalize_aicore(p: &Json) -> Result<Json> {
         let name=text(p,"name").trim();
         fields.insert("name".into(),s(if name.is_empty(){"AICore (On-Device)"}else{name}));
         fields.insert("hosted_search".into(),s("off"));
-        fields.insert("agent_role".into(),s("both"));
+        fields.insert("agent_role".into(),s("subagent"));
         fields.insert("streams".into(),Num("1".into()));
     }
     application::generation::validate(&out)?;

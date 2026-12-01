@@ -1465,6 +1465,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     } else if !hosted && !responses && text(&p,"tool_format")=="structured"&&tool_format::proposal_phase(st){
         let mut tools=harness::available_tools(st,&active);
         tools.sort();tools.dedup();super::provider_calls::declare(&mut body,&protocol,&tools)?;
+        if protocol=="aicore" { super::aicore::declare_web_tools(&mut body,&tools)?; }
     }
     generation::apply(&p,&mut body,model_messages)?;
     if protocol=="aicore" {
