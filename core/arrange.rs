@@ -482,11 +482,25 @@ fn dialog_body(pen: &mut Pen, modal: &Json, buttons: &[Json], x: i32, top: i32, 
     let mut y = top;
     let small = pen.ruler.line(SMALL);
     let body = pen.ruler.line(BODY);
-    for field in rows(modal, "fields") {
-        let kind = text(&field, "kind");
-        let key = text(&field, "key");
-        let label = text(&field, "label");
-        let value = text(&field, "value");
+    // A selector is a row of pill buttons, and it leads the form so it cannot
+    // read as one of the typed fields under it.
+    let fields = rows(modal, "fields");
+    let mut ordered: Vec<Json> = Vec::with_capacity(fields.len());
+    for field in &fields {
+        if text(field, "kind") == "choice" {
+            ordered.push(field.clone());
+        }
+    }
+    for field in &fields {
+        if text(field, "kind") != "choice" {
+            ordered.push(field.clone());
+        }
+    }
+    for field in &ordered {
+        let kind = text(field, "kind");
+        let key = text(field, "key");
+        let label = text(field, "label");
+        let value = text(field, "value");
         if kind == "check" {
             let tall = pen.ruler.height(BODY, &label, width - pen.d(40)).max(body);
             let row = [x - pen.d(6), y, width + pen.d(12), tall + pen.d(18)];
@@ -509,7 +523,7 @@ fn dialog_body(pen: &mut Pen, modal: &Json, buttons: &[Json], x: i32, top: i32, 
         }
         if kind == "choice" {
             let (mut left, tall, gap) = (x, pen.d(36), pen.d(8));
-            for option in rows(&field, "options") {
+            for option in rows(field, "options") {
                 let name = text(&option, "label");
                 let wide = pen.fit(BUTTON, &name, pen.d(28), pen.d(56), width);
                 if left + wide > x + width && left > x {
@@ -517,7 +531,7 @@ fn dialog_body(pen: &mut Pen, modal: &Json, buttons: &[Json], x: i32, top: i32, 
                     y += tall + gap;
                 }
                 let style = if text(&option, "value") == value { Style::Primary } else { Style::Tonal };
-                pen.button([left, y, wide, tall], &name, &format!("choice:{key}:{}", text(&option, "value")), style, true);
+                pen.control([left, y, wide, tall], &name, &format!("choice:{key}:{}", text(&option, "value")), style, true, 18);
                 left += wide + gap;
             }
             y += tall + pen.d(14);

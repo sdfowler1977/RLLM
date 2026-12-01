@@ -609,14 +609,14 @@ public final class Activity extends android.app.Activity {
         TextView access=label("Checking device storage…",12);access.setTextIsSelectable(true);body.addView(access);
         CheckBox rootMode=new CheckBox(this);rootMode.setText("Use Device root");
         if(deviceRootEnabled&&!limited)body.addView(rootMode);
+        String[] labels={"List folder","Read binary and compute SHA-256","Create text file","Write text file","Rename","Copy file","Move to review"};
+        TextView operationLabel=label("Operation",12);body.addView(operationLabel);
+        ChoicePills operations=new ChoicePills(this);operations.room(choiceRoom());
+        for(int i=0;i<labels.length;i++)operations.option(labels[i],Integer.toString(i));
+        operations.select("0");body.addView(operations,new LinearLayout.LayoutParams(-1,-2));
         EditText source=deviceFileField(body,"Device path","");
         EditText destination=deviceFileField(body,"Destination path","");
         EditText content=deviceFileField(body,"Text to write","");
-        Spinner operations=new Spinner(this);
-        String[] labels={"List folder","Read binary and compute SHA-256","Create text file","Write text file","Rename","Copy file","Move to review"};
-        ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,labels);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        operations.setAdapter(adapter);body.addView(operations);
         TextView result=label("",14);result.setTextIsSelectable(true);body.addView(result);
         StableScroll scroll=scroller();scroll.addView(body);
         AlertDialog panel=new AlertDialog.Builder(this).setTitle("Device files").setView(scroll)
@@ -634,7 +634,7 @@ public final class Activity extends android.app.Activity {
         });
         Button run=panel.getButton(AlertDialog.BUTTON_POSITIVE);
         run.setOnClickListener(v->{
-            int operation=operations.getSelectedItemPosition();
+            int operation=operations.selectedIndex();
             CharSequence fromText=source.getText(),toText=destination.getText(),typed=content.getText();
             if(fromText.length()>DocumentAccess.MAX_PATH_CHARS||toText.length()>DocumentAccess.MAX_PATH_CHARS){result.setText("Device path exceeds 4096 characters");return;}
             if(DocumentAccess.pathParts(fromText)>DocumentAccess.MAX_PATH_PARTS||DocumentAccess.pathParts(toText)>DocumentAccess.MAX_PATH_PARTS){result.setText("Device path exceeds 256 components");return;}
@@ -1463,7 +1463,7 @@ public final class Activity extends android.app.Activity {
     }
     @SuppressWarnings("deprecation")
     private static long packageVersionCodeBeforeLong(android.content.pm.PackageInfo info){return Integer.toUnsignedLong(info.versionCode);}
-    private JSONObject inputs(){JSONObject out=new JSONObject();try{if(draft!=null)out.put("draft",draft.getText().toString());for(Map.Entry<String,View> e:fields.entrySet()){View v=e.getValue();if(v instanceof android.widget.Spinner){Object item=((android.widget.Spinner)v).getSelectedItem();JSONArray choices=(JSONArray)v.getTag();int selected=((android.widget.Spinner)v).getSelectedItemPosition();if(selected>=0&&selected<choices.length())out.put(e.getKey(),choices.getJSONObject(selected).getString("value"));}else if(v instanceof CheckBox)out.put(e.getKey(),((CheckBox)v).isChecked());else if(v instanceof EditText)out.put(e.getKey(),((EditText)v).getText().toString());}}catch(JSONException ignored){throw new IllegalStateException(ignored);}return out;}
+    private JSONObject inputs(){JSONObject out=new JSONObject();try{if(draft!=null)out.put("draft",draft.getText().toString());for(Map.Entry<String,View> e:fields.entrySet()){View v=e.getValue();if(v instanceof ChoicePills)out.put(e.getKey(),((ChoicePills)v).selected());else if(v instanceof android.widget.Spinner){Object item=((android.widget.Spinner)v).getSelectedItem();JSONArray choices=(JSONArray)v.getTag();int selected=((android.widget.Spinner)v).getSelectedItemPosition();if(selected>=0&&selected<choices.length())out.put(e.getKey(),choices.getJSONObject(selected).getString("value"));}else if(v instanceof CheckBox)out.put(e.getKey(),((CheckBox)v).isChecked());else if(v instanceof EditText)out.put(e.getKey(),((EditText)v).getText().toString());}}catch(JSONException ignored){throw new IllegalStateException(ignored);}return out;}
     private volatile String mcpPauseOwner="";
     private JSONObject eventInputs()throws Exception{return ratePaused||uiStale?new JSONObject():inputs();}
     private void dispatch(String action){dispatch(action,new JSONObject());}
@@ -1502,6 +1502,63 @@ public final class Activity extends android.app.Activity {
     private Button button(String text,Runnable action){Button b=new Button(this);b.setFilterTouchesWhenObscured(true);b.setText(text);b.setTextSize(12*textScale);b.setTypeface(proseFont);b.setAllCaps(false);b.setTextColor(accent);b.setMinHeight(dp(48));b.setPadding(dp(8),0,dp(8),0);b.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf((accent&0x00ffffff)|0x33000000),framed(card,10),null));b.setOnClickListener(v->action.run());return b;}
     /** One pill face for every converted submenu. The corner radius is half the 48dp control. */
     private android.graphics.drawable.Drawable submenuPillFace(){return new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf((accent&0x00ffffff)|0x33000000),framed(card,24),null);}
+    /** A selector pill. The chosen one is filled with the accent and carries the surface ink. */
+    private android.graphics.drawable.Drawable choicePillFace(boolean selected){int ripple=((selected?surface:accent)&0x00ffffff)|0x33000000;return new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(ripple),framed(selected?accent:card,20),null);}
+    /** Width of one line of text in the body face, used to size a pill to its label. */
+    private float measureText(String text,int size){android.graphics.Paint paint=new android.graphics.Paint();paint.setTypeface(proseFont);paint.setTextSize(size*textScale);return paint.measureText(text);}
+    /** Room a selector has before its pills wrap to the next row. */
+    private int choiceRoom(){int screen=getResources().getDisplayMetrics().widthPixels;return Math.max(dp(200),screen-dp(120));}
+    /** A form selector drawn as pill buttons, one per option. The chosen option is the filled pill. */
+    private final class ChoicePills extends LinearLayout {
+        private final ArrayList<String> labels=new ArrayList<>(),values=new ArrayList<>();
+        private final ArrayList<Button> pills=new ArrayList<>();
+        private String value="";
+        private int room;
+        private ChoiceListener listener;
+        ChoicePills(android.content.Context context){super(context);setOrientation(LinearLayout.VERTICAL);setBaselineAligned(false);}
+        void on(ChoiceListener picked){listener=picked;}
+        /** Sets the width the pills wrap to and lays them out again. */
+        void room(int width){if(width<=0||width==room)return;room=width;wrap();}
+        void option(String label,String option){labels.add(label);values.add(option);wrap();}
+        void select(String chosen){value=chosen==null?"":chosen;apply();}
+        String selected(){return value;}
+        int selectedIndex(){for(int i=0;i<values.size();i++)if(values.get(i).equals(value))return i;return 0;}
+        private void pick(String option){value=option;apply();if(listener!=null)listener.picked(option);}
+        /** Lays the pills out in rows that fit the room. */
+        private void wrap(){
+            removeAllViews();pills.clear();
+            LinearLayout line=null;int used=0;
+            for(int i=0;i<values.size();i++){
+                int wide=Math.min(room,Math.max(dp(56),(int)Math.ceil(measureText(labels.get(i),14)+dp(28))));
+                if(line==null||used+wide>room){line=row();used=0;addView(line,new LinearLayout.LayoutParams(-1,-2));}
+                Button pill=pill(labels.get(i),values.get(i));
+                line.addView(pill,new LinearLayout.LayoutParams(wide,dp(40)));
+                used+=wide+dp(8);
+            }
+            apply();
+        }
+        /** Marks the chosen pill. A value that names no option falls back to the first one. */
+        private void apply(){
+            int chosen=-1;
+            for(int i=0;i<values.size();i++)if(values.get(i).equals(value)){chosen=i;break;}
+            if(chosen<0&&!values.isEmpty()){chosen=0;value=values.get(0);}
+            for(int i=0;i<pills.size();i++){boolean on=i==chosen;Button pill=pills.get(i);pill.setBackground(choicePillFace(on));pill.setTextColor(on?surface:accent);pill.setSelected(on);}
+        }
+        private Button pill(String label,String option){
+            Button pill=new Button(Activity.this);
+            pill.setFilterTouchesWhenObscured(true);
+            pill.setText(label);pill.setAllCaps(false);pill.setTypeface(proseFont);pill.setTextSize(14*textScale);
+            pill.setGravity(Gravity.CENTER);pill.setSingleLine(true);pill.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            pill.setMinWidth(0);pill.setMinimumWidth(0);pill.setMinHeight(dp(40));pill.setMinimumHeight(dp(40));
+            pill.setPadding(dp(14),0,dp(14),0);
+            pill.setContentDescription(label);pill.setTooltipText(label);
+            pill.setOnClickListener(v->pick(option));
+            pills.add(pill);
+            return pill;
+        }
+    }
+    /** A pill selector reports the option the user chose. */
+    private interface ChoiceListener{void picked(String value);}
     private boolean submenuPills(JSONObject model){String presentation=model.optString("presentation");if(presentation.equals("pills"))return true;String title=model.optString("title");boolean mainDropdown=title.equals("Connection")||title.equals("Main agent");return presentation.equals("list")&&!mainDropdown;}
     private void stretch(LinearLayout parent,View child){parent.addView(child,new LinearLayout.LayoutParams(0,dp(48),1));}
     private void showPage(LinearLayout main,ArrayList<String> labels,ArrayList<String> events,String page,int offset,int pageSize,int lines,boolean busy){
@@ -1769,6 +1826,7 @@ public final class Activity extends android.app.Activity {
             View view=fields.get(name);if(view==null||view.hasFocus())continue;
             if(view instanceof EditText){EditText edit=(EditText)view;if(!edit.getText().toString().equals(value))edit.setText(value);}
             else if(view instanceof CheckBox){boolean checked=value.equals("true");if(((CheckBox)view).isChecked()!=checked)((CheckBox)view).setChecked(checked);}
+            else if(view instanceof ChoicePills){ChoicePills choices=(ChoicePills)view;if(!choices.selected().equals(value))choices.select(value);}
             else if(view instanceof Spinner){JSONArray choices=(JSONArray)view.getTag();if(choices==null)continue;int selected=((Spinner)view).getSelectedItemPosition(),updated=selected;for(int j=0;j<choices.length();j++)if(choices.getJSONObject(j).getString("value").equals(value))updated=j;if(updated!=selected)((Spinner)view).setSelection(updated);}
         }
     }
@@ -2062,12 +2120,12 @@ public final class Activity extends android.app.Activity {
     }
     private void modal(JSONObject model) throws Exception {
         LinearLayout content=column();content.setBackgroundColor(surface);content.setPadding(dp(16),dp(12),dp(16),dp(12));JSONArray definitions=model.optJSONArray("fields");
-        if(definitions!=null)for(int i=0;i<definitions.length();i++){JSONObject f=definitions.getJSONObject(i);String name=f.getString("key"),kind=f.optString("kind"),value=f.optString("value");
-            if(kind.equals("choice")){TextView fieldLabel=label(f.optString("label"),12);content.addView(fieldLabel);android.widget.Spinner select=new android.widget.Spinner(this);select.setId(View.generateViewId());fieldLabel.setLabelFor(select.getId());JSONArray choices=f.getJSONArray("options");ArrayList<String> labels=new ArrayList<>();int selected=0;for(int j=0;j<choices.length();j++){JSONObject option=choices.getJSONObject(j);labels.add(option.getString("label"));if(option.getString("value").equals(value))selected=j;}android.widget.ArrayAdapter<String> adapter=new android.widget.ArrayAdapter<String>(this,android.R.layout.simple_spinner_item,labels){public View getView(int p,View v,android.view.ViewGroup g){TextView t=(TextView)super.getView(p,v,g);t.setTextColor(ink);t.setTextSize(14*textScale);t.setTypeface(proseFont);return t;}public View getDropDownView(int p,View v,android.view.ViewGroup g){TextView t=(TextView)super.getDropDownView(p,v,g);t.setTextColor(ink);t.setTypeface(proseFont);t.setTextSize(14*textScale);t.setBackgroundColor(surface);t.setMinHeight(dp(48));return t;}};adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);select.setAdapter(adapter);select.setSelection(selected);select.setTag(choices);select.setContentDescription(f.optString("label"));select.setMinimumHeight(dp(48));content.addView(select,new LinearLayout.LayoutParams(-1,-2));fields.put(name,select);}
+        if(definitions!=null){ArrayList<JSONObject> ordered=new ArrayList<>();for(int i=0;i<definitions.length();i++){JSONObject f=definitions.getJSONObject(i);if(f.optString("kind").equals("choice"))ordered.add(f);}for(int i=0;i<definitions.length();i++){JSONObject f=definitions.getJSONObject(i);if(!f.optString("kind").equals("choice"))ordered.add(f);}for(JSONObject f:ordered){String name=f.getString("key"),kind=f.optString("kind"),value=f.optString("value");
+            if(kind.equals("choice")){TextView fieldLabel=label(f.optString("label"),12);fieldLabel.setContentDescription(f.optString("label"));content.addView(fieldLabel);JSONArray choices=f.getJSONArray("options");ChoicePills select=new ChoicePills(this);select.room(choiceRoom());for(int j=0;j<choices.length();j++){JSONObject option=choices.getJSONObject(j);select.option(option.getString("label"),option.getString("value"));}select.select(value);LinearLayout.LayoutParams choiceBounds=new LinearLayout.LayoutParams(-1,-2);choiceBounds.setMargins(0,dp(4),0,dp(12));content.addView(select,choiceBounds);fields.put(name,select);}
             else if(kind.equals("check")){CheckBox c=new CheckBox(this);c.setText(f.optString("label"));c.setTextColor(ink);c.setTypeface(proseFont);c.setTextSize(14*textScale);c.setChecked(value.equals("true"));c.setMinHeight(dp(48));c.setPadding(dp(8),dp(8),dp(8),dp(8));content.addView(c,new LinearLayout.LayoutParams(-1,-2));fields.put(name,c);}
             else{TextView fieldLabel=label(f.optString("label"),12);content.addView(fieldLabel);if(kind.equals("readonly")){TextView t=label(value,13);t.setTextIsSelectable(true);t.setTypeface(proseFont);content.addView(t);}
                 else{EditText e=new DialogField(this);e.setId(View.generateViewId());fieldLabel.setLabelFor(e.getId());e.setHint(f.optString("label"));e.setMinHeight(dp(48));e.setTextSize(15*textScale);e.setTypeface(proseFont);e.setTextColor(ink);e.setText(value);if(name.equals("endpoint"))e.setHint("Local IP → http://; explicit https:// is kept");e.setHintTextColor(muted);e.setBackgroundTintList(new android.content.res.ColorStateList(new int[][]{new int[]{android.R.attr.state_focused},new int[]{}},new int[]{accent,muted}));e.setSingleLine(!kind.equals("multiline"));if(kind.equals("secret")){e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);}else if(kind.equals("uri"))e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);else if(kind.equals("number"))e.setInputType(InputType.TYPE_CLASS_NUMBER);else if(kind.equals("multiline")){e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE);e.setMinLines(5);e.setGravity(Gravity.TOP);}content.addView(e,new LinearLayout.LayoutParams(-1,-2));fields.put(name,e);}}
-        }
+        }}
         boolean profileForm=state!=null&&state.optString("dialog").equals("profile");JSONArray actions=model.optJSONArray("buttons");if(actions!=null)for(int i=0;i<actions.length();i++){JSONObject b=actions.getJSONObject(i);String event=b.getString("event");if(profileForm&&event.equals("profile_save"))continue;Button control=button(b.getString("label"),()->{if(event.equals("conversation_export"))export();else if(event.equals("phone_files"))browseDeviceFiles();else dispatch(event);});control.setEnabled(b.optBoolean("enabled",true));control.setAlpha(control.isEnabled()?1f:.45f);if(submenuPills(model)){control.setBackground(submenuPillFace());control.setGravity(Gravity.CENTER);control.setTextColor(accent);control.setSingleLine(false);control.setPadding(dp(16),dp(8),dp(16),dp(8));control.setMinHeight(dp(48));control.setMinimumHeight(dp(48));LinearLayout.LayoutParams actionBounds=new LinearLayout.LayoutParams(-1,-2);actionBounds.setMargins(0,dp(4),0,dp(4));content.addView(control,actionBounds);}else if(model.optString("presentation").equals("list")){control.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);control.setTextColor(ink);control.setPadding(dp(12),dp(8),dp(12),dp(8));control.setMinHeight(dp(48));control.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf((accent&0x00ffffff)|0x33000000),new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT),null));content.addView(control,new LinearLayout.LayoutParams(-1,-2));View line=new View(this);line.setBackgroundColor(border);content.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));}else{control.setPadding(dp(12),dp(8),dp(12),dp(8));LinearLayout.LayoutParams actionBounds=new LinearLayout.LayoutParams(-1,-2);actionBounds.setMargins(0,dp(4),0,dp(4));content.addView(control,actionBounds);}}
         String screen=state==null?"":state.optString("dialog");
         if(screen.equals("phone_access")||screen.equals("phone_locations")){
