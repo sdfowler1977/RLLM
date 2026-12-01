@@ -1,6 +1,7 @@
 package com.local.client;
 
 import android.content.Context;
+import com.google.mlkit.common.MlKit;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.util.Base64;
@@ -58,7 +59,9 @@ final class AiCore {
     private static final int DOWNLOAD_DONE = 6;
     private static final int WARMUP_DONE = 7;
     private static final int THOUGHT = 8;
-    private static final int MAX_INPUT_TOKENS = 3000;
+    // Google documents Prompt API text input as under 4,000 tokens. Rust targets
+    // 3,500 estimated tokens; this exact SDK count enforces the real boundary.
+    private static final int MAX_INPUT_TOKENS = 3999;
     private static final int MAX_OUTPUT_TOKENS = 4096;
     private static final int MAX_IMAGE_BYTES = 128 * 1024;
     private static final int MAX_IMAGES = 10;
@@ -70,6 +73,21 @@ final class AiCore {
     private static final Map<Long, AtomicBoolean> ACTIVE = new ConcurrentHashMap<>();
     private static final Map<Long, ListenableFuture<?>> REQUESTS = new ConcurrentHashMap<>();
     private static volatile GenerativeModelFutures cachedClient;
+    private static volatile Context appContext;
+    private static volatile boolean mlkitReady;
+    static void attach(Context context) {
+        if (context != null && appContext == null) appContext = context.getApplicationContext();
+    }
+    private static void ensureMlKit() {
+        if (mlkitReady) return;
+        synchronized (AiCore.class) {
+            if (mlkitReady) return;
+            Context context = appContext;
+            if (context == null) throw new IllegalStateException("AICore is not ready: the app context was not attached before use.");
+            MlKit.initialize(context);
+            mlkitReady = true;
+        }
+    }
     private static native void onToken(long handle, String text, int eventKind);
 
     private AiCore() {}
@@ -183,6 +201,7 @@ final class AiCore {
         synchronized (AiCore.class) {
             client = cachedClient;
             if (client == null) {
+                ensureMlKit();
                 client = GenerativeModelFutures.from(Generation.INSTANCE.getClient());
                 cachedClient = client;
             }
@@ -215,9 +234,6 @@ final class AiCore {
             boolean enableThinking = generation != null && generation.optBoolean("enable_thinking", false);
             if (roles.length() == 0 || roles.length() != texts.length() || roles.length() > 2000) {
                 throw new IOException("AICore requires the complete ordered conversation; no turns were removed.");
-            }
-            if (enableThinking && roles.length() > 1) {
-                throw new IOException("AICore thinking mode supports single-turn requests only; this request contains multiple turns. No conversation turns were removed.");
             }
             if (imageTurns != null && imageTurns.length() != roles.length()) {
                 throw new IOException("AICore image rows must align with every conversation turn.");
@@ -309,11 +325,15 @@ final class AiCore {
             int inputTokens = Futures.getUnchecked(client.countTokens(request)).getTotalTokens();
             int runtimeLimit = Futures.getUnchecked(client.getTokenLimit());
             if (inputTokens > MAX_INPUT_TOKENS) {
-                throw new IOException("The replayed AICore context uses " + inputTokens + " tokens, above RLLM's 3000-token input budget. No turns were trimmed; compact the conversation explicitly.");
+                throw new IOException("AICORE_EXACT_COUNT:" + inputTokens);
             }
-            if (runtimeLimit <= 0 || (long) inputTokens + outputTokens > runtimeLimit) {
-                throw new IOException("The replayed AICore context and " + outputTokens + " reserved output tokens exceed this device model's " + runtimeLimit + "-token limit. No turns were trimmed.");
-            }
+            if (runtimeLimit <= inputTokens) throw new IOException("AICore reports no remaining generation capacity after the input. Reduce the current message or system instructions.");
+            // The API's runtime token limit includes both prompt and generated
+            // output on some devices. Reserve what remains and cap the output
+            // request instead of rejecting an otherwise usable chat turn.
+            outputTokens = Math.min(outputTokens, runtimeLimit - inputTokens);
+            builder.setMaxOutputTokens(outputTokens);
+            request = builder.build();
             if (!isActive(handle, active)) return;
 
             StringBuilder streamed = new StringBuilder();

@@ -25,13 +25,16 @@ fn attribute(line: &str, name: &str, value: &str) -> String {
     format!("{}{}{}", &line[..start], value, &line[start + length..])
 }
 
-fn render(source: &str, variant: &str, code: u64) -> Result<String, String> {
+fn render(source: &str, variant: &str, code: u64, debug: bool) -> Result<String, String> {
     let base = base_package(source).ok_or("The package identity cannot be read from the manifest")?;
     let lab = match variant {
         "lab" => true,
         "main" => false,
         _ => return Err("Only the existing main or Lab application can be built.".into()),
     };
+    if debug && !lab {
+        return Err("The debug package is available only for the Lab variant.".into());
+    }
     let package = if lab { format!("{base}.lab") } else { base.clone() };
     let name = format!("0.1-{variant}.{code}");
     let mut out = String::new();
@@ -44,6 +47,15 @@ fn render(source: &str, variant: &str, code: u64) -> Result<String, String> {
                 line = line.replace(&format!("{key}=\"."), &format!("{key}=\"{base}."));
             }
             line = first(&line, &format!("android:scheme=\"{base}.oauth\""), &format!("android:scheme=\"{package}.oauth\""));
+        }
+        if line.trim_start().starts_with("<application ") {
+            let value = if debug { "true" } else { "false" };
+            if line.contains("android:debuggable=\"") {
+                line = attribute(&line, "android:debuggable", value);
+            } else {
+                let Some(end) = line.rfind('>') else { return Err("The application element is malformed.".into()) };
+                line.insert_str(end, &format!(" android:debuggable=\"{value}\""));
+            }
         }
         line = attribute(&line, "android:versionCode", &code.to_string());
         line = attribute(&line, "android:versionName", &name);
@@ -66,7 +78,20 @@ fn run(args: &[String]) -> Result<(), String> {
                 return Err("Version code must be 1..2100000000".into());
             }
             let source = std::fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?;
-            std::fs::write(out, render(&source, variant, code)?).map_err(|error| format!("{out}: {error}"))
+            std::fs::write(out, render(&source, variant, code, false)?).map_err(|error| format!("{out}: {error}"))
+        }
+        [flag, variant, code, file, out, debug] if flag == "--render" => {
+            let code: u64 = code.parse().map_err(|_| "Version code must be 1..2100000000")?;
+            if code == 0 || code > 2_100_000_000 {
+                return Err("Version code must be 1..2100000000".into());
+            }
+            let debug = match debug.as_str() {
+                "0" => false,
+                "1" => true,
+                _ => return Err("Debug flag must be 0 or 1".into()),
+            };
+            let source = std::fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?;
+            std::fs::write(out, render(&source, variant, code, debug)?).map_err(|error| format!("{out}: {error}"))
         }
         _ => Err("usage: manifest --package FILE | manifest --render VARIANT CODE FILE OUT".into()),
     }

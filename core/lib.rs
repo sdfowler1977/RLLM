@@ -4,7 +4,9 @@ mod host_fs;
 #[path = "adb_client.rs"]
 mod adb_client;
 mod self_build;
+#[cfg(not(target_os = "android"))]
 mod rea_tool;
+#[cfg(not(target_os = "android"))]
 mod rea_investigation;
 mod rrsi;
 mod two_level;
@@ -488,25 +490,27 @@ fn parse(text: &str) -> Result<Json> {
 fn field<'a>(j: &'a Json, k: &str) -> Result<&'a str> {
     j.get(k)?.text()
 }
+fn aicore_callback_handle(value: &Json) -> Result<i64> {
+    let raw = match value {
+        Num(value) | Str(value) => value,
+        _ => return Err("Invalid AICore callback handle".into()),
+    };
+    raw.parse::<i64>().map_err(|_| "Invalid AICore callback handle".into())
+}
 fn request(v: &Json) -> Result<Json> {
     let protocol = field(v, "protocol")?;
     let model = field(v, "model")?;
     if model.trim().is_empty() {
         return Err("Enter a model name".into());
     }
-    let source = v.get("messages")?.array()?;
+    let source_messages = v.get("messages")?.array()?;
+    let source = source_messages;
     if source.is_empty() || source.len() > 2000 {
         return Err("Conversation must contain 1–2000 messages".into());
     }
     let mut messages = Vec::new();
     let mut system = Vec::new();
     let mut contents = Vec::new();
-    #[cfg(target_os = "android")]
-    let mut aicore_roles = Vec::new();
-    #[cfg(target_os = "android")]
-    let mut aicore_texts = Vec::new();
-    #[cfg(target_os = "android")]
-    let mut aicore_images = Vec::new();
     for m in source {
         let role = field(m, "role")?;
         let content = field(m, "content")?;
@@ -530,18 +534,6 @@ fn request(v: &Json) -> Result<Json> {
                 ),
                 ("parts", Arr(vec![obj(vec![("text", s(content))])])),
             ]));
-            #[cfg(target_os = "android")]
-            if protocol == "aicore" {
-                aicore_roles.push(s(role));
-                aicore_texts.push(s(content));
-                let images = aicore::images(m)?;
-                aicore_images.push(Arr(images.iter().map(|image| obj(vec![
-                    ("name", image.get("name").unwrap_or(&Null).clone()),
-                    ("mime", image.get("mime").unwrap_or(&Null).clone()),
-                    ("bytes", image.get("bytes").unwrap_or(&Null).clone()),
-                    ("data", image.get("data").unwrap_or(&Null).clone()),
-                ])).collect()));
-            }
         }
     }
     let body_result: Result<Json> = match protocol {
@@ -577,12 +569,8 @@ fn request(v: &Json) -> Result<Json> {
         }
         #[cfg(target_os = "android")]
         "aicore" => {
-            aicore::encoded_bytes(source)?;
             Ok(obj(vec![
-                ("roles", Arr(aicore_roles)),
-                ("texts", Arr(aicore_texts)),
-                ("images", Arr(aicore_images)),
-                ("system_instruction", s(&system.join("\n\n"))),
+                ("source_messages", Arr(source_messages.to_vec())),
                 ("generation", obj(vec![])),
             ]))
         }
@@ -1157,6 +1145,7 @@ fn operation(input: &str) -> Result<Json> {
         "self_commit" => self_build::commit(&v),
         "self_resume" => self_build::resume(&v),
         "self_chain" => self_build::chain(&v, &|| false).map(|text| s(&text)),
+        #[cfg(not(target_os = "android"))]
         "rea" => rea_tool::operation(&v),
         "two_level" => two_level_operation(&v),
         "turn" => turn_operation(&v),

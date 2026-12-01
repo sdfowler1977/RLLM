@@ -14,16 +14,20 @@ if /i not "%CLIENT_VARIANT%"=="lab" if /i not "%CLIENT_VARIANT%"=="main" (
   echo Only the existing main or Lab application can be built.
   goto :refused
 )
+if not defined CLIENT_DEBUG set "CLIENT_DEBUG=0"
+if /i not "%CLIENT_DEBUG%"=="0" if /i not "%CLIENT_DEBUG%"=="1" (
+  echo CLIENT_DEBUG must be 0 or 1.
+  goto :refused
+)
+if /i "%CLIENT_DEBUG%"=="1" if /i not "%CLIENT_VARIANT%"=="lab" (
+  echo Debug packages are available only for the Lab variant.
+  goto :refused
+)
 if not defined CLIENT_JDK set "CLIENT_JDK=%project_dir%\tooling\windows\jdk-17.0.21.1+2"
 if not defined CLIENT_ANDROID set "CLIENT_ANDROID=%project_dir%\tooling\platform\android-35"
 if not defined CLIENT_TOOLS set "CLIENT_TOOLS=%project_dir%\tooling\windows\android-15"
 if not defined CLIENT_NDK set "CLIENT_NDK=%project_dir%\tooling\windows\android-ndk-r28c"
 if not defined CLIENT_SIGNING_DIR set "CLIENT_SIGNING_DIR=%project_dir%\private"
-if not defined REA_CORE set "REA_CORE=C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\service.rs"
-if not exist "%REA_CORE%" (
-  echo REA core was not found at %REA_CORE%. Set REA_CORE to the REA clone's core\service.rs.
-  goto :refused
-)
 set "PATH=%CLIENT_JDK%\bin;%PATH%"
 set "JAVA_HOME=%CLIENT_JDK%"
 set "tools=%project_dir%\output\windows-tools"
@@ -75,7 +79,7 @@ set "TEMP=%out%\tmp"
 set "manifest=%out%\AndroidManifest.xml"
 set "resource_package="
 if /i "%CLIENT_VARIANT%"=="lab" set "resource_package=--custom-package %base_package%"
-"%tools%\manifest.exe" --render %CLIENT_VARIANT% %CLIENT_VERSION_CODE% "%project_dir%\AndroidManifest.xml" "%manifest%"
+"%tools%\manifest.exe" --render %CLIENT_VARIANT% %CLIENT_VERSION_CODE% "%project_dir%\AndroidManifest.xml" "%manifest%" %CLIENT_DEBUG%
 if errorlevel 1 goto :refused
 
 rem Stage the pinned ML Kit AAR graph in an isolated build directory. The
@@ -114,9 +118,7 @@ if /i not "%CLIENT_UNSIGNED%"=="1" (
 set "ndk_bin=%CLIENT_NDK%\toolchains\llvm\prebuilt\windows-x86_64\bin"
 for %%i in ("aarch64-linux-android arm64-v8a" "x86_64-linux-android x86_64") do (
   for /f "tokens=1,2" %%a in (%%i) do (
-    rustc --edition=2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort "%REA_CORE%" -o "%out%\librea-%%b.rlib"
-    if errorlevel 1 goto :failed
-    rustc --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort --extern rea_native="%out%\librea-%%b.rlib" "%project_dir%\core\lib.rs" -o "%out%\lib-%%b.a"
+    rustc --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort "%project_dir%\core\lib.rs" -o "%out%\lib-%%b.a"
     if errorlevel 1 goto :failed
     call "%ndk_bin%\%%a26-clang.cmd" -shared -fPIC -Oz "%project_dir%\platform\jni\bridge.c" "%out%\lib-%%b.a" -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 -Wl,-z,relro,-z,now -ldl -lm -llog -o "%out%\stage\lib\%%b\libclient.so"
     if errorlevel 1 goto :failed
@@ -138,7 +140,9 @@ mkdir "%out%\pack-assets"
 copy /y "%project_dir%\notices\monitor-MIT.txt" "%out%\pack-assets\" >nul
 copy /y "%project_dir%\notices\rust-stdlib.txt" "%out%\pack-assets\" >nul
 if exist "%out%\aicore-stage\assets" xcopy /e /i /y "%out%\aicore-stage\assets\*" "%out%\pack-assets\" >nul
-"%CLIENT_TOOLS%\aapt2.exe" link -o "%out%\resources.apk" -I "%CLIENT_ANDROID%\android.jar" --manifest "%manifest%" %resource_package% -A "%out%\pack-assets" --java "%out%\gen" !resource_inputs!
+set "debug_mode="
+if /i "%CLIENT_DEBUG%"=="1" set "debug_mode=--debug-mode"
+"%CLIENT_TOOLS%\aapt2.exe" link -o "%out%\resources.apk" -I "%CLIENT_ANDROID%\android.jar" --manifest "%manifest%" --min-sdk-version 26 --target-sdk-version 35 %debug_mode% %resource_package% -A "%out%\pack-assets" --java "%out%\gen" !resource_inputs!
 if errorlevel 1 goto :failed
 rem javac argument files treat a backslash as an escape, so the list uses forward slashes.
 (for /f "delims=" %%f in ('dir /s /b /a-d "%project_dir%\platform\*.java" "%out%\gen\*.java"') do (
@@ -164,9 +168,37 @@ rem d8.bat parses %1 before forwarding to Java, so keep the response-file path u
 call "%CLIENT_TOOLS%\d8.bat" @%d8_args%
 if errorlevel 1 goto :failed
 copy /y "%out%\resources.apk" "%out%\package.apk" >nul
-copy /y "%out%\dex\classes.dex" "%out%\stage\classes.dex" >nul
 if exist "%out%\aicore-stage\lib" xcopy /e /i /y "%out%\aicore-stage\lib\*" "%out%\stage\lib\" >nul
-for %%p in (classes.dex lib\arm64-v8a\libclient.so lib\x86_64\libclient.so) do (
+set "dex_count=0"
+for %%d in ("%out%\dex\classes*.dex") do if exist "%%~fd" set /a dex_count+=1
+if !dex_count! EQU 0 (
+  echo Missing D8 dex payload: classes.dex
+  goto :failed
+)
+set "dex_entries=classes.dex"
+for /l %%n in (1,1,!dex_count!) do (
+  if %%n EQU 1 (set "dex_name=classes.dex") else set "dex_name=classes%%n.dex"
+  if not exist "%out%\dex\!dex_name!" (
+    echo Missing D8 dex payload: !dex_name!
+    goto :failed
+  )
+  for %%s in ("%out%\dex\!dex_name!") do if %%~zs EQU 0 (
+    echo Empty D8 dex payload: !dex_name!
+    goto :failed
+  )
+  copy /y "%out%\dex\!dex_name!" "%out%\stage\!dex_name!" >nul
+  if errorlevel 1 goto :failed
+  if not exist "%out%\stage\!dex_name!" (
+    echo Missing staged D8 dex payload: !dex_name!
+    goto :failed
+  )
+  for %%s in ("%out%\stage\!dex_name!") do if %%~zs EQU 0 (
+    echo Empty staged D8 dex payload: !dex_name!
+    goto :failed
+  )
+  if %%n GTR 1 set "dex_entries=!dex_entries! !dex_name!"
+)
+for %%p in (lib\arm64-v8a\libclient.so lib\x86_64\libclient.so) do (
   if not exist "%out%\stage\%%p" (
     echo Missing APK payload: %%p
     goto :failed
@@ -177,7 +209,7 @@ for %%p in (classes.dex lib\arm64-v8a\libclient.so lib\x86_64\libclient.so) do (
   )
 )
 pushd "%out%\stage"
-"%CLIENT_TOOLS%\aapt.exe" add "%out%\package.apk" classes.dex lib/arm64-v8a/libclient.so lib/x86_64/libclient.so >nul
+"%CLIENT_TOOLS%\aapt.exe" add "%out%\package.apk" !dex_entries! lib/arm64-v8a/libclient.so lib/x86_64/libclient.so >nul
 set "added=%errorlevel%"
 popd
 if not "%added%"=="0" goto :failed

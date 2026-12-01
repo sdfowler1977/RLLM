@@ -13,7 +13,15 @@ const MAX_IMAGES: usize = 10;
 const MAX_QUEUE_PER_HANDLE: usize = 512 * 1024;
 const MAX_QUEUE_TOTAL: usize = 2 * 1024 * 1024;
 const ERROR_RESERVE: usize = MAX_HANDLES * 64;
-const MAX_CONTEXT_ESTIMATE: usize = 3000;
+// Prompt API documents text input under 4,000 tokens. Keep 500 tokens of
+// input margin for tokenizer variance and tool serialization; generation
+// reserves its output independently and is clamped to the device limit.
+const MAX_CONTEXT_ESTIMATE: usize = 3500;
+const MAX_MODEL_INPUT_TOKENS: usize = 4000;
+const MEMORY_SUMMARY_MAX_CHARS: usize = 1800;
+const MEMORY_SUMMARY_MAX_MESSAGES: usize = 24;
+const MEMORY_SUMMARY_MESSAGE_CHARS: usize = 180;
+const VERBATIM_TAIL_MESSAGES: usize = 4;
 const CHUNK: i32 = 0;
 const COMPLETE: i32 = 1;
 const ERROR: i32 = 2;
@@ -33,9 +41,6 @@ pub fn images(message: &Json) -> Result<Vec<Json>> {
         Ok(value) => value.array()?,
         Err(_) => return Ok(Vec::new()),
     };
-    if list.len() > MAX_IMAGES {
-        return Err("AICore accepts at most ten images in one replay".into());
-    }
     if !list.is_empty() && field(message, "role")? != "user" {
         return Err("AICore images may only be attached to user turns".into());
     }
@@ -66,6 +71,193 @@ pub fn encoded_bytes(messages: &[Json]) -> Result<usize> {
     Ok(encoded_bytes)
 }
 
+fn compact_excerpt(value: &str, max_chars: usize) -> String {
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let length = normalized.chars().count();
+    if length <= max_chars {
+        return normalized;
+    }
+    let keep = max_chars.saturating_sub(3) / 2;
+    let prefix = normalized.chars().take(keep).collect::<String>();
+    let suffix = normalized.chars().skip(length - keep).collect::<String>();
+    format!("{prefix} … {suffix}")
+}
+
+pub fn single_turn_messages(messages: &[Json]) -> Result<Vec<Json>> {
+    single_turn_messages_level(messages, 0)
+}
+
+fn single_turn_messages_level(messages: &[Json], level: usize) -> Result<Vec<Json>> {
+    let current_index = messages.iter().rposition(|message| field(message, "role") == Ok("user"))
+        .ok_or("AICore requires a current user message")?;
+    let systems: Vec<Json> = messages.iter()
+        .filter(|message| field(message, "role") == Ok("system"))
+        .cloned()
+        .collect();
+    let conversation: Vec<&Json> = messages[..current_index].iter()
+        .filter(|message| matches!(field(message, "role"), Ok("user" | "assistant")))
+        .collect();
+    let current_message = messages[current_index].clone();
+
+    // First move the oldest verbatim tail entries into the rolling summary;
+    // if needed, then halve summary limits until the current request fits.
+    let mut tail_count = VERBATIM_TAIL_MESSAGES.saturating_sub(level).min(conversation.len());
+    loop {
+        let summary_end = conversation.len().saturating_sub(tail_count);
+        let mut max_chars = (MEMORY_SUMMARY_MAX_CHARS >> level.min(5)).max(48);
+        let mut max_messages = (MEMORY_SUMMARY_MAX_MESSAGES >> level.min(5)).max(2);
+        let mut message_chars = (MEMORY_SUMMARY_MESSAGE_CHARS >> level.min(5)).max(24);
+        loop {
+            let mut result = systems.clone();
+            let summary = rolling_summary(&conversation[..summary_end], max_chars, max_messages, message_chars);
+            if !summary.is_empty() { result.push(obj(vec![("role", s("system")), ("content", s(&summary))])); }
+            let tail = &conversation[summary_end..];
+            let mut promoted = Vec::new();
+            for message in &conversation[..summary_end] {
+                for image in images(message)? {
+                    if !tail.iter().any(|retained| images(retained).map(|items| items.iter().any(|candidate| same_image(candidate, &image))).unwrap_or(false))
+                        && !images(&current_message)?.iter().any(|candidate| same_image(candidate, &image))
+                        && !promoted.iter().any(|candidate| same_image(candidate, &image)) {
+                        promoted.push(image);
+                    }
+                }
+            }
+            result.extend(tail.iter().map(|message| (*message).clone()));
+            let mut current = current_message.clone();
+            if !promoted.is_empty() {
+                let mut attached = images(&current)?;
+                attached.extend(promoted);
+                let Obj(fields) = &mut current else { return Err("Invalid AICore current user message".into()); };
+                fields.insert("attachments".into(), Arr(attached));
+            }
+            result.push(current);
+            deduplicate_images(&mut result)?;
+            compact_historical_images(&mut result, &messages[..current_index], &messages[current_index])?;
+            if estimate_messages(&result)? <= MAX_CONTEXT_ESTIMATE { return Ok(result); }
+            if max_chars > 96 {
+                max_chars = (max_chars / 2).max(96);
+                max_messages = (max_messages / 2).max(2);
+                message_chars = (message_chars / 2).max(48);
+            } else { break; }
+        }
+        if tail_count == 0 { break; }
+        tail_count -= 1;
+    }
+    // If the minimum summary itself cannot fit the safety target, retain one
+    // compact memory note when possible. Only the actual model window is a
+    // hard stop; the local transcript remains complete in either case.
+    let mut minimal = systems;
+    if level < 6 {
+        let summary = rolling_summary(&conversation, 48 >> level.min(1), 2, 24 >> level.min(1));
+        if !summary.is_empty() { minimal.push(obj(vec![("role", s("system")), ("content", s(&summary))])); }
+    }
+    minimal.push(current_message.clone());
+    if estimate_messages(&minimal)? < MAX_MODEL_INPUT_TOKENS { return Ok(minimal); }
+    let mut last_resort: Vec<Json> = messages.iter()
+        .filter(|message| field(message, "role") == Ok("system"))
+        .cloned()
+        .collect();
+    last_resort.push(current_message);
+    Ok(last_resort)
+}
+
+fn same_image(left: &Json, right: &Json) -> bool {
+    field(left, "mime") == field(right, "mime") && field(left, "data") == field(right, "data")
+}
+
+fn deduplicate_images(messages: &mut [Json]) -> Result<()> {
+    let mut seen: Vec<Json> = Vec::new();
+    for message in messages.iter_mut().rev() {
+        let Obj(fields) = message else { continue; };
+        let Some(Arr(attachments)) = fields.get_mut("attachments") else { continue; };
+        let mut unique = Vec::new();
+        for image in attachments.drain(..) {
+            if !seen.iter().any(|previous| same_image(previous, &image)) {
+                seen.push(image.clone());
+                unique.push(image);
+            }
+        }
+        *attachments = unique;
+    }
+    Ok(())
+}
+
+fn image_totals(messages: &[Json]) -> Result<(usize, usize)> {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for message in messages {
+        for image in images(message)? {
+            count = count.checked_add(1).ok_or("AICore image count overflow")?;
+            let image_bytes = match image.get("bytes")? {
+                Num(value) => value.parse::<usize>().map_err(|_| "Invalid AICore image byte count")?,
+                _ => return Err("Invalid AICore image byte count".into()),
+            };
+            bytes = bytes.checked_add(image_bytes).ok_or("AICore image byte count overflow")?;
+        }
+    }
+    Ok((count, bytes))
+}
+
+fn compact_historical_images(projected: &mut [Json], history: &[Json], current: &Json) -> Result<()> {
+    let current_images = images(current)?;
+    let mut candidates = Vec::new();
+    for message in history {
+        for image in images(message)? {
+            if !current_images.iter().any(|current| same_image(current, &image))
+                && !candidates.iter().any(|seen| same_image(seen, &image)) {
+                candidates.push(image);
+            }
+        }
+    }
+    for candidate in candidates {
+        let (count, bytes) = image_totals(projected)?;
+        if count <= MAX_IMAGES && bytes <= MAX_IMAGE_BYTES { break; }
+        for message in projected.iter_mut() {
+            let Obj(fields) = message else { continue; };
+            let Some(Arr(attachments)) = fields.get_mut("attachments") else { continue; };
+            attachments.retain(|image| !same_image(image, &candidate));
+        }
+    }
+    Ok(())
+}
+
+fn rolling_summary(history: &[&Json], max_chars: usize, max_messages: usize, message_chars: usize) -> String {
+    let mut excerpts = Vec::new();
+    let mut used = 0usize;
+    for message in history.iter().rev().take(max_messages) {
+        let role = field(message, "role").unwrap_or("");
+        let label = if role == "assistant" { "Assistant" } else if role == "user" { "User" } else { continue };
+        let excerpt = compact_excerpt(field(message, "content").unwrap_or(""), message_chars);
+        let entry = format!("{label}: {excerpt}");
+        let added = entry.chars().count() + usize::from(!excerpts.is_empty());
+        if used.saturating_add(added) > max_chars { break; }
+        used += added;
+        excerpts.push(entry);
+    }
+    excerpts.reverse();
+    if excerpts.is_empty() { return String::new(); }
+    let omitted = history.len().saturating_sub(excerpts.len());
+    let mut summary = String::from("Rolling summary of saved on-device conversation:");
+    if omitted > 0 { summary.push_str(" Earlier details are retained in RLLM's local conversation store."); }
+    for entry in excerpts { summary.push('\n'); summary.push_str(&entry); }
+    summary
+}
+
+fn estimate_text(value: &str) -> usize {
+    let ascii = value.chars().filter(|c| c.is_ascii()).count();
+    let non_ascii = value.chars().filter(|c| !c.is_ascii()).count();
+    (ascii + 3) / 4 + non_ascii
+}
+
+fn estimate_messages(messages: &[Json]) -> Result<usize> {
+    let mut estimate = messages.len().saturating_mul(4);
+    for message in messages {
+        estimate = estimate.checked_add(estimate_text(field(message, "content")?)).ok_or("AICore context estimate overflow")?;
+        estimate = estimate.checked_add(images(message)?.len().saturating_mul(256)).ok_or("AICore context estimate overflow")?;
+    }
+    Ok(estimate)
+}
+
 struct Callback {
     kind: i32,
     text: String,
@@ -76,6 +268,8 @@ struct Entry {
     queue: VecDeque<Callback>,
     bytes: usize,
     done: bool,
+    retry_body: Option<Json>,
+    retry_level: usize,
 }
 
 #[derive(Default)]
@@ -123,6 +317,12 @@ fn event_name(kind: i32) -> Option<&'static str> {
     }
 }
 
+fn exact_count(text: &str) -> Option<usize> {
+    let suffix = text.trim().strip_prefix("AICORE_EXACT_COUNT:")?.trim_start();
+    let digits: String = suffix.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { digits.parse().ok() }
+}
+
 fn terminal(kind: i32) -> bool {
     match kind {
         COMPLETE | ERROR | STATUS | DOWNLOAD_DONE | WARMUP_DONE => true,
@@ -166,18 +366,75 @@ pub fn on_token(handle: i64, text: String, kind: i32) {
     if terminal(kind) { entry.done = true; }
 }
 
-fn preflight(body: &Json) -> Result<()> {
+// Generation controls are built as JSON numbers (generation.rs / generation_controls.rs)
+// and read by AiCore.java with optInt/getDouble/getInt, so accept the numeric
+// form here; a string form remains accepted for persisted legacy profiles.
+fn generation_number<'a>(value: &'a Json, label: &str) -> Result<&'a str> {
+    match value {
+        Num(n) => Ok(n),
+        Str(n) => Ok(n),
+        _ => Err(format!("Invalid {label}")),
+    }
+}
+
+fn apply_projection(body: &mut Json, projected: &[Json]) -> Result<()> {
+    let Obj(fields) = body else { return Err("Invalid AICore request body".into()); };
+    let mut roles = Vec::new();
+    let mut texts = Vec::new();
+    let mut image_rows = Vec::new();
+    let mut system = Vec::new();
+    for message in projected {
+        let role = field(message, "role")?;
+        let content = field(message, "content")?;
+        if role == "system" { system.push(content.to_string()); continue; }
+        roles.push(s(role));
+        texts.push(s(content));
+        image_rows.push(Arr(images(message)?));
+    }
+    fields.insert("roles".into(), Arr(roles));
+    fields.insert("texts".into(), Arr(texts));
+    fields.insert("images".into(), Arr(image_rows));
+    fields.insert("system_instruction".into(), s(&system.join("\n\n")));
+    Ok(())
+}
+
+fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
+    let tool_tokens = body.get("tools").map(|tools| (tools.string().chars().count() + 3) / 4).unwrap_or(0);
+    if let Ok(source) = body.get("source_messages").and_then(Json::array) {
+        let source = source.to_vec();
+        let mut selected = None;
+        let mut selected_level = minimum_level.min(6);
+        for level in minimum_level.min(6)..=6 {
+            let projected = if level == 0 { single_turn_messages(&source)? } else { single_turn_messages_level(&source, level)? };
+            let estimate = estimate_messages(&projected)?;
+            selected = Some(projected.clone());
+            selected_level = level;
+            if estimate.saturating_add(tool_tokens) <= MAX_CONTEXT_ESTIMATE {
+                break;
+            }
+        }
+        if let Some(projected) = selected {
+            let projected_turns = projected.iter().filter(|message| field(message, "role") != Ok("system")).count();
+            let source_systems = source.iter().filter(|message| field(message, "role") == Ok("system")).count();
+            let projected_systems = projected.iter().filter(|message| field(message, "role") == Ok("system")).count();
+            if projected_turns == 1 && projected_systems == source_systems { selected_level = 6; }
+            apply_projection(body, &projected)?;
+        }
+        if let Obj(fields) = body { fields.insert("projection_level".into(), Num(selected_level.to_string())); }
+    } else if let Obj(fields) = body {
+        fields.insert("projection_level".into(), Num("6".into()));
+    }
     let roles = body.get("roles")?.array()?;
     let texts = body.get("texts")?.array()?;
-    let generation = body.get("generation").unwrap_or(&Null);
+    let generation = body.get("generation").unwrap_or(&Null).clone();
     let has_images = body.get("images").is_ok();
     let empty_images = Vec::new();
     let images = if has_images { body.get("images")?.array()? } else { &empty_images };
     if roles.is_empty() || roles.len() != texts.len() || roles.len() > 2000 {
         return Err("AICore requires the complete ordered conversation with 1–2000 user/model turns".into());
     }
-    if roles.len() > 1 && matches!(generation.get("enable_thinking"), Ok(Bool(true))) {
-        return Err("AICore thinking mode supports single-turn requests only; this request contains multiple turns. No conversation turns were removed".into());
+    if !matches!(generation.get("enable_thinking"), Ok(Bool(true))) {
+        return Err("Gemini Nano thinking is always enabled for AICore generation".into());
     }
     if has_images && images.len() != roles.len() {
         return Err("AICore image rows must align with every conversation turn".into());
@@ -218,44 +475,55 @@ fn preflight(body: &Json) -> Result<()> {
         let non_ascii = content.chars().filter(|c| !c.is_ascii()).count();
         estimate = estimate.checked_add((ascii + 3) / 4).and_then(|n| n.checked_add(non_ascii))
             .ok_or("AICore context estimate overflow")?;
+        estimate = estimate.checked_add(turn_images.len().saturating_mul(256))
+            .ok_or("AICore context estimate overflow")?;
     }
     let system = body.get("system_instruction")?.text()?;
     let ascii = system.chars().filter(|c| c.is_ascii()).count();
     let non_ascii = system.chars().filter(|c| !c.is_ascii()).count();
     estimate = estimate.checked_add((ascii + 3) / 4).and_then(|n| n.checked_add(non_ascii))
         .ok_or("AICore context estimate overflow")?;
-    if let Ok(tools) = body.get("tools") {
-        let serialized = tools.string();
-        estimate = estimate.checked_add((serialized.chars().count() + 3) / 4)
-            .ok_or("AICore context estimate overflow")?;
+    let mut projected_bytes = system.len();
+    for (index, content) in texts.iter().enumerate() {
+        projected_bytes = projected_bytes.checked_add(content.text()?.len()).ok_or("AICore context size overflow")?;
+        if let Some(row) = images.get(index) {
+            for image in row.array()? {
+                projected_bytes = projected_bytes.checked_add(field(image, "data")?.len()).ok_or("AICore context size overflow")?;
+            }
+        }
     }
-    if estimate > MAX_CONTEXT_ESTIMATE {
-        return Err(format!("Replayed AICore context is estimated at {estimate} tokens, above RLLM's 3000-token input budget. No turns were trimmed; compact the conversation explicitly."));
+    if let Ok(limit) = body.get("context_bytes_limit") {
+        let limit = generation_number(limit, "AICore context byte budget")?.parse::<usize>().map_err(|_| "Invalid AICore context byte budget")?;
+        if projected_bytes > limit {
+            return Err(format!("Projected AICore request has {projected_bytes} UTF-8 text plus encoded image bytes, above this connection's {limit}-byte context budget."));
+        }
     }
+    if let Obj(fields) = body { fields.insert("projected_context_bytes".into(), Num(projected_bytes.to_string())); }
+    let drop_tools = estimate.saturating_add(tool_tokens) > MAX_CONTEXT_ESTIMATE && tool_tokens > 0;
     if let Ok(output) = generation.get("max_output_tokens") {
-        let output = output.text()?.parse::<usize>().map_err(|_| "Invalid AICore output-token limit")?;
+        let output = generation_number(output, "AICore output-token limit")?.parse::<usize>().map_err(|_| "Invalid AICore output-token limit")?;
         if !(1..=4096).contains(&output) {
             return Err("AICore output-token limit must be 1–4096".into());
         }
     }
     if let Ok(temperature) = generation.get("temperature") {
-        let temperature = temperature.text()?.parse::<f32>().map_err(|_| "Invalid AICore temperature")?;
+        let temperature = generation_number(temperature, "AICore temperature")?.parse::<f32>().map_err(|_| "Invalid AICore temperature")?;
         if !temperature.is_finite() || !(0.0..=1.0).contains(&temperature) {
             return Err("AICore temperature must be between 0 and 1".into());
         }
     }
     if let Ok(top_k) = generation.get("top_k") {
-        let top_k = top_k.text()?.parse::<usize>().map_err(|_| "Invalid AICore top K")?;
+        let top_k = generation_number(top_k, "AICore top K")?.parse::<usize>().map_err(|_| "Invalid AICore top K")?;
         if !(1..=64).contains(&top_k) {
             return Err("AICore top K must be between 1 and 64".into());
         }
     }
-    if let Ok(enable_thinking) = generation.get("enable_thinking") {
-        if !matches!(enable_thinking, Bool(_)) {
-            return Err("AICore enable_thinking must be a boolean".into());
-        }
+    if drop_tools {
+        if let Obj(fields) = body { fields.remove("tools"); fields.insert("tools_omitted".into(), Bool(true)); }
     }
-    if body.string().len() > MAX_REQUEST_BYTES {
+    let mut wire_body = body.clone();
+    if let Obj(fields) = &mut wire_body { fields.remove("source_messages"); fields.remove("tools_omitted"); fields.remove("context_bytes_limit"); fields.remove("projected_context_bytes"); fields.remove("projection_level"); }
+    if wire_body.string().len() > MAX_REQUEST_BYTES {
         return Err("AICore replay request exceeds 256 KiB; no conversation turns were removed".into());
     }
     Ok(())
@@ -301,20 +569,36 @@ pub fn control_effect(operation: &str) -> Result<Json> {
 }
 
 pub fn start_effect(body: Json) -> Result<Json> {
-    preflight(&body)?;
+    let mut body = body;
+    preflight(&mut body, 0)?;
     let handle = allocate()?;
-    let request = body.string();
+    let mut wire_body = body.clone();
+    if let Obj(fields) = &mut wire_body { fields.remove("source_messages"); fields.remove("tools_omitted"); fields.remove("context_bytes_limit"); fields.remove("projected_context_bytes"); fields.remove("projection_level"); }
+    let request = wire_body.string();
+    if let Ok(mut state) = callbacks().lock() {
+        if let Some(entry) = state.entries.get_mut(&handle) {
+            entry.retry_level = body.get("projection_level").and_then(Json::text).ok().and_then(|value| value.parse().ok()).unwrap_or(0);
+            entry.retry_body = Some(body.clone());
+        }
+    }
     let started = unsafe { bridge_aicore_start(handle, request.as_ptr(), request.len()) };
     if started != 0 {
         release(handle);
         return Err("AICore generation could not be scheduled".into());
     }
-    Ok(effect(handle, "model", "generate"))
+    let mut result = effect(handle, "model", "generate");
+    if body.get("tools_omitted").is_ok() {
+        if let Obj(fields) = &mut result { fields.insert("tools_omitted".into(), Bool(true)); }
+    }
+    if let Ok(value) = body.get("projected_context_bytes") {
+        if let Obj(fields) = &mut result { fields.insert("projected_context_bytes".into(), value.clone()); }
+    }
+    Ok(result)
 }
 
 pub fn operation(v: &Json) -> Result<Json> {
     let action = field(v, "op")?;
-    let handle = field(v, "handle")?.parse::<i64>().map_err(|_| "Invalid AICore callback handle")?;
+    let handle = super::aicore_callback_handle(v.get("handle").unwrap_or(&Null))?;
     match action {
         "aicore_poll" => {
             let mut state = callbacks().lock().map_err(|_| "AICore callback registry is unavailable")?;
@@ -326,6 +610,54 @@ pub fn operation(v: &Json) -> Result<Json> {
             };
             entry.bytes = entry.bytes.saturating_sub(callback.text.len());
             state.bytes = state.bytes.saturating_sub(callback.text.len());
+            if callback.kind == ERROR && exact_count(&callback.text).is_some() {
+                let count = exact_count(&callback.text).unwrap_or(4000);
+                let retry = state.entries.get_mut(&handle).and_then(|entry| {
+                    let mut body = entry.retry_body.clone()?;
+                    let level;
+                    let mut tools_omitted_now = false;
+                    if entry.retry_level < 6 {
+                        entry.retry_level += 1;
+                        level = entry.retry_level;
+                    } else if body.get("tools").map(|tools| tools.string().chars().any(|ch| !ch.is_whitespace() && ch != '[' && ch != ']')).unwrap_or(false) {
+                        if let Obj(fields) = &mut body {
+                            fields.remove("tools");
+                            fields.insert("tools_omitted".into(), Bool(true));
+                        }
+                        entry.retry_level = 7;
+                        level = 6;
+                        tools_omitted_now = true;
+                    } else {
+                        return None;
+                    }
+                    Some((body, level, tools_omitted_now))
+                });
+                if let Some((mut body, level, tools_omitted_now)) = retry {
+                    drop(state);
+                    if preflight(&mut body, level).is_ok() {
+                        let mut wire_body = body.clone();
+                        if let Obj(fields) = &mut wire_body { fields.remove("source_messages"); fields.remove("tools_omitted"); fields.remove("context_bytes_limit"); fields.remove("projected_context_bytes"); fields.remove("projection_level"); }
+                        let request = wire_body.string();
+                        if let Ok(mut state) = callbacks().lock() {
+                            if let Some(entry) = state.entries.get_mut(&handle) {
+                                entry.queue.clear(); entry.bytes = 0; entry.done = false;
+                                entry.retry_level = body.get("projection_level").and_then(Json::text).ok().and_then(|value| value.parse().ok()).unwrap_or(level);
+                                entry.retry_body = Some(body);
+                            }
+                        }
+                        if unsafe { bridge_aicore_start(handle, request.as_ptr(), request.len()) } == 0 {
+                            return Ok(obj(vec![("event", s("pending")), ("tools_omitted", Bool(tools_omitted_now))]));
+                        }
+                        release(handle);
+                        return Ok(obj(vec![("event", s("error")), ("text", s("AICore exact-count retry could not be scheduled."))]));
+                    }
+                    release(handle);
+                    return Ok(obj(vec![("event", s("error")), ("text", s("AICore input could not be compacted to fit the configured request budget."))]));
+                }
+                drop(state);
+                release(handle);
+                return Ok(obj(vec![("event", s("error")), ("text", s(&format!("AICore input remains {count} exact tokens after maximum compaction; system instructions plus the current user turn must fit under 4,000 tokens.")))]));
+            }
             let result = obj(vec![("event", s(event_name(callback.kind).unwrap_or("error"))), ("text", s(&callback.text))]);
             if terminal(callback.kind) {
                 state.entries.remove(&handle);

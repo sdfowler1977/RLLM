@@ -1289,9 +1289,13 @@ fn aicore_control_effect(st:&mut Json,operation:&str,target:&str)->Result<Json>{
     {let _=(st,operation,target);Err(super::provider::AICORE_UNAVAILABLE.into())}
 }
 fn aicore_result(st:&mut Json,inputs:&Json)->Result<Json>{
-    let handle=text(inputs,"handle").parse::<i64>().map_err(|_|"Invalid AICore callback handle")?;
+    let handle=super::aicore_callback_handle(get(inputs,"handle"))?;
     if get(st,"aicore_expected_handle")!=&Num(handle.to_string()){return Ok(Null);}
     let event=text(inputs,"event");let target=text(st,"aicore_expected_target");
+    if matches!(get(inputs,"tools_omitted"),Bool(true)){
+        put(st,"notice",s("Structured tools were left off this turn because of the on-device input budget. Waiting for Gemini Nano on this device…"));
+        return Ok(Null);
+    }
     if event=="progress"{
         let progress=parse(&text(inputs,"text")).unwrap_or(Null);let completed=number(&progress,"completed_bytes");let total=number(&progress,"total_bytes");
         let detail=if total>0{format!("AICore model download: {completed} of {total} bytes")}else{format!("AICore model download: {completed} bytes received")};
@@ -1304,6 +1308,10 @@ fn aicore_result(st:&mut Json,inputs:&Json)->Result<Json>{
     if event=="warmup_done"{
         put(st,"aicore_expected_handle",Null);put(st,"aicore_expected_target",Null);put(st,"busy",Bool(false));
         put(st,"aicore_detail",s("Gemini Nano warm-up completed. No conversation was sent."));put(st,"notice",s("Gemini Nano warm-up completed on this device."));put(st,"dialog",s("aicore_status"));return Ok(Null);
+    }
+    if event=="tools_omitted"{
+        put(st,"notice",s("Structured tools were left off this turn because of the on-device input budget. Waiting for Gemini Nano on this device…"));
+        return Ok(Null);
     }
     put(st,"aicore_expected_handle",Null);put(st,"aicore_expected_target",Null);put(st,"busy",Bool(false));
     if event=="status"{
@@ -1321,13 +1329,14 @@ fn aicore_result(st:&mut Json,inputs:&Json)->Result<Json>{
     Ok(Null)
 }
 #[cfg(target_os="android")]
-fn aicore_model_effect(st:&mut Json,index:usize,route_seat:Option<Json>,p:&Json,active:&Json,messages:&[Json],body:Json)->Result<Json>{
-    let bytes=crate::generation::content_bytes(messages)?;
+fn aicore_model_effect(st:&mut Json,index:usize,route_seat:Option<Json>,p:&Json,active:&Json,_messages:&[Json],body:Json)->Result<Json>{
     let response_policy=super::resources::policy(get(st,"device"),get(st,"resources"),st.string().len());
     if number(&response_policy,"response_bytes")<65536{return Err(format!("Model response allowance is {} bytes; 64 KiB is required. Adjust Resources or reduce conversation data.",number(&response_policy,"response_bytes")));}
-    let reminder=crate::generation::integer(p,"compaction_bytes",8*1024*1024)?.map(|n|bytes>=n).unwrap_or(false);
+    let reminder_threshold=crate::generation::integer(p,"compaction_bytes",8*1024*1024)?;
     tool_format::request_context(st,p,active);
     let mut effect=super::aicore::start_effect(body)?;
+    let bytes=match get(&effect,"projected_context_bytes"){Num(value)=>value.parse::<usize>().unwrap_or(0),_=>0};
+    let reminder=reminder_threshold.map(|n|bytes>=n).unwrap_or(false);
     let ticket=now();put(&mut effect,"model_ticket",s(&ticket));put(&mut effect,"orchestrated",Bool(orchestrated_model_call(st)));
     put(&mut effect,"stream",Bool(true));put(&mut effect,"stream_protocol",s("aicore"));put(&mut effect,"limit",Num((2*1024*1024).to_string()));
     put(st,"aicore_expected_handle",get(&effect,"handle").clone());put(st,"aicore_expected_target",s("model"));
@@ -1337,7 +1346,7 @@ fn aicore_model_effect(st:&mut Json,index:usize,route_seat:Option<Json>,p:&Json,
     put(st,"request_model",s(&text(p,"model")));put(st,"request_protocol",s("aicore"));put(st,"request_chat",get(st,"active").clone());
     put(st,"request_hosted_search",Bool(false));put(st,"request_hosted_mode",Bool(false));put(st,"hosted_received",Null);put(st,"hosted_request",Null);
     put(st,"context_reminder",if reminder{s(&format!("{bytes} UTF-8 conversation bytes reached the compaction reminder. Compact explicitly before sending a longer on-device replay."))}else{Null});
-    put(st,"busy",Bool(true));put(st,"notice",s(if reminder{"Waiting for Gemini Nano. Compaction reminder reached."}else{"Waiting for Gemini Nano on this device…"}));
+    put(st,"busy",Bool(true));put(st,"notice",s(if matches!(get(&effect,"tools_omitted"),Bool(true)){"Structured tools were left off this turn because of the on-device input budget. Waiting for Gemini Nano on this device…"}else if reminder{"Waiting for Gemini Nano. Compaction reminder reached."}else{"Waiting for Gemini Nano on this device…"}));
     put(st,"web_answer_binding",Null);put(st,"web_answer_prepare",Null);
     if let Some(seat)=route_seat{let id=get(&seat,"id").clone();let mut seats=array(st,"harness_route_seats");if !seats.iter().any(|existing|get(existing,"id")==&id){seats.push(seat);}put(st,"harness_route_seats",Arr(seats));put(st,"model_route_seat_id",id.clone());put(&mut effect,"model_route_seat_id",id);}
     let seat_id=get(st,"model_route_seat_id").clone();save_parallel_lane_route(st,&seat_id);
@@ -1441,10 +1450,11 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     // its allowed fix. The note is delivered once and then clears.
     let penalty=text(st,"tool_penalty_note");
     if !penalty.is_empty(){messages.push(obj(vec![("role",s("user")),("content",s(&penalty))]));}
+    let model_messages = &messages;
     let mut body = request(&obj(vec![
         ("protocol", s(&configured_protocol)),
         ("model", s(&text(&p, "model"))),
-        ("messages", Arr(messages.clone())),
+        ("messages", Arr(model_messages.to_vec())),
     ]))?;
     if !penalty.is_empty(){put(st,"tool_penalty_note",Null);}
     put(st, "request_native_task_tools", Bool(native_task));
@@ -1456,10 +1466,10 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         let mut tools=harness::available_tools(st,&active);
         tools.sort();tools.dedup();super::provider_calls::declare(&mut body,&protocol,&tools)?;
     }
-    generation::apply(&p,&mut body,&messages)?;
+    generation::apply(&p,&mut body,model_messages)?;
     if protocol=="aicore" {
         #[cfg(target_os="android")]
-        { return aicore_model_effect(st,index,route_seat,&p,&active,&messages,body); }
+        { return aicore_model_effect(st,index,route_seat,&p,&active,model_messages,body); }
         #[cfg(not(target_os="android"))]
         { return Err(super::provider::AICORE_UNAVAILABLE.into()); }
     }
@@ -3667,9 +3677,16 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 put(&mut next, "steps", Num("0".into()));
                 if let Some(answer)=answer_mode::local_clock(&next,&draft,has_images,inputs){
                     effect=complete_clock(&mut next,&answer)?;
-                }else if let Some(answer)=crate::rea_investigation::prepare(&mut next,&draft)?{
-                    effect=complete_investigation(&mut next,&answer)?;
-                }else{profile(&next)?;effect=parallel_or_model(&mut next)?;}
+                }else{
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        if let Some(answer)=crate::rea_investigation::prepare(&mut next,&draft)?{
+                            effect=complete_investigation(&mut next,&answer)?;
+                        }else{profile(&next)?;effect=parallel_or_model(&mut next)?;}
+                    }
+                    #[cfg(target_os = "android")]
+                    {profile(&next)?;effect=parallel_or_model(&mut next)?;}
+                }
                 st=next;
             }
             "format_correction" => {effect=tool_format::correction(&mut st)?;},
@@ -3685,8 +3702,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 effect=if get(&st,"task_run")==&Null{
                     let question=harness_rules::native_source(&st);
                     if let Some(answer)=clock_reply.then(||answer_mode::local_clock(&st,&question,false,inputs)).flatten(){complete_clock(&mut st,&answer)?}
-                    else if let Some(answer)=crate::rea_investigation::prepare(&mut st,&question)?{complete_investigation(&mut st,&answer)?}
-                    else{parallel_or_model(&mut st)?}
+                    else{
+                        #[cfg(not(target_os = "android"))]
+                        {if let Some(answer)=crate::rea_investigation::prepare(&mut st,&question)?{complete_investigation(&mut st,&answer)?}else{parallel_or_model(&mut st)?}}
+                        #[cfg(target_os = "android")]
+                        {parallel_or_model(&mut st)?}
+                    }
                 }else{
                     let index=harness::route(&st,"subagent")?;
                     model_effect_at(&mut st,index)?
@@ -3714,9 +3735,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 let question=text(&messages[index],"content");
                 let request=if let Some(answer)=answer_mode::local_clock(&next,&question,!array(&messages[index],"attachments").is_empty(),inputs){
                     complete_clock(&mut next,&answer)?
-                }else if let Some(answer)=crate::rea_investigation::prepare(&mut next,&question)?{
-                    complete_investigation(&mut next,&answer)?
-                }else{parallel_or_model(&mut next)?};
+                }else{
+                    #[cfg(not(target_os = "android"))]
+                    {if let Some(answer)=crate::rea_investigation::prepare(&mut next,&question)?{complete_investigation(&mut next,&answer)?}else{parallel_or_model(&mut next)?}}
+                    #[cfg(target_os = "android")]
+                    {parallel_or_model(&mut next)?}
+                };
                 st = next;
                 effect = request;
             }
@@ -5749,6 +5773,7 @@ fn phone_snapshot_result(st: &mut Json, output: &str) -> Result<Json> {
     Err("Conversation snapshot is not in a verifiable state. It is partial and is not reported as saved.".into())
 }
 fn validate_tool(v: &Json) -> Result<()> {
+    #[cfg(not(target_os = "android"))]
     if text(v, "tool") == "rea" {
         return crate::rea_tool::validate_proposal(v);
     }
@@ -6065,6 +6090,7 @@ pub(crate) fn workspace_task_tool(v:&Json,identity:(u64,u64),cancel:std::sync::A
 fn tool_access(v:&Json,inspection_access:operation::InspectionAccess)->Result<Json>{
     if !super::execution::scoped_token(inspection_access.cancellation_token){super::execution::reset();}
     validate_tool(v)?;
+    #[cfg(not(target_os = "android"))]
     if text(v, "tool") == "rea" {
         // Approval stored the state path here. Empty lets resolve use RLLM_REA_BIN.
         let output = crate::rea_tool::invoke(&text(v, "rea_binary"), get(v, "args"))?;

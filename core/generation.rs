@@ -50,8 +50,13 @@ fn content_bytes_for(messages:&[Json],protocol:&str)->Result<usize>{
 }
 pub fn apply(body:&mut Json,p:&Json,protocol:&str,messages:&[Json])->Result<()> {
  validate(p,protocol)?;
- let bytes=content_bytes_for(messages,protocol)?;
- if let Some(limit)=integer(p,"context_bytes",8*1024*1024)?{if bytes>limit{return Err(format!("Request has {bytes} UTF-8 text plus encoded image bytes, above this connection's {limit}-byte context budget. No messages were trimmed. Compact context explicitly or adjust this connection; the server's token capacity is unchanged."))}}
+ let limit=integer(p,"context_bytes",8*1024*1024)?;
+ if protocol=="aicore" {
+  if let Some(limit)=limit {set(body,"context_bytes_limit",Num(limit.to_string()));}
+ } else {
+  let bytes=content_bytes_for(messages,protocol)?;
+  if let Some(limit)=limit{if bytes>limit{return Err(format!("Request has {bytes} UTF-8 text plus encoded image bytes, above this connection's {limit}-byte context budget. No messages were trimmed. Compact context explicitly or adjust this connection; the server's token capacity is unchanged."))}}
+ }
  let output=integer(p,"output_tokens",i32::MAX as usize)?;
  let r=value(p,"reasoning")?;
  match protocol{
@@ -59,6 +64,6 @@ pub fn apply(body:&mut Json,p:&Json,protocol:&str,messages:&[Json])->Result<()> 
  "local"=>{let mut options=obj(vec![]);if let Some(n)=output{set(&mut options,"num_predict",Num(n.to_string()));}if let Some(n)=integer(p,"local_context_tokens",i32::MAX as usize)?{set(&mut options,"num_ctx",Num(n.to_string()));}if options!=obj(vec![]){set(body,"options",options);}if !r.is_empty(){set(body,"think",Bool(r=="local_on"));}},
  "messages"=>{if let Some(n)=output{set(body,"max_tokens",Num(n.to_string()));}if !r.is_empty(){set(body,"thinking",obj(vec![("type",s("adaptive"))]));if let Some(effort)=r.strip_prefix("messages_adaptive_"){set(body,"output_config",obj(vec![("effort",s(effort))]));}}},
   "content"=>{let mut config=obj(vec![]);if let Some(n)=output{set(&mut config,"maxOutputTokens",Num(n.to_string()));}if let Some(level)=r.strip_prefix("content_"){set(&mut config,"thinkingConfig",obj(vec![("thinkingLevel",s(level))]));}if config!=obj(vec![]){set(body,"generationConfig",config);}},
-  "aicore"=>{let mut config=obj(vec![("max_output_tokens",Num(output.unwrap_or(512).to_string()))]);if let Some(v)=value(p,"temperature")?.parse::<f32>().ok(){set(&mut config,"temperature",Num(v.to_string()));}if let Some(v)=integer(p,"top_k",64)?{set(&mut config,"top_k",Num(v.to_string()));}if r=="aicore_thinking"{set(&mut config,"enable_thinking",Bool(true));}set(body,"generation",config);},_=>{}
+   "aicore"=>{let mut config=obj(vec![("max_output_tokens",Num(output.unwrap_or(512).to_string())),("enable_thinking",Bool(true))]);if let Some(v)=value(p,"temperature")?.parse::<f32>().ok(){set(&mut config,"temperature",Num(v.to_string()));}if let Some(v)=integer(p,"top_k",64)?{set(&mut config,"top_k",Num(v.to_string()));}set(body,"generation",config);},_=>{}
  }Ok(())
 }

@@ -170,6 +170,7 @@ public final class Activity extends android.app.Activity {
     private void selectedDocumentAccess(Uri uri)throws IOException {DocumentAccess.check(uri,phoneStorageAccess,cloudStorageAccess,true);}
 
     @Override public void onCreate(Bundle bundle){super.onCreate(bundle);
+        AiCore.attach(this);
         DocumentAccess.prepareHolding(this);
         prepareWindow();
         vault=new AtomicFile(new File(getFilesDir(),"state.dat"));
