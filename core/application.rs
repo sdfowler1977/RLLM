@@ -377,14 +377,20 @@ fn new_chat(st: &mut Json) -> Result<()> {
     }
     let id = now();
     put(st, "active", s(&id));
-    replace_chat(
-        st,
-        obj(vec![
+    let connection=if array(st,"profiles").is_empty(){None}else{Some(number(st,"selected"))};
+    let default=number(st,"default_agent");
+    let preferred=connection.and_then(|index|array(st,"profiles").get(index).cloned()).and_then(|profile|text(&profile,"preferred_agent").parse::<usize>().ok()).filter(|&index|array(st,"agents").get(index).is_some());
+    let agent=preferred.unwrap_or(default);
+    let mut new=obj(vec![
             ("id", s(&id)),
             ("title", s("New conversation")),
             ("messages", Arr(vec![])),
-            ("agent_profile",Num(number(st,"agent_selected").to_string())),
-        ]),
+            ("agent_profile",Num(agent.to_string())),
+        ]);
+    if let Some(connection)=connection{put(&mut new,"primary_connection",Num(connection.to_string()));}
+    replace_chat(
+        st,
+        new,
     );
     put(st, "pending", Null);
     put(st, "proposal_batches", Null);
@@ -512,7 +518,7 @@ fn app_settings_menu() -> Json {
     menu("App settings",vec![button("Harness rules","harness_settings"),button("Permissions","permissions"),button("LLM connections","connections"),button("Files and storage","storage_settings"),button("Voice and microphone","voice_settings"),button("Appearance","appearance"),button("Resources","resources_edit"),button("Network services","services"),button("Diagnostics","observability")])
 }
 fn agent_settings_menu() -> Json {
-    menu("Agent settings",vec![button("Harness rules","harness_settings"),button("Agent profiles","agents"),button("Default models","routing"),button("Instructions and preferences","instruction_settings"),button("Skills","skills"),button("Tool access","tools")])
+    menu("Agent settings",vec![button("Default main agent","default_main_agent"),button("Harness rules","harness_settings"),button("Agent profiles","agents"),button("Default models","routing"),button("Instructions and preferences","instruction_settings"),button("Skills","skills"),button("Tool access","tools")])
 }
 fn modal(title: &str, fields: Vec<Json>, buttons: Vec<Json>) -> Json {
     obj(vec![
@@ -3145,6 +3151,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     connection_migration::apply(&mut st);
     harness_rules::adopt_current(&mut st)?;
     harness::migrate_refinement(&mut st);
+    harness::ensure_general(&mut st);
     if get(&st,"connection_revision")==&Null {
         let mut profiles=array(&st,"profiles");
         for p in &mut profiles {let endpoint=text(p,"endpoint");if text(p,"protocol")=="local"&&endpoint.trim_end_matches('/').ends_with("/v1"){let mut migrated=p.clone();put(&mut migrated,"protocol",s("chat"));if let Ok(valid)=super::provider::normalized(&migrated){*p=valid;}}}
@@ -3777,6 +3784,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     }
                 }
                 put(&mut st, "busy", Bool(false));
+                put(&mut st,"model_expected",Null);put(&mut st,"aicore_expected_handle",Null);put(&mut st,"aicore_expected_target",Null);
                 put(
                     &mut st,
                     "notice",
@@ -3949,6 +3957,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if text(get(&st,"edit"),"protocol")=="aicore"&&text(&st,"aicore_status")!="AVAILABLE"{return Err("AICore can be saved only when the device status check reports AVAILABLE. Enable AICore and download its model, then check again.".into());}
                 generation::validate(get(&st,"edit"))?;
                 let mut p = super::provider::normalized(get(&st, "edit"))?;
+                let preferred=text(get(&st,"edit"),"preferred_agent");
+                if !preferred.is_empty()&&preferred.parse::<usize>().ok().filter(|&index|index<array(&st,"agents").len()).is_none(){return Err("Choose a saved preferred main agent".into());}
+                put(&mut p,"preferred_agent",s(&preferred));
                 if text(&p,"protocol")!="aicore"{put(&mut p,"hosted_identity",super::hosted_search::identity()?);let binding=super::hosted_search::binding(&p);put(&mut p,"hosted_binding",binding);}
                 let mut list = array(&st, "profiles");
                 let i = number(&st, "edit_index");
@@ -4617,7 +4628,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             return Ok(());
                         }
                         if get(&st,"task_run")==&Null{inquiry::answer(&mut st,&reply);}
-                        if let Some(next)=harness::model_reply(&mut st,&reply)? {effect=next;return Ok(());}
+                        if let Some(next)=harness::model_reply(&mut st,&reply)? {
+                            if next==Null&&get(&st,"task_run")==&Null&&get(&st,"pending")==&Null {
+                                put(&mut st,"busy",Bool(false));put(&mut st,"model_expected",Null);put(&mut st,"aicore_expected_handle",Null);put(&mut st,"aicore_expected_target",Null);
+                            }
+                            effect=next;return Ok(());
+                        }
                         put(&mut st,"stream_text",Null);
                         if let Some(proposed) = &native_proposal {
                             append_proposal(&mut st, proposed)?;
@@ -4650,6 +4666,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         }
                         if get(&st,"pending")==&Null && get(&st,"task_run")==&Null {
                             put(&mut st,"agent_running",Bool(false));put(&mut st,"agent_pending",Bool(false));
+                            put(&mut st,"busy",Bool(false));put(&mut st,"model_expected",Null);put(&mut st,"aicore_expected_handle",Null);put(&mut st,"aicore_expected_target",Null);
                             if let Some(next)=routines::start_verify(&mut st,&reply)?{effect=next;return Ok(());}
                         }
                         if get(&st,"pending")==&Null&&boolean(get(&st, "drive"), "autosave") {
