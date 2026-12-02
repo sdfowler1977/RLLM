@@ -345,7 +345,7 @@ pub fn speech_setup(p: &Json) -> Result<SpeechSetup> {
     Ok(SpeechSetup {
         endpoint: text(p, "endpoint").to_string(),
         plain: p.get("plain") == Ok(&Bool(true)),
-        model: text(p, "model").to_string(),
+        model: safe_model(p,text(p, "model")).to_string(),
         voice_prompt: text(p, "voice_prompt").to_string(),
         role_prompt: text(p, "role_prompt").to_string(),
         authorization: authorization(p)?,
@@ -407,7 +407,31 @@ fn normalize_speech(p: &Json) -> Result<Json> {
     if out.get("oauth_enabled") == Ok(&Bool(true)) { application::oauth::validate_profile(&out)?; } else { authorization(&out)?; }
     Ok(out)
 }
+pub(crate) fn is_xai(p:&Json)->bool {
+    application::oauth::is_grok(p) || network::url(&if text(p,"endpoint").contains("://"){text(p,"endpoint").trim().to_string()}else{format!("https://{}",text(p,"endpoint").trim())},true).ok().is_some_and(|url|
+        ["api.x.ai","x.ai","cli-chat-proxy.grok.com"].iter().any(|host|url.host.eq_ignore_ascii_case(host)))
+}
+pub(crate) fn fast_model(id:&str)->bool { id.as_bytes().windows(4).any(|part|part.eq_ignore_ascii_case(b"fast")) }
+pub(crate) fn safe_model<'a>(p:&Json,id:&'a str)->&'a str {
+    if is_xai(p) && (fast_model(id) || id=="grok-build") { "grok-4.7" } else { id }
+}
+pub(crate) fn model_choices(p:&Json,ids:Vec<String>)->Vec<String> {
+    if !is_xai(p) { return ids; }
+    let ids=ids.into_iter().filter(|id|!fast_model(id)).collect::<Vec<_>>();
+    if ids.is_empty() { ["grok-4.7","grok-4.6","grok-4.5"].iter().map(|id|id.to_string()).collect() } else { ids }
+}
+pub(crate) fn migrate_xai(p:&mut Json) {
+    if !is_xai(p) { return; }
+    let model=safe_model(p,text(p,"model")).to_string();
+    let choices=p.get("model_choices").ok().and_then(|v|v.array().ok()).map(|ids|
+        model_choices(p,ids.iter().filter_map(|id|id.text().ok().map(str::to_string)).collect()));
+    if let Obj(fields)=p {
+        fields.insert("model".into(),s(&model));
+        if let Some(ids)=choices { fields.insert("model_choices".into(),Arr(ids.iter().map(|id|s(id)).collect())); }
+    }
+}
 pub fn normalized(p: &Json) -> Result<Json> {
+    let mut migrated=p.clone();migrate_xai(&mut migrated);let p=&migrated;
     let protocol = text(p, "protocol");
     if protocol == "aicore" {
         #[cfg(target_os = "android")]
@@ -577,7 +601,7 @@ pub(crate) fn model_ids(p:&Json,body:&str)->Result<Vec<String>>{
     let response=parse(body)?;
     let (key,field)=if text(p,"protocol")=="local" {("models","name")}else{("data","id")};
     let list=response.get(key)?.array()?;
-    Ok(list.iter().filter_map(|item|{let id=text(item,field);(!id.is_empty()).then(||id.to_string())}).collect())
+    Ok(model_choices(p,list.iter().filter_map(|item|{let id=text(item,field);(!id.is_empty()).then(||id.to_string())}).collect()))
 }
 pub fn probe_result(p:&Json,body:&str)->Result<String> {
     let response=parse(body)?;

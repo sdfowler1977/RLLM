@@ -983,7 +983,7 @@ fn hosted_continue_request(st:&mut Json,refreshed:bool)->Result<Json>{
  if search::deferred(st){return Err("The current request defers web search; captured evidence remains saved.".into());}
  if !harness::can_request_operations(st){return Err("This phase or exhausted operation allowance cannot continue provider search; captured evidence remains saved".into());}
  let index=number(&snapshot,"index");if !harness_rules::permits_hosted_search(st,&text(&snapshot,"endpoint")){return Err("The current harness rules require review for remote search; captured evidence remains saved.".into());}if harness_rules::model_route(st,index)?!=index{return Err("Harness model rules changed; no hosted continuation sent".into());}let p=get(&snapshot,"profile").clone();harness_rules::check(st,"model",&obj(vec![("endpoint",get(&snapshot,"endpoint").clone())]),false)?;harness_rules::check(st,"web_search",&obj(vec![]),true)?;if array(st,"profiles").get(index)!=Some(&p){return Err("The hosted connection changed; no continuation was sent".into());}
- let mut body=get(&snapshot,"body").clone();let mut messages=array(&body,"messages");let content=get(get(st,"hosted_received"),"content").clone();super::hosted_search::blocks(&content)?;messages.push(obj(vec![("role",s("assistant")),("content",content)]));put(&mut body,"messages",Arr(messages));super::hosted_search::bound_body(&body)?;
+ let mut body=get(&snapshot,"body").clone();let model=super::provider::safe_model(&p,&text(&body,"model")).to_string();put(&mut body,"model",s(&model));let mut messages=array(&body,"messages");let content=get(get(st,"hosted_received"),"content").clone();super::hosted_search::blocks(&content)?;messages.push(obj(vec![("role",s("assistant")),("content",content)]));put(&mut body,"messages",Arr(messages));super::hosted_search::bound_body(&body)?;
  let bytes=number(&snapshot,"context_bytes").checked_add(get(get(st,"hosted_received"),"content").string().len()).ok_or("Hosted context size overflow")?;hosted_budget(&p,&body,bytes)?;
  if !refreshed{if let Some(effect)=oauth::model_refresh(st,number(&snapshot,"index"),true)?{return Ok(effect);}}
  let authentication=super::provider::authorization(&p)?;let grok_headers=oauth::model_headers(&p);let mut headers=vec![("Accept","application/json".into()),("Content-Type","application/json; charset=utf-8".into()),("anthropic-version","2023-06-01".into())];if let Some((name,value))=&authentication{headers.push((name.as_str(),value.clone()));}for (name,value) in &grok_headers{headers.push((name.as_str(),value.clone()));}
@@ -1153,6 +1153,7 @@ fn adopt_loaded_model(st: &mut Json, error: &str) -> Result<Option<Json>> {
     let index = number(st, "request_index");
     let mut profiles = array(st, "profiles");
     let Some(profile) = profiles.get_mut(index) else { return Ok(None); };
+    let served=super::provider::safe_model(profile,&served).to_string();
     if text(profile, "model") == served { return Ok(None); }
     put(profile, "model", s(&served));
     put(st, "profiles", Arr(profiles));
@@ -1369,6 +1370,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         .get(index)
         .cloned()
         .ok_or("Server profile unavailable")?;
+    super::provider::migrate_xai(&mut p);
     super::hosted_search::validate(&p)?;
     put(st,"request_index",Num(index.to_string()));
     if get(st,"task_run")!=&Null{let mut run=get(st,"task_run").clone();put(&mut run,"connection",Num(index.to_string()));put(st,"task_run",run);}
@@ -4238,7 +4240,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     }
                     "connection_test" => {
                         let p=profile(&st)?;let result=super::provider::probe_result(&p,&body)?;
-                        if oauth::is_grok(&p){
+                        if super::provider::is_xai(&p){
                             let ids=super::provider::model_ids(&p,&body)?;
                             if !ids.is_empty(){let mut list=array(&st,"profiles");let index=harness::route(&st,"primary")?;
                                 put(&mut list[index],"model_choices",Arr(ids.iter().map(|id|s(id)).collect()));put(&mut st,"profiles",Arr(list));}

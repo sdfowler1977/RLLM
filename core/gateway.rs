@@ -135,7 +135,7 @@ pub fn incoming(v: &Json) -> Result<Json> {
         let global=super::application::gateway_policy_current(config)?;if let Err(reason)=super::application::gateway_policy_check(&global,"observation",&obj(vec![])){return Ok(error(400,&reason));}
         let mut models = BTreeMap::new();
         for p in profiles {
-            let id = text(p, "model");
+            let id = super::provider::safe_model(p,&text(p, "model")).to_string();
             models.entry(id.clone()).or_insert(obj(vec![
                 ("id", s(&id)),
                 ("object", s("model")),
@@ -175,10 +175,11 @@ pub fn incoming(v: &Json) -> Result<Json> {
         return Ok(error(400, "This checkpoint supports stream:false only"));
     }
     let model = field(&body, "model")?;
-    let profile = match profiles.iter().find(|p| text(p, "model") == model) {
+    let profile = match profiles.iter().find(|p| text(p, "model") == model || super::provider::safe_model(p,&text(p,"model")) == model) {
         Some(p) => p,
         None => return Ok(error(404, "Model is not configured in a server profile")),
     };
+    let model=super::provider::safe_model(profile,model);
     let protocol = field(profile, "protocol")?;
     let endpoint=text(profile,"endpoint").replace("{model}",&network::encoded(model));
     let global=super::application::gateway_policy_current(config)?;if let Err(reason)=super::application::gateway_policy_check(&global,"model",&obj(vec![("endpoint",s(&endpoint))])){return Ok(error(400,&reason));}

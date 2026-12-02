@@ -144,7 +144,7 @@ fn ensure_grok(st:&mut Json)->Result<usize>{
  let index=if let Some(index)=found{
   let mut p=list[index].clone();put(&mut p,"oauth",grok_oauth());
   if text(&p,"endpoint").trim().is_empty(){put(&mut p,"endpoint",s("https://cli-chat-proxy.grok.com/v1/chat/completions"));}
-  if text(&p,"model").trim().is_empty()||text(&p,"model")=="grok-build"{put(&mut p,"model",s("grok-4.7"));}
+  if text(&p,"model").trim().is_empty()||text(&p,"model")=="grok-build"||crate::provider::fast_model(&text(&p,"model")){put(&mut p,"model",s("grok-4.7"));}
   if text(&p,"name").trim().is_empty(){put(&mut p,"name",s("Grok"));}
   if text(&p,"protocol").trim().is_empty(){put(&mut p,"protocol",s("chat"));}
   list[index]=finish_profile(&p)?;index

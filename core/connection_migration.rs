@@ -39,6 +39,7 @@ fn binding(v:&mut Json,old:&str,prior:&Json,current:&Json){
  }
 }
 fn hosted_mode(v:&mut Json){
+ crate::provider::migrate_xai(v);
  const STORED:[(&str,&str);4]=[
   ("minimax_messages_v1",crate::hosted_search::MODE),
   ("messages_search_v1",crate::hosted_search::MODE),
