@@ -5239,6 +5239,13 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     if text(&array(&st,"profiles")[i],"protocol")=="aicore"&&!cfg!(target_os="android"){return Err(super::provider::AICORE_UNAVAILABLE.into());}
                     if text(&array(&st,"profiles")[i],"protocol")=="aicore"&&text(&st,"aicore_status")!="AVAILABLE"{return Err("AICore is not currently available on this device. Check AICore status before selecting the profile.".into());}
                     select_primary(&mut st, i)?;
+                    let mut current = chat(&st);
+                    if current != Null {
+                        let preferred=text(&array(&st,"profiles")[i],"preferred_agent").parse::<usize>().ok().filter(|&index|array(&st,"agents").get(index).is_some());
+                        let agent=preferred.unwrap_or_else(||number(&st,"default_agent"));
+                        put(&mut current, "agent_profile", Num(agent.to_string()));
+                        replace_chat(&mut st, current);
+                    }
                     put(&mut st,"dialog",Null);
                     put(&mut st, "notice", s(""));
                     put(&mut st,"notice_error",Bool(false));
