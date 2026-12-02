@@ -1078,6 +1078,10 @@ fn operation(input: &str) -> Result<Json> {
 
     let v = parse(input)?;
     match field(&v, "op")? {
+        "reconstruction_tools" => evidence_bundle::operation(&v),
+        name if evidence_bundle::TOOLS.contains(&name) => evidence_bundle::operation(&v),
+        "tool" if evidence_bundle::TOOLS.contains(&field(&v, "tool")?) =>
+            evidence_bundle::call(field(&v, "tool")?, v.get("args")?),
         "stream_open" | "stream_feed" | "stream_finish" | "stream_close" | "stream_control_ack" | "stream_control_probe" | "stream_abandon" | "stream_suspend" | "stream_resume" | "stream_resume_close" | "stream_resume_probe" | "stream_resume_summary" | "stream_prepare" | "stream_open_cleanup" | "stream_owner_cancel" => stream::operation(&v),
         #[cfg(target_os = "android")]
         "aicore_poll" | "aicore_close" | "aicore_cancel" => aicore::operation(&v),
