@@ -1598,6 +1598,9 @@ pub fn operation(v: &Json) -> Result<Json> {
             transfer.control_pending.remove(&ticket);transfer.cursor_commit();return Ok(obj(vec![("complete",Bool(transfer.framed()))]));
         }
         if action == "stream_finish" {
+            if !transfer.mcp && network::redirect_location(&transfer.raw)?.is_some(){
+                return Ok(obj(vec![("data",s(&network::b64(&transfer.raw)))]));
+            }
             transfer.observed_eof=v.get("eof")==Ok(&Bool(true));
             if transfer.server_stream&&!transfer.framed()&&v.get("eof")!=Ok(&Bool(true)){return Err("Close-delimited MCP server stream requires observed EOF".into());}
             let body = transfer.finish()?;

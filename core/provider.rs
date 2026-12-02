@@ -439,6 +439,7 @@ pub fn normalized(p: &Json) -> Result<Json> {
     } else {
         format!("{}://{}", if plain { "http" } else { "https" }, input)
     };
+    if endpoint.trim_end_matches('/')=="https://x.ai/v1" { endpoint="https://api.x.ai/v1".into(); }
     let parsed = network::url(&endpoint.replace("{model}", "model"), plain)?;
     let suffix = match (protocol, parsed.path.trim_end_matches('/')) {
         ("chat", "") => Some("/v1/chat/completions"),
@@ -566,9 +567,17 @@ pub fn probe(p: &Json) -> Result<Json> {
     let auth=authorization(p)?;
     let mut headers=vec![("Accept","application/json".into())];
     if let Some((name,value))=&auth {headers.push((name.as_str(),value.clone()));}
+    let extra=application::oauth::model_headers(p);
+    for (name,value) in &extra {headers.push((name.as_str(),value.clone()));}
     let mut effect=network::wire(&format!("{prefix}{replacement}"),p.get("plain")==Ok(&Bool(true)),"GET","",headers)?;
     if let Obj(fields)=&mut effect {fields.insert("kind".into(),s("network"));fields.insert("purpose".into(),s("connection_test"));}
     Ok(effect)
+}
+pub(crate) fn model_ids(p:&Json,body:&str)->Result<Vec<String>>{
+    let response=parse(body)?;
+    let (key,field)=if text(p,"protocol")=="local" {("models","name")}else{("data","id")};
+    let list=response.get(key)?.array()?;
+    Ok(list.iter().filter_map(|item|{let id=text(item,field);(!id.is_empty()).then(||id.to_string())}).collect())
 }
 pub fn probe_result(p:&Json,body:&str)->Result<String> {
     let response=parse(body)?;

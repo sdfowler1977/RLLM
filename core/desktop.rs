@@ -853,6 +853,7 @@ fn read_provider_response(
     let mut chunk = [0u8; 8192];
     let mut offset = 0;
     let mut interim = 0;
+    let mut retry_failure = None;
     let status = loop {
         if let Some(end) = network::response_head_end(&response[offset..]).map_err(ExchangeFailure::permanent)? {
             let end = offset + end;
@@ -869,7 +870,7 @@ fn read_provider_response(
                             retry_after = retry_after.max(provider_retry_after(value));
                         }
                     }
-                    return Err(ExchangeFailure {
+                    retry_failure = Some(ExchangeFailure {
                         message: format!("HTTP {status}"),
                         retry: Some(match retry_after {
                             Some(delay) => RetryDelay::After(delay),
@@ -900,7 +901,7 @@ fn read_provider_response(
         }
         response.extend_from_slice(&chunk[..read]);
     };
-    if streaming {
+    if streaming && retry_failure.is_none() {
         let mut stream = std::io::Cursor::new(response).chain(stream);
         return read_stream(&mut stream, effect, heard, deadline).map_err(ExchangeFailure::response);
     }
@@ -921,6 +922,11 @@ fn read_provider_response(
         }
         framing.feed(&chunk[..read]).map_err(ExchangeFailure::response)?;
         response.extend_from_slice(&chunk[..read]);
+    }
+    if network::redirect_location(&response).map_err(ExchangeFailure::response)?.is_some(){return Ok(response);}
+    if let Some(mut failure)=retry_failure {
+        failure.message=network::decoded_bytes(&response).err().unwrap_or_else(||format!("HTTP {status}"));
+        return Err(failure);
     }
     let (_, body) = network::decoded_bytes(&response).map_err(ExchangeFailure::response)?;
     if let Some(message) = network::provider_error_body(&body) {

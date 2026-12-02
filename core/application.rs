@@ -3159,6 +3159,13 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     }
     let mut inputs_owned=get(v,"inputs").clone();
     let requested_action=field(v,"action")?;
+    let mut parallel_redirect=Null;
+    if requested_action=="parallel_result" && (crate::verifier::expects_parallel(&st,&inputs_owned)
+        || get(&st,"consult_batch")!=&Null && text(get(&st,"consult_batch"),"id")==text(&inputs_owned,"consult") && text(get(&st,"consult_batch"),"chat")==text(&st,"active")) {match network::http_redirect::parallel_response(&text(v,"root"),&inputs_owned){
+        Some(network::http_redirect::ParallelResponse::Retry(next))=>parallel_redirect=next,
+        Some(network::http_redirect::ParallelResponse::Complete(merged))=>inputs_owned=merged,
+        None=>{}
+    }}
     if matches!(requested_action,"network_result"|"failure")&&text(&inputs_owned,"purpose")=="model"&&text(&st,"request_protocol")=="aicore"&&get(&st,"aicore_expected_handle")!=&Null&&get(&st,"aicore_expected_handle")==get(&inputs_owned,"handle")&&!text(&st,"model_expected").is_empty(){put(&mut inputs_owned,"model_ticket",s(&text(&st,"model_expected")));}
     let inputs = &inputs_owned;
     let callback_original=st.clone();
@@ -3349,6 +3356,21 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     let mut effect = if metadata_cancel || app_navigation_cancel {obj(vec![("kind",s("cancel"))])}else{Null};
     let mut format_error_received=false;
     let result = (|| -> Result<()> {
+        if parallel_redirect!=Null{effect=parallel_redirect.clone();put(&mut st,"busy",Bool(true));return Ok(());}
+        if action=="failure"{network::http_redirect::forget(&text(v,"root"),Some(inputs));}
+        if matches!(action,"cancel"|"resume"|"oauth_cancel"){network::http_redirect::forget(&text(v,"root"),None);}
+        if action=="network_result" && network::http_redirect::eligible(inputs) {
+            let ordinary;
+            let raw=if let Some(bytes)=provider_bytes{bytes}else{ordinary=network::unbase64(&text(inputs,"data"))?;&ordinary};
+            let redirected=match network::http_redirect::response(&text(v,"root"),inputs,raw){
+                Ok(next)=>next,
+                Err(error)=>{if text(inputs,"purpose")=="model"{release_model_route_seat(&mut st);if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}}return Err(error);}
+            };
+            if let Some(next)=redirected {
+                if text(inputs,"purpose")=="model"{put(&mut st,"model_expected",get(&callback_original,"model_expected").clone());}
+                put(&mut st,"busy",Bool(true));effect=next;return Ok(());
+            }
+        }
         if action=="self_commit_review"{let mut request=inputs.clone();put(&mut request,"root",get(v,"root").clone());effect=self_build::orchestrator_commit_permit(&st,&request)?;return Ok(());}
         if get(&st,"media_expected")!=&Null&&!media_callback&&!matches!(action,"media_record_stop"|"voice_stop"|"voice_suspend"|"cancel"|"resume"|"capture"|"viewport"|"status"|"phone_access_status"){return Err("Finish or cancel the current media capture first".into());}
         if voice::handles(action){effect=voice::event(&mut st,action,inputs)?;return Ok(());}
@@ -4216,6 +4238,11 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     }
                     "connection_test" => {
                         let p=profile(&st)?;let result=super::provider::probe_result(&p,&body)?;
+                        if oauth::is_grok(&p){
+                            let ids=super::provider::model_ids(&p,&body)?;
+                            if !ids.is_empty(){let mut list=array(&st,"profiles");let index=harness::route(&st,"primary")?;
+                                put(&mut list[index],"model_choices",Arr(ids.iter().map(|id|s(id)).collect()));put(&mut st,"profiles",Arr(list));}
+                        }
                         put(&mut st,"notice",s(&result));put(&mut st,"dialog",s("status"));
                     }
                     "drive_update_read" => {
@@ -5534,6 +5561,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         return event(&obj(vec![("state",st),("action",s("approve_matching_rule")),("inputs",obj(vec![])),("root",get(v,"root").clone())]));
     }
     inquiry::track(&mut st,&effect);inquiry::reconcile(&st);
+    if matches!(action,"network_result"|"parallel_result") && parallel_redirect==Null{network::http_redirect::forget(&text(v,"root"),Some(inputs));}
+    network::http_redirect::track(&text(v,"root"),&effect);
     let display = ui(&st);
     Ok(obj(vec![
         ("state", st),

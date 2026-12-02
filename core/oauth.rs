@@ -17,6 +17,7 @@ static FLOWS:OnceLock<Mutex<BTreeMap<String,Flow>>>=OnceLock::new();
 static RENEWALS:OnceLock<Mutex<BTreeMap<String,(String,Instant)>>>=OnceLock::new();
 static LOOPBACK:OnceLock<Mutex<BTreeMap<String,String>>>=OnceLock::new();
 const GROK_CLIENT:&str="b1a00492-073a-47ea-816f-4c329264a828";
+pub(crate) fn is_grok(p:&Json)->bool{text(get(p,"oauth"),"client_id")==GROK_CLIENT||text(get(p,"oauth"),"provider")=="xai"}
 fn flows()->&'static Mutex<BTreeMap<String,Flow>>{FLOWS.get_or_init(||Mutex::new(BTreeMap::new()))}
 fn loopback_returns()->&'static Mutex<BTreeMap<String,String>>{LOOPBACK.get_or_init(||Mutex::new(BTreeMap::new()))}
 fn epoch()->Result<u64>{SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs()).map_err(|_|"System clock is before the supported epoch".into())}
@@ -92,7 +93,7 @@ pub(super) fn removed(st:&mut Json,deleted:usize){
  if let Ok(mut map)=loopback_returns().lock(){for key in &doomed{map.remove(key);}}
  if doomed.iter().any(|key|key==&ticket){put(st,"oauth_pending",Null);put(st,"oauth_expected",Null);put(st,"busy",Bool(false));}
 }
-pub(super) fn model_headers(p:&Json)->Vec<(String,String)>{
+pub(crate) fn model_headers(p:&Json)->Vec<(String,String)>{
  if text(get(p,"oauth"),"provider")=="xai"&&boolean(p,"oauth_enabled"){vec![("X-XAI-Token-Auth".into(),"xai-grok-cli".into())]}else{vec![]}
 }
 pub(super) fn reconcile(st:&mut Json,action:&str){let ticket=owner(st);if ticket.is_empty(){return;}let valid=flows().lock().ok().and_then(|held|held.get(&ticket).map(|f|(f.target,f.binding.clone(),f.phase.clone(),f.created.elapsed(),f.device.as_ref().is_some_and(|d|d.expired()))));let Some((index,bound,phase,age,expired))=valid else{put(st,"oauth_expected",Null);return};let changed=current(st,index).map(|p|flow_binding(st,index,&p)!=bound).unwrap_or(true);if changed||expired||age>Duration::from_secs(600)||["cancel","oauth_cancel"].contains(&action)||((phase=="browser"||phase=="device_wait")&&(boolean(st,"busy")||text(st,"dialog")!=if phase=="browser"{"oauth_wait"}else{"oauth_device"})){interrupt(st);}}
@@ -139,17 +140,17 @@ fn finish_profile(p:&Json)->Result<Json>{let mut p=crate::provider::normalized(p
 fn ensure_grok(st:&mut Json)->Result<usize>{
  if interaction::locked(st){return Err("Finish or cancel the current operation before changing authorization".into());}
  let mut list=array(st,"profiles");
- let found=list.iter().position(|p|text(get(p,"oauth"),"client_id")==GROK_CLIENT||text(get(p,"oauth"),"provider")=="xai");
+ let found=list.iter().position(is_grok);
  let index=if let Some(index)=found{
   let mut p=list[index].clone();put(&mut p,"oauth",grok_oauth());
   if text(&p,"endpoint").trim().is_empty(){put(&mut p,"endpoint",s("https://cli-chat-proxy.grok.com/v1/chat/completions"));}
-  if text(&p,"model").trim().is_empty(){put(&mut p,"model",s("grok-build"));}
+  if text(&p,"model").trim().is_empty()||text(&p,"model")=="grok-build"{put(&mut p,"model",s("grok-4.7"));}
   if text(&p,"name").trim().is_empty(){put(&mut p,"name",s("Grok"));}
   if text(&p,"protocol").trim().is_empty(){put(&mut p,"protocol",s("chat"));}
   list[index]=finish_profile(&p)?;index
  }else{
   if list.len()>=32{return Err("Maximum 32 connections".into());}
-  list.push(finish_profile(&obj(vec![("name",s("Grok")),("protocol",s("chat")),("endpoint",s("https://cli-chat-proxy.grok.com/v1/chat/completions")),("model",s("grok-build")),("oauth",grok_oauth())]))?);
+  list.push(finish_profile(&obj(vec![("name",s("Grok")),("protocol",s("chat")),("endpoint",s("https://cli-chat-proxy.grok.com/v1/chat/completions")),("model",s("grok-4.7")),("oauth",grok_oauth())]))?);
   list.len()-1
  };
  put(st,"profiles",Arr(list));select_primary(st,index)?;select_target(st,Target::Model(index));put(st,"form_inputs",Null);put(st,"capability_mode",s("assisted"));Ok(index)

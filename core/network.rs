@@ -1,4 +1,18 @@
 use super::*;
+#[path="http_redirect.rs"] pub(crate) mod http_redirect;
+pub(crate) fn redirect_location(raw:&[u8])->Result<Option<(u16,String)>>{
+    let (head,start)=scan_response_head(raw)?;
+    if (100..200).contains(&head.code){return redirect_location(&raw[start..]);}
+    if !matches!(head.code,301|302|303|307|308){return Ok(None);}
+    decoded_bytes_with_interim(raw,0,head.code,false,true)?;
+    let header=std::str::from_utf8(&raw[..start]).map_err(|_|"Invalid response headers")?;
+    let mut location=None;
+    for line in header.split("\r\n").skip(1).filter(|s|!s.is_empty()){
+        let(name,value)=response_field(line)?;
+        if name.eq_ignore_ascii_case("location"){location=Some(value.to_string());}
+    }
+    Ok(Some((head.code,location.ok_or("HTTP redirect has no Location")?)))
+}
 #[derive(Clone)]
 pub struct Url {
     pub tls: bool,
@@ -265,6 +279,29 @@ fn not_found_target(method: &str, path: &str) -> bool {
         && !path.contains(['?', '#', '@', ' '])
         && path.bytes().all(|byte| byte.is_ascii_graphic())
 }
+pub(crate) fn http_error(code:u16,body:&[u8])->String {
+    fn get<'a>(v:&'a Json,k:&str)->&'a Json{v.get(k).unwrap_or(&Null)}
+    let raw=String::from_utf8_lossy(body);
+    let parsed=parse(&raw).ok();
+    let message=parsed.as_ref().and_then(|v|{
+        [get(get(v,"error"),"message"),get(v,"message"),get(v,"detail"),get(v,"error")]
+            .into_iter().find_map(|v|if let Str(v)=v{Some(v.as_str())}else{None})
+    }).unwrap_or(&raw);
+    let message=http_redirect::redact_known(message);
+    let mut words=Vec::new();let mut hide=false;
+    for word in message.split_whitespace(){
+        let lower=word.to_ascii_lowercase();
+        let label=["bearer","basic","authorization","api_key","api-key","apikey","access_token","refresh_token","client_secret","password","token","secret","credential"].iter().any(|key|lower.trim_matches(|c:char|!c.is_ascii_alphanumeric()&&c!='_'&&c!='-')==*key);
+        let assigned=["token=","token:","key=","key:","secret=","password=","authorization:"].iter().any(|key|lower.contains(key));
+        let opaque=word.split(|c:char|!c.is_ascii_alphanumeric()&&!"-_.+/=".contains(c)).any(|part|part.len()>=24)
+            ||lower.starts_with("sk-")||lower.starts_with("xai-")||lower.starts_with("eyj");
+        words.push(if hide||assigned||opaque{"[redacted]".to_string()}else{word.chars().filter(|c|!c.is_control()&&!matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).collect()});
+        hide=label||assigned;
+    }
+    let excerpt=words.join(" ").chars().take(300).collect::<String>();
+    let detail=if excerpt.is_empty(){".".to_string()}else{format!(": {excerpt}{}",if excerpt.ends_with(['.','!','?']){""}else{"."})};
+    format!("HTTP {code}{detail} Check server address, credentials, model and permissions.")
+}
 fn provider_error_text(body: &[u8]) -> Option<String> {
     if body.is_empty() || body.len() > 1024 { return None; }
     let text = std::str::from_utf8(body).ok()?;
@@ -279,7 +316,7 @@ fn provider_error_text(body: &[u8]) -> Option<String> {
     if message.is_empty() || message.len() > 240 || message.chars().any(char::is_control) { return None; }
     let lower = message.to_ascii_lowercase();
     if lower.contains("bearer ") || lower.contains("authorization:") { return None; }
-    Some(message.to_string())
+      Some(http_redirect::redact_known(message))
 }
 fn provider_not_found(body: &[u8]) -> String {
     let mut message = "HTTP 404. Check server address, credentials, model and permissions.".to_string();
@@ -298,7 +335,7 @@ pub(crate) fn name_not_found(error: &str, method: &str, path: &str) -> String {
     let digits = rest.bytes().take_while(|byte| byte.is_ascii_digit()).count();
     if &rest[..digits] != "404" { return error.to_string(); }
     let after = &rest[digits..];
-    if !after.starts_with(TAIL) { return error.to_string(); }
+    if !after.starts_with(TAIL) && !(after.starts_with(": ") && after.contains(&TAIL[2..])) { return error.to_string(); }
     format!("HTTP 404 {method} {path}{after}")
 }
 /// The one model id a 404 names as currently loaded, when the sentence does.
@@ -775,18 +812,11 @@ fn decoded_bytes_with_interim(bytes: &[u8], interim_count: u8, allowed_error: u1
     if code == 304 {
         return Err("HTTP 304: server returned representation metadata.".into());
     }
-    if (300..400).contains(&code) {
-        return Err(format!(
-            "HTTP {code}: redirects are not followed; enter the final server address"
-        ));
-    }
     if !(200..300).contains(&code) && (allowed_error == 0 || code != allowed_error) {
         if provider_stream && code == 404 {
             return Err(provider_not_found(&out));
         }
-        return Err(format!(
-            "HTTP {code}. Check server address, credentials, model and permissions."
-        ));
+        return Err(http_error(code, &out));
     }
     Ok((code, out))
 }
