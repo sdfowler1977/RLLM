@@ -146,11 +146,45 @@ fn connection_cooling(st:&Json,connection:usize,now:u64)->bool{
 fn failed_in_route(failed:&[Json],connection:usize)->bool{
  let key=Num(connection.to_string());failed.contains(&key)||failed.iter().any(|entry|matches!(entry,Obj(_))&&number(entry,"connection")==connection&&number(entry,"cooldown_until") as u64>epoch_seconds())
 }
+fn request_role(st:&Json)->String{let role=text(st,"harness_request_role");if !role.is_empty(){role}else if get(st,"task_run")!=&Null||boolean(st,"parallel_lane"){"subagent".into()}else{"primary".into()}}
+fn profile_entries(st:&Json)->Vec<Json>{if boolean(st,"consult_plain"){vec![s("primary")]}else{harness::agent_models(&active(st))}}
+pub(super) fn connection_unavailable(st:&Json,index:usize,role:&str)->Option<String>{
+ let profiles=array(st,"profiles");let Some(p)=profiles.get(index)else{return Some(format!("Connection {index} no longer exists"));};
+ let label=harness::connection_status_label(st,p);
+ if matches!(role,"primary"|"subagent")&&!super::provider::allows(p,role){return Some(format!("{label} is set to {}",if role=="primary"{"sub-agent only"}else{"primary agent only"}));}
+ if text(p,"protocol")=="aicore"&&(!cfg!(target_os="android")||text(st,"aicore_status")!="AVAILABLE"){return Some(format!("{label} is unavailable for this turn"));}
+ None
+}
+/// Project a profile's ordered entries into the existing pool selector. Nothing
+/// here is persisted: unavailable connections remain in the saved profile.
+fn profile_pools(st:&Json,fallback:usize,all:Vec<Json>)->Vec<Json>{
+ let agent=active(st);let models=profile_entries(st);
+ if !models.iter().any(|model|model.text().ok().is_some_and(|raw|raw!="primary"&&!raw.is_empty())){return all;}
+ let profiles=array(st,"profiles");let mut ordered=vec![];
+ let (wanted_role,wanted_sub)=requested_binding(st);
+ for model in models{
+  let Some(connection)=model.text().ok().and_then(|raw|if raw=="primary"{harness::chat_connection(st).or(Some(fallback))}else{raw.parse().ok()})else{continue;};
+  let Some(profile)=profiles.get(connection)else{continue;};
+  let matching=all.iter().filter(|pool|enabled(pool)&&hierarchy_rank(pool,&wanted_role,&wanted_sub).is_some()&&(
+   number(pool,"connection")==connection&&get(pool,"profile")==&profile_identity(profile)
+   ||get(pool,"agent_profile")!=&Null&&array(st,"agents").get(number(pool,"agent_profile")).is_some_and(|bound|bound==&agent)&&harness::agent_connection(&agent)==Some(number(pool,"connection"))&&profiles.get(number(pool,"connection")).is_some_and(|first|get(pool,"profile")==&profile_identity(first))
+  )).collect::<Vec<_>>();
+  if matching.is_empty(){
+   ordered.push(obj(vec![("connection",Num(connection.to_string())),("profile",profile_identity(profile)),("role",s("any")),("count",Num(super::provider::streams(profile).to_string()))]));
+  }else{for pool in matching{let mut pool=pool.clone();put(&mut pool,"agent_profile",Null);put(&mut pool,"connection",Num(connection.to_string()));put(&mut pool,"profile",profile_identity(profile));let count=number(&pool,"count").min(super::provider::streams(profile));put(&mut pool,"count",Num(count.to_string()));ordered.push(pool);}}
+ }
+ ordered
+}
 fn selected_connection(st:&Json,pool:&Json)->Option<(usize,Option<usize>)>{
  let agents=array(st,"agents");let agent_profile=if get(pool,"agent_profile")==&Null{None}else{Some(number(pool,"agent_profile"))};
  let connection=if let Some(index)=agent_profile{
   let agent=agents.get(index)?;let (ar,asub)=normalize_role_binding_read(&text(agent,"role"),&text(agent,"sub_role"));let (pr,psub)=pool_binding(pool);
-  if ar!=pr||asub!=psub{return None;}harness::agent_connection(agent)?
+  if ar!=pr||asub!=psub{return None;}
+  let saved=harness::agent_connection(agent)?;let profiles=array(st,"profiles");
+  if get(pool,"profile")!=&profile_identity(profiles.get(saved)?){return None;}
+  let failed=array(st,"harness_failed_connections");let now=epoch_seconds();
+  let candidates=harness::agent_models(agent).iter().filter_map(|model|model.text().ok().and_then(|raw|if raw=="primary"{harness::chat_connection(st)}else{raw.parse().ok()})).filter(|&connection|connection_unavailable(st,connection,&request_role(st)).is_none()&&!failed_in_route(&failed,connection)&&!connection_cooling(st,connection,now)).collect::<Vec<_>>();
+  return candidates.iter().copied().find(|&connection|seat_used(st,connection)<number(pool,"count").min(super::provider::streams(&profiles[connection]))).or_else(||candidates.first().copied()).map(|connection|(connection,agent_profile));
  }else{number(pool,"connection")};
  let profiles=array(st,"profiles");let p=profiles.get(connection)?;
  if get(pool,"profile")!=&profile_identity(p){return None;}
@@ -183,7 +217,9 @@ fn same_model_backup_route(st:&Json,fallback:usize,all:&[Json])->Option<RoutePic
  if healthy>0&&healthy==full{Some(RoutePick::AllBusy)}else{None}
 }
 fn choose_model_route(st:&Json,fallback:usize)->Result<RoutePick>{
- version(st,true)?;let all=rows(st,"pools");if let Some(backup)=same_model_backup_route(st,fallback,&all){return Ok(backup);}if !all.iter().any(enabled){return Ok(if connection_cooling(st,fallback,epoch_seconds())||failed_in_route(&array(st,"harness_failed_connections"),fallback){RoutePick::Unavailable}else{RoutePick::Selected{connection:fallback,agent_profile:None,reserve:false}});}
+ version(st,true)?;let saved=rows(st,"pools");let explicit=profile_entries(st).iter().any(|model|model.text().ok().is_some_and(|raw|raw!="primary"&&!raw.is_empty()));let all=profile_pools(st,fallback,saved);
+ if !explicit{if let Some(backup)=same_model_backup_route(st,fallback,&all){return Ok(backup);}}
+ if !all.iter().any(enabled){return Ok(if explicit||connection_unavailable(st,fallback,&request_role(st)).is_some()||connection_cooling(st,fallback,epoch_seconds())||failed_in_route(&array(st,"harness_failed_connections"),fallback){RoutePick::Unavailable}else if seat_used(st,fallback)>=array(st,"profiles").get(fallback).map(super::provider::streams).unwrap_or(1){RoutePick::AllBusy}else{RoutePick::Selected{connection:fallback,agent_profile:None,reserve:true}});}
  let (wanted_role,wanted_sub)=requested_binding(st);let failed=array(st,"harness_failed_connections");let now=epoch_seconds();
  let mut max_rank=0usize;for pool in all.iter().filter(|p|enabled(p)){if let Some(rank)=hierarchy_rank(pool,&wanted_role,&wanted_sub){max_rank=max_rank.max(rank);}}
   let mut applicable=0usize;let mut healthy=0usize;let mut full=0usize;
@@ -193,15 +229,33 @@ fn choose_model_route(st:&Json,fallback:usize)->Result<RoutePick>{
  for paid in [false,true]{for rank in 0..=max_rank{for pool in all.iter().filter(|p|enabled(p)){
   if boolean(pool,"paid_last_resort")!=paid||hierarchy_rank(pool,&wanted_role,&wanted_sub)!=Some(rank){continue;}applicable+=1;
    let Some((connection,agent_profile))=selected_connection(st,pool)else{continue;};
-   if failed_in_route(&failed,connection)||connection_cooling(st,connection,now){continue;}
-  healthy+=1;if seat_used(st,connection)>=number(pool,"count"){full+=1;continue;}
+   if connection_unavailable(st,connection,&request_role(st)).is_some()||failed_in_route(&failed,connection)||connection_cooling(st,connection,now){continue;}
+  healthy+=1;if seat_used(st,connection)>=number(pool,"count").min(array(st,"profiles").get(connection).map(super::provider::streams).unwrap_or(1)){full+=1;continue;}
   return Ok(RoutePick::Selected{connection,agent_profile,reserve:true});
  }} }
  if applicable==0{return Ok(RoutePick::Unavailable);}
   if healthy>0&&healthy==full{Ok(RoutePick::AllBusy)}else{Ok(RoutePick::Unavailable)}
 }
 pub(super) fn model_route(st:&Json,fallback:usize)->Result<usize>{
- match choose_model_route(st,fallback)?{RoutePick::Selected{connection,..}=>Ok(connection),RoutePick::AllBusy=>Err(format!("All applicable model pools for role {} are at their seat limits; retry after a seat is released",role(st))),RoutePick::Unavailable=>Err(format!("No usable harness model pool for role {}; existing work retained",role(st)))}
+ match choose_model_route(st,fallback)?{RoutePick::Selected{connection,..}=>Ok(connection),RoutePick::AllBusy=>Err(format!("All applicable model pools for role {} are at their seat limits; retry after a seat is released",role(st))),RoutePick::Unavailable=>Err(unavailable_reason(st,fallback))}
+}
+pub(super) fn unavailable_reason(st:&Json,fallback:usize)->String{
+ let mut reasons=vec![];let models=harness::agent_models(&active(st));
+ for model in models{if let Some(index)=model.text().ok().and_then(|raw|if raw=="primary"{Some(fallback)}else{raw.parse().ok()}){if let Some(reason)=connection_unavailable(st,index,&request_role(st)){reasons.push(reason);}}}
+ if reasons.is_empty(){if let Some(reason)=connection_unavailable(st,fallback,&request_role(st)){reasons.push(reason);}}
+ format!("No usable harness model pool for role {}; existing work retained. {}",role(st),reasons.join("; "))
+}
+pub(super) fn route_skips(st:&Json,selected:usize)->Vec<Json>{
+ let mut skips=vec![];let failed=array(st,"harness_failed_connections");let now=epoch_seconds();
+ for model in profile_entries(st){
+  let Some(index)=model.text().ok().and_then(|raw|if raw=="primary"{harness::chat_connection(st)}else{raw.parse().ok()})else{continue;};
+  if index==selected{break;}
+  let reason=connection_unavailable(st,index,&request_role(st)).unwrap_or_else(||{
+   let label=array(st,"profiles").get(index).map(|p|harness::connection_status_label(st,p)).unwrap_or_else(||format!("Connection {index}"));
+   format!("{label}: {}",if failed_in_route(&failed,index){"failed this turn"}else if connection_cooling(st,index,now){"cooling"}else{"seat limit or role pool priority"})
+  });skips.push(s(&reason));
+ }
+ skips
 }
 fn next_seat_id()->Option<u64>{static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);SERIAL.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|x|x.checked_add(1)).ok()}
 /// Select an ordered role tier and reserve its model seat for the dispatcher.

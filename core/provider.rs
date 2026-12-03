@@ -295,9 +295,9 @@ fn text<'a>(p: &'a Json, k: &str) -> &'a str {
 }
 pub const AGENT_ROLES: [&str; 3] = ["both", "primary", "subagent"];
 pub const MAX_STREAMS: usize = 64;
-/// Connections saved before these fields existed act as both, with one stream.
+/// On-device helpers default to sub-agent work; explicit roles always win.
 pub fn agent_role(p: &Json) -> &str {
-    match text(p, "agent_role") { r @ ("primary" | "subagent") => r, _ => "both" }
+    match text(p, "agent_role") { r @ ("both" | "primary" | "subagent") => r, _ if text(p,"protocol")=="aicore" => "subagent", _ => "both" }
 }
 pub fn allows(p: &Json, role: &str) -> bool {
     let allowed = agent_role(p);
@@ -519,8 +519,13 @@ fn normalize_aicore(p: &Json) -> Result<Json> {
         let name=text(p,"name").trim();
         fields.insert("name".into(),s(if name.is_empty(){"AICore (On-Device)"}else{name}));
         fields.insert("hosted_search".into(),s("off"));
-        fields.insert("agent_role".into(),s("subagent"));
-        fields.insert("streams".into(),Num("1".into()));
+        let role=agent_role(p);
+        let raw_role=text(p,"agent_role");
+        if !raw_role.is_empty()&&!AGENT_ROLES.contains(&raw_role){return Err("Choose whether this model is a primary agent, a sub-agent, or both".into());}
+        fields.insert("agent_role".into(),s(role));
+        let count=match p.get("streams"){Ok(Num(v)|Str(v))=>v.trim().parse::<usize>().map_err(|_|"Enter a whole number of streams from 1 to 64")?,Ok(Null)|Err(_)=>1,_=>return Err("Enter a whole number of streams from 1 to 64".into())};
+        if !(1..=MAX_STREAMS).contains(&count){return Err("Maximum streams must be from 1 to 64".into());}
+        fields.insert("streams".into(),Num(count.to_string()));
     }
     application::generation::validate(&out)?;
     Ok(out)

@@ -40,6 +40,7 @@ fn binding(v:&mut Json,old:&str,prior:&Json,current:&Json){
 }
 fn hosted_mode(v:&mut Json){
  crate::provider::migrate_xai(v);
+ if text(v,"protocol")=="aicore"&&text(v,"agent_role").is_empty(){put(v,"agent_role",s("subagent"));}
  const STORED:[(&str,&str);4]=[
   ("minimax_messages_v1",crate::hosted_search::MODE),
   ("messages_search_v1",crate::hosted_search::MODE),
@@ -52,8 +53,10 @@ fn hosted_mode(v:&mut Json){
  fields.insert("hosted_search".into(),s(next));
 }
 pub(super) fn apply(st:&mut Json){
+ harness::migrate_models(st);
  if let Obj(fields)=st{
   if let Some(Arr(profiles))=fields.get_mut("profiles"){for profile in profiles{hosted_mode(profile);}}
+  if let Some(Obj(policy))=fields.get_mut("harness_policy"){if let Some(Arr(pools))=policy.get_mut("pools"){for pool in pools{if let Obj(fields)=pool{if let Some(profile)=fields.get_mut("profile"){hosted_mode(profile);}}}}}
   if let Some(edit)=fields.get_mut("edit"){hosted_mode(edit);}
   if let Some(Obj(pending))=fields.get_mut("hosted_request"){if let Some(profile)=pending.get_mut("profile"){hosted_mode(profile);}}
  }
