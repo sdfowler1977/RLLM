@@ -65,6 +65,35 @@ if %CLIENT_VERSION_CODE% GTR 2100000000 (
   echo Version code must be 1..2100000000
   goto :refused
 )
+rem Android refuses an update whose versionCode is not strictly greater than
+rem the copy already installed. The floor is the same one package.sh reads.
+set "variant_package=%base_package%"
+if /i "%CLIENT_VARIANT%"=="lab" set "variant_package=%base_package%.lab"
+set "floor_out=%TEMP%\rllm-release-floor.txt"
+"%tools%\apk.exe" --release-baseline --root "%project_dir%" --package "%variant_package%" > "%floor_out%"
+if errorlevel 1 (
+  echo The release floor cannot be derived.
+  goto :refused
+)
+set "baseline="
+set /p baseline=<"%floor_out%"
+del "%floor_out%" >nul 2>&1
+if not defined baseline (
+  echo The release floor cannot be derived.
+  goto :refused
+)
+echo(%baseline%| findstr /r /x "[0-9][0-9]*" >nul || (
+  echo The release floor cannot be derived: %baseline%
+  goto :refused
+)
+if %CLIENT_VERSION_CODE% LEQ %baseline% (
+  echo Version code %CLIENT_VERSION_CODE% is not above the release floor %baseline% of package %variant_package%; a release must carry a higher code.
+  goto :refused
+)
+if /i "%~1"=="--check-version-code" (
+  echo version code %CLIENT_VERSION_CODE% accepted: strictly above the release floor %baseline% of package %variant_package%
+  exit /b 0
+)
 
 if not defined RLLM_ANDROID_OUT set "RLLM_ANDROID_OUT=%project_dir%\output"
 set "out=%RLLM_ANDROID_OUT%\android-%CLIENT_VARIANT%-%CLIENT_VERSION_CODE%"
@@ -225,6 +254,9 @@ if errorlevel 1 (
 
 if /i "%CLIENT_UNSIGNED%"=="1" (
   copy /y "%out%\aligned.apk" "%out%\RLLM-unsigned.apk" >nul
+  if errorlevel 1 goto :failed
+  call :advance_floor
+  if errorlevel 1 goto :refused
   echo %out%\RLLM-unsigned.apk
   exit /b 0
 )
@@ -244,11 +276,21 @@ findstr /x /c:"Signer #1 certificate SHA-256 digest: %expected_certificate%" "%o
 )
 "%CLIENT_TOOLS%\zipalign.exe" -c -P 16 4 "%out%\RLLM.apk"
 if errorlevel 1 goto :failed
+call :advance_floor
+if errorlevel 1 goto :refused
 echo %out%\RLLM.apk
 exit /b 0
 
 rem A failure inside a parenthesized block or loop leaves through these labels,
 rem because cmd can discard an exit code set from inside such a block.
+:advance_floor
+"%tools%\apk.exe" --advance-baseline %CLIENT_VERSION_CODE% --root "%project_dir%" --package "%variant_package%"
+if errorlevel 1 (
+  echo The release floor of package %variant_package% could not be advanced to %CLIENT_VERSION_CODE%.
+  exit /b 2
+)
+exit /b 0
+
 :failed
 endlocal & exit /b 1
 
