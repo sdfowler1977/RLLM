@@ -412,21 +412,53 @@ pub(crate) fn is_xai(p:&Json)->bool {
         ["api.x.ai","x.ai","cli-chat-proxy.grok.com"].iter().any(|host|url.host.eq_ignore_ascii_case(host)))
 }
 pub(crate) fn fast_model(id:&str)->bool { id.as_bytes().windows(4).any(|part|part.eq_ignore_ascii_case(b"fast")) }
-pub(crate) fn safe_model<'a>(p:&Json,id:&'a str)->&'a str {
-    if is_xai(p) && (fast_model(id) || id=="grok-build") { "grok-4.7" } else { id }
+/// Numeric version components compare numerically, including future major versions.
+fn model_version(id:&str)->Option<Vec<u64>> {
+    if !id.get(..5)?.eq_ignore_ascii_case("grok-") { return None; }
+    id[5..].split('.').map(|part| {
+        if part.is_empty() || !part.bytes().all(|c|c.is_ascii_digit()) { return None; }
+        part.parse().ok()
+    }).collect()
+}
+pub(crate) fn mini_model(id:&str)->bool { id.as_bytes().windows(4).any(|part|part.eq_ignore_ascii_case(b"mini")) }
+pub(crate) fn model_sentinel(id:&str)->bool { id.is_empty() || id.eq_ignore_ascii_case("grok-build") || fast_model(id) }
+pub(crate) fn live_default(p:&Json)->Option<&str> {
+    let ids=p.get("model_choices").ok()?.array().ok()?;
+    newest_model(ids.iter().filter_map(|v|v.text().ok()))
+}
+pub(crate) fn newest_model<'a>(ids:impl Iterator<Item=&'a str>)->Option<&'a str> {
+    ids.filter(|id|!fast_model(id) && !mini_model(id) && model_version(id).is_some())
+        .max_by(|a,b|model_version(a).cmp(&model_version(b)).then_with(||a.cmp(b)))
+}
+pub(crate) fn default_model(p:&Json)->&str {
+    let stored=text(p,"model");
+    if unlisted_fallback(p,stored) { "grok-build" } else { live_default(p).unwrap_or(stored) }
+}
+pub(crate) fn unlisted_fallback(p:&Json,id:&str)->bool {
+    let id=id.trim();
+    id.eq_ignore_ascii_case("grok-4.7") && !p.get("model_choices").ok().and_then(|v|v.array().ok())
+        .is_some_and(|ids|ids.iter().any(|v|v.text().ok()==Some(id)))
+}
+pub(crate) fn safe_model<'a>(p:&'a Json,id:&'a str)->&'a str {
+    if is_xai(p) && unlisted_fallback(p,id) { "grok-build" }
+    else if is_xai(p) && (model_sentinel(id) || mini_model(id)) {
+        live_default(p).unwrap_or(id)
+    } else { id }
 }
 pub(crate) fn model_choices(p:&Json,ids:Vec<String>)->Vec<String> {
     if !is_xai(p) { return ids; }
-    let ids=ids.into_iter().filter(|id|!fast_model(id)).collect::<Vec<_>>();
-    if ids.is_empty() { ["grok-4.7","grok-4.6","grok-4.5"].iter().map(|id|id.to_string()).collect() } else { ids }
+    ids.into_iter().filter(|id|!id.is_empty() && !id.eq_ignore_ascii_case("grok-build") && !fast_model(id)).collect()
 }
 pub(crate) fn migrate_xai(p:&mut Json) {
     if !is_xai(p) { return; }
-    let model=safe_model(p,text(p,"model")).to_string();
+    let current=text(p,"model");
+    let model=if model_sentinel(current) || mini_model(current) {
+        live_default(p).map(str::to_string)
+    } else { None };
     let choices=p.get("model_choices").ok().and_then(|v|v.array().ok()).map(|ids|
         model_choices(p,ids.iter().filter_map(|id|id.text().ok().map(str::to_string)).collect()));
     if let Obj(fields)=p {
-        fields.insert("model".into(),s(&model));
+        if let Some(model)=model { fields.insert("model".into(),s(&model)); }
         if let Some(ids)=choices { fields.insert("model_choices".into(),Arr(ids.iter().map(|id|s(id)).collect())); }
     }
 }
@@ -444,7 +476,8 @@ pub fn normalized(p: &Json) -> Result<Json> {
         return Err("Choose an API format".into());
     }
     let model = text(p, "model").trim();
-    if model.is_empty() || model.len() > 256 {
+    let model = if is_xai(p) && unlisted_fallback(p,model) { "grok-build" } else { model };
+    if (model.is_empty() && !is_xai(p)) || model.len() > 256 {
         return Err("Enter a model name of at most 256 bytes".into());
     }
     if text(p, "key").len() > 8192 || text(p, "name").len() > 128 {
@@ -584,6 +617,10 @@ pub fn probe(p: &Json) -> Result<Json> {
         #[cfg(not(target_os = "android"))]
         { return Err(AICORE_UNAVAILABLE.into()); }
     }
+    model_list_request(p)
+}
+/// Standard remote model discovery, also used after OAuth sign-in.
+pub(crate) fn model_list_request(p:&Json)->Result<Json>{
     let endpoint=text(p,"endpoint");
     let (suffix,replacement)=match text(p,"protocol") {
         "local" => ("/api/chat","/api/tags"),

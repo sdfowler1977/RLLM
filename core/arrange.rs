@@ -487,12 +487,12 @@ fn dialog_body(pen: &mut Pen, modal: &Json, buttons: &[Json], x: i32, top: i32, 
     let fields = rows(modal, "fields");
     let mut ordered: Vec<Json> = Vec::with_capacity(fields.len());
     for field in &fields {
-        if text(field, "kind") == "choice" {
+        if matches!(text(field, "kind").as_str(), "choice" | "editable_choice") {
             ordered.push(field.clone());
         }
     }
     for field in &fields {
-        if text(field, "kind") != "choice" {
+        if !matches!(text(field, "kind").as_str(), "choice" | "editable_choice") {
             ordered.push(field.clone());
         }
     }
@@ -521,7 +521,7 @@ fn dialog_body(pen: &mut Pen, modal: &Json, buttons: &[Json], x: i32, top: i32, 
             pen.text([x, y, width, small + pen.d(2)], SMALL, pal.muted, &label, 0);
             y += small + pen.d(6);
         }
-        if kind == "choice" {
+        if kind == "choice" || kind == "editable_choice" {
             let (mut left, tall, gap) = (x, pen.d(36), pen.d(8));
             for option in rows(field, "options") {
                 let name = text(&option, "label");
@@ -535,7 +535,9 @@ fn dialog_body(pen: &mut Pen, modal: &Json, buttons: &[Json], x: i32, top: i32, 
                 left += wide + gap;
             }
             y += tall + pen.d(14);
-        } else if kind == "readonly" {
+        }
+        if kind == "choice" {continue;}
+        if kind == "readonly" {
             let shown = if value.is_empty() { "—".to_string() } else { value };
             let tall = pen.ruler.height(BODY, &shown, width);
             pen.text([x, y, width, tall], BODY, pal.ink, &shown, WRAP);

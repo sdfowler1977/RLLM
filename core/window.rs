@@ -1617,6 +1617,12 @@ fn activate(action: String) {
                     alter_field(&mut app.ui, key, |value| if value == "true" { "false".into() } else { "true".into() });
                 } else if let Some((key, value)) = action.strip_prefix("choice:").and_then(|rest| rest.split_once(':')) {
                     alter_field(&mut app.ui, key, |_| value.to_string());
+                    // An editable picker also owns a native text field. A pill
+                    // click explicitly replaces its draft, including while focused.
+                    if rows(get(&app.ui,"modal"),"fields").iter().any(|f|text(f,"key")==key&&text(f,"kind")=="editable_choice") {
+                        if let Some((_,hwnd,_))=app.fields.iter().find(|(name,_,_)|name==key){set_text(*hwnd,value);}
+                        app.field_sync.insert(key.to_string(),value.to_string());
+                    }
                 } else if let Some(index) = action.strip_prefix("verify_toggle:").and_then(|raw| raw.parse::<usize>().ok()) {
                     toggle_verification(&app.ui, &mut app.verify, index);
                 }

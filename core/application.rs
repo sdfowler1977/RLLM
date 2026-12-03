@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use super::workspace_command;
 #[path="harness.rs"] mod harness;
+#[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
 #[path="mcp_image.rs"] mod mcp_image;
@@ -720,7 +721,7 @@ fn ui(st: &Json) -> Json {
  "agent_settings"=>agent_settings_menu(),
  "storage_settings"=>workspace::modal_for(&{let mut current=st.clone();put(&mut current,"dialog",s("workspace_setup"));current}).unwrap_or(Null),
  "instruction_settings"=>menu("Instructions and preferences",vec![button("Global instructions","instructions"),button("Investigation preferences","investigation_preferences"),button("Saved refinement","refinement_review")]),
- "connections"=>{let mut buttons=vec![button("Choose or add an LLM","chat_models"),button("Edit current connection","profile_edit"),button("Sign in to Grok","oauth_grok"),button("Connection authorization","oauth_settings"),button("Optional model-list check","connection_test"),button("Connection details","configuration"),button("Export configuration","configuration_export")];if cfg!(target_os="android"){buttons.push(button("Check AICore device status","aicore_check"));}menu("LLM connections",buttons)},
+ "connections"|"connection_choose"|"connection_current"|"connection_tools"|"profile_new"|"connection_oauth"|"connection_builtin"=>connection_menu::modal_for(st),
  "services"=>menu("Network services",vec![button("Voice and microphone","voice_settings"),button("Service connections","service_connections"),button("MCP connections","mcp_client_connections"),button("Web access","web_settings"),button("Device API gateway","gateway_edit")]),
  "observability"=>menu("Diagnostics",vec![button("Device observations","diagnostics"),button("App inspection","apps_view"),button("Calculated record","server_monitor"),button("Features","capabilities")]),
  "configuration"=>modal("Configuration",vec![field_ui("server","Model server address",&endpoint_summary(&text(&p,"endpoint")),"readonly"),field_ui("detail","Current configuration",&text(&out,"detail"),"readonly"),field_ui("notice","Operation status",&text(st,"notice"),"readonly"),field_ui("fields","Profile fields",if p==Null {"0"}else{"9"},"readonly"),field_ui("budget","Configured memory budget",&format!("{} bytes; measured resource inputs: {}",number(get(st,"policy"),"budget_bytes"),boolean(get(st,"policy"),"measured")),"readonly"),field_ui("rate","Last reply measurements",&telemetry_summary(get(st,"telemetry")),"readonly")],{let mut buttons=vec![button("Apply profile settings","profile_edit"),button("Export configuration","configuration_export")];if get(st,"export_pending")!=&Null{buttons.push(button("Review saved export","export_review"));}buttons}),
@@ -1160,7 +1161,10 @@ fn adopt_loaded_model(st: &mut Json, error: &str) -> Result<Option<Json>> {
     let index = number(st, "request_index");
     let mut profiles = array(st, "profiles");
     let Some(profile) = profiles.get_mut(index) else { return Ok(None); };
-    let served=super::provider::safe_model(profile,&served).to_string();
+    let served=if super::provider::is_xai(profile) && !array(profile,"model_choices").iter().any(|id|id.text().ok()==Some(served.as_str())) {
+        if array(profile,"model_choices").is_empty() || super::provider::unlisted_fallback(profile,&text(profile,"model")) { "grok-build".to_string() }
+        else { return Ok(None); }
+    } else { served };
     if text(profile, "model") == served { return Ok(None); }
     put(profile, "model", s(&served));
     put(st, "profiles", Arr(profiles));
@@ -1377,7 +1381,10 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         .get(index)
         .cloned()
         .ok_or("Server profile unavailable")?;
+    let model=if boolean(st,"served_model_retry") && !super::provider::unlisted_fallback(&p,&text(&p,"model")) { text(&p,"model") }
+        else { super::provider::safe_model(&p,&text(&p,"model")).to_string() };
     super::provider::migrate_xai(&mut p);
+    put(&mut p,"model",s(&model));
     super::hosted_search::validate(&p)?;
     put(st,"request_index",Num(index.to_string()));
     if get(st,"task_run")!=&Null{let mut run=get(st,"task_run").clone();put(&mut run,"connection",Num(index.to_string()));put(st,"task_run",run);}
@@ -3198,6 +3205,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     if number(&st, "version") != 1 {
         return Err("Unsupported saved-state version; original state is preserved".into());
     }
+    let resume_models=array(&st,"profiles").iter().enumerate().filter(|(_,p)|super::provider::is_xai(p) && (array(p,"model_choices").is_empty() || super::provider::model_sentinel(&text(p,"model")))).map(|(index,_)|Num(index.to_string())).collect();
     connection_migration::apply(&mut st);
     harness_rules::adopt_current(&mut st)?;
     harness::migrate_refinement(&mut st);
@@ -3533,7 +3541,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             "rate_tick" => {throughput::observe(&mut st,inputs,None);},
             "capture" | "viewport" => {},
             "back" => {if !workspace::back(&mut st){put(&mut st,"dialog",Null);put(&mut st,"page",s("chat"));}},
-            "navigation" | "chat_actions" | "configuration" | "status" | "agent_settings" | "storage_settings" | "instruction_settings" | "connections" | "services" | "observability" => put(&mut st,"dialog",s(action)),
+            "navigation" | "chat_actions" | "configuration" | "status" | "agent_settings" | "storage_settings" | "instruction_settings" | "connections" | "connection_choose" | "connection_current" | "connection_tools" | "connection_oauth" | "connection_builtin" | "services" | "observability" => put(&mut st,"dialog",s(action)),
             // Migrate older compose entry points to the inline phone composer.
             "compose" => {put(&mut st,"page",s("chat"));put(&mut st,"dialog",Null);},
             "compose_done" => put(&mut st,"dialog",Null),
@@ -3634,6 +3642,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 if ["settings","config"].contains(&text(&st,"page").as_str()){put(&mut st,"page",s("chat"));put(&mut st,"dialog",s("app_settings"));}
                 oauth::recover(&mut st);
+                put(&mut st,"model_probe_queue",Arr(resume_models));
+                effect=connection_menu::resume_probe(&mut st);
             }
             "settings" | "config" => {
                 if ["settings","config"].contains(&text(&st,"page").as_str()){put(&mut st,"page",s("chat"));}
@@ -3997,8 +4007,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             "model_metadata" => {effect=model_metadata::start(&mut st)?;},
             "model_metadata_version" => {effect=model_metadata::version(&mut st)?;},
             "connection_test" => {
-                let p=profile(&st)?;effect=super::provider::probe(&p)?;
-                put(&mut st,"busy",Bool(true));put(&mut st,"dialog",Null);
+                let index=if text(&st,"dialog")=="profile"{number(&st,"edit_index")}else if get(&chat(&st),"primary_connection")!=&Null{number(&chat(&st),"primary_connection")}else{number(&st,"selected")};
+                let p=array(&st,"profiles").get(index).cloned().ok_or("Connection not found")?;
+                effect=connection_menu::probe_at(&mut st,index,false)?;
+                put(&mut st,"busy",Bool(true));
+                if super::provider::is_xai(&p){connection_menu::open_model_editor(&mut st,index);}
+                else{put(&mut st,"dialog",Null);}
                 if text(&p,"protocol")=="aicore"{track_aicore_effect(&mut st,&effect,"connection_test");put(&mut st,"notice",s("Checking AICore availability on this device; no prompt will be sent."));}
                 else{put(&mut st,"notice",s(&format!("Checking {}",endpoint_summary(&text(&p,"endpoint")))));}
             }
@@ -4006,12 +4020,13 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             "aicore_download" => {if text(&st,"aicore_status")!="DOWNLOADABLE"{return Err("AICore model download is available only when this device reports DOWNLOADABLE. Check status after enabling AICore.".into());}put(&mut st,"dialog",s("aicore_status"));effect=aicore_control_effect(&mut st,"download","download")?;}
             "aicore_warmup" => {if text(&st,"aicore_status")!="AVAILABLE"{return Err("Warm-up requires an AICore model reported AVAILABLE on this device.".into());}put(&mut st,"dialog",s("aicore_status"));effect=aicore_control_effect(&mut st,"warmup","warmup")?;}
             "chat_models" => {if cfg!(target_os="android"){effect=aicore_control_effect(&mut st,"check_status","chat_models")?;}else{put(&mut st,"dialog",s("chat_models"));}},
-            "profile_new" => {
+            "profile_new" => put(&mut st,"dialog",s("profile_new")),
+            "connection_configure" => {
                 put(&mut st, "edit", obj(vec![("protocol", s("chat"))]));
                 put(&mut st, "edit_index", Num("9999".into()));
-                if cfg!(target_os="android"){put(&mut st,"dialog",Null);effect=aicore_control_effect(&mut st,"check_status","profile_new")?;}
-                else{put(&mut st,"dialog",s("profile"));}
+                put(&mut st,"dialog",s("profile"));
             }
+            "builtin:aicore" => {put(&mut st,"edit",obj(vec![("protocol",s("aicore"))]));put(&mut st,"edit_index",Num("9999".into()));put(&mut st,"dialog",s("profile"));},
             "profile_edit" => {
                 let p = profile(&st).unwrap_or(obj(vec![("protocol",s("chat"))]));
                 let i = harness::route(&st,"primary").unwrap_or(9999);
@@ -4255,13 +4270,11 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         st=candidate;effect=next;
                     }
                     "connection_test" => {
-                        let p=profile(&st)?;let result=super::provider::probe_result(&p,&body)?;
-                        if super::provider::is_xai(&p){
-                            let ids=super::provider::model_ids(&p,&body)?;
-                            if !ids.is_empty(){let mut list=array(&st,"profiles");let index=harness::route(&st,"primary")?;
-                                put(&mut list[index],"model_choices",Arr(ids.iter().map(|id|s(id)).collect()));put(&mut st,"profiles",Arr(list));}
-                        }
-                        put(&mut st,"notice",s(&result));put(&mut st,"dialog",s("status"));
+                        let index=match get(inputs,"connection_index"){Num(value)=>value.parse::<usize>().map_err(|_|"Invalid probed connection index")?,_=>return Err("Missing probed connection index".into())};
+                        let p=array(&st,"profiles").get(index).cloned().ok_or("Connection not found")?;let result=super::provider::probe_result(&p,&body)?;
+                        if super::provider::is_xai(&p){connection_menu::receive_models(&mut st,index,boolean(inputs,"model_list_default"),&body)?;}
+                        else{put(&mut st,"dialog",s("status"));}
+                        put(&mut st,"notice",s(&result));
                     }
                     "drive_update_read" => {
                         if status != 200 || body.len() > 1024 * 1024 || body.contains('\0') {
@@ -5477,6 +5490,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         }
     }
     oauth::reconcile(&mut st,action);
+    if matches!(action,"network_result"|"failure") && text(inputs,"purpose")=="connection_test" && effect==Null {effect=connection_menu::resume_probe(&mut st);}
     voice::reconcile(&mut st,action,inputs);
     if action=="network_result"&&text(inputs,"purpose")=="model"&&boolean(&st,"voice_turn")&&!boolean(&st,"busy")&&effect==Null&&get(&st,"pending")==&Null&&array(&st,"delegation_stack").is_empty()&&!boolean(&st,"notice_error"){
         match voice::answer(&mut st){Ok(next)=>effect=next,Err(reason)=>voice::answer_failed(&mut st,&reason)}

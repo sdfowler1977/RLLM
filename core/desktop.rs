@@ -3237,6 +3237,9 @@ fn microphone(effect: &Json, state: &mut Json, root: &str) -> Result<CaptureDone
 fn callback_inputs(effect: &Json, state: &Json) -> Json {
     let purpose = text(effect, "purpose");
     let mut inputs = obj(vec![("purpose", s(&purpose))]);
+    for key in ["connection_index","model_list_default"] {
+        if get(effect,key)!=&Null {put(&mut inputs,key,get(effect,key).clone());}
+    }
     for key in TICKETS {
         if get(effect, key) != &Null {
             put(&mut inputs, key, get(effect, key).clone());
@@ -3631,6 +3634,9 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
         *state = fields.remove("state").ok_or("Missing state")?;
         let effect = fields.remove("effect").ok_or("Missing effect")?;
         if effect == Null {
+            // Connection submenus and editable model choices come from the
+            // shared core UI, exactly as on Android. Preserve their presentation
+            // and field kinds for window::arrange rather than rebuilding menus.
             return fields.remove("ui").ok_or_else(|| "Missing ui".into());
         }
         shown(reply.get("ui")?);
