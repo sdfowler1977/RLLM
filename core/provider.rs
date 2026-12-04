@@ -592,6 +592,12 @@ pub fn authorization(p: &Json) -> Result<Option<(String, String)>> {
         { return Err(AICORE_UNAVAILABLE.into()); }
     }
     if p.get("oauth_enabled")==Ok(&Bool(true)){return application::oauth::authorization(p);}
+    // A Grok grant is bound to the connection. A cleared enable flag must not send the proxy request with neither header while that grant still matches.
+    if is_xai(p) {
+        if let Ok(Some(header)) = application::oauth::authorization(p) {
+            return Ok(Some(header));
+        }
+    }
     let key = text(p, "key");
     if key.is_empty() {
         return Ok(None);
