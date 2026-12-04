@@ -607,7 +607,7 @@ pub(super) fn route(st: &Json, role: &str) -> Result<usize> {
     // Explicit role routes retain their meaning for inherited profiles.
     super::harness_rules::model_route(&routing,fallback)
 }
-pub(super) fn connection_form(st:&Json)->Json{
+pub(crate) fn connection_form(st:&Json)->Json{
  let e=get(st,"edit");let ondevice=text(e,"protocol")=="aicore";
 
  let mut fields=if ondevice{vec![field_ui("name","Connection name (optional)",&text(e,"name"),"text"),field_ui("model","Model name","Gemini Nano","readonly"),field_ui("protocol","API type",&text(e,"protocol"),"readonly")]}else{vec![field_ui("name","Connection name (optional)",&text(e,"name"),"text"),field_ui("endpoint","API URL — http:// or https://",&text(e,"endpoint"),"uri"),if crate::provider::is_xai(e){let ids=crate::provider::model_choices(e,array(e,"model_choices").iter().filter_map(|v|v.text().ok().map(str::to_string)).collect());let current=text(e,"model").to_string();let mut picker=choice("model","Model name (choose or type)",&current,ids.iter().map(|id|option(id,id)).collect());put(&mut picker,"kind",s("editable_choice"));picker}else{field_ui("model","Model name",&text(e,"model"),"text")},field_ui("key","API key (optional)",&text(e,"key"),"secret")]};
