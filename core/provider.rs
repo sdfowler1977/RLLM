@@ -432,22 +432,22 @@ pub(crate) fn newest_model<'a>(ids:impl Iterator<Item=&'a str>)->Option<&'a str>
 }
 pub(crate) fn default_model(p:&Json)->&str {
     let stored=text(p,"model");
-    if unlisted_fallback(p,stored) { "grok-build" } else { live_default(p).unwrap_or(stored) }
+    // grok-4.7 is a chosen provider model id. It is never aliased to grok-build.
+    if stored.trim().eq_ignore_ascii_case("grok-4.7") { return stored; }
+    live_default(p).unwrap_or(stored)
 }
-pub(crate) fn unlisted_fallback(p:&Json,id:&str)->bool {
-    let id=id.trim();
-    id.eq_ignore_ascii_case("grok-4.7") && !p.get("model_choices").ok().and_then(|v|v.array().ok())
-        .is_some_and(|ids|ids.iter().any(|v|v.text().ok()==Some(id)))
-}
+pub(crate) fn unlisted_fallback(_p:&Json,_id:&str)->bool { false }
 pub(crate) fn safe_model<'a>(p:&'a Json,id:&'a str)->&'a str {
-    if is_xai(p) && unlisted_fallback(p,id) { "grok-build" }
-    else if is_xai(p) && (model_sentinel(id) || mini_model(id)) {
+    if id.trim().eq_ignore_ascii_case("grok-4.7") { return id; }
+    if is_xai(p) && (model_sentinel(id) || mini_model(id)) {
         live_default(p).unwrap_or(id)
     } else { id }
 }
 pub(crate) fn model_choices(p:&Json,ids:Vec<String>)->Vec<String> {
     if !is_xai(p) { return ids; }
-    ids.into_iter().filter(|id|!id.is_empty() && !id.eq_ignore_ascii_case("grok-build") && !fast_model(id)).collect()
+    let mut kept:Vec<String>=ids.into_iter().filter(|id|!id.is_empty() && !id.eq_ignore_ascii_case("grok-build") && !fast_model(id)).collect();
+    if !kept.iter().any(|id|id.eq_ignore_ascii_case("grok-4.7")) { kept.insert(0,"grok-4.7".to_string()); }
+    kept
 }
 pub(crate) fn migrate_xai(p:&mut Json) {
     if !is_xai(p) { return; }
@@ -476,7 +476,6 @@ pub fn normalized(p: &Json) -> Result<Json> {
         return Err("Choose an API format".into());
     }
     let model = text(p, "model").trim();
-    let model = if is_xai(p) && unlisted_fallback(p,model) { "grok-build" } else { model };
     if (model.is_empty() && !is_xai(p)) || model.len() > 256 {
         return Err("Enter a model name of at most 256 bytes".into());
     }
@@ -640,9 +639,19 @@ pub(crate) fn model_list_request(p:&Json)->Result<Json>{
     Ok(effect)
 }
 pub(crate) fn model_ids(p:&Json,body:&str)->Result<Vec<String>>{
-    let response=parse(body)?;
     let (key,field)=if text(p,"protocol")=="local" {("models","name")}else{("data","id")};
-    let list=response.get(key)?.array()?;
+    let raw=match parse(body) {
+        Ok(value)=>value,
+        Err(_) if is_xai(p)=>return Ok(model_choices(p,Vec::new())),
+        Err(reason)=>return Err(reason),
+    };
+    let list=match raw.get(key) {
+        Ok(Arr(list))=>list.clone(),
+        Ok(_) if is_xai(p)=>Vec::new(),
+        Ok(_)=>return Err("Server responded, but its model-list format does not match the selected API format".into()),
+        Err(_) if is_xai(p)=>Vec::new(),
+        Err(reason)=>return Err(reason),
+    };
     Ok(model_choices(p,list.iter().filter_map(|item|{let id=text(item,field);(!id.is_empty()).then(||id.to_string())}).collect()))
 }
 pub fn probe_result(p:&Json,body:&str)->Result<String> {

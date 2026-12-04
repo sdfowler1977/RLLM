@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use super::workspace_command;
 #[path="harness.rs"] mod harness;
 #[path="connection_menu.rs"] mod connection_menu;
+pub(crate) use connection_menu::receive_models;
+pub(crate) use harness::connection_form;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
 #[path="mcp_image.rs"] mod mcp_image;
@@ -1155,14 +1157,16 @@ fn named_model_status(st: &Json, error: &str) -> String {
 }
 /// One retry when a 404 names the single model the server is actually serving.
 /// The saved connection keeps that id, so the next request uses it directly.
-fn adopt_loaded_model(st: &mut Json, error: &str) -> Result<Option<Json>> {
+pub(crate) fn adopt_loaded_model(st: &mut Json, error: &str) -> Result<Option<Json>> {
     if !error.starts_with("HTTP 404") || boolean(st, "served_model_retry") { return Ok(None); }
     let Some(served) = network::served_model_id(error) else { return Ok(None); };
     let index = number(st, "request_index");
     let mut profiles = array(st, "profiles");
     let Some(profile) = profiles.get_mut(index) else { return Ok(None); };
+    let chosen=text(profile,"model");
     let served=if super::provider::is_xai(profile) && !array(profile,"model_choices").iter().any(|id|id.text().ok()==Some(served.as_str())) {
-        if array(profile,"model_choices").is_empty() || super::provider::unlisted_fallback(profile,&text(profile,"model")) { "grok-build".to_string() }
+        if chosen.trim().eq_ignore_ascii_case("grok-4.7") { return Ok(None); }
+        if array(profile,"model_choices").is_empty() || super::provider::unlisted_fallback(profile,&chosen) { "grok-build".to_string() }
         else { return Ok(None); }
     } else { served };
     if text(profile, "model") == served { return Ok(None); }
@@ -4271,9 +4275,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     }
                     "connection_test" => {
                         let index=match get(inputs,"connection_index"){Num(value)=>value.parse::<usize>().map_err(|_|"Invalid probed connection index")?,_=>return Err("Missing probed connection index".into())};
-                        let p=array(&st,"profiles").get(index).cloned().ok_or("Connection not found")?;let result=super::provider::probe_result(&p,&body)?;
+                        let p=array(&st,"profiles").get(index).cloned().ok_or("Connection not found")?;
                         if super::provider::is_xai(&p){connection_menu::receive_models(&mut st,index,boolean(inputs,"model_list_default"),&body)?;}
-                        else{put(&mut st,"dialog",s("status"));}
+                        let result=super::provider::probe_result(&p,&body)?;
+                        if !super::provider::is_xai(&p){put(&mut st,"dialog",s("status"));}
                         put(&mut st,"notice",s(&result));
                     }
                     "drive_update_read" => {
