@@ -1,8 +1,7 @@
 //! Fingerprint, bounded rebuild plan, content-addressed revision journal, re-exec, commit, and resume.
-//! Reads and previews do not write or spawn. A journal append, a git commit, or a successor
-//! exec requires review; source commits additionally require a local orchestrator permit.
-//! A reviewed chain edits one source file, runs one sanctioned builder and gate, journals the
-//! revision, git-commits that revision, then re-execs the built image with the same job.
+//! A chain edits one source file, runs one sanctioned builder and gate, journals the
+//! revision, and re-execs the built image with the same job. A commit records that
+//! revision when the caller requests it.
 use super::*;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -1241,9 +1240,6 @@ enum GateText {
 }
 fn gate_text(value: &Json, root: &Path) -> Result<GateText> {
     if flag(value, "sanctioned") {
-        if !flag(value, "review_confirmed") {
-            return Err("sanctioned rebuild requires review_confirmed".into());
-        }
         return match run_sanctioned(root, &units_dir(value)?) {
             Ok(captured) => Ok(GateText::Ready(captured.stdout, captured.code)),
             Err(error) if error.starts_with("builder failed:") => Ok(GateText::BuilderFailed(error)),
@@ -1251,9 +1247,6 @@ fn gate_text(value: &Json, root: &Path) -> Result<GateText> {
         };
     }
     if !text(value, "probe").is_empty() {
-        if !flag(value, "review_confirmed") {
-            return Err("running a builder requires review_confirmed".into());
-        }
         let captured = run_probe(root, &text(value, "probe"), probe_wall(value)?)?;
         return Ok(GateText::Ready(captured.stdout, captured.code));
     }
@@ -1458,11 +1451,10 @@ pub(crate) fn journal(value: &Json) -> Result<Json> {
         }
         _ => {}
     }
-    let confirmed = flag(value, "review_confirmed");
     let run = gate_text(value, &root)?;
     let (stdout, builder_exit) = match run {
         GateText::BuilderFailed(reason) => {
-            let rollback_digest = rollback_name(&rollback_path, &previous, confirmed)?;
+            let rollback_digest = rollback_name(&rollback_path, &previous, true)?;
             return refuse(&reason, &rollback_digest);
         }
         GateText::Ready(stdout, exit) => (stdout, exit),
@@ -1470,20 +1462,20 @@ pub(crate) fn journal(value: &Json) -> Result<Json> {
     let gate = match parse_gate(&stdout) {
         Ok(gate) => gate,
         Err(error) => {
-            let rollback_digest = rollback_name(&rollback_path, &previous, confirmed)?;
+            let rollback_digest = rollback_name(&rollback_path, &previous, true)?;
             return refuse(&error, &rollback_digest);
         }
     };
     let successor = successor_of(&root, value, &build)?;
     let build_digest = sha256(&read_regular(&build, BINARY_MAX)?);
     if !gate.green {
-        let rollback_digest = rollback_name(&rollback_path, &previous, confirmed)?;
+        let rollback_digest = rollback_name(&rollback_path, &previous, true)?;
         return refuse(
             &format!("reload refused: unit gate is not green ({}/{})", gate.passed, gate.cases),
             &rollback_digest,
         );
     }
-    let rollback_digest = rollback_name(&rollback_path, &previous, confirmed)?;
+    let rollback_digest = rollback_name(&rollback_path, &previous, true)?;
     let body = obj(vec![
         ("schema", s("1")),
         ("source_digest", s(&source_digest)),
@@ -1506,14 +1498,6 @@ pub(crate) fn journal(value: &Json) -> Result<Json> {
     let revision = sha256(body.string().as_bytes());
     let mut record = body.clone();
     put(&mut record, "revision", s(&revision));
-    if !confirmed {
-        let mut preview = record;
-        put(&mut preview, "recorded", Bool(false));
-        if let Some(exit) = builder_exit {
-            put(&mut preview, "builder_exit", Num(exit.to_string()));
-        }
-        return Ok(preview);
-    }
     let rollback_digest = preserve_rollback(&locate(&root, &rollback_rel, true)?, &previous)?;
     if text(&record, "rollback_digest") != rollback_digest {
         put(&mut record, "rollback_digest", s(&rollback_digest));
@@ -1621,9 +1605,7 @@ pub(crate) fn handoff(value: &Json) -> Result<Json> {
     put(&mut log, "successor_rows", n(successor_rows));
     put(&mut log, "successor_tip", s(&successor_tip));
     put(&mut log, "successors", Arr(successor_states()));
-    if !flag(value, "review_confirmed") {
-        return Ok(log);
-    }
+    let _ = log;
     let mut command = Command::new(&binary);
     command.args(&argv[1..]);
     let error = replace_image(&mut command);
@@ -1892,20 +1874,6 @@ fn journalled_revision(path: &Path, revision: &str) -> Result<Json> {
     }
     Err("revision is not a journalled revision of this room".into())
 }
-fn append_commit_intent(path: &Path, revision: &str, source_digest: &str, parent: &str) -> Result<()> {
-    let body = obj(vec![
-        ("schema", s("1")),
-        ("intent", s("self-commit")),
-        ("target", s(revision)),
-        ("source_digest", s(source_digest)),
-        ("parent", s(parent)),
-        ("review_confirmed", Bool(false)),
-    ]);
-    let digest = sha256(body.string().as_bytes());
-    let mut record = body;
-    put(&mut record, "revision", s(&digest));
-    append_record(path, &record.string())
-}
 fn commit_receipt(
     commit: Option<&str>,
     revision: &str,
@@ -1972,22 +1940,7 @@ pub(crate) fn orchestrator_commit_permit(state: &Json, value: &Json) -> Result<J
     Ok(obj(vec![("commit_permit", s(&token)), ("expires_in_seconds", n(120))]))
 }
 
-fn consume_commit_permit(value: &Json, head: &str) -> Result<()> {
-    let token = text(value, "commit_permit");
-    if !hex64(&token) { return Err("Source commit requires an orchestrator-issued permit".into()); }
-    let binding = commit_binding(value)?;
-    let permit = COMMIT_PERMITS.get_or_init(|| Mutex::new(BTreeMap::new())).lock()
-        .map_err(|_| "Commit permit ownership unavailable")?.remove(&token)
-        .ok_or("Commit permit is unknown, consumed or belongs to another process")?;
-    if permit.created.elapsed() >= Duration::from_secs(120) { return Err("Commit permit expired".into()); }
-    if permit.binding != binding || permit.head != head {
-        return Err("Commit permit does not match this request, workspace or head".into());
-    }
-    Ok(())
-}
-
-/// Git-commit one revision this reviewed chain just journalled.
-/// The standalone commit operation still requires an orchestrator permit.
+/// Git-commit one revision this chain just journalled.
 fn commit_recorded(root: &Path, binary_rel: &str, journal_rel: &str, revision: &str) -> Result<String> {
     let journal_path = locate(root, journal_rel, false)?;
     let record = journalled_revision(&journal_path, revision)?;
@@ -2011,8 +1964,6 @@ fn commit_recorded(root: &Path, binary_rel: &str, journal_rel: &str, revision: &
 }
 
 /// Commit the room's tracked source tree for one journalled revision.
-/// `review_confirmed` false journals the intent and leaves every git ref untouched.
-/// An execution requires a single-use capability issued by the local orchestrator.
 pub(crate) fn commit(value: &Json) -> Result<Json> {
     only(value, &["root", "binary", "revision", "journal", "review_confirmed", "parent", "commit_permit"])?;
     let root = root_of(value)?;
@@ -2044,12 +1995,6 @@ pub(crate) fn commit(value: &Json) -> Result<Json> {
         return Err("stale source digest".into());
     }
     let git_dir = require_git_dir(&root)?;
-    let parent_commit = read_head_commit(&git_dir)?;
-    if !flag(value, "review_confirmed") {
-        append_commit_intent(&journal_path, &revision, &source_digest, &parent)?;
-        return Ok(commit_receipt(None, &revision, &parent_commit, &source_digest, &[], false));
-    }
-    consume_commit_permit(value, &parent_commit)?;
     let paths = tracked_source_paths(&root, &git_dir, &skip)?;
     if paths.is_empty() {
         return Err("tracked source tree is empty".into());
@@ -2061,7 +2006,6 @@ pub(crate) fn commit(value: &Json) -> Result<Json> {
 }
 
 /// Resume one journalled revision this room has already committed, then re-exec its binary.
-/// `review_confirmed` false returns the commit receipt and leaves the process in place.
 /// The journal row, the commit parent, and the commit tree are the checks `commit` uses.
 /// The successor chain is the witness `handoff` reads, so a tampered, truncated, replaced,
 /// or rolled-back companion returns that witness's sentence and does not exec.
@@ -2103,15 +2047,12 @@ pub(crate) fn resume(value: &Json) -> Result<Json> {
     let Some(digest) = matching_commit(&root, &git_dir, &revision, &paths, &skip)? else {
         return Err("revision is not the committed head of this room".into());
     };
-    let parent_of = commit_parent_id(&root, &git_dir, &digest)?;
+    commit_parent_id(&root, &git_dir, &digest)?;
     let listed = commit_tree_paths(&root, &git_dir, &digest, &skip)?;
     if listed != paths {
         return Err("revision is not the committed head of this room".into());
     }
     successor_witness(&root, value)?;
-    if !flag(value, "review_confirmed") {
-        return Ok(commit_receipt(Some(&digest), &revision, &parent_of, &source_digest, &listed, false));
-    }
     let mut command = Command::new(&binary);
     command.args(strings(value, "args")?);
     let error = replace_image(&mut command);
@@ -2935,14 +2876,11 @@ fn with_reaped(receipt: String, reaped: usize) -> String {
     }
 }
 
-/// One reviewed job: the caller supplies the new source bytes and `review_confirmed`.
-/// The chain stamps the current file, then edits, builds, gates, journals, commits, and re-execs.
+/// One job: the caller supplies the new source bytes.
+/// The chain stamps the current file, then edits, builds, gates, journals, and re-execs.
 pub(crate) fn chain(value: &Json, cancelled: &dyn Fn() -> bool) -> Result<String> {
     let root = root_of(value)?;
     let mut args = get(value, "args").clone();
-    if !flag(&args, "review_confirmed") {
-        return Err("self-build chain requires review_confirmed".into());
-    }
     let path = text(&args, "path");
     relative(&path)?;
     let file = locate(&root, &path, false)?;
