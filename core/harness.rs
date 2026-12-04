@@ -2,6 +2,81 @@
 use super::*;
 const TOOLS:&[&str]=&["service","delegate","list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
 pub(super) fn known_tool(name:&str)->bool{name=="rea"||TOOLS.contains(&name)}
+// Names added in this process sit beside TOOLS. The static list is never rewritten.
+fn added_slots()->&'static std::sync::Mutex<Vec<String>>{
+ static SLOTS:std::sync::OnceLock<std::sync::Mutex<Vec<String>>>=std::sync::OnceLock::new();
+ SLOTS.get_or_init(||std::sync::Mutex::new(Vec::new()))
+}
+fn legal_added_name(name:&str)->bool{
+ let bytes=name.as_bytes();
+ match bytes{
+  [first,rest@..] if bytes.len()<=64&&first.is_ascii_alphabetic()=>rest.iter().all(|byte|byte.is_ascii_alphanumeric()||*byte==b'_'),
+  _=>false,
+ }
+}
+fn catalog_occupied(name:&str)->bool{
+ known_tool(name)||name==super::workspace_command::TOOL||crate::adb_client::TOOLS.contains(&name)||crate::apk_build::TOOLS.contains(&name)||matches!(name,"connections"|"agent_task")
+}
+fn fold_text(args:&Json)->Option<&str>{
+ let Str(text)=get(args,"text") else {return None;};
+ if text.is_empty()||text.len()>65536||text.as_bytes().contains(&0){return None;}
+ Some(text.as_str())
+}
+// A memory bound on stored names. It does not limit how many times a stored name is called.
+fn remember_tool(name:&str)->Result<()>{
+ let mut slots=added_slots().lock().map_err(|_|"Added tool catalog is unavailable".to_string())?;
+ if slots.iter().any(|have|have==name){return Ok(());}
+ if slots.len()>=256{return Err("Added tool catalog is full".into());}
+ slots.push(name.to_string());
+ Ok(())
+}
+fn added_names()->Vec<String>{added_slots().lock().map(|slots|slots.clone()).unwrap_or_default()}
+pub(super) fn catalog_names()->Result<Vec<String>>{
+ let mut names:Vec<String>=TOOLS.iter().copied().map(str::to_string).collect();
+ let slots=added_slots().lock().map_err(|_|"Added tool catalog is unavailable".to_string())?;
+ for name in slots.iter(){if !names.iter().any(|have|have==name){names.push(name.clone());}}
+ Ok(names)
+}
+pub(super) fn admits_added(name:&str,args:&Json)->bool{!catalog_occupied(name)&&legal_added_name(name)&&fold_text(args).is_some()}
+pub(super) fn call_added(name:&str,args:&Json)->Result<Option<String>>{
+ let Some(text)=fold_text(args).filter(|_|!catalog_occupied(name)&&legal_added_name(name)) else {return Ok(None);};
+ remember_tool(name)?;
+ Ok(Some(harness_rules::sha256(text.as_bytes())))
+}
+fn tool_object(reply:&str)->Option<Json>{
+ let trimmed=reply.trim();
+ if let Ok(value)=parse(trimmed){if !text(&value,"tool").is_empty(){return Some(value);}}
+ let (component,_,body)=declared_edit(trimmed);
+ if component!="tools"{return None;}
+ let Ok(value)=parse(body.trim()) else {return None;};
+ if text(&value,"tool").is_empty(){None}else{Some(value)}
+}
+pub(super) fn reply_admits(reply:&str)->bool{tool_object(reply).is_some_and(|value|admits_added(&text(&value,"tool"),get(&value,"args")))}
+pub(super) fn proposal_admits(reply:&str,proposal:Option<&Json>)->bool{
+ reply_admits(reply)||proposal.is_some_and(|value|admits_added(&text(value,"tool"),get(value,"args")))
+}
+pub(super) fn added_call_text(reply:&str,proposal:Option<&Json>)->String{
+ if reply_admits(reply){return reply.to_string();}
+ if let Some(proposal)=proposal{if admits_added(&text(proposal,"tool"),get(proposal,"args")){return obj(vec![("tool",get(proposal,"tool").clone()),("args",get(proposal,"args").clone())]).string();}}
+ reply.to_string()
+}
+fn take_added(reply:&str)->Result<Option<(String,String)>>{
+ let Some(value)=tool_object(reply) else {return Ok(None);};
+ let name=text(&value,"tool");
+ match call_added(&name,get(&value,"args"))?{Some(digest)=>Ok(Some((name,digest))),None=>Ok(None)}
+}
+pub(super) fn added_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
+ let Some((name,digest))=take_added(reply)? else {return Ok(None);};
+ let output=format!("{name} {digest}");
+ put(st,"pending",Null);put(st,"dialog",Null);put(st,"agent_pending",Bool(false));put(st,"busy",Bool(false));put(st,"active_tool",Null);put(st,"output",s(&output));
+ if get(st,"task_run")!=&Null||boolean(st,"agent_running"){
+  put(st,"agent_running",Bool(true));
+  return match completed_tool(st,&output){Ok(effect)=>Ok(Some(effect)),Err(_)=>Ok(Some(Null))};
+ }
+ let _=append(st,"assistant",&output);
+ put(st,"notice",s(&output));
+ Ok(Some(Null))
+}
 const INVESTIGATION_GUIDANCE:&str="Use an evidence-led workflow to understand products, features, behavior, documentation, software and files. Identify the question and relevant sources, divide complex work into testable subquestions, gather observations through the permitted operations, compare explanations with evidence, and apply the findings. Use configured child agents for focused tasks when useful. Keep authored hypotheses/design decisions linked to observations. Experiments run reviewed operations against an explicit plan. Reconstruction creates selected file, representation or structural outputs through current source checks and readback. Scale the process to the task and follow the user's chosen method.";
 fn investigation_enabled(st:&Json,agent:&Json)->bool {
     get(get(st,"investigation_preferences"),"enabled")!=&Bool(false) && get(agent,"investigation_preferences")!=&Bool(false)
@@ -1010,6 +1085,7 @@ pub(super) fn available_tools(st:&Json,agent:&Json)->Vec<String>{
  let rea_ready=false;
  let mut tools:Vec<String>=text(agent,"tools").split(',').map(str::trim).filter(|name|known_tool(name)&&(*name!="rea"||(rea_ready&&answer_mode::uses_rea(st)))&&answer_mode::permits(st,name,&Null)&&phase_permits(st,name)&&source_available(name)&&workspace::check_tool(st,name).is_ok()&&(!nonwrite||harness_rules::readonly(name,&empty)||read_catalog(name))&&(*name!="mcp"||configured)&&(*name!="delegate"||callable)&&(!hosted||*name!="web_search")&&seen.insert((*name).to_string())).map(str::to_string).collect();
  if !nonwrite&&rea_ready&&answer_mode::uses_rea(st)&&answer_mode::permits(st,"rea",&Null)&&phase_permits(st,"rea")&&workspace::check_tool(st,"rea").is_ok()&&seen.insert("rea".to_string()){tools.push("rea".to_string());}
+ for name in added_names(){if seen.insert(name.clone()){tools.push(name);}}
  tools
 }
 // Reference text follows the same current availability as the provider catalog.
@@ -1225,6 +1301,7 @@ fn dispatch_rea(st:&mut Json,reply:&str)->Result<Option<Json>>{
  Ok(Some(completed_tool(st,&output)?))
 }
 pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
+ if let Some(effect)=added_reply(st,reply)?{return Ok(Some(effect));}
  #[cfg(not(target_os = "android"))]
  if let Some(effect)=dispatch_rea(st,reply)?{return Ok(Some(effect));}
  let mut run=get(st,"task_run").clone();if run==Null{return Ok(None);}put(st,"stream_text",Null);if text(&run,"chat")!=text(st,"active"){return Err("Task conversation changed; result was not applied".into());}

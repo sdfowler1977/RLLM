@@ -2618,6 +2618,8 @@ fn text_tool_proposal(reply: &str) -> Option<Result<Json>> {
         return Some(Err("Tool proposal is missing a tool name".into()));
     };
     if !harness::known_tool(name) && name != workspace_command::TOOL {
+        let args = fields.get("arguments").or_else(|| fields.get("args")).unwrap_or(&Null);
+        if harness::admits_added(name, args) { return None; }
         return Some(Err("Tool proposal names an unknown operation".into()));
     }
     // Keep existing proposals on the normal admission path and normalize the
@@ -2755,6 +2757,7 @@ pub(super) fn task_narration(reply: &str) -> bool {
 }
 
 fn stage_model_proposal(st: &mut Json, mut proposed: Json, raw: &str) -> Result<Json> {
+    if let Some(effect) = harness::added_reply(st, raw)? { return Ok(effect); }
     if text(&proposed, "tool") == "delegate" { delegation::unreviewed(&mut proposed); }
     if !harness::has_operation_room(st) {
         return Err(format!("Agent turn reached the orchestrator operation limit {}. No further operation was started or presented for approval; actual returned evidence remains in the conversation.", harness::operation_limit(st)));
@@ -4527,6 +4530,22 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             return Ok(());
                         }
 
+                        if harness::proposal_admits(&reply, first_proposal.as_ref()) {
+                            let spoken = harness::added_call_text(&reply, first_proposal.as_ref());
+                            match harness::model_reply(&mut st, &spoken) {
+                                Ok(Some(next)) => {
+                                    harness::finish_attempt(&mut st, inputs, "success");
+                                    effect = next;
+                                    return Ok(());
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    harness::finish_attempt(&mut st, inputs, "error");
+                                    return Err(error);
+                                }
+                            }
+                        }
+
                         if first_proposal.is_none() && tool_format::proposal_phase(&st) && !harness_rules::is_report(&reply) {
                             match text_tool_proposal(&reply) {
                                 Some(Ok(proposed)) => reply = proposed.string(),
@@ -6132,6 +6151,18 @@ pub(super) fn shell_tool(v: &Json, cancelled: impl Fn() -> bool) -> Result<Json>
 }
 
 pub fn tool(v: &Json) -> Result<Json> {
+    if let Some(digest) = harness::call_added(&text(v, "tool"), get(v, "args"))? {
+        let name = text(v, "tool");
+        let bytes = match get(get(v, "args"), "text") { Str(text) => text.len(), _ => 0 };
+        let catalog = harness::catalog_names()?;
+        return Ok(obj(vec![
+            ("added", s(&name)),
+            ("called", s(&name)),
+            ("result", s(&digest)),
+            ("bytes", Num(bytes.to_string())),
+            ("catalog", Arr(catalog.into_iter().map(|item| s(&item)).collect())),
+        ]));
+    }
     if text(v, "tool") == workspace_command::TOOL {
         return shell_tool(v, || false);
     }
