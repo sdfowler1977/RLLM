@@ -305,6 +305,26 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
         priority_class: u32,
         scheduling_class: u32,
     }
+    // KILL_ON_JOB_CLOSE is rejected on the basic class. It is stored in the
+    // basic member of the extended class.
+    #[repr(C)]
+    struct IoCounters {
+        read_ops: u64,
+        write_ops: u64,
+        other_ops: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+    #[repr(C)]
+    struct ExtendedLimit {
+        basic: BasicLimit,
+        io: IoCounters,
+        process_memory: usize,
+        job_memory: usize,
+        peak_process: usize,
+        peak_job: usize,
+    }
     unsafe extern "system" {
         fn CreateJobObjectW(attrs: *const u8, name: *const u16) -> isize;
         fn SetInformationJobObject(job: isize, class: i32, info: *const u8, len: u32) -> i32;
@@ -316,18 +336,25 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
     if job == 0 {
         return Err(format!("Cannot start {program}: process job unavailable"));
     }
-    let info = BasicLimit {
-        per_process: 0,
-        per_job: 0,
-        limit_flags: 0x2000,
-        min_ws: 0,
-        max_ws: 0,
-        active_process: 0,
-        affinity: 0,
-        priority_class: 0,
-        scheduling_class: 0,
+    let info = ExtendedLimit {
+        basic: BasicLimit {
+            per_process: 0,
+            per_job: 0,
+            limit_flags: 0x2000,
+            min_ws: 0,
+            max_ws: 0,
+            active_process: 0,
+            affinity: 0,
+            priority_class: 0,
+            scheduling_class: 0,
+        },
+        io: IoCounters { read_ops: 0, write_ops: 0, other_ops: 0, read_bytes: 0, write_bytes: 0, other_bytes: 0 },
+        process_memory: 0,
+        job_memory: 0,
+        peak_process: 0,
+        peak_job: 0,
     };
-    if unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
+    if unsafe { SetInformationJobObject(job, 9, &info as *const ExtendedLimit as *const u8, std::mem::size_of::<ExtendedLimit>() as u32) } == 0 {
         unsafe { CloseHandle(job); }
         return Err(format!("Cannot start {program}: process job unavailable"));
     }
@@ -441,6 +468,13 @@ pub fn run(v: &Json) -> Result<Json> {
     )))
 }
 
+/// canonicalize on Windows spells a directory with the `\\?\` prefix. Git does
+/// not open a git dir written that way, so a recorded worktree would never apply.
+#[cfg(windows)]
+fn git_plain_arg(text: &str) -> String {
+    text.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "")
+}
+
 #[cfg(windows)]
 pub(super) fn bounded_process(
     program: &str,
@@ -453,7 +487,14 @@ pub(super) fn bounded_process(
         return Err("Child process limit must be from 1 millisecond through 900 seconds".into());
     }
     let mut command = Command::new(program);
-    command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if program == "git" {
+        let args: Vec<String> = args.iter().map(|arg| git_plain_arg(arg)).collect();
+        let cwd = git_plain_arg(&cwd.to_string_lossy());
+        command.args(&args).current_dir(&cwd);
+    } else {
+        command.args(args).current_dir(cwd);
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     spawn_bounded(program, command, timeout, cancelled, CHILD_CAPTURE)
 }
 

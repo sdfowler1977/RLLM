@@ -506,19 +506,197 @@ fn seal_contrast(run:&mut Json){
   Err(error)=>put(run,"two_level_report",s(&error)),
  }
 }
+// A library key and a two-level task_key are rrsi::digest of the task bytes.
+// evolve_task_key is improvement::task_key, the digest of the quoted task.
+// Those algorithms are not equal for the same task. Compare each stored field
+// with the one that wrote it.
+fn hex_digest_text(value:&str)->bool{
+ value.len()==64&&value.bytes().all(|byte|byte.is_ascii_hexdigit()&&!byte.is_ascii_uppercase())
+}
+fn identity_note(field:&str,stored:&str,live:&str)->String{
+ format!("recorded {field} {stored} does not match the live digest {live}")
+}
+fn live_raw_digest(task:&str)->String{
+ if task.is_empty(){String::new()}else{crate::rrsi::digest(task.as_bytes())}
+}
+pub(crate) struct IdentityVerdict{
+ pub agrees:bool,
+ pub note:String,
+}
+struct RolloutRow{
+ kind:String,
+ revision:String,
+ round:u64,
+ task_key:String,
+ label:String,
+ body:String,
+ selected:bool,
+ harness_digest:String,
+}
+fn rollout_file(root:&std::path::Path)->std::path::PathBuf{root.join("two-level.jsonl")}
+fn rollout_rows(root:&std::path::Path)->std::result::Result<Option<Vec<RolloutRow>>,()>{
+ let path=rollout_file(root);
+ let meta=match std::fs::symlink_metadata(&path){
+  Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+  Err(_)=>return Err(()),
+  Ok(meta)=>meta,
+ };
+ if meta.file_type().is_symlink()||!meta.is_file()||meta.len()>4*1024*1024{return Err(());}
+ let document=match std::fs::read_to_string(&path){Ok(document)=>document,Err(_)=>return Err(())};
+ if document.is_empty(){return Ok(None);}
+ if document.len() as u64>4*1024*1024||!document.ends_with('\n'){return Err(());}
+ let lines:Vec<&str>=document.lines().collect();
+ if lines.len()>64{return Err(());}
+ let mut rows=Vec::new();
+ for line in lines{
+  if line.is_empty()||line.len()>48*1024{return Err(());}
+  let value=match parse(line){Ok(value)=>value,Err(_)=>return Err(())};
+  if !matches!(value,Obj(_)){return Err(());}
+  rows.push(RolloutRow{
+   kind:text(&value,"kind"),
+   revision:text(&value,"revision"),
+   round:number(&value,"round") as u64,
+   task_key:text(&value,"task_key"),
+   label:text(&value,"label"),
+   body:text(&value,"body"),
+   selected:get(&value,"selected")==&Bool(true),
+   harness_digest:text(&value,"harness_digest"),
+  });
+ }
+ Ok(Some(rows))
+}
+fn member_rounds(rows:&[RolloutRow],live:&str)->Vec<u64>{
+ let mut rounds=Vec::new();
+ if !hex_digest_text(live){return rounds;}
+ for row in rows{
+  if row.task_key==live&&!rounds.contains(&row.round){rounds.push(row.round);}
+ }
+ rounds
+}
+fn clip_bound(text:&str,limit:usize)->String{
+ let mut end=text.len().min(limit);
+ while !text.is_char_boundary(end){end-=1;}
+ text[..end].to_string()
+}
+fn members_agree(rows:&[RolloutRow],task:&str)->bool{
+ let live=live_raw_digest(task);
+ let rounds=member_rounds(rows,&live);
+ rows.iter().filter(|row|rounds.contains(&row.round)).all(|row|!hex_digest_text(&row.task_key)||row.task_key==live)
+}
+/// One agreement for the session and the rollouts of this run.
+/// Present library key and two-level task_key compared with rrsi::digest of the live task bytes.
+/// Present evolve_task_key compared with improvement::task_key of the live task.
+/// Absent or non-hex fields are skipped. Other tasks' rollout rounds are not members.
+/// Does not copy a ledger, attach notes, or return a deliverable.
+pub(crate) fn run_identity_agrees(task:&str,library_key:&str,ledger:&str,rollout_root:Option<&std::path::Path>)->IdentityVerdict{
+ let live_raw=live_raw_digest(task);
+ let live_quoted=improvement::task_key(task);
+ if hex_digest_text(library_key)&&library_key!=live_raw{
+  return IdentityVerdict{agrees:false,note:identity_note("key",library_key,&live_raw)};
+ }
+ if !ledger.is_empty(){
+  match crate::rrsi::records_of(ledger){
+   Ok(records)=>{
+    for row in &records{
+     let stored=text(row,"evolve_task_key");
+     if hex_digest_text(&stored)&&stored!=live_quoted{
+      return IdentityVerdict{agrees:false,note:identity_note("evolve_task_key",&stored,&live_quoted)};
+     }
+    }
+   }
+   Err(_)=>return IdentityVerdict{agrees:false,note:"recorded ledger does not match the live digest".into()},
+  }
+ }
+ if let Some(root)=rollout_root{
+  match rollout_rows(root){
+   Ok(Some(rows))=>{
+    let rounds=member_rounds(&rows,&live_raw);
+    for row in &rows{
+     if rounds.contains(&row.round)&&hex_digest_text(&row.task_key)&&row.task_key!=live_raw{
+      return IdentityVerdict{agrees:false,note:identity_note("task_key",&row.task_key,&live_raw)};
+     }
+    }
+   }
+   Ok(None)=>{}
+   Err(())=>return IdentityVerdict{agrees:false,note:"recorded task_key does not match the live digest".into()},
+  }
+ }
+ IdentityVerdict{agrees:true,note:String::new()}
+}
+pub(crate) fn rollout_absent(root:&std::path::Path)->bool{matches!(rollout_rows(root),Ok(None))}
+pub(crate) fn recorded_for_task(root:&std::path::Path,task:&str)->(String,String){
+ if task.is_empty()||!root.join("experience.jsonl").is_file(){return (String::new(),String::new());}
+ let root_text=root.to_string_lossy();
+ let records=match crate::rrsi::load_experience(&root_text){Ok(records)=>records,Err(_)=>return (String::new(),String::new())};
+ let want=live_raw_digest(task);
+ let Some(entry)=records.iter().rev().find(|record|text(record,"key")==want) else {return (String::new(),String::new());};
+ let digest=text(entry,"run_digest");
+ if !hex_digest_text(&digest){return (text(entry,"key"),String::new());}
+ let document=crate::rrsi::load_file(&root_text,&format!("{digest}.jsonl")).unwrap_or_default();
+ (text(entry,"key"),document)
+}
+pub(crate) fn matching_lesson(root:&std::path::Path,task:&str)->String{
+ let Ok(Some(rows))=rollout_rows(root) else {return String::new();};
+ if !members_agree(&rows,task){return String::new();}
+ let rounds=member_rounds(&rows,&live_raw_digest(task));
+ if rounds.is_empty(){return String::new();}
+ let mut lines=vec!["TWO-LEVEL HARNESS".to_string()];
+ for row in &rows{
+  if !rounds.contains(&row.round)||row.kind!="deliverable"{continue;}
+  lines.push(format!("Deliverable {} revision {} selected {}: {}",row.label,row.revision,row.selected,clip_bound(&row.body,480)));
+ }
+ if lines.len()==1{String::new()}else{format!("\n{}",lines.join("\n"))}
+}
+pub(crate) fn matching_notes(root:&std::path::Path,task:&str)->String{
+ let Ok(Some(rows))=rollout_rows(root) else {return String::new();};
+ if !members_agree(&rows,task){return String::new();}
+ let rounds=member_rounds(&rows,&live_raw_digest(task));
+ let mut lines=Vec::new();
+ for row in &rows{
+  if !rounds.contains(&row.round){continue;}
+  let line=match row.kind.as_str(){
+   "deliverable"=>format!("deliverable {} selected {} revision {} round {}",row.label,row.selected,row.revision,row.round),
+   "reflection"=>format!("reflection revision {} round {}",row.revision,row.round),
+   "invariant"=>format!("invariant revision {} round {}",row.revision,row.round),
+   "domain-scope"=>format!("domain-scope revision {} round {}",row.revision,row.round),
+   "lesson"=>format!("adopted harness digest {} round {}",row.harness_digest,row.round),
+   _=>String::new(),
+  };
+  if !line.is_empty(){lines.push(line);}
+ }
+ lines.join("\n")
+}
+fn resumed_library_key(run:&Json)->String{
+ let want=text(run,"run_digest");
+ let Arr(rows)=get(run,"library_index") else {return String::new();};
+ rows.iter().rev().find(|row|hex_digest_text(&text(row,"key"))&&(want.is_empty()||text(row,"run_digest")==want)).map(|row|text(row,"key")).unwrap_or_default()
+}
+fn refuse_adoption(run:&mut Json,note:&str){
+ put(run,"edit_ledger",s(""));
+ put(run,"run_digest",s(""));
+ put(run,"edit_ledger_path",s(""));
+ put(run,"library_index",Null);
+ put(run,"rejudge",Null);
+ put(run,"two_level_resume",s(""));
+ put(run,"inputs_note",s(note));
+}
+fn adoption_root(run:&Json)->String{
+ if text(run,"edit_ledger_root").is_empty(){crate::rrsi::default_root()}else{text(run,"edit_ledger_root")}
+}
 fn historical_experience(run:&Json)->String{
- let root=if text(run,"edit_ledger_root").is_empty(){crate::rrsi::default_root()}else{text(run,"edit_ledger_root")};
+ let root=adoption_root(run);
+ let task=text(run,"task");
+ let (library_key,ledger)=recorded_for_task(std::path::Path::new(&root),&task);
+ let verdict=run_identity_agrees(&task,&library_key,&ledger,Some(std::path::Path::new(&root)));
+ if !verdict.agrees{return String::new();}
  // The stored index is the library this run resumed. Compare it here, where
  // the propose and compose prompts already load that library, before the
  // round is shown history that disk no longer has.
- let historical=match crate::rrsi::historical_section_checked(&root,&text(run,"task"),get(run,"library_index")){
+ let historical=match crate::rrsi::historical_section_checked(&root,&task,get(run,"library_index")){
   Ok(section)=>section,
   Err(error)=>format!("\nHISTORICAL EXPERIENCE\n{error}"),
  };
- let later=match crate::two_level::lesson_section(std::path::Path::new(&root),&text(run,"task")){
-  Ok(section)=>section,
-  Err(error)=>format!("\nTWO-LEVEL HARNESS\n{error}"),
- };
+ let later=matching_lesson(std::path::Path::new(&root),&task);
  format!("{historical}{later}")
 }
 // A new process builds task_run with an empty ledger. The propose prompt
@@ -535,7 +713,15 @@ fn historical_experience(run:&Json)->String{
 // Later rounds keep parsing the in-memory ledger string. That string can be
 // ahead of the file, and reading the file again would drop those rows.
 fn resume_durable_ledger(run:&mut Json)->Result<()>{
- if !text(run,"edit_ledger").is_empty()||!text(run,"run_digest").is_empty(){return Ok(());}
+ let task=text(run,"task");
+ // A ledger already on the run still has to agree. Skipping here would resume
+ // a swapped session that a later pool would treat as this task.
+ if !text(run,"edit_ledger").is_empty()||!text(run,"run_digest").is_empty(){
+  let root=adoption_root(run);
+  let verdict=run_identity_agrees(&task,&resumed_library_key(run),&text(run,"edit_ledger"),Some(std::path::Path::new(&root)));
+  if !verdict.agrees{refuse_adoption(run,&verdict.note);}
+  return Ok(());
+ }
  let root=crate::rrsi::default_root();
  let root_path=std::path::Path::new(&root);
  match std::fs::symlink_metadata(root_path){
@@ -544,7 +730,6 @@ fn resume_durable_ledger(run:&mut Json)->Result<()>{
   Ok(meta) if meta.file_type().is_symlink()||!meta.is_dir()=>return Err("ledger root must be a real directory".into()),
   Ok(_)=>{}
  }
- let task=text(run,"task");
  if task.is_empty(){return Ok(());}
  let records=match crate::rrsi::load_experience(&root){Ok(records)=>records,Err(_)=>return Ok(())};
  let want=crate::rrsi::digest(task.as_bytes());
@@ -552,10 +737,15 @@ fn resume_durable_ledger(run:&mut Json)->Result<()>{
  let digest=text(entry,"run_digest");
  if digest.len()!=64{return Ok(());}
  let name=format!("{digest}.jsonl");
- match crate::rrsi::load_file(&root,&name){
+ let document=match crate::rrsi::load_file(&root,&name){
   Ok(document) if document.is_empty()=>return Ok(()),
-  Ok(_)=>{}
+  Ok(document)=>document,
   Err(_)=>return crate::rrsi::resume_run(&root,&name,&task).map(|_|()),
+ };
+ let verdict=run_identity_agrees(&task,&text(entry,"key"),&document,Some(root_path));
+ if !verdict.agrees{
+  refuse_adoption(run,&verdict.note);
+  return Ok(());
  }
  let resumed=crate::rrsi::resume_run(&root,&name,&task)?;
  put(run,"run_digest",get(&resumed,"run_digest").clone());
@@ -566,14 +756,11 @@ fn resume_durable_ledger(run:&mut Json)->Result<()>{
  // Same refine entry the Android client already calls. The report is read from
  // the sealed rows and is not written back to the ledger.
  let digest=text(&resumed,"run_digest");
- let document=text(&resumed,"edit_ledger");
- let records=crate::rrsi::records_of(&document).unwrap_or_default();
+ let kept=text(&resumed,"edit_ledger");
+ let records=crate::rrsi::records_of(&kept).unwrap_or_default();
  put(run,"rejudge",rejudge(&records,&digest));
- match crate::two_level::resume_notes(root_path){
-  Ok(notes)=>put(run,"two_level_resume",s(&notes)),
-  Err(_) if !root_path.join("two-level.jsonl").is_file()=>{}
-  Err(error)=>put(run,"two_level_resume_error",s(&error)),
- }
+ let notes=matching_notes(root_path,&task);
+ if !notes.is_empty(){put(run,"two_level_resume",s(&notes));}
  Ok(())
 }
 fn record_settled_library(run:&mut Json){
@@ -1467,6 +1654,22 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
   return Err(format!("a round carries at most {} candidates",crate::rrsi::CANDIDATE_MAX));
  }
  if !probes.is_empty()&&probes.len()!=candidates.len(){return Err("pool probes must match the candidate count".into());}
+ let task_now=text(run,"task");
+ let ledger_now=text(run,"edit_ledger");
+ let root_now=adoption_root(run);
+ let verdict=if ledger_now.is_empty(){
+  run_identity_agrees(&task_now,&resumed_library_key(run),&ledger_now,None)
+ }else{
+  run_identity_agrees(&task_now,&resumed_library_key(run),&ledger_now,Some(std::path::Path::new(&root_now)))
+ };
+ if !verdict.agrees{
+  let incumbent=incumbent_text(run);
+  put(run,"composition",s(&incumbent));
+  put(run,"incumbent_kept",Bool(true));
+  put(run,"round_note",s("incumbent kept because the recorded session does not agree"));
+  refuse_adoption(run,&verdict.note);
+  return Ok(());
+ }
  let workspace=text(run,"workspace");
  let git=if workspace.is_empty(){None}else{match crate::rrsi::require_recorded_worktree(std::path::Path::new(&workspace),&text(st,"approval_root_identity")){
   Ok(root)=>Some(root),

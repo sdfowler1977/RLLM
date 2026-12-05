@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use super::workspace_command;
 #[path="harness.rs"] mod harness;
+pub(crate) use harness::{IdentityVerdict, matching_lesson, matching_notes, recorded_for_task, rollout_absent, run_identity_agrees};
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;

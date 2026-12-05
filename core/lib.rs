@@ -1064,11 +1064,37 @@ fn two_level_operation(v: &Json) -> Result<Json> {
             ]))
         }
         "read" => {
-            let section = two_level::lesson_section(&root, field(v, "task")?)?;
+            let task = field(v, "task")?.to_string();
+            let (library_key, ledger) = application::recorded_for_task(&root, &task);
+            let verdict = application::run_identity_agrees(&task, &library_key, &ledger, Some(&root));
+            if application::rollout_absent(&root) {
+                return Ok(obj(vec![("section", s(""))]));
+            }
+            if !verdict.agrees {
+                return Ok(obj(vec![("section", s("")), ("inputs_note", s(&verdict.note))]));
+            }
+            let section = application::matching_lesson(&root, &task);
             Ok(obj(vec![("section", s(&section))]))
         }
         "resume" => {
-            let notes = two_level::resume_notes(&root)?;
+            let task = match v.get("task") {
+                Err(_) => String::new(),
+                Ok(value) if value == &Null => String::new(),
+                Ok(value) => value.text()?.to_string(),
+            };
+            let (library_key, ledger) = application::recorded_for_task(&root, &task);
+            let verdict = application::run_identity_agrees(&task, &library_key, &ledger, Some(&root));
+            if application::rollout_absent(&root) {
+                let notes = two_level::resume_notes(&root)?;
+                return Ok(obj(vec![("notes", s(&notes))]));
+            }
+            if task.is_empty() {
+                return Err("resume needs a live task to agree with the sealed records; existing history was left unchanged".into());
+            }
+            if !verdict.agrees {
+                return Ok(obj(vec![("notes", s("")), ("inputs_note", s(&verdict.note))]));
+            }
+            let notes = application::matching_notes(&root, &task);
             Ok(obj(vec![("notes", s(&notes))]))
         }
         _ => Err("Unknown two_level action".into()),
