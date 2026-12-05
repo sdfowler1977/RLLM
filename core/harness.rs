@@ -1392,6 +1392,117 @@ fn keep_first_refinement(run:&mut Json,note:&str){
  put(run,"composition",instructions);put(run,"selected_score",score);
  put(run,"retained_probe",Bool(false));put(run,"round_note",s(note));
 }
+/// Facts from one refinement-owned child. An empty class writes no trajectory record.
+pub(super) struct ChildEnding{
+ pub(super) class:String,
+ pub(super) code:Option<i32>,
+ pub(super) kept:bool,
+ pub(super) text:String,
+ pub(super) cause:String,
+ pub(super) cancelled:bool,
+}
+thread_local!{
+ static STAGED_ENDING:std::cell::RefCell<Option<ChildEnding>>=const{std::cell::RefCell::new(None)};
+}
+fn kept_clause(kept:bool)->&'static str{
+ if kept{"captured output was kept"}else{"captured output was empty"}
+}
+fn one_line(text:&str)->String{
+ let mut line=text.replace(['\n','\r']," ");
+ if line.len()>400{
+  line.truncate(400);
+  while !line.is_char_boundary(line.len()){line.pop();}
+ }
+ line
+}
+fn bound_decision(text:&str)->String{
+ let mut line=text.replace(['\n','\r']," ");
+ if line.len()>240{
+  line.truncate(240);
+  while !line.is_char_boundary(line.len()){line.pop();}
+ }
+ line
+}
+/// The class comes from the wait status or from the runner clock together with the
+/// cancellation flag the child was given. The shared limit sentence is also what a
+/// user cancel returns, so that sentence alone is never a time limit.
+pub(super) fn classify_child(result:&Result<crate::execution::BoundedOutput>,user_cancel:bool)->ChildEnding{
+ if user_cancel{
+  return ChildEnding{class:String::new(),code:None,kept:false,text:String::new(),cause:String::new(),cancelled:true};
+ }
+ match result{
+  Ok(output)=>{
+   let kept=!output.stdout.is_empty()||!output.stderr.is_empty();
+   match output.code{
+    Some(0)|None=>ChildEnding{class:String::new(),code:output.code,kept,text:String::new(),cause:String::new(),cancelled:false},
+    Some(code) if code<0||code==137=>{
+     let signal=if code<0{code.unsigned_abs()}else{9};
+     let text=if code==-9||code==137{
+      format!("killed by signal {signal}; this may be the time limit or the system; {}",kept_clause(kept))
+     }else{
+      format!("killed by signal {signal}; {}",kept_clause(kept))
+     };
+     ChildEnding{class:"signal".into(),code:Some(code),kept,text,cause:String::new(),cancelled:false}
+    }
+    Some(code)=>{
+     ChildEnding{class:"status".into(),code:Some(code),kept,text:format!("exited with status {code}; {}",kept_clause(kept)),cause:String::new(),cancelled:false}
+    }
+   }
+  }
+  Err(error)=>{
+   let start=error.starts_with("Cannot start")
+    ||error=="Unable to configure bounded output"
+    ||error=="Child output is unavailable"
+    ||error=="Child error output is unavailable";
+   if start{
+    return ChildEnding{class:"start".into(),code:None,kept:false,text:format!("{error}; captured output was empty"),cause:error.clone(),cancelled:false};
+   }
+   if error=="Child process exceeded its time limit or was cancelled"{
+    return ChildEnding{class:"time_limit".into(),code:None,kept:false,text:"stopped at the time limit; captured output was empty".into(),cause:String::new(),cancelled:false};
+   }
+   ChildEnding{class:String::new(),code:None,kept:false,text:String::new(),cause:String::new(),cancelled:false}
+  }
+ }
+}
+pub(super) fn stage_child_ending(ending:ChildEnding){
+ STAGED_ENDING.with(|slot|*slot.borrow_mut()=Some(ending));
+}
+/// One new observations element for a refinement-owned child. Exit 0, cancel, and a
+/// completion that never staged a child write nothing. The element is additional to
+/// the request record `finish_attempt` already pushed.
+pub(super) fn append_ending_record(st:&mut Json){
+ let ending=STAGED_ENDING.with(|slot|slot.borrow_mut().take());
+ let Some(ending)=ending else {return;};
+ if !matches!(ending.class.as_str(),"time_limit"|"status"|"signal"|"start"){return;}
+ let mut run=get(st,"task_run").clone();
+ if run==Null||text(&run,"mode")!="refine"{return;}
+ let mut fields=vec![
+  ("class",s(&ending.class)),
+  ("kept",Bool(ending.kept)),
+  ("text",s(&one_line(&ending.text))),
+  ("round",Num(round_index_of(&run).to_string())),
+ ];
+ if let Some(code)=ending.code{fields.push(("code",Num(code.to_string())));}
+ if ending.class=="start"{
+  let cause=bound_decision(&ending.cause);
+  if !cause.is_empty(){fields.push(("cause",s(&cause)));}
+ }
+ let mut observations=array(&run,"observations");
+ observations.push(obj(fields));
+ put(&mut run,"observations",Arr(observations));
+ put(st,"task_run",run);
+}
+/// Latest ending whose round is this round. A request record without a class is not an ending.
+fn measured_ending(run:&Json)->Option<Json>{
+ let round=round_index_of(run);
+ let mut found=None;
+ for row in array(run,"observations"){
+  if !matches!(text(&row,"class").as_str(),"time_limit"|"status"|"signal"|"start"){continue;}
+  if number(&row,"round") as u64!=round{continue;}
+  found=Some(row);
+ }
+ found
+}
 fn parse_pool(reply:&str)->Result<Option<Vec<String>>>{
  let Some((first,rest))=reply.split_once('\n') else {
   if reply.starts_with("candidates: "){return Err("candidate pool does not contain the declared candidates".into());}
@@ -1437,6 +1548,28 @@ impl RoundSlots<'_>{
 }
 impl Drop for RoundSlots<'_>{
  fn drop(&mut self){if let Some(root)=self.root.take(){crate::rrsi::discard_round_slots(root);}}
+}
+/// A start failure is a whole-pool refusal written before any measured admit.
+/// The ledger seals an unscored row only for sentences it already names, so this
+/// row carries the start cause as its decision and leaves both scores at zero.
+fn record_start_refusal(run:&mut Json,critic:&Critic,prior:&str,reply:&str,decision:&str,round:usize){
+ let stored=improvement::stored_hypothesis(&critic.claim,run);
+ let edit=match crate::rrsi::edit(&critic.component,&stored,&critic.diff,0,0,prior.len() as u64,reply.len() as u64,"rejected",round as u64,&text(run,"run_digest")){
+  Ok(edit)=>edit,
+  Err(error)=>{put(run,"edit_ledger_error",s(&error));return;}
+ };
+ let mut edit=edit;
+ put(&mut edit,"decision",s(decision));
+ let edit=match crate::rrsi::annotate(edit,""){
+  Ok(edit)=>edit,
+  Err(error)=>{put(run,"edit_ledger_error",s(&error));return;}
+ };
+ let extra=obj(vec![("pool_status",s(&crate::rrsi::pool_status(false,decision)))]);
+ let edit=match crate::rrsi::attach(edit,&extra){
+  Ok(edit)=>edit,
+  Err(error)=>{put(run,"edit_ledger_error",s(&error));return;}
+ };
+ commit_edit(run,&edit);
 }
 fn push_pool_row(run:&mut Json,item:&PoolJudgement,prior:&str,round:usize){
  if item.early{
@@ -1489,6 +1622,24 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
  let incumbent=incumbent_text(run);
  let reference=if get(run,"baseline_score")==&Null{obj(vec![("passed",Num("0".into())),("total",Num("0".into()))])}else{get(run,"baseline_score").clone()};
  let round=round_index_of(run);
+ // A worktree error already returned. A start-class record uses that same whole-pool
+ // refusal. A time limit, status, or signal stays on the measured admit path below.
+ if let Some(ending)=measured_ending(run){
+  if text(&ending,"class")=="start"{
+   let raw=text(&ending,"cause");
+   let raw=if raw.is_empty(){text(&ending,"text")}else{raw};
+   let decision=bound_decision(&raw);
+   let decision=if decision.is_empty(){"Cannot start".into()}else{decision};
+   for reply in candidates{
+    let critic=critic_against(run,&records,&incumbent,reply)?;
+    record_start_refusal(run,&critic,&incumbent,reply,&decision,round as usize);
+   }
+   put(run,"composition",s(&incumbent));
+   put(run,"incumbent_kept",Bool(true));
+   put(run,"round_note",s("incumbent kept because no candidate was admissible"));
+   return Ok(());
+  }
+ }
  let mut judged=Vec::with_capacity(candidates.len());
  for (index,reply) in candidates.iter().enumerate(){
   let critic=critic_against(run,&records,&incumbent,reply)?;

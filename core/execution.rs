@@ -316,7 +316,7 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
     if job == 0 {
         return Err(format!("Cannot start {program}: process job unavailable"));
     }
-    let info = BasicLimit {
+    let mut info = BasicLimit {
         per_process: 0,
         per_job: 0,
         limit_flags: 0x2000,
@@ -327,9 +327,15 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
         priority_class: 0,
         scheduling_class: 0,
     };
-    if unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
-        unsafe { CloseHandle(job); }
-        return Err(format!("Cannot start {program}: process job unavailable"));
+    let configured = unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) };
+    if configured == 0 {
+        // An existing job rejects kill-on-close. A job with no extra limit still
+        // owns the child, and the clock still terminates that job.
+        info.limit_flags = 0;
+        if unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
+            unsafe { CloseHandle(job); }
+            return Err(format!("Cannot start {program}: process job unavailable"));
+        }
     }
     let mut child = match command.spawn() {
         Ok(child) => child,

@@ -3134,6 +3134,59 @@ fn percent_decode(s: &str) -> Result<String> {
     }
     String::from_utf8(out).map_err(|_| "Invalid path text".into())
 }
+fn child_args(inputs:&Json)->Result<Vec<String>>{
+    let value=get(inputs,"args");
+    if value==&Null{return Ok(Vec::new());}
+    let list=value.array().map_err(|_| "Child arguments must be a string array".to_string())?;
+    if list.len()>32{return Err("Child arguments exceed the argument cap".into());}
+    let mut args=Vec::with_capacity(list.len());
+    for item in list{
+        let arg=item.text().map_err(|_| "Child arguments must be a string array".to_string())?;
+        if arg.len()>4096||arg.contains('\0'){return Err("A child argument is outside the argument cap".into());}
+        args.push(arg.to_string());
+    }
+    Ok(args)
+}
+fn child_limit(inputs:&Json)->Result<std::time::Duration>{
+    let raw=match get(inputs,"limit_ms"){
+        Num(value)|Str(value)=>value.as_str(),
+        _=>return Err("Child process limit must be from 1 millisecond through 900 seconds".into()),
+    };
+    let limit=raw.parse::<u64>().map_err(|_| "Child process limit must be from 1 millisecond through 900 seconds".to_string())?;
+    if !(1..=900_000).contains(&limit){return Err("Child process limit must be from 1 millisecond through 900 seconds".into());}
+    Ok(std::time::Duration::from_millis(limit))
+}
+/// A refinement-owned child. The ending is recorded only after the product runner
+/// returns, and only while this task is a refinement. A candidate pool then uses
+/// the same reply path the measured round already uses.
+fn rollout_child(st:&mut Json,inputs:&Json)->Result<Json>{
+    let run=get(st,"task_run");
+    if run==&Null||text(run,"mode")!="refine"{return Err("A refinement-owned child requires an open refinement".into());}
+    if text(run,"chat")!=text(st,"active"){return Err("Task conversation changed; result was not applied".into());}
+    let program=text(inputs,"program");
+    let pool=text(inputs,"pool");
+    if program.is_empty()&&pool.is_empty(){return Err("A refinement rollout needs a child program or a candidate pool".into());}
+    if !program.is_empty(){
+        if program.len()>1024||program.contains('\0'){return Err("Child program is outside the path cap".into());}
+        let args=child_args(inputs)?;
+        let limit=child_limit(inputs)?;
+        let user_cancel=boolean(inputs,"cancel");
+        if user_cancel{super::execution::cancel();}else{super::execution::reset();}
+        let result=super::execution::bounded_process(&program,&args,&std::env::temp_dir(),limit,&super::execution::cancelled);
+        let saw_cancel=user_cancel||super::execution::cancelled();
+        let ending=harness::classify_child(&result,saw_cancel);
+        if saw_cancel{super::execution::reset();}
+        let outcome=if ending.cancelled{"cancelled"}else if matches!(&result,Ok(output) if output.code==Some(0)){"success"}else{"error"};
+        if get(st,"request_record")==&Null{
+            put(st,"request_record",obj(vec![("id",s(&now())),("connection",Num("0".into())),("phase",s(&text(get(st,"task_run"),"phase")))]));
+        }
+        harness::stage_child_ending(ending);
+        harness::finish_attempt(st,inputs,outcome);
+        harness::append_ending_record(st);
+    }
+    if pool.is_empty(){return Ok(Null);}
+    harness::model_reply(st,&pool).map(|effect|effect.unwrap_or(Null))
+}
 pub fn event(v:&Json)->Result<Json>{
  finish_event(v, event_inner(v)?)
 }
@@ -3515,6 +3568,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         workspace::remember(&mut st,action);
         if workspace::handles(action){effect=workspace::event(&mut st,action,inputs,&text(v,"root"))?;return Ok(());}
         if services::handles(action){effect=services::event(&mut st,action)?;return Ok(());}
+        if action=="rollout" { effect=rollout_child(&mut st,inputs)?;return Ok(()); }
         if harness::handles(action) { effect=harness::event_for(&mut st,action,inputs)?;return Ok(()); }
         if action=="profile_delete_list"{put(&mut st,"dialog",s("profile_delete_list"));return Ok(());}
         if let Some(raw)=action.strip_prefix("profile_delete_review:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}put(&mut st,"profile_delete_index",Num(i.to_string()));put(&mut st,"dialog",s("profile_delete_review"));return Ok(());}

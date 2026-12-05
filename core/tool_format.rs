@@ -204,9 +204,10 @@ pub(super) fn record(st:&mut Json,reply:&str,inputs:&Json)->Result<()> {
         let mut c=chat(&next);let mut m=array(&c,"messages");if let Some(last)=m.last_mut(){put(last,"embedded_tool_json",Bool(true));put(last,"tool_format_error",Bool(true));put(last,"format_retry_used",Bool(retried));}
         put(&mut c,"messages",Arr(m));replace_chat(&mut next,c);
         harness::finish_attempt(&mut next,inputs,"error");
+        harness::append_ending_record(&mut next);
     }
     if !captured || super::super::mcp_schema::state_bytes(&next)>6*1024*1024-8192 {
-        put(st,"stream_text",Null);harness::finish_attempt(st,inputs,"error");clear(st);put(st,"busy",Bool(false));
+        put(st,"stream_text",Null);harness::finish_attempt(st,inputs,"error");harness::append_ending_record(st);clear(st);put(st,"busy",Bool(false));
         put(st,"notice",s("Tool-shaped JSON inside text was not registered as a proposal. History capacity prevented capturing the raw reply or offering correction; existing messages and task are retained. No local proposal was executed."));put(st,"notice_error",Bool(true));return Ok(());
     }
     *st=next;
