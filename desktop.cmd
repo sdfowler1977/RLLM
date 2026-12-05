@@ -93,7 +93,7 @@ tar -a -c -f "%out%\RLLM-Windows-x64.zip" -C "%out%\package" RLLM-Windows-x64
 if errorlevel 1 exit /b 1
 rem RLLM_SKIP_LINUX=1 leaves an already linked musl pair in place.
 if /I "%RLLM_SKIP_LINUX%"=="1" (
-  echo Skipping the Linux link. Existing linux\x86_64\RLLM-Desktop and linux\aarch64\RLLM-Desktop are unchanged.
+  echo Skipping the Linux link. This run linked no Linux binary.
 ) else (
   call :build_linux
   if errorlevel 1 exit /b 1
@@ -104,8 +104,6 @@ echo %out%\x86\RLLM-Desktop.exe
 echo %out%\RLLM-Setup.exe
 echo %out%\x64\RLLM-Setup-x64.exe
 echo %out%\RLLM-Windows-x64.zip
-echo %out%\linux\x86_64\RLLM-Desktop
-echo %out%\linux\aarch64\RLLM-Desktop
 exit /b 0
 
 :build_x86
