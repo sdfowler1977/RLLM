@@ -93,6 +93,8 @@ const SPLIT_KEYS: &[&str] = &[
     "beta0",
     "beta1",
     "accept_reason",
+    "units_before",
+    "units_after",
     "reward",
     "budget_penalty",
     "deliverable",
@@ -429,6 +431,11 @@ fn validate_split(value: &Json) -> Result<()> {
     }
     bounded_row_text(value, "evolve_shape", 80)?;
     bounded_row_text(value, "ood_shape", 80)?;
+    for key in ["units_before", "units_after"] {
+        if get(value, key) != &Null {
+            number_field(value, key)?;
+        }
+    }
     for key in ["deliverable", "reflection", "invariant", "domain_scope"] {
         bounded_row_text(value, key, 320)?;
     }
@@ -1176,6 +1183,17 @@ pub(crate) fn incumbent_cost(records: &[Json], run_digest: &str) -> Option<u64> 
         text(record, "run_digest") == run_digest && text(record, "verdict") == "accepted"
     })?;
     match get(record, "cost_after") {
+        Num(value) => value.parse().ok(),
+        _ => None,
+    }
+}
+/// Latest accepted row's `units_after` for this run. A missing field is unknown
+/// and is not borrowed from an older accepted row. This does not read `cost_after`.
+pub(crate) fn incumbent_units(records: &[Json], run_digest: &str) -> Option<u64> {
+    let record = records.iter().rev().find(|record| {
+        text(record, "run_digest") == run_digest && text(record, "verdict") == "accepted"
+    })?;
+    match get(record, "units_after") {
         Num(value) => value.parse().ok(),
         _ => None,
     }
@@ -2146,16 +2164,18 @@ fn git_not_cancelled() -> bool {
     false
 }
 
+/// `canonicalize` on Windows returns the `\\?\` long-path form. Git treats that
+/// prefix as part of the repository path and exits. The directory is the same
+/// without the prefix, including `\\?\UNC\` as a normal UNC path.
 fn path_text(path: &Path) -> Result<String> {
-    let mut text = path.to_str().ok_or("path is not UTF-8")?.to_string();
-    // canonicalize on Windows returns the \\?\ prefix. Git for Windows rejects
-    // that prefix in --git-dir and --work-tree, so the same directory is not a
-    // repository. The UNC form \\?\UNC\server\share becomes \\server\share.
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        text = format!(r"\\{rest}");
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        text = rest.to_string();
-    }
+    let raw = path.to_str().ok_or("path is not UTF-8")?;
+    let text = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
     if text.is_empty() || text.len() > PATH_MAX || text.contains('\0') {
         return Err("path is outside the path cap".into());
     }
@@ -2194,10 +2214,11 @@ fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::exe
         format!("core.hooksPath={}", strip_verbatim_prefix(&path_text(&hooks)?)),
     ];
     full.extend(args.iter().copied().map(strip_verbatim_prefix));
+    let cwd = PathBuf::from(path_text(work_tree)?);
     let output = super::execution::bounded_process(
         "git",
         &full,
-        work_tree,
+        &cwd,
         std::time::Duration::from_secs(GIT_WALL_SECS),
         &git_not_cancelled,
     )?;
