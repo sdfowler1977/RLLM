@@ -1,7 +1,7 @@
 //! Bounded local JSON-lines and read-only MCP standard-stream transports.
 use super::*;
 use std::io::{BufRead, Write};
-use std::os::unix::fs::MetadataExt;
+use crate::host_fs::MetadataExt;
 use std::path::PathBuf;
 
 const LIMIT: usize = 8 * 1024 * 1024;

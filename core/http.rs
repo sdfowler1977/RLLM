@@ -1,6 +1,7 @@
 //! Loopback-only platform binding for the shared authenticated gateway router.
 use super::*;
-use std::{io::{Read,Write},net::{TcpListener,TcpStream},sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}},time::{Duration,Instant},os::unix::fs::PermissionsExt};
+use crate::host_fs::{MetadataExt, OpenOptionsExt};
+use std::{io::{Read,Write},net::{TcpListener,TcpStream},sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}},time::{Duration,Instant}};
 
 static STOP:AtomicBool=AtomicBool::new(false);
 extern "C" fn stop(_:i32){STOP.store(true,Ordering::SeqCst);}
@@ -57,10 +58,12 @@ pub fn run(args:&[String])->Result<()>{
  let root=root.ok_or("Select --root DIRECTORY")?;let file=token_file.ok_or("Select --token-file PRIVATE_FILE")?;
  // Read from one opened descriptor, bounded before retaining bytes. Avoid a
  // stat/read pathname race and refuse symlinks, devices and publicly read secrets.
- use std::os::unix::fs::OpenOptionsExt;
- let mut opened=std::fs::OpenOptions::new().read(true).custom_flags(0x20000|0x800).open(file).map_err(|e|format!("Token file: {e}"))?;
+ let mut options=std::fs::OpenOptions::new();
+ options.read(true);
+ OpenOptionsExt::custom_flags(&mut options,0x20000|0x800);
+ let mut opened=options.open(file).map_err(|e|format!("Token file: {e}"))?;
  let metadata=opened.metadata().map_err(|e|e.to_string())?;
- if !metadata.is_file()||metadata.permissions().mode()&0o077!=0||metadata.len()>8194{return Err("Token file must be a private regular file (mode0600 or0400), at most8194bytes".into());}
+ if !metadata.is_file()||metadata.mode()&0o077!=0||metadata.len()>8194{return Err("Token file must be a private regular file (mode0600 or0400), at most8194bytes".into());}
  let mut token=String::new();std::io::Read::by_ref(&mut opened).take(8195).read_to_string(&mut token).map_err(|_|"Token file must be UTF-8")?;
  let token=token.trim_end_matches(['\r','\n']);
  let listener=TcpListener::bind(("127.0.0.1",port)).map_err(|e|format!("Local listener: {e}"))?;
