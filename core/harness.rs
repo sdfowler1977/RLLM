@@ -494,8 +494,7 @@ fn critic_against(run:&mut Json,records:&[Json],incumbent:&str,reply:&str)->Resu
   let decision=crate::rrsi::rejection_refusal(&component,round);
   return Ok(Critic{component,claim,diff,leakage:String::new(),decision,refused:true});
  }
- if !crate::rrsi::untried_components(records,&run_digest).is_empty()&&crate::rrsi::pruned_components(records,&run_digest).iter().any(|name|name==&component){
-  let decision=crate::rrsi::prune_refusal(&component);
+ if let Some(decision)=crate::rrsi::spent_component_refusal(records,&run_digest,&component){
   return Ok(Critic{component,claim,diff,leakage:String::new(),decision,refused:true});
  }
  let floor=improvement::noise_floor(run,&improvement::task_key(&text(run,"task")),&improvement::verifier_key(get(run,"response_checks")));
@@ -1740,11 +1739,10 @@ fn acceptance_policy(run:&mut Json,reference:&Json,selected:&Json,selected_text:
  let cost_known=boolean(&decision,"cost_known");
  let (component,claim,_)=declared_edit(selected_text);
  let repeated=hypothesis_rejected(&records,&digest,&component,&claim);
- let pruned=!crate::rrsi::untried_components(&records,&digest).is_empty()&&crate::rrsi::pruned_components(&records,&digest).iter().any(|name|name==&component);
  let (mut verdict_override,mut decision_text)=if let Some(round)=repeated{
   (Some("rejected"),crate::rrsi::rejection_refusal(&component,round))
- }else if pruned{
-  (Some("rejected"),crate::rrsi::prune_refusal(&component))
+ }else if let Some(refusal)=crate::rrsi::spent_component_refusal(&records,&digest,&component){
+  (Some("rejected"),refusal)
  }else if let Some(refusal)=crate::rrsi::reserved_slot_refusal(&records,&digest,&component,floor){
   (Some("rejected"),refusal)
  }else if reason=="floor"{

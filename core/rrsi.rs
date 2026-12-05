@@ -1039,6 +1039,15 @@ pub(crate) fn prune_refusal(component: &str) -> String {
         "refused because component {component} was pruned after {PRUNE_WINDOW} rounds without a strictly positive gain"
     )
 }
+/// Spent means `pruned_components` already lists the name. The untried set is
+/// not an input: a spent component is refused whether or not a catalog name
+/// is still untried. Membership stays the calculator's own rule.
+pub(crate) fn spent_component_refusal(records: &[Json], run_digest: &str, component: &str) -> Option<String> {
+    pruned_components(records, run_digest)
+        .iter()
+        .any(|name| name == component)
+        .then(|| prune_refusal(component))
+}
 pub(crate) fn inert_refusal(component: &str) -> String {
     format!("refused because the candidate adds no change to component {component}")
 }
@@ -2153,14 +2162,26 @@ fn path_text(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// `fs::canonicalize` returns the Windows verbatim spelling (`\\?\C:\...` and
+/// `\\?\UNC\server\share\...`) and git's path parsing rejects it, so a path is
+/// stripped back to the plain spelling before it is handed to git.
+fn strip_verbatim_prefix(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        let mut plain = String::from(r"\\");
+        plain.push_str(rest);
+        return plain;
+    }
+    text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
+}
+
 fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::execution::BoundedOutput> {
     let hooks = git_dir.join("rllm-empty-hooks");
     fs::create_dir_all(&hooks).map_err(|error| error.to_string())?;
     let mut full = vec![
         "--git-dir".to_string(),
-        path_text(git_dir)?,
+        strip_verbatim_prefix(&path_text(git_dir)?),
         "--work-tree".to_string(),
-        path_text(work_tree)?,
+        strip_verbatim_prefix(&path_text(work_tree)?),
         "-c".into(),
         "safe.directory=*".into(),
         "-c".into(),
@@ -2170,9 +2191,9 @@ fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::exe
         "-c".into(),
         "commit.gpgsign=false".into(),
         "-c".into(),
-        format!("core.hooksPath={}", path_text(&hooks)?),
+        format!("core.hooksPath={}", strip_verbatim_prefix(&path_text(&hooks)?)),
     ];
-    full.extend(args.iter().copied().map(str::to_string));
+    full.extend(args.iter().copied().map(strip_verbatim_prefix));
     let output = super::execution::bounded_process(
         "git",
         &full,
