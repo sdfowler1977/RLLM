@@ -1,9 +1,13 @@
 //! Loopback-only platform binding for the shared authenticated gateway router.
 use super::*;
-use std::{io::{Read,Write},net::{TcpListener,TcpStream},sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}},time::{Duration,Instant},os::unix::fs::PermissionsExt};
+use std::{io::{Read,Write},net::{TcpListener,TcpStream},sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}},time::{Duration,Instant}};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 static STOP:AtomicBool=AtomicBool::new(false);
+#[cfg(unix)]
 extern "C" fn stop(_:i32){STOP.store(true,Ordering::SeqCst);}
+#[cfg(unix)]
 unsafe extern "C"{fn signal(signal:i32,handler:extern "C" fn(i32))->usize;}
 struct Slot(Arc<AtomicUsize>);
 impl Drop for Slot{fn drop(&mut self){self.0.fetch_sub(1,Ordering::SeqCst);}}
@@ -57,10 +61,17 @@ pub fn run(args:&[String])->Result<()>{
  let root=root.ok_or("Select --root DIRECTORY")?;let file=token_file.ok_or("Select --token-file PRIVATE_FILE")?;
  // Read from one opened descriptor, bounded before retaining bytes. Avoid a
  // stat/read pathname race and refuse symlinks, devices and publicly read secrets.
+ #[cfg(unix)]
  use std::os::unix::fs::OpenOptionsExt;
+ #[cfg(windows)]
+ use crate::host_fs::OpenOptionsExt;
  let mut opened=std::fs::OpenOptions::new().read(true).custom_flags(0x20000|0x800).open(file).map_err(|e|format!("Token file: {e}"))?;
  let metadata=opened.metadata().map_err(|e|e.to_string())?;
- if !metadata.is_file()||metadata.permissions().mode()&0o077!=0||metadata.len()>8194{return Err("Token file must be a private regular file (mode0600 or0400), at most8194bytes".into());}
+ #[cfg(unix)]
+ let private_file=metadata.is_file()&&metadata.permissions().mode()&0o077==0&&metadata.len()<=8194;
+ #[cfg(windows)]
+ let private_file=metadata.is_file()&&crate::host_fs::MetadataExt::mode(&metadata)&0o077==0&&metadata.len()<=8194;
+ if !private_file{return Err("Token file must be a private regular file (mode0600 or0400), at most8194bytes".into());}
  let mut token=String::new();std::io::Read::by_ref(&mut opened).take(8195).read_to_string(&mut token).map_err(|_|"Token file must be UTF-8")?;
  let token=token.trim_end_matches(['\r','\n']);
  let listener=TcpListener::bind(("127.0.0.1",port)).map_err(|e|format!("Local listener: {e}"))?;
@@ -68,7 +79,9 @@ pub fn run(args:&[String])->Result<()>{
  let mut config=obj(vec![("a2a",Bool(true)),("listen",s("127.0.0.1")),("port",Num(port.to_string())),("token",s(token)),("profiles",Arr(vec![]))]);
  a2a::bind(&mut config,root)?;
  listener.set_nonblocking(true).map_err(|e|e.to_string())?;
- STOP.store(false,Ordering::SeqCst);unsafe{signal(2,stop);signal(15,stop);}
+ STOP.store(false,Ordering::SeqCst);
+ #[cfg(unix)]
+ unsafe{signal(2,stop);signal(15,stop);}
  eprintln!("RLLM A2A listening http://127.0.0.1:{port}/a2a");
  let active=Arc::new(AtomicUsize::new(0));
  let result=(||->Result<()>{while !STOP.load(Ordering::SeqCst){
