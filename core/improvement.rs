@@ -182,6 +182,11 @@ fn measured_count(record: &Json, key: &str) -> Option<u64> {
     value.parse().ok()
 }
 
+/// Units on a score report. Missing when the phase did not measure them.
+pub(super) fn measured_units(score: &Json) -> Option<u64> {
+    measured_count(get(score, "execution_cost"), "units")
+}
+
 /// The measured duration of one request observation. A provider path records the
 /// duration on the request itself; otherwise the app-measured rate carries it.
 /// A zero is the unmeasured start value, never a duration.
@@ -223,11 +228,14 @@ fn candidate_execution_cost(run: &Json) -> Json {
     ])
 }
 
-/// One passed check may pay for this many extra bytes of instruction text, and no more.
-/// Cost is the UTF-8 length of that text. beta0 is 0, so a score that did not rise cannot
-/// pay for any cost increase. That is the existing "cost rose" arm written as a bound.
-pub(super) const COST_BETA0: i64 = 0;
-pub(super) const COST_BETA1: i64 = 64;
+/// Allowance for a relative rise in measured execution units, in millionths.
+/// 100_000 is 10 percent. 250_000 is 25 percent of the incumbent units per extra passed check.
+/// A sealed pair of exactly 0 and 64 remains the older absolute byte bound.
+pub(super) const COST_BETA0: i64 = 100_000;
+pub(super) const COST_BETA1: i64 = 250_000;
+/// The pair sealed rows already store for the absolute byte comparison.
+const SEALED_BYTE_BETA0: i64 = 0;
+const SEALED_BYTE_BETA1: i64 = 64;
 
 /// The shape already stored on a ledger row: component, hypothesis, and diff digest.
 #[derive(Clone, Copy)]
@@ -245,6 +253,23 @@ fn signed_cost_delta(before: u64, after: u64) -> Option<i64> {
     let before = i64::try_from(before).ok()?;
     let after = i64::try_from(after).ok()?;
     after.checked_sub(before)
+}
+
+fn sealed_byte_pair(beta0: i64, beta1: i64) -> bool {
+    beta0 == SEALED_BYTE_BETA0 && beta1 == SEALED_BYTE_BETA1
+}
+
+/// Relative change of measured execution units, in millionths of the incumbent count.
+/// `before` must be positive, and the subtraction and the scale must fit in i64.
+/// Division truncates toward zero. This is the quantity the admit inequality prices.
+pub(super) fn execution_unit_ratio(before: u64, after: u64) -> Option<i64> {
+    if before == 0 {
+        return None;
+    }
+    let before = i64::try_from(before).ok()?;
+    let after = i64::try_from(after).ok()?;
+    let delta = after.checked_sub(before)?;
+    delta.checked_mul(1_000_000)?.checked_div(before)
 }
 
 /// The acceptance bound written out: delta_c <= beta0 + beta1 * delta_s.
@@ -317,6 +342,19 @@ pub(super) fn relative_cost_formula_line(
     )
 }
 
+/// The live bound written out: the unit ratio against beta0 + beta1 * gain.
+/// `<=` means the relative rise is inside the allowance. `>` means it is over.
+pub(super) fn unit_ratio_line(before: u64, after: u64, gain: i64, beta0: i64, beta1: i64) -> String {
+    match execution_unit_ratio(before, after) {
+        Some(millionths) => {
+            let allowance = cost_limit(gain, beta0, beta1);
+            let relation = if millionths > allowance { ">" } else { "<=" };
+            format!("unit ratio {millionths} millionths {relation} allowance {allowance} = beta0 {beta0} + beta1 {beta1} * gain {gain}")
+        }
+        None => "unit ratio unavailable".into(),
+    }
+}
+
 fn named_shape(shape: &CandidateShape) -> bool {
     !shape.component.is_empty() && !shape.hypothesis.is_empty() && shape.diff_digest.len() == 64
 }
@@ -330,15 +368,20 @@ fn shape_recorded(records: &[Json], shape: &CandidateShape) -> bool {
 }
 
 /// `floor` is the largest base-to-base spread already recorded for this task and verifier.
-/// A floor of 0 is one observation: the legacy comparison is unchanged.
+/// A floor of 0 is one observation: any positive check gain is above the band.
 /// Equal scores are not a gain, even when wording is shorter or a shape is new.
 /// When both execution-cost unit counts are present and the incumbent count is a
-/// positive denominator, "cost rose" and "cost bound" use `(units_after - units_before) / units_before`
-/// and ignore the byte pair. "cost rose" is a positive numerator while the passed
-/// count did not rise. "cost bound" is a numerator above `(beta0 + beta1 * gain) * denominator`.
+/// positive denominator, "cost rose" and "cost bound" price the unit pair and
+/// ignore the byte pair. "cost rose" is the units rising while the passed count
+/// did not rise. "cost bound" is the relative rise above `(beta0 + beta1 * gain)`,
+/// in millionths for the live pair and above `(beta0 + beta1 * gain) * denominator`
+/// for a sealed row's own pair. A sealed pair of exactly 0 and 64 is the absolute
+/// byte comparison, unless that sealed row carries a unit pair, which recomputes
+/// from that pair with the row's own betas.
 /// A missing unit side, a zero incumbent count, or an overflowing subtraction keeps
-/// today's byte subtraction when both byte lengths are present. The ratio is not
-/// stored. Missing cost leaves the score comparison. Rejected rounds carry a signed penalty.
+/// the byte subtraction when both byte lengths are present. A missing or zero
+/// incumbent unit count leaves the score comparison. The ratio is not stored.
+/// Missing cost leaves the score comparison. Rejected rounds carry a signed penalty.
 /// `beta0` and `beta1` are the cost bound for this judgement. The live refine path
 /// passes `COST_BETA0` and `COST_BETA1`. Rejudge passes the pair stored on the row.
 pub(super) fn acceptance(
@@ -370,38 +413,60 @@ pub(super) fn acceptance(
     }
     let mut cost_known = false;
     let mut formula = String::new();
-    let relative = match (units_before, units_after) {
-        (Some(before_units), Some(after_units)) => relative_execution_change(before_units, after_units)
-            .map(|(numerator, denominator)| (before_units, after_units, numerator, denominator)),
-        _ => None,
-    };
-    if let Some((before_units, after_units, numerator, denominator)) = relative {
-        cost_known = true;
-        let over = relative_over_bound(numerator, denominator, gain, beta0, beta1);
-        if numerator > 0 && after <= before {
-            admit = false;
-            reason = "cost rose";
-        } else if admit && reason == "score" && over {
-            admit = false;
-            reason = "cost bound";
-        }
-        formula = relative_cost_formula_line(
-            before_units, after_units, numerator, denominator, gain, beta0, beta1,
-        );
-    } else if let (Some(cost_before), Some(cost_after)) = (cost_before, cost_after) {
-        cost_known = true;
-        let over = match signed_cost_delta(cost_before, cost_after) {
-            Some(delta) => delta > cost_limit(gain, beta0, beta1),
-            None => true,
+    if sealed_byte_pair(beta0, beta1) {
+        // A sealed row is the absolute byte comparison. A sealed row that carries
+        // a unit pair recomputes from that pair with the row's own betas; the
+        // byte pair is its fallback.
+        let relative = match (units_before, units_after) {
+            (Some(before_units), Some(after_units)) => relative_execution_change(before_units, after_units)
+                .map(|(numerator, denominator)| (before_units, after_units, numerator, denominator)),
+            _ => None,
         };
-        if cost_after > cost_before && after <= before {
-            admit = false;
-            reason = "cost rose";
-        } else if admit && reason == "score" && over {
-            admit = false;
-            reason = "cost bound";
+        if let Some((before_units, after_units, numerator, denominator)) = relative {
+            cost_known = true;
+            let over = relative_over_bound(numerator, denominator, gain, beta0, beta1);
+            if numerator > 0 && after <= before {
+                admit = false;
+                reason = "cost rose";
+            } else if admit && reason == "score" && over {
+                admit = false;
+                reason = "cost bound";
+            }
+            formula = relative_cost_formula_line(
+                before_units, after_units, numerator, denominator, gain, beta0, beta1,
+            );
+        } else if let (Some(cost_before), Some(cost_after)) = (cost_before, cost_after) {
+            cost_known = true;
+            let over = match signed_cost_delta(cost_before, cost_after) {
+                Some(delta) => delta > cost_limit(gain, beta0, beta1),
+                None => true,
+            };
+            if cost_after > cost_before && after <= before {
+                admit = false;
+                reason = "cost rose";
+            } else if admit && reason == "score" && over {
+                admit = false;
+                reason = "cost bound";
+            }
+            formula = cost_formula_line(cost_before, cost_after, gain, beta0, beta1);
         }
-        formula = cost_formula_line(cost_before, cost_after, gain, beta0, beta1);
+    } else if let (Some(units_before), Some(units_after)) = (units_before, units_after) {
+        if units_before > 0 {
+            cost_known = true;
+            let allowance = cost_limit(gain, beta0, beta1);
+            let over = match execution_unit_ratio(units_before, units_after) {
+                Some(millionths) => millionths > allowance,
+                None => true,
+            };
+            if units_after > units_before && after <= before {
+                admit = false;
+                reason = "cost rose";
+            } else if gain > floor as i64 && admit && reason == "score" && over {
+                admit = false;
+                reason = "cost bound";
+            }
+            formula = unit_ratio_line(units_before, units_after, gain, beta0, beta1);
+        }
     }
     // Shape novelty alone cannot substitute for measured improvement.
     let flat = gain == 0 && preserves_checks(baseline, candidate);
@@ -669,7 +734,7 @@ pub(super) fn evaluate(st: &Json, criteria: &Json, reply: &str) -> Json {
     if repaired { put(&mut score, "json_unwrapped", Bool(true)); }
     let run = get(st, "task_run");
     if text(run, "mode") == "refine"
-        && matches!(text(run, "phase").as_str(), "probe" | "verify")
+        && matches!(text(run, "phase").as_str(), "propose" | "probe" | "verify")
         && criteria == get(run, "response_checks")
     {
         let cost = candidate_execution_cost(run);
@@ -764,26 +829,43 @@ fn ledger_cost_formulas(run: &Json) -> Vec<String> {
         return Vec::new();
     };
     let mut lines = Vec::new();
-    for row in records {
-        if get(&row, "cost_known") != &Bool(true) {
-            continue;
-        }
-        let before = u64::try_from(row_i64(&row, "cost_before", 0)).unwrap_or(0);
-        let after = u64::try_from(row_i64(&row, "cost_after", 0)).unwrap_or(0);
-        let gain = row_i64(&row, "score_after", 0) - row_i64(&row, "score_before", 0);
-        let beta0 = row_i64(&row, "beta0", COST_BETA0);
-        let beta1 = row_i64(&row, "beta1", COST_BETA1);
-        let units_before = measured_count(&row, "units_before");
-        let units_after = measured_count(&row, "units_after");
-        if let (Some(units_before), Some(units_after)) = (units_before, units_after) {
-            if let Some((numerator, denominator)) = relative_execution_change(units_before, units_after) {
-                lines.push(relative_cost_formula_line(
-                    units_before, units_after, numerator, denominator, gain, beta0, beta1,
-                ));
-                continue;
+    let mut incumbent_units: Option<u64> = None;
+    for row in &records {
+        let beta0 = row_i64(row, "beta0", COST_BETA0);
+        let beta1 = row_i64(row, "beta1", COST_BETA1);
+        if get(row, "cost_known") == &Bool(true) {
+            let gain = row_i64(row, "score_after", 0) - row_i64(row, "score_before", 0);
+            let units_before = measured_count(row, "units_before");
+            let units_after = measured_count(row, "units_after");
+            if sealed_byte_pair(beta0, beta1) {
+                // A sealed row that carries a unit pair reprints that pair's
+                // relative formula; otherwise the absolute byte comparison is
+                // reprinted.
+                let relative = match (units_before, units_after) {
+                    (Some(units_before), Some(units_after)) => relative_execution_change(units_before, units_after)
+                        .map(|(numerator, denominator)| (units_before, units_after, numerator, denominator)),
+                    _ => None,
+                };
+                if let Some((units_before, units_after, numerator, denominator)) = relative {
+                    lines.push(relative_cost_formula_line(
+                        units_before, units_after, numerator, denominator, gain, beta0, beta1,
+                    ));
+                } else {
+                    let before = u64::try_from(row_i64(row, "cost_before", 0)).unwrap_or(0);
+                    let after = u64::try_from(row_i64(row, "cost_after", 0)).unwrap_or(0);
+                    lines.push(cost_formula_line(before, after, gain, beta0, beta1));
+                }
+            } else {
+                let after = measured_count(row, "execution_units");
+                match (incumbent_units.filter(|units| *units > 0), after) {
+                    (Some(before), Some(after)) => lines.push(unit_ratio_line(before, after, gain, beta0, beta1)),
+                    _ => lines.push("unit ratio unavailable".into()),
+                }
             }
         }
-        lines.push(cost_formula_line(before, after, gain, beta0, beta1));
+        if text(row, "verdict") == "accepted" {
+            incumbent_units = measured_count(row, "execution_units").or_else(|| measured_count(row, "units_after"));
+        }
     }
     lines
 }

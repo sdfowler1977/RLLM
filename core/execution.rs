@@ -329,9 +329,11 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
         scheduling_class: 0,
     };
     let mut job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job != 0 && unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
-        unsafe { CloseHandle(job); }
-        job = 0;
+    // A rejected limit is not a reason to skip the child: the timeout path
+    // still stops the child through TerminateJobObject or directly, and a
+    // host that refuses the limit must still be able to start the child.
+    if job != 0 {
+        let _ = unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) };
     }
     let mut child = match command.spawn() {
         Ok(child) => child,

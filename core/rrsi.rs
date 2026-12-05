@@ -92,6 +92,7 @@ const SPLIT_KEYS: &[&str] = &[
     "ood_shape",
     "beta0",
     "beta1",
+    "execution_units",
     "accept_reason",
     "units_before",
     "units_after",
@@ -438,6 +439,12 @@ fn validate_split(value: &Json) -> Result<()> {
     }
     for key in ["deliverable", "reflection", "invariant", "domain_scope"] {
         bounded_row_text(value, key, 320)?;
+    }
+    // Optional measured execution units. Absent on an older row, which still seals.
+    // The bound is the unsigned integer field the byte costs use. The beta
+    // millionths cap is a coefficient limit and would reject a real measurement.
+    if get(value, "execution_units") != &Null {
+        number_field(value, "execution_units")?;
     }
     Ok(())
 }
@@ -1187,16 +1194,22 @@ pub(crate) fn incumbent_cost(records: &[Json], run_digest: &str) -> Option<u64> 
         _ => None,
     }
 }
-/// Latest accepted row's `units_after` for this run. A missing field is unknown
-/// and is not borrowed from an older accepted row. This does not read `cost_after`.
+/// Latest accepted row's measured execution units for this run, from its
+/// `units_after` or its `execution_units`. A missing field is unknown and is
+/// not borrowed from an older accepted row. This does not read `cost_after`.
+/// Zero is returned as zero; the admit comparison treats that as an unknown count.
 pub(crate) fn incumbent_units(records: &[Json], run_digest: &str) -> Option<u64> {
     let record = records.iter().rev().find(|record| {
         text(record, "run_digest") == run_digest && text(record, "verdict") == "accepted"
     })?;
-    match get(record, "units_after") {
-        Num(value) => value.parse().ok(),
-        _ => None,
+    for key in ["units_after", "execution_units"] {
+        if let Num(value) = get(record, key) {
+            if let Ok(units) = value.parse() {
+                return Some(units);
+            }
+        }
     }
+    None
 }
 pub(crate) fn untried_components(records: &[Json], run_digest: &str) -> Vec<&'static str> {
     let tried = component_counts(records, run_digest);

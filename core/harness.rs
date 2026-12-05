@@ -1717,6 +1717,8 @@ fn judged_acceptance(run:&Json,reference:&Json,selected:&Json,reply:&str,prior:&
  // `records` is the ledger as of this candidate: `edit_ledger` is read before the row is appended.
  // rejudge passes that same prefix, `records[0..i]`, when it judges row i.
  // The unit pair is the same pair acceptance_policy wrote. A missing side stays missing.
+ // The live path always passes the closed COST_BETA0 and COST_BETA1 coefficients. Byte
+ // lengths stay beside the unit pair and do not enter the admit bool.
  improvement::acceptance(reference,selected,floor,cost_before,cost_after,units_before,units_after,Some(improvement::CandidateShape{component:&component,hypothesis:&hypothesis,diff_digest:&diff}),records,improvement::COST_BETA0,improvement::COST_BETA1)
 }
 /// A reward is an integer count of tenths of a point. Text reads points.
@@ -1850,6 +1852,7 @@ fn acceptance_policy(run:&mut Json,reference:&Json,selected:&Json,selected_text:
  if let Some((before,after))=units{
   put(&mut policy,"units_before",Num(before.to_string()));
   put(&mut policy,"units_after",Num(after.to_string()));
+  put(&mut policy,"execution_units",Num(after.to_string()));
  }
  if let Some(verdict)=verdict_override{put(&mut policy,"verdict",s(verdict));}
  policy
@@ -1870,9 +1873,11 @@ fn beta_i64(row:&Json,key:&str)->Option<i64>{
 /// and does not write history. A legacy row leaves `beta0`, `beta1`, and
 /// `accept_reason` null and uses the current constants. A row that carries one
 /// of those three keys without the others is reported and not filled in. A
-/// complete triple is judged with the row's own betas. Both unit fields present
-/// recompute the cost arms from that pair. A row without them uses the byte
-/// lengths when `cost_known` is set.
+/// complete triple is judged with the row's own betas. A sealed row with both
+/// unit fields present recomputes the cost arms from that pair; a sealed row
+/// without them uses the byte lengths when `cost_known` is set. A current row
+/// prices the execution-unit ratio from `execution_units` and the latest
+/// accepted row's units.
 fn rejudge(records:&[Json],run_digest:&str)->Json{
  let mut differences=Vec::new();
  let mut prior=Vec::new();
@@ -1901,20 +1906,34 @@ fn rejudge(records:&[Json],run_digest:&str)->Json{
    if !incomplete{
     let (baseline,candidate)=score_pair(before,after);
     let floor=row_u64(row,"noise_floor").unwrap_or(0);
-    let (cost_before,cost_after)=if get(row,"cost_known")==&Bool(true){
+    let byte_pair=beta0==0&&beta1==64;
+    let (cost_before,cost_after)=if byte_pair&&get(row,"cost_known")==&Bool(true){
      match (row_u64(row,"cost_before"),row_u64(row,"cost_after")){(Some(cost_before),Some(cost_after))=>(Some(cost_before),Some(cost_after)),_=>(None,None)}
     }else{(None,None)};
+    let (units_before,units_after)=if byte_pair{
+     // A sealed row that carries a unit pair recomputes from that pair; a
+     // sealed row without one falls through to the absolute byte comparison.
+     match (row_u64(row,"units_before"),row_u64(row,"units_after")){
+      (Some(before),Some(after))=>(Some(before),Some(after)),
+      _=>(None,None),
+     }
+    }else{
+     // A current row prices the execution-unit ratio and does not pass the
+     // byte lengths in.
+     let after=row_u64(row,"execution_units").or_else(|| row_u64(row,"units_after"));
+     let before=prior.iter().rev().find(|record|text(record,"verdict")=="accepted").and_then(|record|row_u64(record,"execution_units").or_else(|| row_u64(record,"units_after")));
+     (before,after)
+    };
     let component=text(row,"component");
     let hypothesis=text(row,"hypothesis");
     let diff=text(row,"diff_digest");
     let shape=improvement::CandidateShape{component:&component,hypothesis:&hypothesis,diff_digest:&diff};
-    let (units_before,units_after)=match (row_u64(row,"units_before"),row_u64(row,"units_after")){
-     (Some(before),Some(after))=>(Some(before),Some(after)),
-     _=>(None,None),
-    };
     // Row i is judged against `prior`, which is `records[0..i]`: the ledger as of that row.
     // judged_acceptance reads `edit_ledger` before the candidate row is appended, the same prefix.
     // Do not widen this to later rows or narrow it by dropping a predecessor.
+    // A sealed 0 and 64 pair is the absolute byte comparison, unless that row
+    // carries a unit pair, which recomputes from it. Every other pair prices
+    // the execution-unit ratio and does not pass the byte lengths in.
     let decision=improvement::acceptance(&baseline,&candidate,floor,cost_before,cost_after,units_before,units_after,Some(shape),&prior,beta0,beta1);
     let admit=boolean(&decision,"admit");
     derived_verdict=if admit{"accepted".into()}else{"rejected".into()};
