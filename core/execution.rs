@@ -327,9 +327,32 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
         priority_class: 0,
         scheduling_class: 0,
     };
-    if unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
-        unsafe { CloseHandle(job); }
-        return Err(format!("Cannot start {program}: process job unavailable"));
+    // 0x2000 is kill-on-job-close. Some Windows builds reject that flag on the
+    // basic information class and accept it on the extended class. The limit
+    // itself stays the same: the child ends when this job handle closes.
+    let basic_ok = unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } != 0;
+    if !basic_ok {
+        #[repr(C)]
+        struct ExtendedLimit {
+            basic: BasicLimit,
+            io_counters: [u64; 6],
+            process_memory: usize,
+            job_memory: usize,
+            peak_process: usize,
+            peak_job: usize,
+        }
+        let extended = ExtendedLimit {
+            basic: info,
+            io_counters: [0; 6],
+            process_memory: 0,
+            job_memory: 0,
+            peak_process: 0,
+            peak_job: 0,
+        };
+        if unsafe { SetInformationJobObject(job, 9, &extended as *const ExtendedLimit as *const u8, std::mem::size_of::<ExtendedLimit>() as u32) } == 0 {
+            unsafe { CloseHandle(job); }
+            return Err(format!("Cannot start {program}: process job unavailable"));
+        }
     }
     let mut child = match command.spawn() {
         Ok(child) => child,

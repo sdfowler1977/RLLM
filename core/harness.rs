@@ -1462,6 +1462,34 @@ fn push_pool_row(run:&mut Json,item:&PoolJudgement,prior:&str,round:usize){
  let verdict=if item.admissible{"accepted"}else{"rejected"};
  note_refinement_edit(run,&item.reply,verdict,item.before,item.after,prior,round,&policy);
 }
+/// Greatest measured passed count among rows the admit rule already accepted.
+/// An equal count keeps the greater reply digest. An equal digest is the same
+/// text, so the earlier copy stays. The pool index is not a key.
+fn highest_measured(judged:&[PoolJudgement])->Option<usize>{
+ let mut best:Option<usize>=None;
+ for (index,item) in judged.iter().enumerate(){
+  if !item.admissible{continue;}
+  let replace=match best{
+   None=>true,
+   Some(winner)=>{
+    let left=&judged[winner];
+    if item.after!=left.after{item.after>left.after}
+    else{harness_rules::sha256(item.reply.as_bytes())>harness_rules::sha256(left.reply.as_bytes())}
+   }
+  };
+  if replace{best=Some(index);}
+ }
+ best
+}
+fn demote_measured(item:&mut PoolJudgement,cause:&str){
+ item.admissible=false;
+ item.branch.clear();
+ item.decision=cause.into();
+ if item.policy!=Null{
+  put(&mut item.policy,"decision",s(cause));
+  put(&mut item.policy,"verdict",s("rejected"));
+ }
+}
 fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->Result<()>{
  if candidates.is_empty()||candidates.len()>crate::rrsi::CANDIDATE_MAX{
   return Err(format!("a round carries at most {} candidates",crate::rrsi::CANDIDATE_MAX));
@@ -1514,7 +1542,8 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
   };
   judged.push(PoolJudgement{reply:reply.clone(),early:false,component:critic.component,claim:critic.claim,diff:critic.diff,leakage:"clean".into(),decision,policy,admissible,before:number(&reference,"passed"),after:number(&score,"passed"),commit:String::new(),branch:String::new(),score:score.clone()});
  }
- let winner=judged.iter().position(|item|item.admissible);
+ let winner=highest_measured(&judged);
+ let was_admissible:Vec<bool>=judged.iter().map(|item|item.admissible).collect();
  let root_ref=git.as_ref();
  let slots=RoundSlots{root:root_ref};
  if let Some(root)=root_ref{
@@ -1552,13 +1581,11 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
   }
  }
  slots.keep();
+ let landed=winner.is_some_and(|index| judged[index].admissible&&judged[index].branch==crate::rrsi::EVOLVE_BRANCH);
+ let cause=if landed{"kept a higher measured passed count"}else{"a higher measured passed count was chosen and did not land"};
  for (index,item) in judged.iter().enumerate(){
   let mut row=item.clone();
-  if row.admissible&&winner!=Some(index){
-   row.admissible=false;
-   row.decision="an earlier candidate in this pool was already admissible".into();
-   row.branch.clear();
-  }
+  if winner.is_some()&&winner!=Some(index)&&was_admissible[index]{demote_measured(&mut row,cause);}
   push_pool_row(run,&row,&incumbent,round as usize);
  }
  let adopted=winner.filter(|&index| judged[index].admissible&&judged[index].branch==crate::rrsi::EVOLVE_BRANCH);
