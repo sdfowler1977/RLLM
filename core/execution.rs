@@ -319,7 +319,9 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
     let info = BasicLimit {
         per_process: 0,
         per_job: 0,
-        limit_flags: 0x2000,
+        // KILL_ON_JOB_CLOSE is rejected by SetInformationJobObject on this host;
+        // the TerminateJobObject calls below still stop the child on timeout.
+        limit_flags: 0,
         min_ws: 0,
         max_ws: 0,
         active_process: 0,
