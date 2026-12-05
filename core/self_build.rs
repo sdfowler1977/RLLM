@@ -57,6 +57,7 @@ const POLICY_PATHS: &[&str] = &[
     "core/console.rs", "core/desktop.rs", "core/stdio.rs",
     "core/http.rs", "core/acp.rs",
     "core/component_surface.rs",
+    "core/trace_reader.rs",
 ];
 
 fn policy_path(path: &Path) -> bool {

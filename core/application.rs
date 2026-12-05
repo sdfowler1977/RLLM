@@ -78,6 +78,7 @@ use super::workspace_command;
 #[path="page_program.rs"] mod page_program;
 #[path="search.rs"] mod search;
 #[path="improvement.rs"] mod improvement;
+#[path="trace_reader.rs"] pub(crate) mod trace_reader;
 #[cfg(rllm_rate_proof)]
 pub fn rate_guard_reply(st: &mut Json, reply: &str) -> Result<Option<Json>> {
     harness::model_reply(st, reply)
@@ -1436,6 +1437,13 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         ),
     ])];
     messages.extend(array(&chat(st), "messages"));
+    // Propose and compose read a merged brief. The walk runs here, before the
+    // request text is built, and stores only action names and line numbers.
+    if text(get(st,"task_run"),"mode")=="refine" && matches!(text(get(st,"task_run"),"phase").as_str(),"propose"|"compose") {
+        let mut run=get(st,"task_run").clone();
+        trace_reader::prepare(&mut run);
+        put(st,"task_run",run);
+    }
     messages=harness::request_messages(st,messages)?;
     let planner_agent=if get(st,"task_run")==&Null{harness::active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};
     if text(&planner_agent,"tools").split(',').map(str::trim).any(|tool|tool=="delegate") {
