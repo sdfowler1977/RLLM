@@ -9,6 +9,7 @@ mod rea_tool;
 #[cfg(not(target_os = "android"))]
 mod rea_investigation;
 mod rrsi;
+mod component_surface;
 mod two_level;
 mod archive;
 mod compression;

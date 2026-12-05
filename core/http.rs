@@ -4,7 +4,9 @@ use crate::host_fs::{MetadataExt, OpenOptionsExt};
 use std::{io::{Read,Write},net::{TcpListener,TcpStream},sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}},time::{Duration,Instant}};
 
 static STOP:AtomicBool=AtomicBool::new(false);
+#[cfg(unix)]
 extern "C" fn stop(_:i32){STOP.store(true,Ordering::SeqCst);}
+#[cfg(unix)]
 unsafe extern "C"{fn signal(signal:i32,handler:extern "C" fn(i32))->usize;}
 struct Slot(Arc<AtomicUsize>);
 impl Drop for Slot{fn drop(&mut self){self.0.fetch_sub(1,Ordering::SeqCst);}}
@@ -71,7 +73,9 @@ pub fn run(args:&[String])->Result<()>{
  let mut config=obj(vec![("a2a",Bool(true)),("listen",s("127.0.0.1")),("port",Num(port.to_string())),("token",s(token)),("profiles",Arr(vec![]))]);
  a2a::bind(&mut config,root)?;
  listener.set_nonblocking(true).map_err(|e|e.to_string())?;
- STOP.store(false,Ordering::SeqCst);unsafe{signal(2,stop);signal(15,stop);}
+ STOP.store(false,Ordering::SeqCst);
+ #[cfg(unix)]
+ unsafe{signal(2,stop);signal(15,stop);}
  eprintln!("RLLM A2A listening http://127.0.0.1:{port}/a2a");
  let active=Arc::new(AtomicUsize::new(0));
  let result=(||->Result<()>{while !STOP.load(Ordering::SeqCst){

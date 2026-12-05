@@ -45,6 +45,9 @@ const EDITABLE: &[&str] = &[
     "system prompt", "guardrails", "memory", "tool guidance",
     "subagents", "skills", "scripts", "plugins",
 ];
+pub(crate) fn editable() -> &'static [&'static str] {
+    EDITABLE
+}
 const LEAKAGE: &[&str] = &["clean", "task_text", "answer_text", "inert"];
 const ROW_EXTRA: &[&str] = &["cost_change", "accepted", "leakage"];
 /// Rounds of a component with no strictly positive score gain before it is pruned.
@@ -120,7 +123,6 @@ pub(crate) const STOP_SENTENCE: &str =
     "refused because the STOP file is present; the incumbent was kept";
 /// A symlink named STOP is refused with this sentence and left in place.
 pub(crate) const STOP_SYMLINK: &str = "STOP file must be a regular non-symlink file";
-const SOURCE_ABSENT: &str = "absent";
 const GIT_WALL_SECS: u64 = 15;
 const GIT_OUTPUT_MAX: usize = 64 * 1024;
 // Defaults for the edit-count schedule. The horizon is an input of that
@@ -2207,14 +2209,28 @@ fn strip_verbatim_prefix(text: &str) -> String {
     text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
 }
 
+/// Git on Windows rejects the `\\?\` prefix that canonical paths carry, and a
+/// config value treats `\` as an escape. The directory is unchanged.
+fn git_arg_path(path: &Path) -> Result<String> {
+    let text = path_text(path)?;
+    let text = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        text
+    };
+    Ok(text.replace('\\', "/"))
+}
+
 fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::execution::BoundedOutput> {
     let hooks = git_dir.join("rllm-empty-hooks");
     fs::create_dir_all(&hooks).map_err(|error| error.to_string())?;
     let mut full = vec![
         "--git-dir".to_string(),
-        strip_verbatim_prefix(&path_text(git_dir)?),
+        git_arg_path(git_dir)?,
         "--work-tree".to_string(),
-        strip_verbatim_prefix(&path_text(work_tree)?),
+        git_arg_path(work_tree)?,
         "-c".into(),
         "safe.directory=*".into(),
         "-c".into(),
@@ -2224,7 +2240,7 @@ fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::exe
         "-c".into(),
         "commit.gpgsign=false".into(),
         "-c".into(),
-        format!("core.hooksPath={}", strip_verbatim_prefix(&path_text(&hooks)?)),
+        format!("core.hooksPath={}", git_arg_path(&hooks)?),
     ];
     full.extend(args.iter().copied().map(strip_verbatim_prefix));
     let cwd = PathBuf::from(path_text(work_tree)?);
@@ -2389,7 +2405,7 @@ fn rllm_worktree_count(root: &GitRoot) -> Result<usize> {
     let mut count = 0usize;
     for line in output.stdout.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
-            if path.contains(".rllm-worktrees/") {
+            if path.contains(".rllm-worktrees/") || path.contains(".rllm-worktrees\\") {
                 count += 1;
             }
         }
@@ -2404,7 +2420,7 @@ fn remove_slot(root: &GitRoot, path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.to_string()),
     }
-    let shown = path_text(path)?;
+    let shown = git_arg_path(path)?;
     let _ = git_run(&root.git_dir, &root.workspace, &["worktree", "remove", "--force", &shown])?;
     if path.exists() {
         fs::remove_dir_all(path).map_err(|error| error.to_string())?;
@@ -2443,15 +2459,24 @@ pub(crate) fn incumbent_base(root: &GitRoot) -> Result<String> {
     Ok(root.head.clone())
 }
 
-/// Commit `body` in slot `slot`, starting from `base`. Does not check out the caller's branch.
-pub(crate) fn commit_candidate(root: &GitRoot, slot: usize, body: &str, base: &str) -> Result<String> {
+/// Commit one declared role in slot `slot`, starting from `base`. Does not check out the caller's branch.
+/// The whole reply keeps the 32 KiB and NUL checks. Omitted roles stay the base tree's bytes.
+pub(crate) fn commit_candidate(
+    root: &GitRoot,
+    slot: usize,
+    reply: &str,
+    role: &str,
+    name: &str,
+    body: &str,
+    base: &str,
+) -> Result<String> {
     if slot >= WORKTREE_MAX {
         return Err(format!("refusing to create more than {WORKTREE_MAX} worktrees"));
     }
     if !commit_hex(base) {
         return Err("worktree base is not a commit".into());
     }
-    if body.contains('\0') || body.len() > 32768 {
+    if reply.contains('\0') || reply.len() > 32768 {
         return Err("candidate harness exceeds 32 KiB".into());
     }
     let path = slot_path(&root.workspace, slot);
@@ -2464,24 +2489,35 @@ pub(crate) fn commit_candidate(root: &GitRoot, slot: usize, body: &str, base: &s
         return Err(format!("refusing to create more than {WORKTREE_MAX} worktrees"));
     }
     fs::create_dir_all(root.workspace.join(".rllm-worktrees")).map_err(|error| error.to_string())?;
-    let shown = path_text(&path)?;
-    let created = commit_in_slot(root, &path, &shown, body, base);
+    let shown = git_arg_path(&path)?;
+    let created = commit_in_slot(root, &path, &shown, role, name, body, base);
     if created.is_err() {
         let _ = remove_slot(root, &path);
     }
     created
 }
 
-fn commit_in_slot(root: &GitRoot, path: &Path, shown: &str, body: &str, base: &str) -> Result<String> {
+fn commit_in_slot(
+    root: &GitRoot,
+    path: &Path,
+    shown: &str,
+    role: &str,
+    name: &str,
+    body: &str,
+    base: &str,
+) -> Result<String> {
     git_ok(&root.git_dir, &root.workspace, &["worktree", "add", "--detach", shown, base])?;
-    let file = path.join(HARNESS_FILE);
-    fs::write(&file, body).map_err(|error| error.to_string())?;
+    crate::component_surface::write_role(path, role, name, body)?;
+    let digest = crate::component_surface::role_digest(path)?;
+    let marker = path.join(HARNESS_FILE);
+    write_harness(&marker, format!("{digest}\n").as_bytes())?;
+    let relative = crate::component_surface::role_relative(role, name)?;
     let work_git = linked_git_dir(path)?;
-    git_ok(&work_git, path, &["add", "-f", "--", HARNESS_FILE])?;
+    git_ok(&work_git, path, &["add", "-f", "--", &relative, HARNESS_FILE])?;
     git_ok(
         &work_git,
         path,
-        &["commit", "-m", "rllm candidate", "--", HARNESS_FILE],
+        &["commit", "-m", "rllm candidate", "--", &relative, HARNESS_FILE],
     )?;
     let head = git_ok(&work_git, path, &["rev-parse", "HEAD"])?;
     let digest = head.stdout.trim().to_string();
@@ -2589,22 +2625,14 @@ fn write_harness(path: &Path, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn harness_marker(path: &Path) -> Result<String> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SOURCE_ABSENT.into()),
-        Err(error) => Err(error.to_string()),
-        Ok(_) => Ok(digest(&read_harness(path)?)),
-    }
-}
-
 pub(crate) fn recorded_source(root: &GitRoot) -> Result<String> {
     if path_has_slot(&root.workspace) {
         return Err("workspace is not the root of a git work tree".into());
     }
-    harness_marker(&harness_path(&root.workspace)?)
+    crate::component_surface::role_digest(&root.workspace)
 }
 
-/// Digest of the caller harness file. `absent` means the file was not there.
+/// Digest of the eight role files. The marker file is not an input.
 pub(crate) fn source_digest(workspace: &Path) -> Result<String> {
     let meta = fs::symlink_metadata(workspace).map_err(|error| error.to_string())?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -2614,26 +2642,36 @@ pub(crate) fn source_digest(workspace: &Path) -> Result<String> {
     if path_has_slot(&workspace) {
         return Err("workspace is not the root of a git work tree".into());
     }
-    harness_marker(&harness_path(&workspace)?)
+    crate::component_surface::role_digest(&workspace)
 }
 
-/// Write `body` onto the caller worktree after a fast-forward.
-/// A digest mismatch leaves the file byte-identical.
-pub(crate) fn apply_accepted(root: &GitRoot, body: &str, recorded: &str) -> Result<()> {
-    if body.contains('\0') || body.len() > 32768 {
+/// Write the declared role after the recorded digest still matches.
+/// A mismatch leaves every role file and the marker byte-identical.
+pub(crate) fn apply_accepted(
+    root: &GitRoot,
+    reply: &str,
+    role: &str,
+    name: &str,
+    body: &str,
+    recorded: &str,
+) -> Result<()> {
+    if reply.contains('\0') || reply.len() > 32768 || body.contains('\0') || body.len() > 32768 {
         return Err("candidate harness exceeds 32 KiB".into());
     }
     if path_has_slot(&root.workspace) {
         return Err("candidate target is outside the workspace".into());
     }
-    let path = harness_path(&root.workspace)?;
-    let current = harness_marker(&path)?;
+    let current = crate::component_surface::role_digest(&root.workspace)?;
     if current != recorded {
         return Err("target file changed since the candidate was made".into());
     }
-    write_harness(&path, body.as_bytes())?;
+    crate::component_surface::write_role(&root.workspace, role, name, body)?;
+    let digest = crate::component_surface::role_digest(&root.workspace)?;
+    let path = harness_path(&root.workspace)?;
+    let marker = format!("{digest}\n");
+    write_harness(&path, marker.as_bytes())?;
     let landed = read_harness(&path)?;
-    if landed != body.as_bytes() {
+    if landed != marker.as_bytes() {
         return Err("candidate target write did not land".into());
     }
     Ok(())

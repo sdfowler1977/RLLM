@@ -3154,6 +3154,16 @@ fn percent_decode(s: &str) -> Result<String> {
     }
     String::from_utf8(out).map_err(|_| "Invalid path text".into())
 }
+pub(crate) fn load_component_messages(st:&Json,messages:Vec<Json>)->Result<Vec<Json>>{harness::request_messages(st,messages)}
+pub(crate) fn load_component_catalog(st:&Json,parent:&Json)->String{delegation::catalog(st,parent)}
+pub(crate) fn load_component_tool_note(st:&mut Json,output:&str)->Result<String>{
+ let result=harness::task_tool_result_at(st,output,None);
+ let trail=array(get(st,"task_run"),"tool_trail");
+ if let Some(message)=trail.last(){let note=text(message,"content");if !note.is_empty(){return Ok(note);}}
+ result?;
+ Err("tool note was not written".into())
+}
+pub(crate) fn resume_model(st:&mut Json)->Result<Json>{model_effect_at(st,harness::route(st,"subagent")?)}
 pub fn event(v:&Json)->Result<Json>{
  finish_event(v, event_inner(v)?)
 }
@@ -6580,6 +6590,16 @@ fn proposal(st: &mut Json, root: &str) -> Result<()> {
     }
     if kind == "script_run" {
         put(&mut pending,"warning",s("This program runs in a separate Android isolated process without the app's file or network permissions. It receives only this source text. Use reviewed workspace tools to read or modify project files. Output is limited and execution stops after 30 seconds."));
+    }
+    if kind == "script_check" || kind == "script_run" {
+        let path_text = text(&args, "path");
+        let script_name = std::path::Path::new(&path_text).file_stem().and_then(|stem| stem.to_str()).unwrap_or("");
+        let body = harness::surface_body(st, "scripts", script_name);
+        if !body.is_empty() {
+            let note = format!("\nScript surface (text only, not executed):\n{body}");
+            let warning = text(&pending, "warning");
+            put(&mut pending, "warning", s(&format!("{warning}{note}")));
+        }
     }
     put(&mut pending, "args", args);
     put(st, "pending", pending);
