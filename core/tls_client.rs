@@ -45,6 +45,27 @@ pub struct Client {
     tls13: bool,
     pending: Vec<u8>,
     key_updates: u16,
+    /// Bytes of the record in flight. A socket that stops early keeps them, so
+    /// the next call resumes that record instead of losing what it already took.
+    resume: Resume,
+}
+
+/// The part of a record that has already crossed the socket.
+#[derive(Default)]
+struct Resume {
+    /// Record header bytes read so far.
+    head: [u8; 5],
+    head_at: usize,
+    /// Record body bytes read so far.
+    body: Vec<u8>,
+    body_at: usize,
+    /// Sealed bytes of the record still to be written.
+    out: Vec<u8>,
+    out_at: usize,
+    /// Length of the caller's buffer the queued records cover, and how much of
+    /// that buffer those records already hold.
+    out_source: usize,
+    out_covered: usize,
 }
 
 impl std::fmt::Debug for Client {
@@ -90,6 +111,11 @@ pub fn open(stream: TcpStream, host: &str) -> Result<Client, String> {
 
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
         self.stream.set_read_timeout(timeout).ok();
+    }
+
+    /// The protocol version this session negotiated.
+    pub fn version(&self) -> u16 {
+        if self.tls13 { TLS13_VERSION } else { TLS12_VERSION }
     }
 }
 
@@ -322,6 +348,7 @@ fn finish_server_hello(stream: &mut TcpStream, host: &str, anchors: &[Certificat
         tls13: true,
         pending: Vec::new(),
         key_updates: 0,
+        resume: Resume::default(),
     })
 }
 
@@ -431,6 +458,7 @@ fn handshake_12(stream: &mut TcpStream, host: &str, anchors: &[Certificate], tra
         tls13: false,
         pending: Vec::new(),
         key_updates: 0,
+        resume: Resume::default(),
     })
 }
 
@@ -874,7 +902,8 @@ fn reject_record_seq_wrap(keys: &Traffic) -> Result<(), String> {
     Ok(())
 }
 
-fn write_record(stream: &mut TcpStream, kind: u8, payload: &[u8], keys: Option<&mut Traffic>) -> Result<(), String> {
+/// Seals one record and returns the bytes that belong on the wire.
+fn record_bytes(kind: u8, payload: &[u8], keys: Option<&mut Traffic>) -> Result<Vec<u8>, String> {
     if payload.len() > RECORD_LIMIT {
         return Err("TLS record exceeds the memory budget".into());
     }
@@ -882,7 +911,7 @@ fn write_record(stream: &mut TcpStream, kind: u8, payload: &[u8], keys: Option<&
         reject_record_seq_wrap(keys)?;
         let sealed = if keys.legacy { seal_legacy(keys, kind, payload)? } else { seal(keys, kind, payload)? };
         keys.seq += 1;
-        stream.write_all(&sealed).map_err(|error| format!("TLS write: {error}"))?;
+        Ok(sealed)
     } else {
         let len = u16::try_from(payload.len()).map_err(|_| "TLS record exceeds the memory budget")?;
         let mut record = Vec::new();
@@ -890,14 +919,26 @@ fn write_record(stream: &mut TcpStream, kind: u8, payload: &[u8], keys: Option<&
         record.extend_from_slice(&0x0303u16.to_be_bytes());
         record.extend_from_slice(&len.to_be_bytes());
         record.extend_from_slice(payload);
-        stream.write_all(&record).map_err(|error| format!("TLS write: {error}"))?;
+        Ok(record)
     }
+}
+
+fn write_record(stream: &mut TcpStream, kind: u8, payload: &[u8], keys: Option<&mut Traffic>) -> Result<(), String> {
+    let record = record_bytes(kind, payload, keys)?;
+    stream.write_all(&record).map_err(|error| format!("TLS write: {error}"))?;
     stream.flush().ok();
     Ok(())
 }
 
 fn read_record(stream: &mut TcpStream, keys: Option<&mut Traffic>, deadline: Option<Instant>) -> Result<(u8, Vec<u8>), String> {
-    if let Some(keys) = keys.as_ref() {
+    let (header, payload) = read_record_bytes(stream, keys.as_ref().map(|keys| &**keys), deadline)?;
+    interpret_record(keys, &header, payload)
+}
+
+/// Takes one whole record off the socket. `keys` only decides the size cap that
+/// applies before the body is read.
+fn read_record_bytes(stream: &mut TcpStream, keys: Option<&Traffic>, deadline: Option<Instant>) -> Result<([u8; 5], Vec<u8>), String> {
+    if let Some(keys) = keys {
         reject_record_seq_wrap(keys)?;
     }
     let mut header = [0u8; 5];
@@ -909,7 +950,7 @@ fn read_record(stream: &mut TcpStream, keys: Option<&mut Traffic>, deadline: Opt
     }
     // Ciphertext may be 256 bytes over the fragment cap. Plaintext, including an
     // unencrypted change-cipher-spec, stops at the fragment cap.
-    let unencrypted = match keys.as_ref() {
+    let unencrypted = match keys {
         None => true,
         Some(keys) => !keys.legacy && kind == 20,
     };
@@ -918,6 +959,12 @@ fn read_record(stream: &mut TcpStream, keys: Option<&mut Traffic>, deadline: Opt
     }
     let mut payload = vec![0u8; len];
     read_exact(stream, &mut payload, deadline)?;
+    Ok((header, payload))
+}
+
+/// Opens one record that is already off the socket.
+fn interpret_record(keys: Option<&mut Traffic>, header: &[u8; 5], payload: Vec<u8>) -> Result<(u8, Vec<u8>), String> {
+    let kind = header[0];
     if let Some(keys) = keys {
         // A compatibility change-cipher-spec is the single unencrypted byte 0x01.
         if !keys.legacy && kind == 20 {
@@ -925,12 +972,12 @@ fn read_record(stream: &mut TcpStream, keys: Option<&mut Traffic>, deadline: Opt
             return Ok((20, payload));
         }
         let plain = if keys.legacy {
-            open_legacy(keys, &header, &payload)?
+            open_legacy(keys, header, &payload)?
         } else {
             if kind != 23 {
                 return Err("TLS encrypted record was expected".into());
             }
-            open(keys, &header, &payload)?
+            open(keys, header, &payload)?
         };
         keys.seq += 1;
         if keys.legacy {
@@ -1117,7 +1164,7 @@ impl Read for Client {
         }
         let mut skipped = 0usize;
         loop {
-            let (kind, payload) = read_record(&mut self.stream, Some(&mut self.read), None).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let (kind, payload) = self.read_record_ready()?;
             if kind == 21 {
                 match alert_description(&payload) {
                     Ok(0) => return Ok(0),
@@ -1240,17 +1287,115 @@ fn next_traffic_secret(hash: HashKind, secret: &[u8]) -> Result<Vec<u8>, String>
 
 impl Write for Client {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut at = 0;
-        while at < buf.len() {
-            let end = at.saturating_add(RECORD_LIMIT).min(buf.len());
-            write_record(&mut self.stream, 23, &buf[at..end], Some(&mut self.write)).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            at = end;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.resume.out_at < self.resume.out.len() {
+            // A record from an earlier call is still on the wire. Only the same
+            // buffer may resume it; a different one would repeat or drop bytes.
+            if self.resume.out_source != buf.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "TLS write must resume with the same buffer"));
+            }
+        } else {
+            self.resume.out_source = buf.len();
+            self.resume.out_covered = 0;
+        }
+        while self.resume.out_covered < buf.len() || self.resume.out_at < self.resume.out.len() {
+            if self.resume.out_at == self.resume.out.len() {
+                let end = self.resume.out_covered.saturating_add(RECORD_LIMIT).min(buf.len());
+                let record = record_bytes(23, &buf[self.resume.out_covered..end], Some(&mut self.write))
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                self.resume.out = record;
+                self.resume.out_at = 0;
+                self.resume.out_covered = end;
+            }
+            self.flush_pending()?;
         }
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
+        if self.resume.out_at < self.resume.out.len() {
+            self.flush_pending()?;
+        }
         self.stream.flush()
     }
+}
+
+impl Client {
+    /// Takes the next record, keeping whatever the socket already gave so a retry
+    /// after a timeout resumes that record instead of dropping the bytes it read.
+    fn read_record_ready(&mut self) -> io::Result<(u8, Vec<u8>)> {
+        reject_record_seq_wrap(&self.read).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if self.resume.head_at < self.resume.head.len() {
+            fill_ready(&mut self.stream, &mut self.resume.head, &mut self.resume.head_at)?;
+            if self.resume.head_at == self.resume.head.len() {
+                let len = u16::from_be_bytes([self.resume.head[3], self.resume.head[4]]) as usize;
+                if len > RECORD_LIMIT + 256 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS record exceeds the memory budget"));
+                }
+                let unencrypted = !self.read.legacy && self.resume.head[0] == 20;
+                if unencrypted && len > RECORD_LIMIT {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS record exceeds the memory budget"));
+                }
+                self.resume.body = vec![0u8; len];
+                self.resume.body_at = 0;
+            }
+        }
+        if self.resume.head_at == self.resume.head.len() && self.resume.body_at < self.resume.body.len() {
+            fill_ready(&mut self.stream, &mut self.resume.body, &mut self.resume.body_at)?;
+        }
+        if self.resume.head_at < self.resume.head.len() || self.resume.body_at < self.resume.body.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS record was not read"));
+        }
+        let header = self.resume.head;
+        let payload = std::mem::take(&mut self.resume.body);
+        self.resume.head_at = 0;
+        self.resume.body_at = 0;
+        interpret_record(Some(&mut self.read), &header, payload).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    /// Sends the queued record bytes. Progress stays in `resume`, so a socket that
+    /// stops early is resumed by the next call.
+    fn flush_pending(&mut self) -> io::Result<()> {
+        while self.resume.out_at < self.resume.out.len() {
+            match self.stream.write(&self.resume.out[self.resume.out_at..]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "TLS peer closed the connection")),
+                Ok(written) => self.resume.out_at += written,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.resume.out.clear();
+        self.resume.out_at = 0;
+        Ok(())
+    }
+
+    /// Sends the close_notify alert that ends the session.
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        if self.resume.out_at < self.resume.out.len() {
+            self.flush_pending()?;
+        }
+        let alert = record_bytes(21, &[1, 0], Some(&mut self.write)).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        self.resume.out = alert;
+        self.resume.out_at = 0;
+        self.resume.out_source = 0;
+        self.resume.out_covered = 0;
+        self.flush_pending()?;
+        self.stream.flush()
+    }
+}
+
+/// Fills `buf` from `at`, keeping the bytes read when the socket stops early.
+fn fill_ready(stream: &mut TcpStream, buf: &mut [u8], at: &mut usize) -> io::Result<()> {
+    while *at < buf.len() {
+        match stream.read(&mut buf[*at..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TLS peer closed the connection")),
+            Ok(read) => *at += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn traffic_keys(hash: HashKind, kind: CipherKind, secret: &[u8]) -> Traffic {
@@ -4971,6 +5116,7 @@ pub mod tests {
             tls13: true,
             pending: Vec::new(),
             key_updates: 0,
+            resume: Resume::default(),
         };
         (make(left, to_right, to_left), make(right, to_left, to_right))
     }
