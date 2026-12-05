@@ -92,6 +92,7 @@ const SPLIT_KEYS: &[&str] = &[
     "ood_shape",
     "beta0",
     "beta1",
+    "execution_units",
     "accept_reason",
     "reward",
     "budget_penalty",
@@ -346,6 +347,12 @@ fn validate_split(value: &Json) -> Result<()> {
     bounded_row_text(value, "ood_shape", 80)?;
     for key in ["deliverable", "reflection", "invariant", "domain_scope"] {
         bounded_row_text(value, key, 320)?;
+    }
+    // Optional measured execution units. Absent on an older row, which still seals.
+    // The bound is the unsigned integer field the byte costs use. The beta
+    // millionths cap is a coefficient limit and would reject a real measurement.
+    if get(value, "execution_units") != &Null {
+        number_field(value, "execution_units")?;
     }
     Ok(())
 }
@@ -1055,6 +1062,17 @@ pub(crate) fn incumbent_cost(records: &[Json], run_digest: &str) -> Option<u64> 
         text(record, "run_digest") == run_digest && text(record, "verdict") == "accepted"
     })?;
     match get(record, "cost_after") {
+        Num(value) => value.parse().ok(),
+        _ => None,
+    }
+}
+/// Measured execution units on the latest accepted row. A missing key is unknown.
+/// Zero is returned as zero; the admit comparison treats that as an unknown count.
+pub(crate) fn incumbent_units(records: &[Json], run_digest: &str) -> Option<u64> {
+    let record = records.iter().rev().find(|record| {
+        text(record, "run_digest") == run_digest && text(record, "verdict") == "accepted"
+    })?;
+    match get(record, "execution_units") {
         Num(value) => value.parse().ok(),
         _ => None,
     }
@@ -2026,11 +2044,19 @@ fn git_not_cancelled() -> bool {
 }
 
 fn path_text(path: &Path) -> Result<String> {
-    let text = path.to_str().ok_or("path is not UTF-8")?;
+    let mut text = path.to_str().ok_or("path is not UTF-8")?.to_string();
+    // Windows canonicalize spells a verbatim prefix. Git does not treat that
+    // spelling as a work tree, so the text git and the stored workspace use
+    // is the ordinary path.
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        text = format!(r"\\{rest}");
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        text = rest.to_string();
+    }
     if text.is_empty() || text.len() > PATH_MAX || text.contains('\0') {
         return Err("path is outside the path cap".into());
     }
-    Ok(text.to_string())
+    Ok(text)
 }
 
 fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::execution::BoundedOutput> {

@@ -327,10 +327,12 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
         priority_class: 0,
         scheduling_class: 0,
     };
-    if unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
-        unsafe { CloseHandle(job); }
-        return Err(format!("Cannot start {program}: process job unavailable"));
-    }
+    // A process that is already inside a job cannot set
+    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Windows returns
+    // ERROR_INVALID_PARAMETER and the child would never start. The timeout
+    // path still calls TerminateJobObject on this handle, which does not need
+    // that limit, so a rejected limit is not a reason to skip the child.
+    let _ = unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) };
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {

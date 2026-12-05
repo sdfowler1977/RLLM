@@ -1502,7 +1502,8 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
   if get(&score,"context")==&Null{put(&mut score,"context",get(&reference,"context").clone());}
   if get(&reference,"route")!=&Null&&get(&score,"route")==&Null{put(&mut score,"route",get(&reference,"route").clone());}
   let policy=acceptance_policy(run,&reference,&score,reply,round,true);
-  let scored=judged_acceptance(run,&reference,&score,reply,&incumbent,number(&policy,"noise_floor") as u64,if get(&policy,"cost_before")==&Null{None}else{Some(number(&policy,"cost_before") as u64)},if get(&policy,"cost_after")==&Null{None}else{Some(number(&policy,"cost_after") as u64)},&records);
+  let units=unit_pair(&records,&text(run,"run_digest"),&score,true);
+  let scored=judged_acceptance(run,&reference,&score,reply,&incumbent,number(&policy,"noise_floor") as u64,if get(&policy,"cost_before")==&Null{None}else{Some(number(&policy,"cost_before") as u64)},if get(&policy,"cost_after")==&Null{None}else{Some(number(&policy,"cost_after") as u64)},units.0,units.1,&records);
   let forced=text(&policy,"verdict");
   let admissible=forced!="rejected"&&(forced=="accepted"||boolean(&scored,"admit"));
   let decision=if text(&policy,"decision").starts_with("refused")||text(&policy,"decision").contains("unconfirmed")||text(&policy,"decision").contains("held-out")||text(&policy,"decision").contains("ood score"){
@@ -1570,13 +1571,19 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
  put(run,"round_note",s(&note));
  Ok(())
 }
-fn judged_acceptance(run:&Json,reference:&Json,selected:&Json,reply:&str,prior:&str,floor:u64,cost_before:Option<u64>,cost_after:Option<u64>,records:&[Json])->Json{
+fn judged_acceptance(run:&Json,reference:&Json,selected:&Json,reply:&str,prior:&str,floor:u64,cost_before:Option<u64>,cost_after:Option<u64>,units_before:Option<u64>,units_after:Option<u64>,records:&[Json])->Json{
  let (component,claim,body)=declared_edit(reply);
  let hypothesis=improvement::stored_hypothesis(&claim,run);
  let diff=crate::rrsi::diff_digest(prior,edit_body(reply,&claim,&body));
  // `records` is the ledger as of this candidate: `edit_ledger` is read before the row is appended.
  // rejudge passes that same prefix, `records[0..i]`, when it judges row i.
- improvement::acceptance(reference,selected,floor,cost_before,cost_after,Some(improvement::CandidateShape{component:&component,hypothesis:&hypothesis,diff_digest:&diff}),records,improvement::COST_BETA0,improvement::COST_BETA1)
+ // The live path always passes the closed millionths coefficients. Byte lengths
+ // stay beside the unit pair and do not enter the admit bool.
+ improvement::acceptance(reference,selected,floor,cost_before,cost_after,units_before,units_after,Some(improvement::CandidateShape{component:&component,hypothesis:&hypothesis,diff_digest:&diff}),records,improvement::COST_BETA0,improvement::COST_BETA1)
+}
+fn unit_pair(records:&[Json],digest:&str,selected:&Json,measure:bool)->(Option<u64>,Option<u64>){
+ if !measure{return (None,None);}
+ (crate::rrsi::incumbent_units(records,digest),improvement::measured_units(selected))
 }
 /// A reward is an integer count of tenths of a point. Text reads points.
 fn points_text(tenths:i64)->String{
@@ -1598,8 +1605,9 @@ fn acceptance_policy(run:&mut Json,reference:&Json,selected:&Json,selected_text:
  // `measure_cost` is false only for a probe that tied a dropped-field replay. That
  // pair is not a cost comparison: the score arm decides it.
  let costs=if measure_cost{crate::rrsi::incumbent_cost(&records,&digest).map(|before|(before,new_len))}else{None};
+ let units=unit_pair(&records,&digest,selected,measure_cost);
  let prior=incumbent_text(run);
- let decision=judged_acceptance(run,reference,selected,selected_text,&prior,floor,costs.map(|pair|pair.0),costs.map(|pair|pair.1),&records);
+ let decision=judged_acceptance(run,reference,selected,selected_text,&prior,floor,costs.map(|pair|pair.0),costs.map(|pair|pair.1),units.0,units.1,&records);
  let reason=text(&decision,"reason");
  let gain=text(&decision,"gain");
  let cost_known=boolean(&decision,"cost_known");
@@ -1695,6 +1703,9 @@ fn acceptance_policy(run:&mut Json,reference:&Json,selected:&Json,selected_text:
   put(&mut policy,"cost_before",Num(before.to_string()));
   put(&mut policy,"cost_after",Num(after.to_string()));
  }
+ if let Some(after)=units.1{
+  put(&mut policy,"execution_units",Num(after.to_string()));
+ }
  if let Some(verdict)=verdict_override{put(&mut policy,"verdict",s(verdict));}
  policy
 }
@@ -1743,9 +1754,15 @@ fn rejudge(records:&[Json],run_digest:&str)->Json{
    if !incomplete{
     let (baseline,candidate)=score_pair(before,after);
     let floor=row_u64(row,"noise_floor").unwrap_or(0);
-    let (cost_before,cost_after)=if get(row,"cost_known")==&Bool(true){
+    let byte_pair=beta0==0&&beta1==64;
+    let (cost_before,cost_after)=if byte_pair&&get(row,"cost_known")==&Bool(true){
      match (row_u64(row,"cost_before"),row_u64(row,"cost_after")){(Some(cost_before),Some(cost_after))=>(Some(cost_before),Some(cost_after)),_=>(None,None)}
     }else{(None,None)};
+    let (units_before,units_after)=if byte_pair{(None,None)}else{
+     let after=row_u64(row,"execution_units");
+     let before=prior.iter().rev().find(|record|text(record,"verdict")=="accepted").and_then(|record|row_u64(record,"execution_units"));
+     (before,after)
+    };
     let component=text(row,"component");
     let hypothesis=text(row,"hypothesis");
     let diff=text(row,"diff_digest");
@@ -1753,7 +1770,9 @@ fn rejudge(records:&[Json],run_digest:&str)->Json{
     // Row i is judged against `prior`, which is `records[0..i]`: the ledger as of that row.
     // judged_acceptance reads `edit_ledger` before the candidate row is appended, the same prefix.
     // Do not widen this to later rows or narrow it by dropping a predecessor.
-    let decision=improvement::acceptance(&baseline,&candidate,floor,cost_before,cost_after,Some(shape),&prior,beta0,beta1);
+    // A sealed 0 and 64 pair is the absolute byte comparison. Every other pair
+    // prices the execution-unit ratio and does not pass the byte lengths in.
+    let decision=improvement::acceptance(&baseline,&candidate,floor,cost_before,cost_after,units_before,units_after,Some(shape),&prior,beta0,beta1);
     let admit=boolean(&decision,"admit");
     derived_verdict=if admit{"accepted".into()}else{"rejected".into()};
     derived_reason=text(&decision,"reason");
