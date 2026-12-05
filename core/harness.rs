@@ -163,7 +163,7 @@ fn refinement_digest(run:&mut Json)->String{
  let digest=crate::rrsi::digest(format!("{}\n{}\n{}",text(run,"task"),text(run,"chat"),now()).as_bytes());
  put(run,"run_digest",s(&digest));digest
 }
-fn declared_edit(reply:&str)->(String,String,String){
+pub(crate) fn declared_edit(reply:&str)->(String,String,String){
  let mut lines=reply.lines();
  let Some(first)=lines.next() else {return ("prompt".into(),reply.into(),reply.into());};
  let Some(name)=first.strip_prefix("component: ") else {return ("prompt".into(),reply.into(),reply.into());};
@@ -399,6 +399,16 @@ fn gate_candidate(run:&mut Json,reply:&str)->Result<bool>{
  record_unscored(run,&critic.component,&critic.claim,reply,&critic.diff,&critic.leakage,&critic.decision)?;
  improvement::retain_reference(run);
  Ok(true)
+}
+fn keep_rejected_surface(run:&mut Json,reply:&str)->Result<()>{
+ let digest=text(run,"run_digest");
+ let root=if text(run,"edit_ledger_root").is_empty(){crate::rrsi::default_root()}else{text(run,"edit_ledger_root")};
+ if let Some(role)=crate::attempt_files::write_attempt(&digest,&root,reply)?{
+  let note=text(run,"round_note");
+  let next=if note.is_empty(){role}else{format!("{note} {role}")};
+  put(run,"round_note",s(&next));
+ }
+ Ok(())
 }
 fn refuse_for_stop(st:&mut Json,mut run:Json,index:u64)->Result<Option<Json>>{
  // The caller already sealed this round. Leave that row alone. Keep the composition
@@ -1260,6 +1270,18 @@ pub(super) fn request_messages(st:&Json,mut messages:Vec<Json>)->Result<Vec<Json
   prompt.push_str(&refinement_ledger_section(run));
   prompt.push_str("\nA candidate that repeats a rejected component and hypothesis, names a pruned component, copies a recorded task or expected check, or leaves its component unchanged is refused before scoring.");
   prompt.push_str(&historical_experience(run));
+  let root=if text(run,"edit_ledger_root").is_empty(){crate::rrsi::default_root()}else{text(run,"edit_ledger_root")};
+  let files=crate::attempt_files::read_attempt(&text(run,"run_digest"),&root)?;
+  if !files.is_empty(){
+   prompt.push_str("\nCOMPONENT FILES FOR THIS ATTEMPT\n");
+   for (name,bytes) in files{
+    let body=String::from_utf8_lossy(&bytes);
+    prompt.push_str(&name);
+    prompt.push('\n');
+    prompt.push_str(&body);
+    prompt.push('\n');
+   }
+  }
  }
  let mut messages=vec![obj(vec![("role",s("system")),("content",s(&system))]),obj(vec![("role",s("user")),("content",s(&prompt))])];
  if phase=="compact"{for mut original in array(&chat(st),"messages").into_iter().take(number(run,"count")){mcp_history::project(&mut original);let images=crate::attachments::images(&original)?;let mut item=obj(vec![("role",s("user")),("content",s(&format!("Original {} message:\n{}",text(&original,"role"),text(&original,"content"))))]);if !images.is_empty(){put(&mut item,"attachments",Arr(images));}messages.push(item);}}
@@ -1363,11 +1385,11 @@ pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
    put(&mut run,"phase",s("propose"));
   },
   "propose"=>{
-   if gate_candidate(&mut run,reply)?{return refused_round(st,run);}
+   if gate_candidate(&mut run,reply)?{keep_rejected_surface(&mut run,reply)?;return refused_round(st,run);}
    put(&mut run,"candidate",s(reply));put(&mut run,"phase",s("probe"));
   },
   "compose"=>{
-   if gate_candidate(&mut run,reply)?{return refused_round(st,run);}
+   if gate_candidate(&mut run,reply)?{keep_rejected_surface(&mut run,reply)?;return refused_round(st,run);}
    put(&mut run,"composition",s(reply));
    seal_contrast(&mut run);
    if get(&run,"baseline_score")==&Null{let index=round_index_of(&run);return handoff_or_stop(st,run,index);}

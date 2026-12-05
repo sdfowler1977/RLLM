@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use super::workspace_command;
 #[path="harness.rs"] mod harness;
+pub(crate) use harness::declared_edit;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
