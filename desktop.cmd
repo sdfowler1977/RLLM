@@ -25,7 +25,7 @@ if not "%RLLM_DESKTOP_OUT%"=="" (
 )
 set "windows=%project_dir%\platform\windows"
 set "vcvars=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat"
-set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16"
+set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=z -C codegen-units=1 -C panic=abort"
 if not exist "%out%\x64" mkdir "%out%\x64"
 if not exist "%out%\package" mkdir "%out%\package"
 if not exist "%windows%\rllm.ico" (
@@ -57,7 +57,7 @@ endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%win
 
 setlocal
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
-set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 --target x86_64-pc-windows-msvc"
+set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=z -C codegen-units=1 -C panic=abort --target x86_64-pc-windows-msvc"
 call "%vcvars%" arm64_amd64 >nul
 if errorlevel 1 exit /b 1
 rustc %rust% --crate-name rea_native --crate-type rlib "%REA_CORE%" -o "%out%\x64\librea_native.rlib"
@@ -109,7 +109,7 @@ exit /b 0
 :build_x86
 setlocal
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
-set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 --target i686-pc-windows-msvc"
+set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=z -C codegen-units=1 -C panic=abort --target i686-pc-windows-msvc"
 call "%vcvars%" arm64_x86 >nul
 if errorlevel 1 goto :x86_failed
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
@@ -164,9 +164,9 @@ if not exist "%out%\linux\%~1" mkdir "%out%\linux\%~1"
 rem Bundled musl has no renameat2. The object performs the syscall and sets errno.
 rustc --edition 2021 --crate-name musl_renameat2 --crate-type lib --emit=obj -C opt-level=2 -C panic=abort -C debug-assertions=off --target %~2 "%windows%\musl_renameat2.rs" -o "%out%\linux\%~1\musl_renameat2.o"
 if errorlevel 1 exit /b 1
-rustc --edition 2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 --target %~2 "%REA_CORE%" -o "%out%\linux\%~1\librea_native.rlib"
+rustc --edition 2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "%project_dir%=RLLM" -C opt-level=z -C codegen-units=1 -C panic=abort --target %~2 "%REA_CORE%" -o "%out%\linux\%~1\librea_native.rlib"
 if errorlevel 1 exit /b 1
-rustc --edition 2021 --crate-name client --crate-type bin --extern rea_native="%out%\linux\%~1\librea_native.rlib" --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 -C linker-flavor=ld.lld -C linker="%lld%" -C link-self-contained=yes -C link-arg="%out%\linux\%~1\musl_renameat2.o" --target %~2 "%project_dir%\core\desktop.rs" -o "%out%\linux\%~1\RLLM-Desktop"
+rustc --edition 2021 --crate-name client --crate-type bin --extern rea_native="%out%\linux\%~1\librea_native.rlib" --remap-path-prefix "%project_dir%=RLLM" -C opt-level=z -C codegen-units=1 -C panic=abort -C linker-flavor=ld.lld -C linker="%lld%" -C link-self-contained=yes -C link-arg="%out%\linux\%~1\musl_renameat2.o" --target %~2 "%project_dir%\core\desktop.rs" -o "%out%\linux\%~1\RLLM-Desktop"
 if errorlevel 1 exit /b 1
 echo %out%\linux\%~1\RLLM-Desktop
 exit /b 0
