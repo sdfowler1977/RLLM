@@ -237,6 +237,42 @@ pub(super) const COST_BETA1: i64 = 250_000;
 const SEALED_BYTE_BETA0: i64 = 0;
 const SEALED_BYTE_BETA1: i64 = 64;
 
+/// Well-formed drop and no-submission rise, in thousandths. Compiled here.
+/// Not run fields and not override keys. The score is not an input.
+pub(super) const WELL_FORMED_DROP_LIMIT: i64 = 30;
+pub(super) const NO_SUBMISSION_RISE_LIMIT: i64 = 20;
+
+/// Binary rates in integer thousandths. A rate of 1 is 1000 and a rate of 0 is 0.
+/// `well` is the well-formed rate. `no_submission` is the complement of submitted.
+fn instruction_rates(body: &str) -> (i64, i64) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return (0, 1000);
+    }
+    let tool = parse(trimmed).ok().is_some_and(|value| harness::known_tool(&text(&value, "tool")));
+    let report = harness_rules::is_report(trimmed);
+    let well = if tool || report { 0 } else { 1000 };
+    let submitted = if well == 0 { 0 } else { 1000 };
+    (well, 1000 - submitted)
+}
+
+/// Engineering pair against the incumbent text. An empty list is the quiet result.
+/// Does not take passed, reward, admit, or the floor.
+pub(super) fn rate_violations(incumbent_text: &str, candidate_text: &str) -> Vec<String> {
+    let (inc_well, inc_no) = instruction_rates(incumbent_text);
+    let (can_well, can_no) = instruction_rates(candidate_text);
+    let mut out = Vec::new();
+    let drop = inc_well - can_well;
+    if drop > WELL_FORMED_DROP_LIMIT {
+        out.push(format!("well formed fell {drop} (limit {WELL_FORMED_DROP_LIMIT})"));
+    }
+    let rise = can_no - inc_no;
+    if rise > NO_SUBMISSION_RISE_LIMIT {
+        out.push(format!("no submission rose {rise} (limit {NO_SUBMISSION_RISE_LIMIT})"));
+    }
+    out
+}
+
 /// The shape already stored on a ledger row: component, hypothesis, and diff digest.
 #[derive(Clone, Copy)]
 pub(super) struct CandidateShape<'a> {
