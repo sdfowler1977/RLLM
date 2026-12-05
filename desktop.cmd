@@ -98,12 +98,12 @@ if /I "%RLLM_SKIP_LINUX%"=="1" (
   call :build_linux
   if errorlevel 1 exit /b 1
 )
-echo %out%\RLLM-Desktop.exe
-echo %out%\x64\RLLM-Desktop.exe
-echo %out%\x86\RLLM-Desktop.exe
-echo %out%\RLLM-Setup.exe
-echo %out%\x64\RLLM-Setup-x64.exe
-echo %out%\RLLM-Windows-x64.zip
+call :report "%out%\RLLM-Desktop.exe"
+call :report "%out%\x64\RLLM-Desktop.exe"
+call :report "%out%\x86\RLLM-Desktop.exe"
+call :report "%out%\RLLM-Setup.exe"
+call :report "%out%\x64\RLLM-Setup-x64.exe"
+echo %out%\RLLM-Windows-x64.zip  carries RLLM-Setup-x64.exe
 exit /b 0
 
 :build_x86
@@ -174,6 +174,14 @@ exit /b 0
 :require_icon
 powershell -NoProfile -ExecutionPolicy Bypass -File "%windows%\Check-Icon.ps1" -Path "%~1"
 if errorlevel 1 exit /b 1
+exit /b 0
+
+rem Prints one artifact followed by the signature state its signing step left on it.
+:report
+set "report_state="
+for /f "usebackq delims=" %%S in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%windows%\Check-Signature.ps1" -Path "%~1"`) do set "report_state=%%S"
+if not defined report_state set "report_state=the signature state was not read"
+echo %~1  %report_state%
 exit /b 0
 
 :sign
