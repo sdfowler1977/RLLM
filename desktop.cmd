@@ -92,6 +92,9 @@ if exist "%out%\RLLM-Windows-x64.zip" del /q "%out%\RLLM-Windows-x64.zip"
 tar -a -c -f "%out%\RLLM-Windows-x64.zip" -C "%out%\package" RLLM-Windows-x64
 if errorlevel 1 exit /b 1
 rem RLLM_SKIP_LINUX=1 leaves an already linked musl pair in place.
+rem The documented `set RLLM_SKIP_LINUX=1 & call desktop.cmd` leaves a trailing space in
+rem the value, so the spaces come out before the comparison.
+set "RLLM_SKIP_LINUX=%RLLM_SKIP_LINUX: =%"
 if /I "%RLLM_SKIP_LINUX%"=="1" (
   echo Skipping the Linux link. This run linked no Linux binary.
 ) else (
