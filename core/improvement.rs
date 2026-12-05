@@ -403,8 +403,10 @@ fn shape_recorded(records: &[Json], shape: &CandidateShape) -> bool {
     })
 }
 
-/// `floor` is the largest base-to-base spread already recorded for this task and verifier.
-/// A floor of 0 is one observation: any positive check gain is above the band.
+/// `floor` is the calibrated band for this task and verifier, in passed checks.
+/// A floor of 0 leaves the legacy comparison unchanged. That is one passed count
+/// with no row vector, a degenerate bootstrap, or a band that rounds to 0.
+/// A gain equal to a positive floor stays on the refused side of `<=`.
 /// Equal scores are not a gain, even when wording is shorter or a shape is new.
 /// When both execution-cost unit counts are present and the incumbent count is a
 /// positive denominator, "cost rose" and "cost bound" price the unit pair and
@@ -577,25 +579,193 @@ pub(super) fn task_key(task: &str) -> String {
     harness_rules::digest(&s(task))
 }
 
-pub(super) fn record_base(run: &mut Json, task_key: &str, verifier: &str, passed: usize) {
+pub(super) fn record_base(run: &mut Json, task_key: &str, verifier: &str, passed: usize, check_rows: Option<&[bool]>) {
     if task_key.is_empty() || verifier.is_empty() { return; }
-    let mut rows = array(run, "base_evaluations");
-    rows.push(obj(vec![("task_key", s(task_key)), ("verifier", s(verifier)), ("passed", Num(passed.to_string()))]));
-    put(run, "base_evaluations", Arr(rows));
+    let mut stored = array(run, "base_evaluations");
+    let mut entry = obj(vec![
+        ("task_key", s(task_key)),
+        ("verifier", s(verifier)),
+        ("passed", Num(passed.to_string())),
+    ]);
+    // Present means a 0/1 vector the score already measured. A missing vector stays
+    // a passed count only, which is the one-observation arm of the band.
+    if let Some(bits) = check_rows {
+        if (1..=ROW_LIMIT).contains(&bits.len()) {
+            let rows: Vec<Json> = bits.iter().map(|bit| Num(u8::from(*bit).to_string())).collect();
+            put(&mut entry, "rows", Arr(rows));
+        }
+    }
+    stored.push(entry);
+    put(run, "base_evaluations", Arr(stored));
+}
+
+/// Bootstrap draws use SplitMix64 with seed 7. The state starts at 7. Each draw
+/// adds `0x9E3779B97F4A7C15`, then mixes
+/// `z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9`,
+/// `z = (z ^ (z >> 27)) * 0x94D049BB133111EB`,
+/// `z = z ^ (z >> 31)`.
+/// An index in `0..n` is unbiased. Let `rem = ((u64::MAX % n) + 1) % n`,
+/// which is `2^64 % n`. When `rem` is 0 every draw is accepted and the index is
+/// `draw % n`. Otherwise a draw is accepted only when `draw < rem.wrapping_neg()`
+/// (`draw` is below `2^64 - rem`), and the index is `draw % n`.
+/// Two thousand draws are taken. The standard error is the population standard
+/// deviation of those resampled means: the sum of squared deviations from their
+/// mean, divided by 2000, then the square root. z is the constant 2 in this
+/// function. It is not stored on the run and a proposal cannot set it.
+const BAND_Z: f64 = 2.0;
+const BOOTSTRAP_DRAWS: usize = 2000;
+const BOOTSTRAP_SEED: u64 = 7;
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+
+    fn index(&mut self, width: usize) -> usize {
+        let width = width as u64;
+        if width <= 1 {
+            return 0;
+        }
+        let rem = (u64::MAX % width + 1) % width;
+        loop {
+            let draw = self.next_u64();
+            if rem == 0 || draw < rem.wrapping_neg() {
+                return (draw % width) as usize;
+            }
+        }
+    }
+}
+
+fn sample_stdev(values: &[f64]) -> f64 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let count = values.len() as f64;
+    let mean = values.iter().copied().sum::<f64>() / count;
+    let mut sum = 0.0;
+    for value in values {
+        let delta = value - mean;
+        sum += delta * delta;
+    }
+    (sum / (count - 1.0)).sqrt()
+}
+
+fn population_stdev(values: &[f64]) -> f64 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let count = values.len() as f64;
+    let mean = values.iter().copied().sum::<f64>() / count;
+    let mut sum = 0.0;
+    for value in values {
+        let delta = value - mean;
+        sum += delta * delta;
+    }
+    (sum / count).sqrt()
+}
+
+/// Round to 6 decimal places, half away from zero, then take the ceiling.
+/// A value already on an integer stays that integer. Zero and non-positive stay 0.
+fn band_integer(band: f64) -> u64 {
+    if !band.is_finite() || band <= 0.0 {
+        return 0;
+    }
+    let nearest = band.round();
+    if nearest >= 0.0 && (band - nearest).abs() < 1e-9 {
+        return nearest as u64;
+    }
+    let scaled = band * 1_000_000.0;
+    if !scaled.is_finite() {
+        return 0;
+    }
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).floor() } else { (scaled - 0.5).ceil() };
+    if !rounded.is_finite() || rounded <= 0.0 {
+        return 0;
+    }
+    let micros = rounded as u64;
+    if micros % 1_000_000 == 0 {
+        micros / 1_000_000
+    } else {
+        micros / 1_000_000 + 1
+    }
+}
+
+fn bootstrap_band(matched: &[Json]) -> f64 {
+    let vectors: Vec<Option<Vec<bool>>> = matched.iter().map(score_rows).collect();
+    let first_len = match vectors.first() {
+        Some(Some(rows)) if !rows.is_empty() => rows.len(),
+        _ => return 0.0,
+    };
+    let mut pooled = Vec::new();
+    for rows in &vectors {
+        if let Some(rows) = rows {
+            for bit in rows {
+                pooled.push(u8::from(*bit));
+            }
+        }
+    }
+    // One stored vector shorter than two trials cannot move, and a missing first
+    // length would divide by zero. Both stay a band of 0.
+    if pooled.len() < 2 || first_len == 0 {
+        return 0.0;
+    }
+    if matched.len() == 1 && first_len < 2 {
+        return 0.0;
+    }
+    let mut generator = SplitMix64::new(BOOTSTRAP_SEED);
+    let mut means = Vec::with_capacity(BOOTSTRAP_DRAWS);
+    let width = pooled.len();
+    for _ in 0..BOOTSTRAP_DRAWS {
+        let mut sum = 0u32;
+        for _ in 0..width {
+            sum += u32::from(pooled[generator.index(width)]);
+        }
+        means.push(sum as f64 / width as f64);
+    }
+    let error = population_stdev(&means);
+    if error == 0.0 {
+        return 0.0;
+    }
+    let scale = (width as f64 / first_len as f64).sqrt();
+    BAND_Z * std::f64::consts::SQRT_2 * error * scale
 }
 
 pub(super) fn noise_floor(run: &Json, task_key: &str, verifier: &str) -> u64 {
-    let scores: Vec<u64> = array(run, "base_evaluations").into_iter().filter(|row| {
+    let matched: Vec<Json> = array(run, "base_evaluations").into_iter().filter(|row| {
         text(row, "task_key") == task_key && text(row, "verifier") == verifier
-    }).map(|row| number(&row, "passed") as u64).collect();
-    if scores.len() < 2 { return 0; }
-    let mut spread = 0u64;
-    for left in 0..scores.len() {
-        for right in (left + 1)..scores.len() {
-            spread = spread.max(scores[left].abs_diff(scores[right]));
+    }).collect();
+    if matched.is_empty() {
+        return 0;
+    }
+    let scores: Vec<f64> = matched.iter().map(|row| number(row, "passed") as f64).collect();
+    // Two or more passed counts with a positive sample standard deviation use
+    // that spread. Sample standard deviation times sqrt(2) is the null spread,
+    // and the band is z times the null spread. z is 2. A spread of 0 falls
+    // through to the bootstrap, as does a single stored row vector.
+    if scores.len() >= 2 {
+        let null_spread = sample_stdev(&scores) * std::f64::consts::SQRT_2;
+        if null_spread > 0.0 {
+            return band_integer(BAND_Z * null_spread);
+        }
+    } else {
+        match score_rows(&matched[0]) {
+            Some(rows) if rows.len() >= 2 => {}
+            _ => return 0,
         }
     }
-    spread
+    band_integer(bootstrap_band(&matched))
 }
 
 pub(super) fn preserves_checks(baseline: &Json, candidate: &Json) -> bool {
