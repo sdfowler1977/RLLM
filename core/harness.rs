@@ -181,6 +181,126 @@ fn declared_edit(reply:&str)->(String,String,String){
  }
  (name.into(),reply.into(),rest)
 }
+fn run_schedule(run:&Json)->crate::rrsi::EditSchedule{
+ let horizon=match get(run,"horizon"){Num(text)|Str(text)=>text.trim().parse::<i64>().unwrap_or(crate::rrsi::DEFAULT_HORIZON),_=>crate::rrsi::DEFAULT_HORIZON};
+ let low=match get(run,"low_edit_count"){Num(text)|Str(text)=>text.trim().parse::<u64>().ok(),_=>None}.unwrap_or(crate::rrsi::DEFAULT_LOW);
+ let high=match get(run,"high_edit_count"){Num(text)|Str(text)=>text.trim().parse::<u64>().ok(),_=>None}.unwrap_or(crate::rrsi::DEFAULT_HIGH);
+ crate::rrsi::edit_schedule(horizon,low,high).unwrap_or_else(|_| crate::rrsi::default_schedule())
+}
+fn proposal_allowance(run:&Json)->u64{
+ let records=crate::rrsi::records_of(&text(run,"edit_ledger")).unwrap_or_default();
+ let (budget,_)=crate::rrsi::budget_for(&records,&text(run,"run_digest"),round_index_of(run),run_schedule(run));
+ budget
+}
+fn component_header(line:&str)->bool{
+ let Some(name)=line.strip_prefix("component: ") else {return false};
+ crate::rrsi::known_component(&crate::rrsi::component_key(name))
+}
+fn hypothesis_header(line:&str)->bool{
+ let Some(after)=line.strip_prefix("hypothesis: ") else {return false};
+ let hypothesis=after.trim();
+ !hypothesis.is_empty()&&!hypothesis.contains('\0')&&hypothesis.len()<=32768
+}
+fn line_spans(reply:&str)->Vec<(usize,usize)>{
+ let mut spans=Vec::new();
+ let bytes=reply.as_bytes();
+ let mut start=0usize;
+ let mut index=0usize;
+ while index<bytes.len(){
+  if bytes[index]==b'\n'{
+   let mut end=index;
+   if end>start&&bytes[end-1]==b'\r'{end-=1;}
+   spans.push((start,end));
+   index+=1;
+   start=index;
+  }else if bytes[index]==b'\r'{
+   spans.push((start,index));
+   index+=1;
+   start=index;
+  }else{
+   index+=1;
+  }
+ }
+ if start<bytes.len(){spans.push((start,bytes.len()));}
+ spans
+}
+/// Byte bounds of each component/hypothesis block. A reply with none has no bounds
+/// and counts as one edit. The pool separator is not a block: it is split before this runs.
+fn declared_block_bounds(reply:&str)->Vec<(usize,usize)>{
+ let spans=line_spans(reply);
+ let mut starts=Vec::new();
+ for index in 0..spans.len(){
+  let (from,to)=spans[index];
+  if !component_header(&reply[from..to]){continue;}
+  let Some((next_from,next_to))=spans.get(index+1).copied() else {continue};
+  if !hypothesis_header(&reply[next_from..next_to]){continue;}
+  starts.push(from);
+ }
+ let mut bounds=Vec::new();
+ for (index,start) in starts.iter().enumerate(){
+  let end=starts.get(index+1).copied().unwrap_or(reply.len());
+  bounds.push((*start,end));
+ }
+ bounds
+}
+fn independent_edit_count(reply:&str)->usize{
+ let bounds=declared_block_bounds(reply);
+ if bounds.is_empty(){1}else{bounds.len()}
+}
+struct FittedEdit{applied:String,unapplied:String,declared:usize,applied_count:usize,allowance:u64}
+/// Keep the first `b_t` component/hypothesis blocks, in order. A reply with no block
+/// is one edit. Extra blocks stay intact and are reported; they are not scored.
+fn fit_declared_edits(run:&Json,reply:&str)->FittedEdit{
+ let allowance=proposal_allowance(run);
+ let bounds=declared_block_bounds(reply);
+ if bounds.is_empty(){
+  return FittedEdit{applied:reply.to_string(),unapplied:String::new(),declared:1,applied_count:1,allowance};
+ }
+ let declared=bounds.len();
+ if allowance==0||(declared as u64)<=allowance{
+  return FittedEdit{applied:reply.to_string(),unapplied:String::new(),declared,applied_count:declared,allowance};
+ }
+ let keep=allowance as usize;
+ let end=bounds[keep-1].1;
+ let mut unapplied=reply[end..].to_string();
+ while unapplied.starts_with('\n')||unapplied.starts_with('\r'){unapplied.remove(0);}
+ FittedEdit{applied:reply[..end].to_string(),unapplied,declared,applied_count:keep,allowance}
+}
+fn stage_unapplied(run:&mut Json,fit:&FittedEdit,replace:bool){
+ put(run,"proposal_edit_count",Num(fit.declared.to_string()));
+ put(run,"applied_edit_count",Num(fit.applied_count.to_string()));
+ put(run,"edit_allowance",Num(fit.allowance.to_string()));
+ let mut held=if replace{String::new()}else{text(run,"unapplied_edits")};
+ if !fit.unapplied.is_empty(){
+  if !held.is_empty(){held.push('\n');}
+  held.push_str(&fit.unapplied);
+ }
+ put(run,"unapplied_edits",s(&held));
+ put(run,"unapplied_edit_count",Num(independent_edit_count_of_tail(&held).to_string()));
+}
+fn independent_edit_count_of_tail(tail:&str)->usize{
+ if tail.is_empty(){0}else{declared_block_bounds(tail).len()}
+}
+fn fit_pool_bodies(run:&mut Json,bodies:&[String],replace:bool)->Vec<String>{
+ let mut applied=Vec::with_capacity(bodies.len());
+ let mut notes=Vec::new();
+ let mut allowance=proposal_allowance(run);
+ let mut declared=0usize;
+ let mut applied_count=0usize;
+ for (index,body) in bodies.iter().enumerate(){
+  let fit=fit_declared_edits(run,body);
+  allowance=fit.allowance;
+  declared=declared.saturating_add(fit.declared);
+  applied_count=applied_count.saturating_add(fit.applied_count);
+  if !fit.unapplied.is_empty(){
+   notes.push(format!("candidate {index} left {} independent edits unapplied:\n{}",fit.declared.saturating_sub(fit.applied_count),fit.unapplied));
+  }
+  applied.push(fit.applied);
+ }
+ let combined=FittedEdit{applied:String::new(),unapplied:notes.join("\n"),declared,applied_count,allowance};
+ stage_unapplied(run,&combined,replace);
+ applied
+}
 fn component_digest(text:&str)->String{harness_rules::digest(&s(text))}
 fn incumbent_text(run:&Json)->String{
  let first=get(run,"first_refinement");
@@ -474,7 +594,7 @@ fn refinement_ledger_section(run:&Json)->String{
  };
  let round=round_index_of(run);
  let records=crate::rrsi::records_of(&source).unwrap_or_default();
- format!("{history}{}",crate::rrsi::budget_line(&records,&digest,round))
+ format!("{history}{}",crate::rrsi::budget_line(&records,&digest,round,run_schedule(run)))
 }
 fn json_strings(run:&Json,key:&str)->Vec<String>{
  let mut out=Vec::new();
@@ -555,9 +675,9 @@ fn resume_durable_ledger(run:&mut Json)->Result<()>{
  match crate::rrsi::load_file(&root,&name){
   Ok(document) if document.is_empty()=>return Ok(()),
   Ok(_)=>{}
-  Err(_)=>return crate::rrsi::resume_run(&root,&name,&task).map(|_|()),
+  Err(_)=>return crate::rrsi::resume_run(&root,&name,&task,run_schedule(run)).map(|_|()),
  }
- let resumed=crate::rrsi::resume_run(&root,&name,&task)?;
+ let resumed=crate::rrsi::resume_run(&root,&name,&task,run_schedule(run))?;
  put(run,"run_digest",get(&resumed,"run_digest").clone());
  put(run,"edit_ledger",get(&resumed,"edit_ledger").clone());
  put(run,"edit_ledger_root",s(&root));
@@ -854,7 +974,7 @@ pub(super) fn event_for(st:&mut Json,a:&str,inputs:&Json)->Result<Json>{
  "capture_file"=>{let mut args=get(st,"edit").clone();if boolean(&args,"capture_scripts"){put(&mut args,"scripts",s("inline"));}let pending=obj(vec![("tool",s("capture")),("args",args)]);validate_tool(&pending)?;put(st,"pending",pending);put(st,"agent_pending",Bool(false));put(st,"dialog",s("approval"));},
  "compare_files"=>{if text(st,"dialog")!="investigation"{return Err("Open File investigation before comparing paths".into());}if interaction::locked(st){return Err("Finish or cancel the current operation before comparing paths".into());}let e=get(st,"edit");let mut args=obj(vec![("path",s(&text(e,"path"))),("other",s(&text(e,"other")))]);if !text(e,"content").is_empty(){file_evidence::validate_mode(e)?;put(&mut args,"content",get(e,"content").clone());}let pending=obj(vec![("tool",s("compare")),("args",args)]);validate_tool(&pending)?;put(st,"pending",pending);put(st,"agent_pending",Bool(false));put(st,"dialog",s("approval"));},
  "inspect_file"=>{let e=get(st,"edit");let mut args=obj(vec![("path",get(e,"path").clone())]);if !text(e,"content").is_empty(){file_evidence::validate_mode(e)?;put(&mut args,"content",get(e,"content").clone());}let pending=obj(vec![("tool",s("inspect")),("args",args)]);validate_tool(&pending)?;put(st,"pending",pending);put(st,"agent_pending",Bool(false));put(st,"dialog",s("approval"));},
- "delegate"|"compact"|"refine"=>{if a=="refine"&&get(st,"refinement_pending")!=&Null{return Err("Review or discard the saved refinement before starting another".into());}if get(st,"task_run")!=&Null{return Err("Finish or cancel the active task before starting another".into());}let task=if !text(inputs,"task").trim().is_empty(){text(inputs,"task")}else if !text(st,"draft").trim().is_empty(){text(st,"draft")}else{array(&chat(st),"messages").into_iter().rev().find(|m|text(m,"role")=="user").map(|mut m|{mcp_history::project(&mut m);text(&m,"content")}).unwrap_or_default()};if task.is_empty()&&a!="compact"{return Err("Enter a task".into());}let checks=if a=="refine"{improvement::training_checks(inputs)?}else{Null};let rounds=if a=="refine"{improvement::refinement_rounds(get(inputs,"refinement_rounds"),&checks)?}else{1};let (evaluation,evaluation_next)=if a=="refine"{improvement::evaluation_tasks(inputs,&task)?}else{(Null,Null)};let messages=array(&chat(st),"messages");let task_images=if a=="compact"{vec![]}else if !array(&chat(st),"draft_attachments").is_empty(){array(&chat(st),"draft_attachments")}else if text(inputs,"task").trim().is_empty()&&text(st,"draft").trim().is_empty(){messages.iter().rev().find(|m|text(m,"role")=="user").map(|m|array(m,"attachments")).unwrap_or_default()}else{vec![]};let count=messages.len().saturating_sub(4);if a=="compact"&&count==0{return Err("At least five messages are needed for context compaction".into());}let mut next=st.clone();put(&mut next,"steps",Num("0".into()));put(&mut next,"delegate_feedback_used",Bool(false));put(&mut next,"agent_running",Bool(false));let mut task_run=obj(vec![("mode",s(a)),("phase",s(if a=="refine"{"baseline"}else{a})),("task",s(&task)),("attachments",Arr(task_images)),("chat",s(&text(st,"active"))),("count",Num(count.to_string())),("agent",active_agent(st)),("observations",Arr(vec![])),("response_checks",checks),("refinement_rounds",Num(rounds.to_string())),("evaluation_requested",Bool(evaluation!=Null)),("evaluation",evaluation),("evaluation_next",evaluation_next),("lesson_context",if a=="refine"{lesson_snapshot(st,get(inputs,"reuse_lessons")!=&Bool(false)&&text(inputs,"reuse_lessons")!="false")}else{Null})]);if a=="refine"{let workspace=text(st,"approval_root");if !workspace.is_empty(){match crate::rrsi::require_recorded_worktree(std::path::Path::new(&workspace),&text(st,"approval_root_identity")){Ok(root)=>{let bound=crate::rrsi::workspace_text(&root)?;put(&mut task_run,"workspace",s(&bound));if let Ok(digest)=crate::rrsi::source_digest(std::path::Path::new(&bound)){put(&mut task_run,"source_digest",s(&digest));}}Err(error)=>{put(&mut task_run,"workspace",s(&workspace));if error!="workspace identity does not match the approved root"{if let Ok(digest)=crate::rrsi::source_digest(std::path::Path::new(&workspace)){put(&mut task_run,"source_digest",s(&digest));}}}}}resume_durable_ledger(&mut task_run)?;if let Some(effect)=resume_stop(st,&task_run)?{return Ok(effect);}}put(&mut next,"task_run",task_run);if !text(inputs,"task").trim().is_empty()||!text(st,"draft").trim().is_empty(){harness_rules::capture_user(&mut next,true)?;}else{put(&mut next,"harness_native_source",Null);}put(&mut next,"dialog",Null);let role=if a=="compact"{"compaction"}else{"subagent"};let effect=model_effect_at(&mut next,route(st,role)?)?;if a=="refine"{refinement_room(&next)?;}*st=next;return Ok(effect);},
+ "delegate"|"compact"|"refine"=>{if a=="refine"&&get(st,"refinement_pending")!=&Null{return Err("Review or discard the saved refinement before starting another".into());}if get(st,"task_run")!=&Null{return Err("Finish or cancel the active task before starting another".into());}let task=if !text(inputs,"task").trim().is_empty(){text(inputs,"task")}else if !text(st,"draft").trim().is_empty(){text(st,"draft")}else{array(&chat(st),"messages").into_iter().rev().find(|m|text(m,"role")=="user").map(|mut m|{mcp_history::project(&mut m);text(&m,"content")}).unwrap_or_default()};if task.is_empty()&&a!="compact"{return Err("Enter a task".into());}let checks=if a=="refine"{improvement::training_checks(inputs)?}else{Null};let rounds=if a=="refine"{improvement::refinement_rounds(get(inputs,"refinement_rounds"),&checks)?}else{1};let (evaluation,evaluation_next)=if a=="refine"{improvement::evaluation_tasks(inputs,&task)?}else{(Null,Null)};let messages=array(&chat(st),"messages");let task_images=if a=="compact"{vec![]}else if !array(&chat(st),"draft_attachments").is_empty(){array(&chat(st),"draft_attachments")}else if text(inputs,"task").trim().is_empty()&&text(st,"draft").trim().is_empty(){messages.iter().rev().find(|m|text(m,"role")=="user").map(|m|array(m,"attachments")).unwrap_or_default()}else{vec![]};let count=messages.len().saturating_sub(4);if a=="compact"&&count==0{return Err("At least five messages are needed for context compaction".into());}let mut next=st.clone();put(&mut next,"steps",Num("0".into()));put(&mut next,"delegate_feedback_used",Bool(false));put(&mut next,"agent_running",Bool(false));let mut task_run=obj(vec![("mode",s(a)),("phase",s(if a=="refine"{"baseline"}else{a})),("task",s(&task)),("attachments",Arr(task_images)),("chat",s(&text(st,"active"))),("count",Num(count.to_string())),("agent",active_agent(st)),("observations",Arr(vec![])),("response_checks",checks),("refinement_rounds",Num(rounds.to_string())),("evaluation_requested",Bool(evaluation!=Null)),("evaluation",evaluation),("evaluation_next",evaluation_next),("lesson_context",if a=="refine"{lesson_snapshot(st,get(inputs,"reuse_lessons")!=&Bool(false)&&text(inputs,"reuse_lessons")!="false")}else{Null})]);if a=="refine"{let schedule=crate::rrsi::schedule_from_inputs(inputs)?;put(&mut task_run,"horizon",Num(schedule.horizon.to_string()));put(&mut task_run,"low_edit_count",Num(schedule.low.to_string()));put(&mut task_run,"high_edit_count",Num(schedule.high.to_string()));let workspace=text(st,"approval_root");if !workspace.is_empty(){match crate::rrsi::require_recorded_worktree(std::path::Path::new(&workspace),&text(st,"approval_root_identity")){Ok(root)=>{let bound=crate::rrsi::workspace_text(&root)?;put(&mut task_run,"workspace",s(&bound));if let Ok(digest)=crate::rrsi::source_digest(std::path::Path::new(&bound)){put(&mut task_run,"source_digest",s(&digest));}}Err(error)=>{put(&mut task_run,"workspace",s(&workspace));if error!="workspace identity does not match the approved root"{if let Ok(digest)=crate::rrsi::source_digest(std::path::Path::new(&workspace)){put(&mut task_run,"source_digest",s(&digest));}}}}}resume_durable_ledger(&mut task_run)?;if let Some(effect)=resume_stop(st,&task_run)?{return Ok(effect);}}put(&mut next,"task_run",task_run);if !text(inputs,"task").trim().is_empty()||!text(st,"draft").trim().is_empty(){harness_rules::capture_user(&mut next,true)?;}else{put(&mut next,"harness_native_source",Null);}put(&mut next,"dialog",Null);let role=if a=="compact"{"compaction"}else{"subagent"};let effect=model_effect_at(&mut next,route(st,role)?)?;if a=="refine"{refinement_room(&next)?;}*st=next;return Ok(effect);},
  "refinement_review"|"refinement_discard_review"=>{
   completed_refinement(st)?;
   put(st,"dialog",s(a));
@@ -1259,6 +1379,13 @@ pub(super) fn request_messages(st:&Json,mut messages:Vec<Json>)->Result<Vec<Json
   prompt.push_str(&lesson_data(run));
   prompt.push_str(&refinement_ledger_section(run));
   prompt.push_str("\nA candidate that repeats a rejected component and hypothesis, names a pruned component, copies a recorded task or expected check, or leaves its component unchanged is refused before scoring.");
+  let allowance=proposal_allowance(run);
+  prompt.push_str(&format!("\nThis proposal allows {allowance} independent edits. One independent edit is a component line followed by a hypothesis line. A proposal may ship fewer. When more independent blocks are declared than {allowance}, the first {allowance} blocks are applied in the order given and the rest are left unapplied for the next round."));
+  let pending=text(run,"unapplied_edits");
+  if !pending.is_empty(){
+   prompt.push_str("\nUNAPPLIED EDITS\nThese independent edits were declared and not applied. They stay visible for this round:\n");
+   prompt.push_str(&pending);
+  }
   prompt.push_str(&historical_experience(run));
  }
  let mut messages=vec![obj(vec![("role",s("system")),("content",s(&system))]),obj(vec![("role",s("user")),("content",s(&prompt))])];
@@ -1317,6 +1444,7 @@ pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
  if reply.len()>65536{return Err("Refinement output exceeds 64 KiB; original agent preserved".into());}
  if matches!(phase.as_str(),"propose"|"compose"){
   if let Some(pool)=parse_pool(reply)?{
+   let pool=fit_pool_bodies(&mut run,&pool,phase=="propose");
    put(&mut run,"candidate_pool_report",s(&crate::candidate_pool::retain_texts(&pool)));
    evaluate_pool(st,&mut run,&pool,&[])?;
    if boolean(&run,"incumbent_kept"){let index=round_index_of(&run);return open_next_round(st,run,index);}
@@ -1363,12 +1491,18 @@ pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
    put(&mut run,"phase",s("propose"));
   },
   "propose"=>{
-   if gate_candidate(&mut run,reply)?{return refused_round(st,run);}
-   put(&mut run,"candidate",s(reply));put(&mut run,"phase",s("probe"));
+   let fitted=fit_declared_edits(&run,reply);
+   stage_unapplied(&mut run,&fitted,true);
+   let reply=fitted.applied;
+   if gate_candidate(&mut run,&reply)?{return refused_round(st,run);}
+   put(&mut run,"candidate",s(&reply));put(&mut run,"phase",s("probe"));
   },
   "compose"=>{
-   if gate_candidate(&mut run,reply)?{return refused_round(st,run);}
-   put(&mut run,"composition",s(reply));
+   let fitted=fit_declared_edits(&run,reply);
+   stage_unapplied(&mut run,&fitted,false);
+   let reply=fitted.applied;
+   if gate_candidate(&mut run,&reply)?{return refused_round(st,run);}
+   put(&mut run,"composition",s(&reply));
    seal_contrast(&mut run);
    if get(&run,"baseline_score")==&Null{let index=round_index_of(&run);return handoff_or_stop(st,run,index);}
    put(&mut run,"phase",s("verify"));
@@ -1589,7 +1723,8 @@ fn points_text(tenths:i64)->String{
 fn acceptance_policy(run:&mut Json,reference:&Json,selected:&Json,selected_text:&str,round:u64,measure_cost:bool)->Json{
  let digest=refinement_digest(run);
  let records=crate::rrsi::records_of(&text(run,"edit_ledger")).unwrap_or_default();
- let (budget,_remaining)=crate::rrsi::budget_for(&records,&digest,round);
+ let schedule=run_schedule(run);
+ let (budget,_allowance)=crate::rrsi::budget_for(&records,&digest,round,schedule);
  let floor=crate::rrsi::acceptance_floor(&records,&digest,improvement::noise_floor(run,&improvement::task_key(&text(run,"task")),&improvement::verifier_key(get(run,"response_checks"))));
  let new_len=selected_text.len() as u64;
  // The incumbent length is the latest accepted row's measured cost_after, including
@@ -1654,7 +1789,8 @@ fn acceptance_policy(run:&mut Json,reference:&Json,selected:&Json,selected_text:
   if boolean(&decision,"chained_rows"){note.push_str(", chained-test signal");}
   note
  }else{"scored by check count; no earlier run of this verifier and task".into()};
- decision_text=format!("{decision_text}; {row_note}");
+ let edit_count=independent_edit_count(selected_text);
+ decision_text=format!("independent edits {edit_count} of {budget}; {decision_text}; {row_note}");
  if decision_text.len()>240{let mut end=240;while end>0&&!decision_text.is_char_boundary(end){end-=1;}decision_text.truncate(end);}
  let mut policy=obj(vec![
   ("edit_budget",Num(budget.to_string())),
@@ -1665,7 +1801,7 @@ fn acceptance_policy(run:&mut Json,reference:&Json,selected:&Json,selected_text:
   ("beta1",get(&decision,"beta1").clone()),
   ("accept_reason",s(&reason)),
   ("reward",if verdict_override==Some("rejected"){Num((-get(&decision,"reward").string().parse::<i64>().unwrap_or(1).saturating_abs().max(1)).to_string())}else{get(&decision,"reward").clone()}),
-  ("budget_penalty",Num(crate::rrsi::budget_penalty(&records,&digest,round).to_string())),
+  ("budget_penalty",Num(crate::rrsi::budget_penalty(&records,&digest,round,schedule).to_string())),
  ]);
  if split!=Null{
   put(&mut policy,"held_out_known",Bool(boolean(run,"held_out_known")));
@@ -2044,7 +2180,7 @@ fn finish_refinement(st:&mut Json,mut run:Json)->Result<Option<Json>>{
  let digest=text(&run,"run_digest");
  if !digest.is_empty(){
   let records=crate::rrsi::records_of(&text(&run,"edit_ledger")).unwrap_or_default();
-  let line=crate::rrsi::budget_line(&records,&digest,round_index_of(&run).saturating_add(1));
+  let line=crate::rrsi::budget_line(&records,&digest,round_index_of(&run).saturating_add(1),run_schedule(&run));
   if line.contains("Pruned:"){evidence.push_str(&line);}
  }
  let plain=plain_gain(&run);
