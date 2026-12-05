@@ -46,7 +46,7 @@ const SKIP_DIRS: &[&str] = &[".git", "output", "target", "tooling", ".qwen"];
 // Local orchestrator authority; proposals cannot edit their own judge,
 // ledger, dispatch permits, or resource policy through either write surface.
 const POLICY_PATHS: &[&str] = &[
-    "core/improvement.rs", "core/rrsi.rs", "core/harness.rs",
+    "core/improvement.rs", "core/rrsi.rs", "core/harness.rs", "core/two_level.rs",
     "core/self_build.rs", "core/application.rs", "core/lib.rs",
     "core/harness_rules.rs", "core/operation.rs", "core/approval_rules.rs",
     "core/resources.rs",

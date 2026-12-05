@@ -316,10 +316,13 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
     if job == 0 {
         return Err(format!("Cannot start {program}: process job unavailable"));
     }
+    // No limit flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE is rejected with
+    // ERROR_INVALID_PARAMETER when the caller already sits inside a parent job,
+    // and every stop path below terminates the job explicitly anyway.
     let info = BasicLimit {
         per_process: 0,
         per_job: 0,
-        limit_flags: 0x2000,
+        limit_flags: 0,
         min_ws: 0,
         max_ws: 0,
         active_process: 0,

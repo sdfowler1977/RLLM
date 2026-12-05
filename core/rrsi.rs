@@ -2025,12 +2025,29 @@ fn git_not_cancelled() -> bool {
     false
 }
 
-fn path_text(path: &Path) -> Result<String> {
+/// The plain spelling of a path: the Windows verbatim prefixes `\\?\` and
+/// `\\?\UNC\` are removed. Canonicalize hands those prefixes back, and git
+/// refuses `--git-dir \\?\C:\tree\.git` as "not a git repository", so every path
+/// the product hands to git, and every workspace path it stores for a later
+/// comparison, uses this form.
+fn plain_text(path: &Path) -> Result<String> {
     let text = path.to_str().ok_or("path is not UTF-8")?;
+    let slash = text.replace('/', "\\");
+    if let Some(rest) = slash.strip_prefix("\\\\?\\UNC\\") {
+        return Ok(format!("\\\\{rest}"));
+    }
+    if let Some(rest) = slash.strip_prefix("\\\\?\\") {
+        return Ok(rest.to_string());
+    }
+    Ok(slash)
+}
+
+fn path_text(path: &Path) -> Result<String> {
+    let text = plain_text(path)?;
     if text.is_empty() || text.len() > PATH_MAX || text.contains('\0') {
         return Err("path is outside the path cap".into());
     }
-    Ok(text.to_string())
+    Ok(text)
 }
 
 fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::execution::BoundedOutput> {

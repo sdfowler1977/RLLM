@@ -1514,7 +1514,24 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
   };
   judged.push(PoolJudgement{reply:reply.clone(),early:false,component:critic.component,claim:critic.claim,diff:critic.diff,leakage:"clean".into(),decision,policy,admissible,before:number(&reference,"passed"),after:number(&score,"passed"),commit:String::new(),branch:String::new(),score:score.clone()});
  }
- let winner=judged.iter().position(|item|item.admissible);
+ let admissible:Vec<usize>=judged.iter().enumerate().filter(|(_,item)|item.admissible).map(|(index,_)|index).collect();
+ let mut winner=None;
+ let mut choice_note=String::new();
+ if !admissible.is_empty(){
+  let mut bodies=Vec::with_capacity(admissible.len()+1);
+  bodies.push(incumbent.clone());
+  for index in &admissible{bodies.push(judged[*index].reply.clone());}
+  let source=format!("{}\n{}",text(run,"baseline"),text(run,"probe"));
+  let adoption=crate::two_level::adopt_existing(&crate::two_level::AdoptInput{bodies:&bodies,task:&text(run,"task"),source:&source,fallback:&incumbent});
+  if adoption.failed||adoption.body==incumbent{
+   choice_note=if adoption.skipped{"incumbent kept because the comparison was skipped and the incumbent remained".into()}else{"incumbent kept because the comparison returned the incumbent".into()};
+  }else if let Some(index)=admissible.iter().copied().find(|&index|judged[index].reply==adoption.body){
+   winner=Some(index);
+   choice_note=format!("the adopted deliverable is the one the comparison returned ({})",adoption.anon_id);
+  }else{
+   choice_note="incumbent kept because the comparison returned the incumbent".into();
+  }
+ }
  let root_ref=git.as_ref();
  let slots=RoundSlots{root:root_ref};
  if let Some(root)=root_ref{
@@ -1551,12 +1568,19 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
    }
   }
  }
+ // With no recorded work tree there is no slot to commit and no file to fast-forward,
+ // so the adopted reply is its own successor and the branch it lands on is the evolve branch.
+ if let Some(index)=winner{
+  if judged[index].admissible&&judged[index].branch.is_empty(){
+   judged[index].branch=crate::rrsi::EVOLVE_BRANCH.into();
+  }
+ }
  slots.keep();
  for (index,item) in judged.iter().enumerate(){
   let mut row=item.clone();
   if row.admissible&&winner!=Some(index){
    row.admissible=false;
-   row.decision="an earlier candidate in this pool was already admissible".into();
+   row.decision="the comparison returned a different existing body".into();
    row.branch.clear();
   }
   push_pool_row(run,&row,&incumbent,round as usize);
@@ -1566,7 +1590,13 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
  let kept=if let Some(index)=adopted{judged[index].reply.clone()}else{incumbent.clone()};
  put(run,"composition",s(&kept));
  put(run,"incumbent_kept",Bool(adopted.is_none()));
- let note=if let Some(index)=adopted{format!("kept candidate {index}")}else{"incumbent kept because no candidate was admissible".into()};
+ let note=match adopted{
+  Some(_)=>choice_note,
+  None if admissible.is_empty()=>"incumbent kept because no candidate was admissible".into(),
+  None if winner.is_some()=>"incumbent kept because the recorded work tree refused the adopted reply".into(),
+  None if choice_note.is_empty()=>"incumbent kept because the comparison returned the incumbent".into(),
+  None=>choice_note,
+ };
  put(run,"round_note",s(&note));
  Ok(())
 }

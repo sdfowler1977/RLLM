@@ -1,6 +1,7 @@
 //! Two-level harness records.
-//! Task level composes a successor from the baseline and probe contrast.
-//! The selector sees anonymised deliverables and does not read a score.
+//! The choice returns one existing body. It does not compose a new revision.
+//! Anonymised deliverables are ranked by the six checks. The choice does not
+//! read a score, a passed count, or an answer key.
 //! The harness level seals the deliverable, the reflection, the invariant,
 //! and the domain-scope into `two-level.jsonl`. A later task reads that file.
 //! Resume rebuilds those notes from the file alone.
@@ -64,6 +65,32 @@ pub struct Step {
     pub domain_scope: String,
 }
 
+/// Bodies the caller already holds. `bodies[0]` is the incumbent when the
+/// caller puts it first. `source` is the baseline and the probe, not an answer.
+pub struct AdoptInput<'a> {
+    pub bodies: &'a [String],
+    pub task: &'a str,
+    pub source: &'a str,
+    pub fallback: &'a str,
+}
+
+pub struct SealedBody {
+    pub anon_id: String,
+    pub original: String,
+    pub stored: String,
+}
+
+pub struct Adoption {
+    pub body: String,
+    pub anon_id: String,
+    pub separated_by: String,
+    pub skipped: bool,
+    pub failed: bool,
+    pub note: String,
+    pub sealed: Vec<SealedBody>,
+    pub dropped: Vec<String>,
+}
+
 #[derive(Clone)]
 enum Value {
     Text(String),
@@ -78,18 +105,12 @@ struct Row {
     fields: Vec<(String, Value)>,
 }
 
-struct Choice {
-    label: String,
-    body: String,
-    overlap: usize,
-}
-
 pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
     let _gate = gate();
     check_text("task", &input.task, TEXT_MAX)?;
     check_text("incumbent", &input.incumbent, TEXT_MAX)?;
-    check_text("baseline", &input.baseline, TEXT_MAX)?;
-    check_text("probe", &input.probe, TEXT_MAX)?;
+    check_optional("baseline", &input.baseline, TEXT_MAX)?;
+    check_optional("probe", &input.probe, TEXT_MAX)?;
     if input.invariants.len() > 16 || input.domains.len() > 16 {
         return Err("candidate list exceeds its cap".into());
     }
@@ -111,42 +132,33 @@ pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
     let task_key = sha256_hex(input.task.as_bytes());
     let (shared, added, dropped, capped) = contrast(&input.baseline, &input.probe);
     let (invariants, domains, omitted) = scoped_candidates(&input.invariants, &input.domains);
-    let slots = invariants.len().max(domains.len()).max(1);
-    let fallback_invariant = "Keep the behavior that the baseline and the probe shared.";
-    let fallback_domain = "Domain scope is bound to this task key.";
-    let mut built = Vec::new();
-    let mut successors = Vec::new();
-    for index in 0..slots {
-        let invariant = invariants.get(index).map(String::as_str).unwrap_or(fallback_invariant);
-        let domain = domains.get(index).map(String::as_str).unwrap_or(fallback_domain);
-        let (successor, overlap) = compose_one(
-            &input.incumbent,
-            &shared,
-            &dropped,
-            &added,
-            invariant,
-            domain,
-            &input.task,
-        );
-        let successor = bound_successor(&successor)?;
-        let body = scrub_anonymised(&clip_text(&anonymise(&successor, &input.task), TEXT_MAX), &input.task)?;
-        built.push((format!("D{}", index + 1), body, overlap));
-        successors.push(successor);
+    let source = format!("{}\n{}", input.baseline, input.probe);
+    let offered = [input.incumbent.clone(), input.baseline.clone(), input.probe.clone()];
+    let adoption = adopt_existing(&AdoptInput {
+        bodies: &offered,
+        task: &input.task,
+        source: &source,
+        fallback: &input.incumbent,
+    });
+    if adoption.failed || adoption.sealed.is_empty() {
+        return Ok(failure_step(&input.incumbent, &adoption));
     }
-    let selected = select(&built);
-    let successor = successors[selected].clone();
+    let successor = adoption.body.clone();
+    let selected = adoption
+        .sealed
+        .iter()
+        .position(|item| item.original == successor)
+        .ok_or_else(|| "choice failed to name an existing body".to_string())?;
     let mut sealed_invariants = Vec::new();
-    for index in 0..slots {
-        let statement = invariants.get(index).map(String::as_str).unwrap_or(fallback_invariant);
+    for statement in &invariants {
         if !sealed_invariants.iter().any(|seen: &String| seen == statement) {
-            sealed_invariants.push(statement.to_string());
+            sealed_invariants.push(statement.clone());
         }
     }
     let mut sealed_domains = Vec::new();
-    for index in 0..slots {
-        let statement = domains.get(index).map(String::as_str).unwrap_or(fallback_domain);
+    for statement in &domains {
         if !sealed_domains.iter().any(|seen: &String| seen == statement) {
-            sealed_domains.push(statement.to_string());
+            sealed_domains.push(statement.clone());
         }
     }
     let mut previous = prior.last().map(|row| row.revision.clone()).unwrap_or_default();
@@ -196,39 +208,51 @@ pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
     let mut deliverable_revision = String::new();
     let mut deliverable_clip = String::new();
     let mut deliverable_lines = Vec::new();
-    for (index, (label, body, overlap)) in built.iter().enumerate() {
+    for (index, item) in adoption.sealed.iter().enumerate() {
         let chosen = index == selected;
         let (line, revision) = seal(
             &previous,
             &[
                 ("kind", Value::Text("deliverable".into())),
-                ("label", Value::Text(label.clone())),
-                ("body", Value::Text(body.clone())),
-                ("body_digest", Value::Text(sha256_hex(body.as_bytes()))),
+                ("label", Value::Text(item.anon_id.clone())),
+                ("body", Value::Text(item.stored.clone())),
+                ("body_digest", Value::Text(sha256_hex(item.stored.as_bytes()))),
                 ("selected", Value::Bool(chosen)),
-                ("overlap", Value::Num(*overlap as u64)),
+                ("overlap", Value::Num(0)),
                 ("task_key", Value::Text(task_key.clone())),
                 ("round", Value::Num(round)),
             ],
         )?;
         deliverable_lines.push(format!(
-            "deliverable {label} selected {chosen} overlap {overlap} revision {revision}"
+            "deliverable {} selected {chosen} overlap 0 revision {revision}",
+            item.anon_id
         ));
         if chosen {
             deliverable_revision = revision.clone();
-            deliverable_clip = ledger_clip(&revision, &format!("{label} {body}"));
+            deliverable_clip = ledger_clip(&revision, &format!("{} {}", item.anon_id, item.stored));
         }
         previous = revision;
         lines.push(line);
     }
-    let adopted = adopted_lines(&added, invariants.get(selected).map(String::as_str).unwrap_or(fallback_invariant), &input.task);
+    let adopted = match invariants.first() {
+        Some(statement) => adopted_lines(&added, statement, &input.task),
+        None => Vec::new(),
+    };
+    let scope_note = if sealed_invariants.is_empty() && sealed_domains.is_empty() {
+        "No invariant or domain was supplied by the caller."
+    } else if sealed_invariants.is_empty() {
+        "The caller-supplied domain was sealed."
+    } else if sealed_domains.is_empty() {
+        "The caller-supplied invariant was sealed."
+    } else {
+        "The caller-supplied invariant and domain were sealed."
+    };
     let reflection_note = format!(
-        "The probe added {} lines and dropped {} lines. Shared lines kept: {}. Selected {} by contrast overlap {}. Invariant scope applies across tasks. Domain scope is bound to this task key.",
+        "{}. The probe added {} lines and dropped {} lines. Shared lines kept: {}. {scope_note}",
+        adoption.note,
         added.len(),
         dropped.len(),
-        shared.iter().filter(|line| !line.contains(&input.task)).count(),
-        built[selected].0,
-        built[selected].2
+        shared.iter().filter(|line| !line.contains(&input.task)).count()
     );
     let reflection_note = clip_text(&reflection_note, NOTE_MAX);
     let (reflection_line, reflection_revision) = seal(
@@ -243,8 +267,7 @@ pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
     )?;
     previous = reflection_revision.clone();
     lines.push(reflection_line);
-    let harness = anonymise(&successor, &input.task);
-    let harness = clip_text(&harness, TEXT_MAX);
+    let harness = adoption.sealed[selected].stored.clone();
     let lesson = clip_text(
         &format!(
             "Lessons the contrast supports: {reflection_note} Adopted deliverable revision {deliverable_revision}."
@@ -286,20 +309,29 @@ pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
         return Err("two-level append did not preserve existing history".into());
     }
     let mut report = Vec::new();
-    report.push("contrast successor composed".to_string());
+    report.push("existing deliverable adopted".to_string());
+    report.push(adoption.note.clone());
     report.push(format!(
-        "selected {} by contrast overlap {}",
-        built[selected].0, built[selected].2
+        "selected {} and the successor bytes are the chosen existing body",
+        adoption.sealed[selected].anon_id
     ));
-    report.push("selector input omitted the task text".to_string());
+    report.push(format!("separated by {}", adoption.separated_by));
     report.push(format!("successor bytes {}", successor.len()));
     report.push(format!("harness_digest {}", sha256_hex(successor.as_bytes())));
     report.push(format!("stored harness digest {}", sha256_hex(harness.as_bytes())));
     report.push(format!("lesson revision {lesson_revision}"));
     report.push(format!("deliverable revision {deliverable_revision}"));
     report.push(format!("reflection revision {reflection_revision}"));
-    report.push(format!("invariant revision {invariant_revision}"));
-    report.push(format!("domain-scope revision {domain_revision}"));
+    if invariant_revision.is_empty() {
+        report.push("invariant absent".to_string());
+    } else {
+        report.push(format!("invariant revision {invariant_revision}"));
+    }
+    if domain_revision.is_empty() {
+        report.push("domain-scope absent".to_string());
+    } else {
+        report.push(format!("domain-scope revision {domain_revision}"));
+    }
     if first_previous.is_empty() {
         report.push("previous absent".to_string());
     } else {
@@ -311,7 +343,8 @@ pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
     report.push(format!("added {}", added.len()));
     report.push(format!("dropped {}", dropped.len()));
     report.push(format!("adopted {}", adopted.len()));
-    report.push(format!("k {slots}"));
+    report.push(format!("k {}", adoption.sealed.len()));
+    report.extend(adoption.dropped);
     report.extend(deliverable_lines);
     if capped {
         report.push("observation lines were capped".to_string());
@@ -322,7 +355,7 @@ pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
         report.push("later candidates were not stored".to_string());
         report.extend(omitted);
     }
-    report.push("task text excluded from adopted contrast".to_string());
+    report.push("task text scrubbed in stored bodies".to_string());
     report.push("chain verified".to_string());
     Ok(Step {
         successor,
@@ -485,6 +518,7 @@ fn observation_lines(text: &str) -> (Vec<String>, bool) {
     (lines, capped)
 }
 
+#[allow(dead_code)]
 fn compose_one(
     incumbent: &str,
     shared: &[String],
@@ -558,27 +592,504 @@ fn words(text: &str) -> Vec<String> {
     out
 }
 
-fn select(built: &[(String, String, usize)]) -> usize {
-    let choices: Vec<Choice> = built
-        .iter()
-        .map(|(label, body, overlap)| Choice {
-            label: label.clone(),
-            body: body.clone(),
-            overlap: *overlap,
-        })
-        .collect();
-    let mut best = 0usize;
-    for index in 1..choices.len() {
-        let better = choices[index].overlap > choices[best].overlap
-            || (choices[index].overlap == choices[best].overlap && choices[index].body.len() < choices[best].body.len())
-            || (choices[index].overlap == choices[best].overlap
-                && choices[index].body.len() == choices[best].body.len()
-                && choices[index].label < choices[best].label);
-        if better {
-            best = index;
+struct Held {
+    ordinal: usize,
+    original: String,
+    stored: String,
+    anon_id: String,
+}
+
+fn failure_step(incumbent: &str, adoption: &Adoption) -> Step {
+    let mut report = Vec::new();
+    report.push("choice failed".to_string());
+    report.push(adoption.note.clone());
+    report.push("The successor bytes are the incumbent.".to_string());
+    report.push("no merged body".to_string());
+    report.extend(adoption.dropped.iter().cloned());
+    Step {
+        successor: incumbent.to_string(),
+        report: report.join("\n"),
+        revision: String::new(),
+        deliverable: String::new(),
+        reflection: String::new(),
+        invariant: String::new(),
+        domain_scope: String::new(),
+    }
+}
+
+fn failed_adoption(fallback: &str, note: &str) -> Adoption {
+    Adoption {
+        body: fallback.to_string(),
+        anon_id: String::new(),
+        separated_by: "failed".into(),
+        skipped: false,
+        failed: true,
+        note: format!("Choice failed. {note} The successor bytes are the incumbent."),
+        sealed: Vec::new(),
+        dropped: Vec::new(),
+    }
+}
+
+/// Return one body the caller already holds. The bytes are unchanged.
+/// A single remaining body skips the comparison. Unreadable input returns
+/// `fallback` and records the failure. No merged body is built here.
+pub fn adopt_existing(input: &AdoptInput) -> Adoption {
+    if input.task.is_empty() || input.task.contains('\0') || input.source.contains('\0') {
+        return failed_adoption(input.fallback, "the request or the source could not be read.");
+    }
+    let mut dropped = Vec::new();
+    let mut held = Vec::new();
+    for (ordinal, body) in input.bodies.iter().enumerate() {
+        let role = ordinal + 1;
+        if body.contains('\0') {
+            dropped.push(format!("body {role} dropped: nul"));
+            continue;
+        }
+        if body.trim().is_empty() {
+            dropped.push(format!("body {role} dropped: empty"));
+            continue;
+        }
+        if held.iter().any(|item: &Held| item.original == *body) {
+            dropped.push(format!("body {role} dropped: duplicate of an earlier body"));
+            continue;
+        }
+        match stored_body(body, input.task) {
+            Ok(stored) if !stored.is_empty() => held.push(Held {
+                ordinal,
+                original: body.clone(),
+                stored,
+                anon_id: String::new(),
+            }),
+            _ => dropped.push(format!("body {role} dropped: scrub rejected the text")),
         }
     }
-    best
+    if held.is_empty() {
+        let mut adoption = failed_adoption(input.fallback, "no existing body could be read.");
+        adoption.dropped = dropped;
+        return adoption;
+    }
+    held.sort_by(|left, right| {
+        left.stored
+            .cmp(&right.stored)
+            .then(left.original.cmp(&right.original))
+            .then(left.ordinal.cmp(&right.ordinal))
+    });
+    let labels = shuffled_labels(held.len(), &sha256_hex(input.task.as_bytes()));
+    for (item, label) in held.iter_mut().zip(labels) {
+        item.anon_id = label;
+    }
+    let (winner, separated, skipped) = if held.len() == 1 {
+        (0usize, "skipped".to_string(), true)
+    } else {
+        let (index, separated) = compare_existing(&held, input.task, input.source);
+        (index, separated, false)
+    };
+    let chosen = &held[winner];
+    let note = if skipped {
+        format!(
+            "Comparison was skipped. The successor bytes are the chosen existing body {}.",
+            chosen.anon_id
+        )
+    } else if separated == "anon id" {
+        format!(
+            "Selected {}. The successor bytes are the chosen existing body. The anon id broke the tie.",
+            chosen.anon_id
+        )
+    } else {
+        format!(
+            "Selected {}. The successor bytes are the chosen existing body. {separated} separated the bodies.",
+            chosen.anon_id
+        )
+    };
+    let body = chosen.original.clone();
+    let anon_id = chosen.anon_id.clone();
+    let sealed = held
+        .iter()
+        .map(|item| SealedBody {
+            anon_id: item.anon_id.clone(),
+            original: item.original.clone(),
+            stored: item.stored.clone(),
+        })
+        .collect();
+    Adoption {
+        body,
+        anon_id,
+        separated_by: separated,
+        skipped,
+        failed: false,
+        note,
+        sealed,
+        dropped,
+    }
+}
+
+fn stored_body(body: &str, task: &str) -> Result<String, String> {
+    let anonymised = anonymise(body, task);
+    let clipped = clip_text(&anonymised, TEXT_MAX);
+    scrub_anonymised(&clipped, task)
+}
+
+fn compare_existing(held: &[Held], task: &str, source: &str) -> (usize, String) {
+    let label = named_label(task);
+    let penalties: Vec<[u32; 6]> = held
+        .iter()
+        .map(|item| {
+            [
+                delivery_penalty(&item.original, label.as_deref()),
+                conformance_penalty(&item.original, task, label.as_deref()),
+                fidelity_penalty(&item.original, source, label.as_deref()),
+                consistency_penalty(&item.original, label.as_deref()),
+                fitness_penalty(&item.original, label.as_deref()),
+                finish_penalty(&item.original, label.as_deref()),
+            ]
+        })
+        .collect();
+    let mut alive: Vec<usize> = (0..held.len()).collect();
+    let mut separated: Option<&str> = None;
+    const NAMES: [&str; 6] = [
+        "delivery",
+        "conformance",
+        "fidelity",
+        "internal consistency",
+        "operational fitness",
+        "finish",
+    ];
+    for check in 0..6 {
+        let best = alive.iter().map(|&index| penalties[index][check]).min().unwrap_or(0);
+        let next: Vec<usize> = alive
+            .iter()
+            .copied()
+            .filter(|&index| penalties[index][check] == best)
+            .collect();
+        if next.len() != alive.len() && separated.is_none() {
+            separated = Some(NAMES[check]);
+        }
+        alive = next;
+        if alive.len() <= 1 {
+            break;
+        }
+    }
+    if alive.len() == 1 {
+        return (alive[0], separated.unwrap_or("delivery").to_string());
+    }
+    alive.sort_by(|&left, &right| held[left].anon_id.cmp(&held[right].anon_id));
+    (alive[0], separated.unwrap_or("anon id").to_string())
+}
+
+fn named_label(task: &str) -> Option<String> {
+    if task.contains("Total:") {
+        return Some("Total".to_string());
+    }
+    let bytes = task.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_alphabetic() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            index += 1;
+        }
+        let length = index - start;
+        if index < bytes.len() && bytes[index] == b':' && (2..=32).contains(&length) {
+            let label = task[start..index].to_string();
+            if !label.eq_ignore_ascii_case("http") && !label.eq_ignore_ascii_case("https") {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+fn named_values(body: &str, label: &str) -> Vec<String> {
+    let marker = format!("{label}:");
+    let mut values = Vec::new();
+    for raw in body.lines() {
+        let line = raw.trim();
+        let Some(pos) = line.find(&marker) else { continue };
+        if pos != 0 && !line.as_bytes()[pos - 1].is_ascii_whitespace() {
+            continue;
+        }
+        values.push(line[pos + marker.len()..].trim().to_string());
+    }
+    values
+}
+
+fn concrete_value(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && !unfinished_marker(value) && !formula_value(value) && !described_work(value)
+}
+
+fn unfinished_marker(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    const MARKS: &[&str] = &["todo", "tbd", "fixme", "placeholder", "xxx"];
+    if MARKS.iter().any(|mark| mark_word(&lower, mark)) {
+        return true;
+    }
+    lower.contains("...") || lower.contains("___") || (value.starts_with('<') && value.ends_with('>') && value.len() > 2)
+}
+
+fn mark_word(lower: &str, mark: &str) -> bool {
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| word == mark)
+}
+
+fn formula_value(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    value.contains('+') || value.contains('*') || value.contains('/') || value.contains('=')
+        || lower.contains("sum of")
+        || lower.contains("the sum")
+}
+
+fn described_work(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.contains("amount line") || lower.contains("not calculated") || lower.contains("to be") || lower.contains("fill in")
+}
+
+fn has_concrete(body: &str, label: &str) -> bool {
+    named_values(body, label).iter().any(|value| concrete_value(value))
+}
+
+fn delivery_penalty(body: &str, label: Option<&str>) -> u32 {
+    match label {
+        Some(label) if has_concrete(body, label) => 0,
+        Some(_) => 1,
+        None => 0,
+    }
+}
+
+fn line_is_named(line: &str, label: Option<&str>) -> bool {
+    let Some(label) = label else { return false };
+    let marker = format!("{label}:");
+    line.starts_with(&marker)
+        || line.split_whitespace().any(|word| word.starts_with(&marker))
+}
+
+fn conformance_penalty(body: &str, task: &str, label: Option<&str>) -> u32 {
+    let one_line = task.to_ascii_lowercase().contains("one line");
+    let mut penalty = 0u32;
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if unfinished_marker(line) {
+            penalty = penalty.saturating_add(1);
+        }
+        if one_line && !line_is_named(line, label) {
+            penalty = penalty.saturating_add(1);
+        }
+    }
+    penalty
+}
+
+fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&line[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn strip_amount(line: &str) -> Option<&str> {
+    strip_prefix_ci(line, "amount ")
+        .or_else(|| strip_prefix_ci(line, "amount:"))
+        .map(str::trim)
+}
+
+fn parse_i64_token(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        index = 1;
+        if index >= bytes.len() {
+            return None;
+        }
+    }
+    if !bytes[index..].iter().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn amount_values(text: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let Some(rest) = strip_amount(raw.trim()) else { continue };
+        if let Some(value) = parse_i64_token(rest) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn numeric_totals(body: &str, label: &str) -> Vec<i64> {
+    named_values(body, label)
+        .into_iter()
+        .filter_map(|value| parse_i64_token(&value))
+        .collect()
+}
+
+fn claims_silence(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("no total") || lower.contains("source is silent") || lower.contains("stated no total")
+}
+
+fn checked_sum(values: &[i64]) -> Option<i64> {
+    let mut total = 0i64;
+    for value in values {
+        total = total.checked_add(*value)?;
+    }
+    Some(total)
+}
+
+fn supported_totals(source: &str, label: &str) -> Vec<i64> {
+    let stated = numeric_totals(source, label);
+    if !stated.is_empty() {
+        return stated;
+    }
+    let amounts = amount_values(source);
+    if amounts.is_empty() {
+        return Vec::new();
+    }
+    checked_sum(&amounts).into_iter().collect()
+}
+
+fn fidelity_penalty(body: &str, source: &str, label: Option<&str>) -> u32 {
+    let mut penalty = 0u32;
+    let source_amounts = amount_values(source);
+    for amount in amount_values(body) {
+        if !source_amounts.contains(&amount) {
+            penalty = penalty.saturating_add(1);
+        }
+    }
+    let Some(label) = label else { return penalty };
+    let supported = supported_totals(source, label);
+    for total in numeric_totals(body, label) {
+        if !supported.contains(&total) {
+            penalty = penalty.saturating_add(1);
+        }
+    }
+    if claims_silence(body) && !numeric_totals(source, label).is_empty() {
+        penalty = penalty.saturating_add(1);
+    }
+    penalty
+}
+
+fn distinct_totals(values: &[i64]) -> Vec<i64> {
+    let mut seen = Vec::new();
+    for value in values {
+        if !seen.contains(value) {
+            seen.push(*value);
+        }
+    }
+    seen
+}
+
+fn consistency_penalty(body: &str, label: Option<&str>) -> u32 {
+    let Some(label) = label else { return 0 };
+    let totals = numeric_totals(body, label);
+    let distinct = distinct_totals(&totals);
+    let amounts = amount_values(body);
+    let mut penalty = 0u32;
+    if distinct.len() > 1 {
+        penalty = penalty.saturating_add(1);
+    }
+    if claims_silence(body) && !totals.is_empty() {
+        penalty = penalty.saturating_add(1);
+    }
+    if distinct.len() == 1 && !amounts.is_empty() {
+        match checked_sum(&amounts) {
+            Some(sum) if sum != distinct[0] => penalty = penalty.saturating_add(1),
+            None => penalty = penalty.saturating_add(1),
+            _ => {}
+        }
+    }
+    penalty
+}
+
+fn fitness_penalty(body: &str, label: Option<&str>) -> u32 {
+    match label {
+        Some(label) if has_concrete(body, label) => 0,
+        Some(_) => 1,
+        None => 0,
+    }
+}
+
+fn finish_penalty(body: &str, label: Option<&str>) -> u32 {
+    let mut penalty = 0u32;
+    if unfinished_marker(body) {
+        penalty = penalty.saturating_add(1);
+    }
+    if let Some(label) = label {
+        if !has_concrete(body, label) {
+            penalty = penalty.saturating_add(1);
+        }
+    }
+    penalty
+}
+
+fn shuffled_labels(count: usize, task_key: &str) -> Vec<String> {
+    let mut order: Vec<usize> = (0..count).collect();
+    let mut state = seed_from_key(task_key);
+    if count > 1 {
+        for index in (1..count).rev() {
+            let pick = (xorshift(&mut state) as usize) % (index + 1);
+            order.swap(index, pick);
+        }
+    }
+    order.into_iter().map(anon_label).collect()
+}
+
+fn seed_from_key(task_key: &str) -> u64 {
+    let bytes = task_key.as_bytes();
+    if bytes.len() < 16 {
+        return 0x9E37_79B9_7F4A_7C15;
+    }
+    let mut out = [0u8; 8];
+    for index in 0..8 {
+        out[index] = (hex_nibble(bytes[index * 2]) << 4) | hex_nibble(bytes[index * 2 + 1]);
+    }
+    let value = u64::from_be_bytes(out);
+    if value == 0 { 0x9E37_79B9_7F4A_7C15 } else { value }
+}
+
+fn hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => 0,
+    }
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    let mut value = *state;
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    *state = value;
+    value
+}
+
+fn anon_label(index: usize) -> String {
+    let mut n = index;
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'A' + (n % 26) as u8) as char);
+        if n < 26 {
+            break;
+        }
+        n = n / 26 - 1;
+    }
+    chars.reverse();
+    chars.into_iter().collect()
 }
 
 const PLACEHOLDER: &str = "[task]";
@@ -904,8 +1415,8 @@ fn validate_kind(fields: &[(String, Value)]) -> Result<(), String> {
     match kind.as_str() {
         "deliverable" => {
             let label = bounded(fields, "label", LABEL_MAX)?;
-            if !label.starts_with('D') || !label[1..].bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err("deliverable label must be a D index".into());
+            if !deliverable_label(&label) {
+                return Err("deliverable label must be a D index or an anonymised id".into());
             }
             let body = bounded(fields, "body", TEXT_MAX)?;
             let digest = text_in(fields, "body_digest")?;
@@ -1254,9 +1765,26 @@ fn append_chunk(path: &Path, before: &str, chunk: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn deliverable_label(label: &str) -> bool {
+    if label.is_empty() || label.len() > LABEL_MAX {
+        return false;
+    }
+    let bytes = label.as_bytes();
+    let legacy = bytes[0] == b'D' && bytes.len() > 1 && bytes[1..].iter().all(|byte| byte.is_ascii_digit());
+    let anon = bytes.iter().all(|byte| byte.is_ascii_uppercase());
+    legacy || anon
+}
+
 fn check_text(name: &str, value: &str, max: usize) -> Result<(), String> {
     if value.is_empty() || value.len() > max || value.contains('\0') {
         return Err(format!("{name} must be non-empty text within the record cap"));
+    }
+    Ok(())
+}
+
+fn check_optional(name: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.len() > max || value.contains('\0') {
+        return Err(format!("{name} must be text within the record cap"));
     }
     Ok(())
 }
