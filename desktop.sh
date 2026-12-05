@@ -18,6 +18,13 @@ build_target() {
   local arch=$1
   local target=$2
   local dest="$project_dir/output/desktop/linux/$arch/RLLM-Desktop"
+  # The linked REA build asks the linker for the ssl and crypto library names. The
+  # product serves those entry points itself (core/tls_library.rs), so these
+  # archives only answer the name lookup and no outside library is linked.
+  local lib="$project_dir/output/desktop/linux/$arch/lib"
+  mkdir -p "$lib"
+  printf '!<arch>\n' > "$lib/libssl.a"
+  printf '!<arch>\n' > "$lib/libcrypto.a"
   # Stable rejects linker-features on aarch64-unknown-linux-gnu, so that target
   # keeps the toolchain default. Other targets still opt out of the self-contained linker.
   local rea_rlib="$project_dir/output/desktop/linux/$arch/librea_native.rlib"
@@ -28,14 +35,14 @@ build_target() {
   if [[ "$target" == "aarch64-unknown-linux-gnu" ]]; then
     LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
       "$rustc_bin" --edition=2021 --crate-name client --crate-type bin \
-      --extern rea_native="$rea_rlib" \
+      --extern rea_native="$rea_rlib" -L "$lib" \
       --remap-path-prefix "$project_dir=RLLM" -C opt-level=2 -C codegen-units=1 \
       --target "$target" \
       "$project_dir/core/desktop.rs" -o "$dest"
   else
     LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
       "$rustc_bin" --edition=2021 --crate-name client --crate-type bin \
-      --extern rea_native="$rea_rlib" \
+      --extern rea_native="$rea_rlib" -L "$lib" \
       --remap-path-prefix "$project_dir=RLLM" -C opt-level=2 -C codegen-units=1 \
       -C linker-features=-lld --target "$target" \
       "$project_dir/core/desktop.rs" -o "$dest"

@@ -53,7 +53,8 @@ rustc %rust% --crate-name client --crate-type bin --extern rea_native="%out%\lib
 if errorlevel 1 exit /b 1
 call :require_icon "%out%\RLLM-Desktop.exe" || exit /b 1
 call :sign "%out%\RLLM-Desktop.exe" || exit /b 1
-endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%"
+rem REA_CORE stays set: the x64, x86 and Linux steps below build it too.
+endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%"
 
 setlocal
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
@@ -75,7 +76,7 @@ call :sign "%out%\RLLM-Setup.exe" || exit /b 1
 rustc %rust% --crate-name setup --crate-type bin -C link-arg="%out%\setup.res" "%windows%\setup.rs" -o "%out%\x64\RLLM-Setup-x64.exe"
 if errorlevel 1 exit /b 1
 call :sign "%out%\x64\RLLM-Setup-x64.exe" || exit /b 1
-endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%"
+endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%"
 
 call :build_x86
 if errorlevel 1 exit /b 1
@@ -166,9 +167,15 @@ if not exist "%out%\linux\%~1" mkdir "%out%\linux\%~1"
 rem Bundled musl has no renameat2. The object performs the syscall and sets errno.
 rustc --edition 2021 --crate-name musl_renameat2 --crate-type lib --emit=obj -C opt-level=2 -C panic=abort -C debug-assertions=off --target %~2 "%windows%\musl_renameat2.rs" -o "%out%\linux\%~1\musl_renameat2.o"
 if errorlevel 1 exit /b 1
+rem The linked REA build asks the linker for the ssl and crypto library names.
+rem The product serves those entry points itself (core\tls_library.rs), so these
+rem archives only answer the name lookup and no outside library is linked.
+if not exist "%out%\linux\%~1\lib" mkdir "%out%\linux\%~1\lib"
+powershell -NoProfile -Command "$d='%out%\linux\%~1\lib'; $a=[byte[]](0x21,0x3C,0x61,0x72,0x63,0x68,0x3E,0x0A); [IO.File]::WriteAllBytes([IO.Path]::Combine($d,'libssl.a'),$a); [IO.File]::WriteAllBytes([IO.Path]::Combine($d,'libcrypto.a'),$a)"
+if errorlevel 1 exit /b 1
 rustc --edition 2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 --target %~2 "%REA_CORE%" -o "%out%\linux\%~1\librea_native.rlib"
 if errorlevel 1 exit /b 1
-rustc --edition 2021 --crate-name client --crate-type bin --extern rea_native="%out%\linux\%~1\librea_native.rlib" --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 -C linker-flavor=ld.lld -C linker="%lld%" -C link-self-contained=yes -C link-arg="%out%\linux\%~1\musl_renameat2.o" --target %~2 "%project_dir%\core\desktop.rs" -o "%out%\linux\%~1\RLLM-Desktop"
+rustc --edition 2021 --crate-name client --crate-type bin --extern rea_native="%out%\linux\%~1\librea_native.rlib" -L "%out%\linux\%~1\lib" --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 -C linker-flavor=ld.lld -C linker="%lld%" -C link-self-contained=yes -C link-arg="%out%\linux\%~1\musl_renameat2.o" --target %~2 "%project_dir%\core\desktop.rs" -o "%out%\linux\%~1\RLLM-Desktop"
 if errorlevel 1 exit /b 1
 echo %out%\linux\%~1\RLLM-Desktop
 exit /b 0
