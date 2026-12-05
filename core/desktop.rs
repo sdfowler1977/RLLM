@@ -8171,4 +8171,3 @@ fn lock_device_file(file: &std::fs::File) -> Result<()> {
 mod window;
 #[cfg(windows)]
 mod secure;
-mod tls_client;

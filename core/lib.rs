@@ -28,6 +28,10 @@ mod aicore;
 mod resources;
 mod stream;
 mod state_crypto;
+#[cfg(not(target_os = "android"))]
+mod tls_client;
+#[cfg(target_os = "linux")]
+mod tls_library;
 mod mcp_lifecycle;
 mod mcp_schema;
 mod mcp_identity;
