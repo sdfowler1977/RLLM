@@ -105,6 +105,7 @@ const SPLIT_KEYS: &[&str] = &[
     "reflection",
     "invariant",
     "domain_scope",
+    "leg_note",
 ];
 /// A control row is sealed with the ledger line and is not a trial.
 /// `stop` is the only marker. The record schema allows it on every row and requires nothing when it is absent.
@@ -439,7 +440,7 @@ fn validate_split(value: &Json) -> Result<()> {
             number_field(value, key)?;
         }
     }
-    for key in ["deliverable", "reflection", "invariant", "domain_scope"] {
+    for key in ["deliverable", "reflection", "invariant", "domain_scope", "leg_note"] {
         bounded_row_text(value, key, 320)?;
     }
     // Optional measured execution units. Absent on an older row, which still seals.
@@ -2179,22 +2180,28 @@ fn git_not_cancelled() -> bool {
     false
 }
 
-/// `canonicalize` on Windows returns the `\\?\` long-path form. Git treats that
-/// prefix as part of the repository path and exits. The directory is the same
-/// without the prefix, including `\\?\UNC\` as a normal UNC path.
-fn path_text(path: &Path) -> Result<String> {
-    let raw = path.to_str().ok_or("path is not UTF-8")?;
-    let text = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw.to_string()
+/// Git on this host rejects a canonical Windows path as `--git-dir`.
+/// `\\?\C:\repo` is `C:\repo`. `\\?\UNC\server\share` is `\\server\share`.
+fn plain_git_path(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
     };
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        return PathBuf::from(format!("\\\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+fn path_text(path: &Path) -> Result<String> {
+    let plain = plain_git_path(path);
+    let text = plain.to_str().ok_or("path is not UTF-8")?;
     if text.is_empty() || text.len() > PATH_MAX || text.contains('\0') {
         return Err("path is outside the path cap".into());
     }
-    Ok(text)
+    Ok(text.to_string())
 }
 
 /// `fs::canonicalize` returns the Windows verbatim spelling (`\\?\C:\...` and
@@ -2224,13 +2231,15 @@ fn git_arg_path(path: &Path) -> Result<String> {
 }
 
 fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::execution::BoundedOutput> {
+    let git_dir = plain_git_path(git_dir);
+    let work_tree = plain_git_path(work_tree);
     let hooks = git_dir.join("rllm-empty-hooks");
     fs::create_dir_all(&hooks).map_err(|error| error.to_string())?;
     let mut full = vec![
         "--git-dir".to_string(),
-        git_arg_path(git_dir)?,
+        path_text(&git_dir)?,
         "--work-tree".to_string(),
-        git_arg_path(work_tree)?,
+        path_text(&work_tree)?,
         "-c".into(),
         "safe.directory=*".into(),
         "-c".into(),
@@ -2243,11 +2252,10 @@ fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::exe
         format!("core.hooksPath={}", git_arg_path(&hooks)?),
     ];
     full.extend(args.iter().copied().map(strip_verbatim_prefix));
-    let cwd = PathBuf::from(path_text(work_tree)?);
     let output = super::execution::bounded_process(
         "git",
         &full,
-        &cwd,
+        &work_tree,
         std::time::Duration::from_secs(GIT_WALL_SECS),
         &git_not_cancelled,
     )?;
@@ -2321,7 +2329,8 @@ fn locate_worktree(workspace: &Path) -> Result<PathBuf> {
     }
     // A relative --git-dir is resolved from the work-tree directory, so git has
     // to see the canonical directory rather than the spelling the caller used.
-    let wanted = fs::canonicalize(workspace).map_err(|error| error.to_string())?;
+    // The verbatim prefix is removed before that directory is stored or passed on.
+    let wanted = plain_git_path(&fs::canonicalize(workspace).map_err(|error| error.to_string())?);
     if path_has_slot(&wanted) {
         return Err("workspace is not the root of a git work tree".into());
     }
@@ -2340,7 +2349,8 @@ fn finish_worktree(wanted: PathBuf) -> Result<GitRoot> {
         return Err("workspace is not the root of a git work tree".into());
     }
     let top = git_ok(&git_dir, &wanted, &["rev-parse", "--show-toplevel"])?;
-    let got = fs::canonicalize(Path::new(top.stdout.trim())).map_err(|error| error.to_string())?;
+    let shown = plain_git_path(Path::new(top.stdout.trim()));
+    let got = plain_git_path(&fs::canonicalize(&shown).map_err(|error| error.to_string())?);
     if wanted != got || path_has_slot(&wanted) {
         return Err("workspace is not the root of a git work tree".into());
     }
