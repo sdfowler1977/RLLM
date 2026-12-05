@@ -56,6 +56,7 @@ mod observer_index;
 mod mach_libraries;
 mod mach_symbols;
 mod candidate_pool;
+mod breadth;
 mod trace_record;
 mod device_record;
 mod record_plain;

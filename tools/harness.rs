@@ -38,6 +38,7 @@ const GROUPS: &[&str] = &[
     "capture_lifecycle", "scene", "apk_alignment", "release_numbering", "audio_route", "state_sealing",
     "desktop_runtime", "turn_background", "permission_modes", "self_rebuild", "rrsi_loop",
     "turn_runtime",
+    "shared_evidence",
 ];
 
 // Scripts under verification/ that are not runner groups. A file outside these
@@ -2876,4 +2877,69 @@ pub(crate) fn main() {
 #[cfg(unix)]
 fn main() {
     unix_runner::main();
+}
+
+#[cfg(windows)]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() != 1 || args[0] != "shared_evidence" {
+        eprintln!("usage: harness shared_evidence");
+        std::process::exit(2);
+    }
+    let root = std::env::current_dir().unwrap_or_else(|error| {
+        eprintln!("cwd: {error}");
+        std::process::exit(2);
+    });
+    let headless = root.join("output/headless/RLLM");
+    let headless_exe = root.join("output/headless/RLLM.exe");
+    if !headless.is_file() && !headless_exe.is_file() {
+        println!(
+            "shared_evidence UNAVAILABLE (not executed, missing: path output/headless/RLLM (bash headless.sh))"
+        );
+        return;
+    }
+    let twin = root.join("output/verification/shared_evidence.exe");
+    if !twin.is_file() {
+        eprintln!(
+            "shared_evidence NOT EXECUTED (missing native twin: output/verification/shared_evidence.exe; build it with rustc verification/shared_evidence.rs)"
+        );
+        std::process::exit(1);
+    }
+    let started = std::time::Instant::now();
+    let output = std::process::Command::new(&twin)
+        .current_dir(&root)
+        .output()
+        .unwrap_or_else(|error| {
+            eprintln!("shared_evidence runner could not start the group: {error}");
+            std::process::exit(1);
+        });
+    let text = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    print!("{text}");
+    eprint!("{errors}");
+    let log = root.join("output/checks/shared_evidence.log");
+    if let Some(parent) = log.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&log, format!("{text}{errors}"));
+    let code = output.status.code().unwrap_or(1);
+    let elapsed = started.elapsed().as_secs();
+    let checks = text.lines().rev().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_suffix("checks passed")?;
+        let (number, words) = rest.trim_end().split_once(' ')?;
+        if words.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        number.parse::<usize>().ok()
+    });
+    let shown = match checks {
+        Some(count) => count.to_string(),
+        None => "unparsed".into(),
+    };
+    let verdict = if code == 0 && checks.is_some() { "PASS" } else { "FAIL" };
+    println!("shared_evidence {verdict} (exit {code}, {elapsed}s, {shown} checks)");
+    if code != 0 || checks.is_none() {
+        std::process::exit(1);
+    }
 }

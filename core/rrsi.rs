@@ -2033,14 +2033,36 @@ fn path_text(path: &Path) -> Result<String> {
     Ok(text.to_string())
 }
 
+/// Canonicalize on Windows returns a verbatim prefix. Git does not accept
+/// `\\?\` or `\\?\UNC\` as `--git-dir` or `--work-tree`, so every path handed
+/// to git is the plain form of that same path.
+fn plain_for_git(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    PathBuf::from(plain_git_text(text))
+}
+
+fn plain_git_text(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::execution::BoundedOutput> {
+    let git_dir = plain_for_git(git_dir);
+    let work_tree = plain_for_git(work_tree);
     let hooks = git_dir.join("rllm-empty-hooks");
     fs::create_dir_all(&hooks).map_err(|error| error.to_string())?;
     let mut full = vec![
         "--git-dir".to_string(),
-        path_text(git_dir)?,
+        path_text(&git_dir)?,
         "--work-tree".to_string(),
-        path_text(work_tree)?,
+        path_text(&work_tree)?,
         "-c".into(),
         "safe.directory=*".into(),
         "-c".into(),
@@ -2052,11 +2074,11 @@ fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::exe
         "-c".into(),
         format!("core.hooksPath={}", path_text(&hooks)?),
     ];
-    full.extend(args.iter().copied().map(str::to_string));
+    full.extend(args.iter().copied().map(plain_git_text));
     let output = super::execution::bounded_process(
         "git",
         &full,
-        work_tree,
+        &work_tree,
         std::time::Duration::from_secs(GIT_WALL_SECS),
         &git_not_cancelled,
     )?;
@@ -2130,10 +2152,12 @@ fn locate_worktree(workspace: &Path) -> Result<PathBuf> {
     }
     // A relative --git-dir is resolved from the work-tree directory, so git has
     // to see the canonical directory rather than the spelling the caller used.
+    // The canonical form is then stripped to the plain path git accepts.
     let wanted = fs::canonicalize(workspace).map_err(|error| error.to_string())?;
     if path_has_slot(&wanted) {
         return Err("workspace is not the root of a git work tree".into());
     }
+    let wanted = plain_for_git(&wanted);
     let git_dir = wanted.join(".git");
     match fs::symlink_metadata(&git_dir) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
@@ -2150,7 +2174,7 @@ fn finish_worktree(wanted: PathBuf) -> Result<GitRoot> {
     }
     let top = git_ok(&git_dir, &wanted, &["rev-parse", "--show-toplevel"])?;
     let got = fs::canonicalize(Path::new(top.stdout.trim())).map_err(|error| error.to_string())?;
-    if wanted != got || path_has_slot(&wanted) {
+    if plain_for_git(&wanted) != plain_for_git(&got) || path_has_slot(&wanted) {
         return Err("workspace is not the root of a git work tree".into());
     }
     let head = git_ok(&git_dir, &wanted, &["rev-parse", "HEAD"])?;
@@ -2179,7 +2203,10 @@ pub(crate) fn workspace_identity(path: &Path) -> Result<String> {
 pub(crate) fn require_recorded_worktree(workspace: &Path, recorded: &str) -> Result<GitRoot> {
     let wanted = locate_worktree(workspace)?;
     if !recorded.is_empty() {
-        let identity = workspace_identity(&wanted)?;
+        // The approved identity was taken from the canonical directory. Git receives
+        // the plain path; the identity check still names that same directory.
+        let canonical = fs::canonicalize(&wanted).map_err(|error| error.to_string())?;
+        let identity = workspace_identity(&canonical)?;
         if identity != recorded {
             return Err("workspace identity does not match the approved root".into());
         }

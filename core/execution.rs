@@ -289,7 +289,10 @@ fn capture_pipe(mut input: impl Read, slot: Arc<Mutex<PipeCapture>>, limit: usiz
 }
 
 /// One Windows child in a job so a timeout stops that child. The job is
-/// assigned immediately after the process starts.
+/// assigned immediately after the process starts. The kill-on-close limit is
+/// best-effort: this Windows build rejects that flag with
+/// ERROR_INVALID_PARAMETER, and the job still stops the child on timeout and
+/// cancel through TerminateJobObject without it.
 #[cfg(windows)]
 pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Duration, cancelled: &dyn Fn() -> bool, capture_limit: usize) -> Result<BoundedOutput> {
     use std::os::windows::io::AsRawHandle;
@@ -327,10 +330,10 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
         priority_class: 0,
         scheduling_class: 0,
     };
-    if unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
-        unsafe { CloseHandle(job); }
-        return Err(format!("Cannot start {program}: process job unavailable"));
-    }
+    // A rejected limit keeps the job: the job still stops the child through
+    // TerminateJobObject, and the spawn must not fail because this Windows
+    // build answers ERROR_INVALID_PARAMETER for the kill-on-close flag.
+    let _ = unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) };
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {

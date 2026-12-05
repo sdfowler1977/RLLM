@@ -1316,6 +1316,22 @@ pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
  if ["propose","compose"].contains(&phase.as_str())&&reply.len()>32768{return Err("Agent instructions exceed 32 KiB; original agent preserved".into());}
  if reply.len()>65536{return Err("Refinement output exceeds 64 KiB; original agent preserved".into());}
  if matches!(phase.as_str(),"propose"|"compose"){
+  if let Some(width)=crate::breadth::marker_width(&reply){
+   let evidence=text(&run,"task");
+   let incumbent=incumbent_text(&run);
+   let cores=number(&run,"width_cores");
+   let case=text(&run,"width_case");
+   let report=crate::breadth::run_width_recorded(width,&evidence,&incumbent,cores,&case);
+   put(&mut run,"width_report",s(&report));
+   if crate::breadth::refused(&report){
+    put(&mut run,"incumbent_kept",Bool(true));
+    put(&mut run,"composition",s(&incumbent));
+    let index=round_index_of(&run);
+    return open_next_round(st,run,index);
+   }
+   put(st,"task_run",run);
+   return Ok(Some(Null));
+  }
   if let Some(pool)=parse_pool(reply)?{
    put(&mut run,"candidate_pool_report",s(&crate::candidate_pool::retain_texts(&pool)));
    evaluate_pool(st,&mut run,&pool,&[])?;
@@ -1471,6 +1487,7 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
  let git=if workspace.is_empty(){None}else{match crate::rrsi::require_recorded_worktree(std::path::Path::new(&workspace),&text(st,"approval_root_identity")){
   Ok(root)=>Some(root),
   Err(error)=>{
+   eprintln!("require_recorded_worktree: {error}");
    let records=crate::rrsi::records_of(&text(run,"edit_ledger")).unwrap_or_default();
    let incumbent=incumbent_text(run);
    let round=round_index_of(run) as usize;

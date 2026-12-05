@@ -56,6 +56,7 @@ const POLICY_PATHS: &[&str] = &[
     // live in this one set: the write surfaces read it, never a path.
     "core/console.rs", "core/desktop.rs", "core/stdio.rs",
     "core/http.rs", "core/acp.rs",
+    "core/breadth.rs",
 ];
 
 fn policy_path(path: &Path) -> bool {
