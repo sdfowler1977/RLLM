@@ -120,10 +120,95 @@ pub(crate) const STOP_SYMLINK: &str = "STOP file must be a regular non-symlink f
 const SOURCE_ABSENT: &str = "absent";
 const GIT_WALL_SECS: u64 = 15;
 const GIT_OUTPUT_MAX: usize = 64 * 1024;
-// The product has no fixed round horizon, so each round already in the ledger
-// spends one step of the cap. Early rounds may attempt more edits than later ones.
-const BUDGET_MAX: u64 = 4;
-const BUDGET_MIN: u64 = 1;
+// Defaults for the edit-count schedule. The horizon is an input of that
+// schedule. It is not a round cap, and a saved round count is not one either.
+// Early proposals may carry more independent edits than later ones. When the
+// prior-round count passes the horizon, the count stays at the low end and
+// the loop still opens the next round.
+pub(crate) const DEFAULT_HORIZON: i64 = 20;
+pub(crate) const DEFAULT_LOW: u64 = 1;
+pub(crate) const DEFAULT_HIGH: u64 = 4;
+const BUDGET_MAX: u64 = DEFAULT_HIGH;
+const BUDGET_MIN: u64 = DEFAULT_LOW;
+
+/// Horizon, low edit count, and high edit count for one refine run.
+/// `horizon` may be zero or negative: every round then allows the high count.
+#[derive(Clone, Copy)]
+pub(crate) struct EditSchedule {
+    pub horizon: i64,
+    pub low: u64,
+    pub high: u64,
+}
+
+pub(crate) fn default_schedule() -> EditSchedule {
+    EditSchedule { horizon: DEFAULT_HORIZON, low: BUDGET_MIN, high: BUDGET_MAX }
+}
+
+fn schedule_integer(value: &Json, key: &str) -> Result<Option<i64>> {
+    if get(value, key) == &Null {
+        return Ok(None);
+    }
+    let raw = match get(value, key) {
+        Num(text) | Str(text) => text.trim().to_string(),
+        _ => return Err(format!("{key} must be an integer")),
+    };
+    if raw.is_empty() {
+        return Err(format!("{key} must be an integer"));
+    }
+    raw.parse::<i64>().map(Some).map_err(|_| format!("{key} must be an integer"))
+}
+
+/// Read the refine action's horizon, low edit count, and high edit count.
+/// A missing input keeps the default. A present input that is out of range
+/// is an error, and the schedule is not replaced with a different number.
+pub(crate) fn schedule_from_inputs(inputs: &Json) -> Result<EditSchedule> {
+    let horizon = schedule_integer(inputs, "horizon")?.unwrap_or(DEFAULT_HORIZON);
+    let low_key = if get(inputs, "low_edit_count") != &Null {
+        "low_edit_count"
+    } else if get(inputs, "low edit count") != &Null {
+        "low edit count"
+    } else {
+        ""
+    };
+    let high_key = if get(inputs, "high_edit_count") != &Null {
+        "high_edit_count"
+    } else if get(inputs, "high edit count") != &Null {
+        "high edit count"
+    } else {
+        ""
+    };
+    let low = if low_key.is_empty() {
+        DEFAULT_LOW
+    } else {
+        let parsed = schedule_integer(inputs, low_key)?.ok_or_else(|| format!("{low_key} must be an integer"))?;
+        u64::try_from(parsed).map_err(|_| format!("{low_key} must be an integer"))?
+    };
+    let high = if high_key.is_empty() {
+        DEFAULT_HIGH
+    } else {
+        let parsed = schedule_integer(inputs, high_key)?.ok_or_else(|| format!("{high_key} must be an integer"))?;
+        u64::try_from(parsed).map_err(|_| format!("{high_key} must be an integer"))?
+    };
+    edit_schedule(horizon, low, high)
+}
+
+pub(crate) fn edit_schedule(horizon: i64, low: u64, high: u64) -> Result<EditSchedule> {
+    if high > 1024 {
+        return Err("high edit count is outside the record cap".into());
+    }
+    if low < 1 {
+        return Err("low edit count must be at least 1".into());
+    }
+    if low > high {
+        return Err("low edit count is above the high edit count".into());
+    }
+    Ok(EditSchedule { horizon, low, high })
+}
+
+fn round_decimal_places(value: f64, places: i32) -> f64 {
+    let scale = 10f64.powi(places);
+    (value * scale).round() / scale
+}
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
     super::application::workspace_digest(bytes)
@@ -884,33 +969,60 @@ pub(crate) fn component_counts(records: &[Json], run_digest: &str) -> Vec<(Strin
         .map(|(index, name)| ((*name).to_string(), counts[index]))
         .collect()
 }
-pub(crate) fn annealed_budget(rounds_recorded: u64) -> u64 {
-    BUDGET_MIN.max(BUDGET_MAX.saturating_sub(rounds_recorded))
-}
-pub(crate) fn budget_for(records: &[Json], run_digest: &str, round: u64) -> (u64, u64) {
+/// Distinct prior trial rounds for this run. The current round is not included.
+/// A STOP control row is not a trial. The stored round id is not this count.
+pub(crate) fn trial_index(records: &[Json], run_digest: &str, round: u64) -> u64 {
     let mut prior = Vec::new();
-    let mut spent = 0u64;
     for record in records {
         if text(record, "run_digest") != run_digest {
             continue;
         }
-        // A STOP control row names a round but it was never a trial.
         if text(record, "control") == "stop" {
             continue;
         }
         let Ok(id) = number_field(record, "round") else { continue };
-        if id == round {
-            spent += 1;
-        } else if !prior.contains(&id) {
+        if id != round && !prior.contains(&id) {
             prior.push(id);
         }
     }
-    let budget = annealed_budget(prior.len() as u64);
-    (budget, budget.saturating_sub(spent))
+    prior.len() as u64
 }
-pub(crate) fn budget_line(records: &[Json], run_digest: &str, round: u64) -> String {
-    let (budget, remaining) = budget_for(records, run_digest, round);
-    let mut line = format!("\nEDIT BUDGET\nEdits remaining this round: {remaining}. The annealed budget is {budget}. This is an effort score, not an execution limit; continue toward the goal.");
+
+/// Cosine edit count for one proposal. `rounds_recorded` is the schedule index t.
+/// `T <= 0` yields the high count on every round. t is clamped into `0..=T`.
+/// The value is rounded to 9 decimal places, then raised to the next integer,
+/// so a float just above the low count at the endpoint does not become the next count.
+pub(crate) fn annealed_budget(rounds_recorded: u64, schedule: EditSchedule) -> u64 {
+    if schedule.horizon <= 0 {
+        return schedule.high;
+    }
+    let horizon = schedule.horizon as u64;
+    let t = rounds_recorded.min(horizon);
+    let angle = std::f64::consts::PI * (t as f64) / (horizon as f64);
+    let span = schedule.high.saturating_sub(schedule.low) as f64;
+    let value = (schedule.low as f64) + span * 0.5 * (1.0 + angle.cos());
+    let rounded = round_decimal_places(value, 9);
+    if !rounded.is_finite() {
+        return schedule.high;
+    }
+    let whole = rounded.ceil().max(0.0) as u64;
+    whole.clamp(schedule.low, schedule.high)
+}
+
+/// The allowance for one proposal. Both values are that full count.
+/// An earlier row in the same round does not shrink the next proposal.
+pub(crate) fn budget_for(records: &[Json], run_digest: &str, round: u64, schedule: EditSchedule) -> (u64, u64) {
+    let budget = annealed_budget(trial_index(records, run_digest, round), schedule);
+    (budget, budget)
+}
+
+pub(crate) fn budget_line(records: &[Json], run_digest: &str, round: u64, schedule: EditSchedule) -> String {
+    let (budget, _) = budget_for(records, run_digest, round, schedule);
+    let index = trial_index(records, run_digest, round);
+    let mut line = format!(
+        "\nEDIT BUDGET\nThis proposal allows {budget} independent edits. Horizon {}, low edit count {}, high edit count {}, schedule index {index}.",
+        schedule.horizon, schedule.low, schedule.high
+    );
     let pruned = pruned_components(records, run_digest);
     if !pruned.is_empty() {
         line.push_str(" Pruned: ");
@@ -1135,8 +1247,8 @@ pub(crate) fn acceptance_floor(records: &[Json], run_digest: &str, floor: u64) -
     floor.saturating_add(floor.max((stalled / STALL_WINDOW) as u64))
 }
 
-pub(crate) fn budget_penalty(records: &[Json], run_digest: &str, round: u64) -> i64 {
-    let (budget, _) = budget_for(records, run_digest, round);
+pub(crate) fn budget_penalty(records: &[Json], run_digest: &str, round: u64, schedule: EditSchedule) -> i64 {
+    let (budget, _) = budget_for(records, run_digest, round, schedule);
     let spent = records.iter().filter(|row| text(row, "run_digest") == run_digest
         && text(row, "control") != "stop" && number_field(row, "round").ok() == Some(round)).count() as u64;
     -i64::try_from(spent.saturating_add(1).saturating_sub(budget)).unwrap_or(i64::MAX)
@@ -1970,7 +2082,7 @@ pub(crate) fn stop_edit(run_digest: &str, round: u64, incumbent: &str) -> Result
 /// This reads both files and does not rewrite them. The library is
 /// `load_experience`: the same file, the same line cap, and the same refusals.
 /// The budget is `budget_for` on the round after the highest recorded round.
-pub(crate) fn resume_run(root: &str, ledger_name: &str, task: &str) -> Result<Json> {
+pub(crate) fn resume_run(root: &str, ledger_name: &str, task: &str, schedule: EditSchedule) -> Result<Json> {
     if task.is_empty() || task.contains('\0') || task.len() > LIBRARY_TASK_MAX {
         return Err("resume task must be non-empty text within the library cap".into());
     }
@@ -1991,9 +2103,9 @@ pub(crate) fn resume_run(root: &str, ledger_name: &str, task: &str) -> Result<Js
         }
     }
     let next = round.checked_add(1).ok_or("refinement round index overflow")?;
-    let (budget, remaining) = budget_for(&records, &run_digest, next);
+    let (budget, allowance) = budget_for(&records, &run_digest, next, schedule);
     let history = prompt_document(&document, &run_digest).map_err(library_error)?;
-    let prompt = format!("{history}{}{}", budget_line(&records, &run_digest, next), render_historical(&library, task));
+    let prompt = format!("{history}{}{}", budget_line(&records, &run_digest, next, schedule), render_historical(&library, task));
     let adopted = library.iter().rev().find(|record| text(record, "run_digest") == run_digest);
     let harness = adopted.map(|record| text(record, "harness")).unwrap_or_default();
     let harness_digest = adopted.map(|record| text(record, "harness_digest")).unwrap_or_default();
@@ -2004,7 +2116,7 @@ pub(crate) fn resume_run(root: &str, ledger_name: &str, task: &str) -> Result<Js
         ("round", n(round)),
         ("next_round", n(next)),
         ("edit_budget", n(budget)),
-        ("edits_remaining", n(remaining)),
+        ("edits_remaining", n(allowance)),
         ("adopted_harness", s(&harness)),
         ("harness_digest", s(&harness_digest)),
         ("prompt", s(&prompt)),
@@ -2026,11 +2138,19 @@ fn git_not_cancelled() -> bool {
 }
 
 fn path_text(path: &Path) -> Result<String> {
-    let text = path.to_str().ok_or("path is not UTF-8")?;
+    let mut text = path.to_str().ok_or("path is not UTF-8")?.to_string();
+    // canonicalize on Windows returns the \\?\ prefix. Git for Windows rejects
+    // that prefix in --git-dir and --work-tree, so the same directory is not a
+    // repository. The UNC form \\?\UNC\server\share becomes \\server\share.
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        text = format!(r"\\{rest}");
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        text = rest.to_string();
+    }
     if text.is_empty() || text.len() > PATH_MAX || text.contains('\0') {
         return Err("path is outside the path cap".into());
     }
-    Ok(text.to_string())
+    Ok(text)
 }
 
 fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::execution::BoundedOutput> {

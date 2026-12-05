@@ -305,6 +305,14 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
         priority_class: u32,
         scheduling_class: u32,
     }
+    // Kill-on-close is an extended job limit. The basic information class
+    // rejects that flag, and then no child, including git, can start.
+    #[repr(C)]
+    struct ExtendedLimit {
+        basic: BasicLimit,
+        io: [u64; 6],
+        memory: [usize; 4],
+    }
     unsafe extern "system" {
         fn CreateJobObjectW(attrs: *const u8, name: *const u16) -> isize;
         fn SetInformationJobObject(job: isize, class: i32, info: *const u8, len: u32) -> i32;
@@ -316,18 +324,9 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
     if job == 0 {
         return Err(format!("Cannot start {program}: process job unavailable"));
     }
-    let info = BasicLimit {
-        per_process: 0,
-        per_job: 0,
-        limit_flags: 0x2000,
-        min_ws: 0,
-        max_ws: 0,
-        active_process: 0,
-        affinity: 0,
-        priority_class: 0,
-        scheduling_class: 0,
-    };
-    if unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
+    let mut info: ExtendedLimit = unsafe { std::mem::zeroed() };
+    info.basic.limit_flags = 0x2000;
+    if unsafe { SetInformationJobObject(job, 9, &info as *const ExtendedLimit as *const u8, std::mem::size_of::<ExtendedLimit>() as u32) } == 0 {
         unsafe { CloseHandle(job); }
         return Err(format!("Cannot start {program}: process job unavailable"));
     }
