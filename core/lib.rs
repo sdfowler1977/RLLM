@@ -10,6 +10,7 @@ mod rea_tool;
 mod rea_investigation;
 mod rrsi;
 mod two_level;
+mod depth_chain;
 mod archive;
 mod compression;
 mod layout;

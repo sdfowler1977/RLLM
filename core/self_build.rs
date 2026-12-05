@@ -56,6 +56,8 @@ const POLICY_PATHS: &[&str] = &[
     // live in this one set: the write surfaces read it, never a path.
     "core/console.rs", "core/desktop.rs", "core/stdio.rs",
     "core/http.rs", "core/acp.rs",
+    // Nested passes on one evidence set. The loop does not rewrite this rule.
+    "core/depth_chain.rs",
 ];
 
 fn policy_path(path: &Path) -> bool {

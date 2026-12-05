@@ -5376,7 +5376,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     })();
     // A malformed or truncated evaluation response cannot discard the checked
     // refinement that preceded it or appear in ordinary chat history.
-    let result=if result.is_err()&&(improvement::evaluating(&st)||harness::repeating_refinement(&st))&&((action=="network_result"&&text(inputs,"purpose")=="model")||oauth_callback){
+    let room_kept=matches!(result.as_ref(),Err(error) if error.contains("insufficient room to retain this refinement"));
+    let result=if result.is_err()&&!room_kept&&(improvement::evaluating(&st)||harness::repeating_refinement(&st))&&((action=="network_result"&&text(inputs,"purpose")=="model")||oauth_callback){
         harness::finish_attempt(&mut st,inputs,"error");
         match harness::interrupted_refinement(&mut st){Ok(next)=>{effect=next;Ok(())},Err(reason)=>Err(reason)}
     }else{result};
@@ -5439,6 +5440,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     if result.is_ok() && !web_failure_returned && !format_error_received && !matches!(action,"capture"|"viewport"|"model_progress"|"rate_tick"|"status"|"close"|"back"){put(&mut st,"notice_error",Bool(false));}
     if action=="approve"&&text(get(&st,"pending"),"tool")=="delegate"{if let Err(reason)=&result{delegation::review_changed(&mut st,reason);}}
     if let Err(mut e) = result {
+        if e.contains("insufficient room to retain this refinement"){return Err(e);}
         let policy_refusal=e.contains("Harness rule")||e.contains("harness model")||e.contains("harness policy")||e.contains("non-writing role");
         if web_feedback{e=web_operation::diagnostic(&e);}
         if web_callback {

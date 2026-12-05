@@ -183,6 +183,9 @@ fn declared_edit(reply:&str)->(String,String,String){
 }
 fn component_digest(text:&str)->String{harness_rules::digest(&s(text))}
 fn incumbent_text(run:&Json)->String{
+ if let Some(prior)=crate::depth_chain::prior_successor(run){
+  if !prior.is_empty(){return prior;}
+ }
  let first=get(run,"first_refinement");
  if first!=&Null{return text(first,"instructions");}
  text(get(run,"agent"),"instructions")
@@ -406,9 +409,10 @@ fn refuse_for_stop(st:&mut Json,mut run:Json,index:u64)->Result<Option<Json>>{
  // `index` is that closed round. 0 means nothing was closed, and the control row
  // stores 0. Promoting 0 to 1 would name a round that was never opened.
  // A trial row still has to be in 1..=1024.
- let incumbent=incumbent_text(&run);
+ let incumbent=if crate::depth_chain::chain_open(&run){crate::depth_chain::kept_instructions(&run)}else{incumbent_text(&run)};
  if text(&run,"composition").is_empty(){put(&mut run,"composition",s(&incumbent));}
  put(&mut run,"incumbent_kept",Bool(true));
+ crate::depth_chain::mark_kept(&mut run);
  put(&mut run,"round_note",s(crate::rrsi::STOP_SENTENCE));
  let digest=text(&run,"run_digest");
  if digest.len()==64{
@@ -489,7 +493,7 @@ fn seal_contrast(run:&mut Json){
  if baseline.is_empty()||probe.is_empty(){return;}
  let root=if text(run,"edit_ledger_root").is_empty(){crate::rrsi::default_root()}else{text(run,"edit_ledger_root")};
  let agent_text=text(get(run,"agent"),"instructions");
- let incumbent=if agent_text.is_empty(){text(run,"composition")}else{agent_text};
+ let incumbent=if crate::depth_chain::chain_open(run){incumbent_text(run)}else if agent_text.is_empty(){text(run,"composition")}else{agent_text};
  if incumbent.is_empty()||text(run,"task").is_empty(){return;}
  let input=crate::two_level::Input{task:text(run,"task"),incumbent,baseline,probe,invariants:json_strings(run,"invariants"),domains:json_strings(run,"domains")};
  match crate::two_level::contrast_step(std::path::Path::new(&root),&input){
@@ -502,6 +506,7 @@ fn seal_contrast(run:&mut Json){
    put(run,"reflection",s(&step.reflection));
    put(run,"invariant",s(&step.invariant));
    put(run,"domain_scope",s(&step.domain_scope));
+   if let Err(error)=crate::depth_chain::seal_pass(run){put(run,"chain_error",s(&error));}
   }
   Err(error)=>put(run,"two_level_report",s(&error)),
  }
@@ -854,7 +859,7 @@ pub(super) fn event_for(st:&mut Json,a:&str,inputs:&Json)->Result<Json>{
  "capture_file"=>{let mut args=get(st,"edit").clone();if boolean(&args,"capture_scripts"){put(&mut args,"scripts",s("inline"));}let pending=obj(vec![("tool",s("capture")),("args",args)]);validate_tool(&pending)?;put(st,"pending",pending);put(st,"agent_pending",Bool(false));put(st,"dialog",s("approval"));},
  "compare_files"=>{if text(st,"dialog")!="investigation"{return Err("Open File investigation before comparing paths".into());}if interaction::locked(st){return Err("Finish or cancel the current operation before comparing paths".into());}let e=get(st,"edit");let mut args=obj(vec![("path",s(&text(e,"path"))),("other",s(&text(e,"other")))]);if !text(e,"content").is_empty(){file_evidence::validate_mode(e)?;put(&mut args,"content",get(e,"content").clone());}let pending=obj(vec![("tool",s("compare")),("args",args)]);validate_tool(&pending)?;put(st,"pending",pending);put(st,"agent_pending",Bool(false));put(st,"dialog",s("approval"));},
  "inspect_file"=>{let e=get(st,"edit");let mut args=obj(vec![("path",get(e,"path").clone())]);if !text(e,"content").is_empty(){file_evidence::validate_mode(e)?;put(&mut args,"content",get(e,"content").clone());}let pending=obj(vec![("tool",s("inspect")),("args",args)]);validate_tool(&pending)?;put(st,"pending",pending);put(st,"agent_pending",Bool(false));put(st,"dialog",s("approval"));},
- "delegate"|"compact"|"refine"=>{if a=="refine"&&get(st,"refinement_pending")!=&Null{return Err("Review or discard the saved refinement before starting another".into());}if get(st,"task_run")!=&Null{return Err("Finish or cancel the active task before starting another".into());}let task=if !text(inputs,"task").trim().is_empty(){text(inputs,"task")}else if !text(st,"draft").trim().is_empty(){text(st,"draft")}else{array(&chat(st),"messages").into_iter().rev().find(|m|text(m,"role")=="user").map(|mut m|{mcp_history::project(&mut m);text(&m,"content")}).unwrap_or_default()};if task.is_empty()&&a!="compact"{return Err("Enter a task".into());}let checks=if a=="refine"{improvement::training_checks(inputs)?}else{Null};let rounds=if a=="refine"{improvement::refinement_rounds(get(inputs,"refinement_rounds"),&checks)?}else{1};let (evaluation,evaluation_next)=if a=="refine"{improvement::evaluation_tasks(inputs,&task)?}else{(Null,Null)};let messages=array(&chat(st),"messages");let task_images=if a=="compact"{vec![]}else if !array(&chat(st),"draft_attachments").is_empty(){array(&chat(st),"draft_attachments")}else if text(inputs,"task").trim().is_empty()&&text(st,"draft").trim().is_empty(){messages.iter().rev().find(|m|text(m,"role")=="user").map(|m|array(m,"attachments")).unwrap_or_default()}else{vec![]};let count=messages.len().saturating_sub(4);if a=="compact"&&count==0{return Err("At least five messages are needed for context compaction".into());}let mut next=st.clone();put(&mut next,"steps",Num("0".into()));put(&mut next,"delegate_feedback_used",Bool(false));put(&mut next,"agent_running",Bool(false));let mut task_run=obj(vec![("mode",s(a)),("phase",s(if a=="refine"{"baseline"}else{a})),("task",s(&task)),("attachments",Arr(task_images)),("chat",s(&text(st,"active"))),("count",Num(count.to_string())),("agent",active_agent(st)),("observations",Arr(vec![])),("response_checks",checks),("refinement_rounds",Num(rounds.to_string())),("evaluation_requested",Bool(evaluation!=Null)),("evaluation",evaluation),("evaluation_next",evaluation_next),("lesson_context",if a=="refine"{lesson_snapshot(st,get(inputs,"reuse_lessons")!=&Bool(false)&&text(inputs,"reuse_lessons")!="false")}else{Null})]);if a=="refine"{let workspace=text(st,"approval_root");if !workspace.is_empty(){match crate::rrsi::require_recorded_worktree(std::path::Path::new(&workspace),&text(st,"approval_root_identity")){Ok(root)=>{let bound=crate::rrsi::workspace_text(&root)?;put(&mut task_run,"workspace",s(&bound));if let Ok(digest)=crate::rrsi::source_digest(std::path::Path::new(&bound)){put(&mut task_run,"source_digest",s(&digest));}}Err(error)=>{put(&mut task_run,"workspace",s(&workspace));if error!="workspace identity does not match the approved root"{if let Ok(digest)=crate::rrsi::source_digest(std::path::Path::new(&workspace)){put(&mut task_run,"source_digest",s(&digest));}}}}}resume_durable_ledger(&mut task_run)?;if let Some(effect)=resume_stop(st,&task_run)?{return Ok(effect);}}put(&mut next,"task_run",task_run);if !text(inputs,"task").trim().is_empty()||!text(st,"draft").trim().is_empty(){harness_rules::capture_user(&mut next,true)?;}else{put(&mut next,"harness_native_source",Null);}put(&mut next,"dialog",Null);let role=if a=="compact"{"compaction"}else{"subagent"};let effect=model_effect_at(&mut next,route(st,role)?)?;if a=="refine"{refinement_room(&next)?;}*st=next;return Ok(effect);},
+ "delegate"|"compact"|"refine"=>{if a=="refine"&&get(st,"refinement_pending")!=&Null{return Err("Review or discard the saved refinement before starting another".into());}if get(st,"task_run")!=&Null{return Err("Finish or cancel the active task before starting another".into());}let task=if !text(inputs,"task").trim().is_empty(){text(inputs,"task")}else if !text(st,"draft").trim().is_empty(){text(st,"draft")}else{array(&chat(st),"messages").into_iter().rev().find(|m|text(m,"role")=="user").map(|mut m|{mcp_history::project(&mut m);text(&m,"content")}).unwrap_or_default()};if task.is_empty()&&a!="compact"{return Err("Enter a task".into());}let checks=if a=="refine"{improvement::training_checks(inputs)?}else{Null};let rounds=if a=="refine"{improvement::refinement_rounds(get(inputs,"refinement_rounds"),&checks)?}else{1};let (evaluation,evaluation_next)=if a=="refine"{improvement::evaluation_tasks(inputs,&task)?}else{(Null,Null)};let messages=array(&chat(st),"messages");let task_images=if a=="compact"{vec![]}else if !array(&chat(st),"draft_attachments").is_empty(){array(&chat(st),"draft_attachments")}else if text(inputs,"task").trim().is_empty()&&text(st,"draft").trim().is_empty(){messages.iter().rev().find(|m|text(m,"role")=="user").map(|m|array(m,"attachments")).unwrap_or_default()}else{vec![]};let count=messages.len().saturating_sub(4);if a=="compact"&&count==0{return Err("At least five messages are needed for context compaction".into());}let mut next=st.clone();put(&mut next,"steps",Num("0".into()));put(&mut next,"delegate_feedback_used",Bool(false));put(&mut next,"agent_running",Bool(false));let mut task_run=obj(vec![("mode",s(a)),("phase",s(if a=="refine"{"baseline"}else{a})),("task",s(&task)),("attachments",Arr(task_images)),("chat",s(&text(st,"active"))),("count",Num(count.to_string())),("agent",active_agent(st)),("observations",Arr(vec![])),("response_checks",checks),("refinement_rounds",Num(rounds.to_string())),("evaluation_requested",Bool(evaluation!=Null)),("evaluation",evaluation),("evaluation_next",evaluation_next),("lesson_context",if a=="refine"{lesson_snapshot(st,get(inputs,"reuse_lessons")!=&Bool(false)&&text(inputs,"reuse_lessons")!="false")}else{Null})]);if a=="refine"{let workspace=text(st,"approval_root");if !workspace.is_empty(){match crate::rrsi::require_recorded_worktree(std::path::Path::new(&workspace),&text(st,"approval_root_identity")){Ok(root)=>{let bound=crate::rrsi::workspace_text(&root)?;put(&mut task_run,"workspace",s(&bound));if let Ok(digest)=crate::rrsi::source_digest(std::path::Path::new(&bound)){put(&mut task_run,"source_digest",s(&digest));}}Err(error)=>{put(&mut task_run,"workspace",s(&workspace));if error!="workspace identity does not match the approved root"{if let Ok(digest)=crate::rrsi::source_digest(std::path::Path::new(&workspace)){put(&mut task_run,"source_digest",s(&digest));}}}}}crate::depth_chain::open_nest(inputs,&mut task_run)?;resume_durable_ledger(&mut task_run)?;if let Some(effect)=resume_stop(st,&task_run)?{return Ok(effect);}}put(&mut next,"task_run",task_run);if !text(inputs,"task").trim().is_empty()||!text(st,"draft").trim().is_empty(){harness_rules::capture_user(&mut next,true)?;}else{put(&mut next,"harness_native_source",Null);}put(&mut next,"dialog",Null);let role=if a=="compact"{"compaction"}else{"subagent"};let effect=model_effect_at(&mut next,route(st,role)?)?;if a=="refine"{refinement_room(&next)?;}*st=next;return Ok(effect);},
  "refinement_review"|"refinement_discard_review"=>{
   completed_refinement(st)?;
   put(st,"dialog",s(a));
@@ -1835,7 +1840,13 @@ fn resume_stop(st:&mut Json,run:&Json)->Result<Option<Json>>{
 }
 fn open_next_round(st:&mut Json,mut run:Json,index:u64)->Result<Option<Json>>{
  if let Some(effect)=stop_effect(st,run.clone(),index)?{return Ok(effect);}
- if improvement::refinement_goal(&run) || get(&run,"response_checks")==&Null{return handoff_or_stop(st,run,index);}
+ crate::depth_chain::mark_kept(&mut run);
+ // An unfinished caller horizon does not take the goal handoff, so a strict
+ // positive pass still starts the next tree. A finished horizon, or no horizon,
+ // keeps today's handoff. An unmet goal after that still carries the last tree.
+ let unfinished=crate::depth_chain::horizon_unfinished(&run);
+ let chained=crate::depth_chain::chain_open(&run);
+ if !unfinished && (improvement::refinement_goal(&run) || get(&run,"response_checks")==&Null){return handoff_or_stop(st,run,index);}
  if get(&run,"first_refinement")==&Null && get(&run,"selected_score")!=&Null && !text(&run,"composition").is_empty() && !boolean(&run,"incumbent_kept"){
   let kept=obj(vec![("instructions",get(&run,"composition").clone()),("reply",get(&run,"composition").clone()),("score",get(&run,"selected_score").clone())]);
   put(&mut run,"first_refinement",kept);
@@ -1844,12 +1855,23 @@ fn open_next_round(st:&mut Json,mut run:Json,index:u64)->Result<Option<Json>>{
  for key in ["candidate","probe","probe_score","replay","replay_score","rejected_revision","retained_probe","tool_trail"]{
   put(&mut run,key,Null);
  }
- let task_key=improvement::task_key(&text(&run,"task"));
- let verifier=improvement::verifier_key(get(&run,"response_checks"));
- let observed=array(&run,"base_evaluations").into_iter().filter(|row| text(row,"task_key")==task_key && text(row,"verifier")==verifier).count();
- put(&mut run,"phase",s(if observed<2{"baseline"}else{"propose"}));
+ if unfinished{
+  crate::depth_chain::next_pass(&mut run)?;
+  put(&mut run,"phase",s("propose"));
+ }else if chained{
+  put(&mut run,"phase",s("propose"));
+ }else{
+  let task_key=improvement::task_key(&text(&run,"task"));
+  let verifier=improvement::verifier_key(get(&run,"response_checks"));
+  let observed=array(&run,"base_evaluations").into_iter().filter(|row| text(row,"task_key")==task_key && text(row,"verifier")==verifier).count();
+  put(&mut run,"phase",s(if observed<2{"baseline"}else{"propose"}));
+ }
  match route(st,"subagent").and_then(|index|continue_refinement(st,run.clone(),index)){
   Ok(effect)=>Ok(Some(effect)),
+  Err(error) if error.contains("insufficient room to retain this refinement")=>{
+   put(st,"task_run",run);
+   Err(error)
+  }
   Err(_)=>{
    if get(&run,"first_refinement")!=&Null{
     keep_first_refinement(&mut run,"The second round could not start. The first tested candidate was retained.");
@@ -2034,6 +2056,7 @@ pub(super) fn evaluation_reply(st:&mut Json,reply:Option<&str>)->Result<Json>{
 }
 fn finish_refinement(st:&mut Json,mut run:Json)->Result<Option<Json>>{
  if get(st,"refinement_pending")!=&Null{return Err("A saved refinement already awaits review; existing candidate preserved".into());}
+ crate::depth_chain::mark_kept(&mut run);
  let replay=if get(&run,"replay")==&Null{String::new()}else{format!("\nRevised instructions replay:\n{}",text(&run,"replay"))};
  let mut evidence=format!("Baseline:\n{}\nProbe:\n{}{replay}\nMeasured request records:\n{}\nRead-only probes share live inputs; external changes can affect comparisons. {}",text(&run,"baseline"),text(&run,"probe"),obj(vec![("requests",get(&run,"observations").clone()),("tool_evidence",get(&run,"tool_evidence").clone())]).string(),improvement::refinement_summary(&run));
  if get(&run,"first_refinement")!=&Null{
