@@ -1505,7 +1505,7 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
   let scored=judged_acceptance(run,&reference,&score,reply,&incumbent,number(&policy,"noise_floor") as u64,if get(&policy,"cost_before")==&Null{None}else{Some(number(&policy,"cost_before") as u64)},if get(&policy,"cost_after")==&Null{None}else{Some(number(&policy,"cost_after") as u64)},&records);
   let forced=text(&policy,"verdict");
   let admissible=forced!="rejected"&&(forced=="accepted"||boolean(&scored,"admit"));
-  let decision=if text(&policy,"decision").starts_with("refused")||text(&policy,"decision").contains("unconfirmed")||text(&policy,"decision").contains("held-out")||text(&policy,"decision").contains("ood score"){
+  let decision=if text(&policy,"decision").starts_with("refused")||text(&policy,"decision").contains("unconfirmed")||text(&policy,"decision").contains("held-out")||text(&policy,"decision").contains("ood score")||text(&policy,"decision").contains("domain guard violated"){
    text(&policy,"decision")
   }else if !admissible{
    "the score did not rise".into()
@@ -1627,6 +1627,11 @@ fn acceptance_policy(run:&mut Json,reference:&Json,selected:&Json,selected_text:
  }else{
   (None,"score".into())
  };
+ let violations=improvement::rate_violations(&prior,selected_text);
+ if !violations.is_empty()&&verdict_override!=Some("rejected"){
+  verdict_override=Some("rejected");
+  decision_text=format!("refused because domain guard violated: {}",violations.join("; "));
+ }
  let evolve_before=number(reference,"passed") as u64;
  let evolve_after=number(selected,"passed") as u64;
  let mut split=Null;

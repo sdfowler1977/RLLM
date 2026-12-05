@@ -78,6 +78,26 @@ use super::workspace_command;
 #[path="page_program.rs"] mod page_program;
 #[path="search.rs"] mod search;
 #[path="improvement.rs"] mod improvement;
+#[cfg(rllm_rate_proof)]
+pub fn rate_guard_reply(st: &mut Json, reply: &str) -> Result<Option<Json>> {
+    harness::model_reply(st, reply)
+}
+#[cfg(rllm_rate_proof)]
+pub fn rate_guard_context(st: &Json) -> Json {
+    improvement::evaluation_context(st)
+}
+#[cfg(rllm_rate_proof)]
+pub fn rate_guard_catalog() -> Result<Vec<String>> {
+    harness::catalog_names()
+}
+#[cfg(rllm_rate_proof)]
+pub fn rate_guard_sha256(bytes: &[u8]) -> String {
+    harness_rules::sha256(bytes)
+}
+#[cfg(rllm_rate_proof)]
+pub fn rate_guard_violations(incumbent: &str, candidate: &str) -> Vec<String> {
+    improvement::rate_violations(incumbent, candidate)
+}
 #[path="monitor.rs"] mod monitor;
 #[path="throughput.rs"] mod throughput;
 #[path="request_metrics.rs"] mod request_metrics;
