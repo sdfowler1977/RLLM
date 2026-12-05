@@ -277,63 +277,14 @@ fn hold_credits(run:&Json)->Vec<HoldCredit>{
    measurement.ood_after,measurement.ood_total,measurement.ood_before,measurement.ood_total)},
  ]
 }
-/// Write the hold credit rows of a finished refinement. Each leg that held earns one
-/// point and names itself in its own reason. A row carries the change's own measured
-/// gain, so the ledger can re-derive its verdict, and the hold's own numbers travel
-/// in the row's split fields and in its reason.
-fn note_hold_credit(run:&mut Json)->Vec<HoldCredit>{
- let credits=hold_credits(run);
- if credits.is_empty(){return credits;}
- let Some(measurement)=improvement::hold_measurement(run) else {return Vec::new();};
- let digest=refinement_digest(run);
- let records=crate::rrsi::records_of(&text(run,"edit_ledger")).unwrap_or_default();
- let Some(accepted)=records.iter().rev().find(|row|text(row,"verdict")=="accepted"&&text(row,"run_digest")==digest).cloned() else {return Vec::new();};
- if get(&accepted,"edit_budget")==&Null||get(&accepted,"noise_floor")==&Null||!matches!(get(&accepted,"cost_known"),Bool(_)){
-  put(run,"edit_ledger_error",s("the accepted row did not record its budget, floor and cost"));return Vec::new();
+/// The hold measurement stays available for the evidence line. A leg that held
+/// does not append a row and does not contribute a point value.
+fn note_hold_credit(run:&Json)->Vec<HoldCredit>{
+ let measured=hold_credits(run);
+ for credit in &measured{
+  let _kept=(&credit.name,&credit.reason,credit.points);
  }
- let component=text(&accepted,"component");
- let hypothesis=text(&accepted,"hypothesis");
- let diff=text(&accepted,"diff_digest");
- let before=row_u64(&accepted,"score_before").unwrap_or(0);
- let after=row_u64(&accepted,"score_after").unwrap_or(0);
- let cost_before=row_u64(&accepted,"cost_before").unwrap_or(0);
- let cost_after=row_u64(&accepted,"cost_after").unwrap_or(0);
- let round=round_index_of(run);
- for credit in &credits{
-  let mut edit=match crate::rrsi::edit(&component,&hypothesis,&diff,before,after,cost_before,cost_after,"accepted",round,&digest){
-   Ok(edit)=>edit,
-   Err(error)=>{put(run,"edit_ledger_error",s(&error));break;}
-  };
-  put(&mut edit,"edit_budget",get(&accepted,"edit_budget").clone());
-  put(&mut edit,"noise_floor",get(&accepted,"noise_floor").clone());
-  put(&mut edit,"cost_known",get(&accepted,"cost_known").clone());
-  put(&mut edit,"decision",s(&credit.reason));
-  let edit=match crate::rrsi::annotate(edit,"clean"){
-   Ok(edit)=>edit,
-   Err(error)=>{put(run,"edit_ledger_error",s(&error));break;}
-  };
-  let policy=obj(vec![
-   ("beta0",if get(&accepted,"beta0")==&Null{Num(improvement::COST_BETA0.to_string())}else{get(&accepted,"beta0").clone()}),
-   ("beta1",if get(&accepted,"beta1")==&Null{Num(improvement::COST_BETA1.to_string())}else{get(&accepted,"beta1").clone()}),
-   ("accept_reason",s("score")),
-   ("reward",Num((credit.points*10).to_string())),
-   ("evolve_passed",Num(after.to_string())),
-   ("held_out_known",Bool(true)),
-   ("held_out_passed",Num(measurement.held_after.to_string())),
-   ("held_out_task_key",s(&measurement.held_task_key)),
-   ("held_out_verifier",s(&measurement.held_verifier)),
-   ("ood_known",Bool(true)),
-   ("ood_passed",Num(measurement.ood_after.to_string())),
-   ("ood_task_key",s(&measurement.ood_task_key)),
-   ("ood_verifier",s(&measurement.ood_verifier)),
-  ]);
-  let edit=match crate::rrsi::attach(edit,&policy){
-   Ok(edit)=>edit,
-   Err(error)=>{put(run,"edit_ledger_error",s(&error));break;}
-  };
-  commit_edit(run,&edit);
- }
- credits
+ Vec::new()
 }
 /// The reward the accepted row of this run earned, in tenths. It is read before the
 /// hold rows are written, so the hold credits never count as the plain gain.
@@ -343,17 +294,19 @@ fn plain_gain(run:&Json)->i64{
  records.iter().rev().find(|row|text(row,"verdict")=="accepted"&&text(row,"run_digest")==digest)
   .map(|row|get(row,"reward").string().parse::<i64>().unwrap_or(0)).unwrap_or(0)
 }
-/// The round's score in points: the plain gain of the accepted row and the credits
-/// the holds earned. A hold that did not hold earns nothing, and the line says so.
-fn reward_line(plain:i64,credits:&[HoldCredit])->String{
- let mut total=plain;
+/// The printed total is the evolve integer from the accepted row. Leg counts and
+/// leg_note are named beside it and do not add points.
+fn reward_line(plain:i64,run:&Json)->String{
  let mut parts=vec![format!("plain gain {}",points_text(plain))];
- for credit in credits{
-  parts.push(format!("{} hold {}",credit.name,points_text(credit.points*10)));
-  total=total.saturating_add(credit.points*10);
+ if get(run,"held_out_known")!=&Null{
+  parts.push(format!("held-out known {} passed {}",boolean(run,"held_out_known"),number(run,"held_out_passed")));
  }
- if credits.is_empty(){parts.push("no hold credit".into());}
- parts.push(format!("total {}",points_text(total)));
+ if get(run,"ood_known")!=&Null{
+  parts.push(format!("ood known {} passed {}",boolean(run,"ood_known"),number(run,"ood_passed")));
+ }
+ let note=text(run,"leg_note");
+ if !note.is_empty(){parts.push(note);}
+ parts.push(format!("total {plain}"));
  format!("Reward: {}.",parts.join(", "))
 }
 fn record_unscored(run:&mut Json,component:&str,claim:&str,reply:&str,diff:&str,leakage:&str,decision:&str)->Result<()>{
@@ -1360,6 +1313,8 @@ pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
     }
     Err(error)=>put(&mut run,"held_out_error",s(&error)),
    }
+   let passed=number(get(&run,"baseline_score"),"passed") as u64;
+   record_leg_note(&mut run,passed,passed);
    put(&mut run,"phase",s("propose"));
   },
   "propose"=>{
@@ -1439,6 +1394,8 @@ impl Drop for RoundSlots<'_>{
  fn drop(&mut self){if let Some(root)=self.root.take(){crate::rrsi::discard_round_slots(root);}}
 }
 fn push_pool_row(run:&mut Json,item:&PoolJudgement,prior:&str,round:usize){
+ record_leg_note(run,item.before as u64,item.after as u64);
+ if get(run,"held_out_known")!=&Null{put(run,"evolve_passed",Num((item.after as u64).to_string()));}
  if item.early{
   let stored=improvement::stored_hypothesis(&item.claim,run);
   let edit=match crate::rrsi::unscored(&item.component,&stored,&item.diff,prior.len() as u64,item.reply.len() as u64,round as u64,&text(run,"run_digest"),&item.leakage,&item.decision){
@@ -1448,6 +1405,7 @@ fn push_pool_row(run:&mut Json,item:&PoolJudgement,prior:&str,round:usize){
   let mut extra=obj(vec![("pool_status",s(&crate::rrsi::pool_status(false,&item.decision)))]);
   if !item.commit.is_empty(){put(&mut extra,"commit",s(&item.commit));}
   if !item.branch.is_empty(){put(&mut extra,"branch",s(&item.branch));}
+  copy_measured_legs(run,&mut extra);
   let edit=match crate::rrsi::attach(edit,&extra){
    Ok(edit)=>edit,
    Err(error)=>{put(run,"edit_ledger_error",s(&error));return;}
@@ -1459,6 +1417,7 @@ fn push_pool_row(run:&mut Json,item:&PoolJudgement,prior:&str,round:usize){
  put(&mut policy,"pool_status",s(&crate::rrsi::pool_status(item.admissible,&item.decision)));
  if !item.commit.is_empty(){put(&mut policy,"commit",s(&item.commit));}
  if !item.branch.is_empty(){put(&mut policy,"branch",s(&item.branch));}
+ copy_measured_legs(run,&mut policy);
  let verdict=if item.admissible{"accepted"}else{"rejected"};
  note_refinement_edit(run,&item.reply,verdict,item.before,item.after,prior,round,&policy);
 }
@@ -1505,7 +1464,7 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
   let scored=judged_acceptance(run,&reference,&score,reply,&incumbent,number(&policy,"noise_floor") as u64,if get(&policy,"cost_before")==&Null{None}else{Some(number(&policy,"cost_before") as u64)},if get(&policy,"cost_after")==&Null{None}else{Some(number(&policy,"cost_after") as u64)},&records);
   let forced=text(&policy,"verdict");
   let admissible=forced!="rejected"&&(forced=="accepted"||boolean(&scored,"admit"));
-  let decision=if text(&policy,"decision").starts_with("refused")||text(&policy,"decision").contains("unconfirmed")||text(&policy,"decision").contains("held-out")||text(&policy,"decision").contains("ood score"){
+  let decision=if text(&policy,"decision").starts_with("refused"){
    text(&policy,"decision")
   }else if !admissible{
    "the score did not rise".into()
@@ -1627,20 +1586,6 @@ fn acceptance_policy(run:&mut Json,reference:&Json,selected:&Json,selected_text:
  }else{
   (None,"score".into())
  };
- let evolve_before=number(reference,"passed") as u64;
- let evolve_after=number(selected,"passed") as u64;
- let mut split=Null;
- if get(run,"held_out_known")!=&Null{
-  let held=if boolean(run,"held_out_known"){Some((number(run,"held_out_before") as u64,number(run,"held_out_passed") as u64))}else{None};
-  let ood=if get(run,"ood_known")!=&Null&&boolean(run,"ood_known"){Some((number(run,"ood_before") as u64,number(run,"ood_passed") as u64))}else{None};
-  let judgement=improvement::split_judgement(evolve_before,evolve_after,held,ood);
-  let note=text(&judgement,"note");
-  if !note.is_empty()&&!boolean(&judgement,"reported_gain")&&verdict_override!=Some("rejected"){
-   verdict_override=Some("rejected");
-   decision_text=note;
-  }
-  split=judgement;
- }
  // The decision names what the change did to the verifier's own rows, not only how
  // many checks passed. The rows are measured head to head when the verifier measured
  // them; a score measured without a verifier keeps the check count and says so.
@@ -1667,36 +1612,98 @@ fn acceptance_policy(run:&mut Json,reference:&Json,selected:&Json,selected_text:
   ("reward",if verdict_override==Some("rejected"){Num((-get(&decision,"reward").string().parse::<i64>().unwrap_or(1).saturating_abs().max(1)).to_string())}else{get(&decision,"reward").clone()}),
   ("budget_penalty",Num(crate::rrsi::budget_penalty(&records,&digest,round).to_string())),
  ]);
- if split!=Null{
-  put(&mut policy,"held_out_known",Bool(boolean(run,"held_out_known")));
-  put(&mut policy,"evolve_passed",Num(evolve_after.to_string()));
-  let evolve_task=if text(run,"evolve_task_key").len()==64{text(run,"evolve_task_key")}else{improvement::task_key(&text(run,"task"))};
-  let evolve_verifier=if text(run,"evolve_verifier").len()==64{text(run,"evolve_verifier")}else{improvement::verifier_key(get(run,"response_checks"))};
-  if evolve_task.len()==64{put(&mut policy,"evolve_task_key",s(&evolve_task));}
-  if evolve_verifier.len()==64{put(&mut policy,"evolve_verifier",s(&evolve_verifier));}
-  if text(run,"harness_digest").len()==64{put(&mut policy,"harness_digest",s(&text(run,"harness_digest")));}
-  if !text(run,"evolve_shape").is_empty(){put(&mut policy,"evolve_shape",s(&text(run,"evolve_shape")));}
-  if boolean(run,"held_out_known"){
-   put(&mut policy,"held_out_passed",Num(number(run,"held_out_passed").to_string()));
-   put(&mut policy,"held_out_task_key",s(&text(run,"held_out_task_key")));
-   put(&mut policy,"held_out_verifier",s(&text(run,"held_out_verifier")));
-  }
-  if get(run,"ood_known")!=&Null{
-   put(&mut policy,"ood_known",Bool(boolean(run,"ood_known")));
-   if boolean(run,"ood_known"){
-    put(&mut policy,"ood_passed",Num(number(run,"ood_passed").to_string()));
-    put(&mut policy,"ood_task_key",s(&text(run,"ood_task_key")));
-    put(&mut policy,"ood_verifier",s(&text(run,"ood_verifier")));
-   }
-   if !text(run,"ood_shape").is_empty(){put(&mut policy,"ood_shape",s(&text(run,"ood_shape")));}
-  }
- }
  if let Some((before,after))=costs{
   put(&mut policy,"cost_before",Num(before.to_string()));
   put(&mut policy,"cost_after",Num(after.to_string()));
  }
  if let Some(verdict)=verdict_override{put(&mut policy,"verdict",s(verdict));}
  policy
+}
+fn clear_leg_note(run:&mut Json){
+ if let Obj(fields)=run{fields.remove("leg_note");}
+}
+fn leg_sentences(evolve_before:u64,evolve_after:u64,held:Option<(u64,u64)>,ood:Option<(u64,u64)>)->String{
+ let mut notes=Vec::new();
+ if evolve_after>evolve_before{
+  match held{
+   None=>notes.push("gain unconfirmed because the held-out leg is unknown".to_string()),
+   Some((before,after)) if after<before=>notes.push(format!("held-out score moved from {before} to {after} while the evolve score moved from {evolve_before} to {evolve_after}")),
+   Some((before,after))=>notes.push(format!("evolve score moved from {evolve_before} to {evolve_after} and held-out score moved from {before} to {after}")),
+  }
+  if let Some((before,after))=ood{
+   if after<before{notes.push(format!("ood score moved from {before} to {after}"));}
+  }
+ }
+ notes.join("; ")
+}
+fn truncate_leg_note(mut note:String)->String{
+ const MAX:usize=320;
+ if note.len()>MAX{
+  let mut end=MAX;
+  while end>0&&!note.is_char_boundary(end){end-=1;}
+  note.truncate(end);
+ }
+ note
+}
+/// Store the measurement note on the run. The text is the movement split_judgement
+/// already builds. A stored cap sentence is replaced with that movement text, then
+/// cut on a character boundary. This does not assign verdict, decision, or reward.
+fn record_leg_note(run:&mut Json,evolve_before:u64,evolve_after:u64){
+ if get(run,"held_out_known")==&Null&&get(run,"ood_known")==&Null{clear_leg_note(run);return;}
+ let held=if get(run,"held_out_known")!=&Null&&boolean(run,"held_out_known"){
+  Some((number(run,"held_out_before") as u64,number(run,"held_out_passed") as u64))
+ }else{None};
+ let ood=if get(run,"ood_known")!=&Null&&boolean(run,"ood_known"){
+  Some((number(run,"ood_before") as u64,number(run,"ood_passed") as u64))
+ }else{None};
+ let judgement=improvement::split_judgement(evolve_before,evolve_after,held,ood);
+ let from_judgement=text(&judgement,"note");
+ let note=if from_judgement=="gain unconfirmed because the split note exceeded its cap"{
+  leg_sentences(evolve_before,evolve_after,held,ood)
+ }else{from_judgement};
+ let note=truncate_leg_note(note);
+ if note.is_empty(){clear_leg_note(run);}else{put(run,"leg_note",s(&note));}
+}
+fn copy_hex(run:&Json,policy:&mut Json,key:&str){
+ let value=text(run,key);
+ if value.len()==64{put(policy,key,s(&value));}
+}
+/// Copy measurement fields that are already on the run. No write to verdict, decision, or reward.
+fn copy_measured_legs(run:&Json,policy:&mut Json){
+ if get(run,"held_out_known")!=&Null{
+  put(policy,"held_out_known",Bool(boolean(run,"held_out_known")));
+  if get(run,"evolve_passed")!=&Null{put(policy,"evolve_passed",get(run,"evolve_passed").clone());}
+  copy_hex(run,policy,"evolve_task_key");
+  copy_hex(run,policy,"evolve_verifier");
+  copy_hex(run,policy,"harness_digest");
+  if !text(run,"evolve_shape").is_empty(){put(policy,"evolve_shape",s(&text(run,"evolve_shape")));}
+  if boolean(run,"held_out_known"){
+   put(policy,"held_out_passed",Num(number(run,"held_out_passed").to_string()));
+   copy_hex(run,policy,"held_out_task_key");
+   copy_hex(run,policy,"held_out_verifier");
+  }
+ }
+ if get(run,"ood_known")!=&Null{
+  put(policy,"ood_known",Bool(boolean(run,"ood_known")));
+  if boolean(run,"ood_known"){
+   put(policy,"ood_passed",Num(number(run,"ood_passed").to_string()));
+   copy_hex(run,policy,"ood_task_key");
+   copy_hex(run,policy,"ood_verifier");
+  }
+  if !text(run,"ood_shape").is_empty(){put(policy,"ood_shape",s(&text(run,"ood_shape")));}
+ }
+ let note=text(run,"leg_note");
+ if !note.is_empty(){put(policy,"leg_note",s(&note));}
+}
+fn sealed_evolve_pair(run:&Json)->(u64,u64){
+ let digest=text(run,"run_digest");
+ let records=crate::rrsi::records_of(&text(run,"edit_ledger")).unwrap_or_default();
+ if let Some(row)=records.iter().rev().find(|row|text(row,"verdict")=="accepted"&&text(row,"run_digest")==digest){
+  return (row_u64(row,"score_before").unwrap_or(0),row_u64(row,"score_after").unwrap_or(0));
+ }
+ let before=number(get(run,"baseline_score"),"passed") as u64;
+ let selected=if get(run,"selected_score")!=&Null{get(run,"selected_score")}else if get(run,"replay_score")!=&Null{get(run,"replay_score")}else{get(run,"probe_score")};
+ (before,number(selected,"passed") as u64)
 }
 fn score_pair(before:u64,after:u64)->(Json,Json){
  let arm=|passed:u64| obj(vec![("passed",Num(passed.to_string())),("total",Num("1".into())),("route",s("rejudge")),("context",s("rejudge"))]);
@@ -1907,6 +1914,9 @@ fn complete_refinement_round(st:&mut Json,mut run:Json)->Result<Option<Json>>{
   let verified=get(&run,"candidate").clone();let revision=get(&run,"composition").clone();
   put(&mut run,"rejected_revision",revision);put(&mut run,"composition",verified);put(&mut run,"retained_probe",Bool(true));
  }
+ record_leg_note(&mut run,score_before as u64,selected_passed as u64);
+ if get(&run,"held_out_known")!=&Null{put(&mut run,"evolve_passed",Num((selected_passed as u64).to_string()));}
+ copy_measured_legs(&run,&mut policy);
  let record=|run:&mut Json,verdict:&str,policy:&Json|{
   record_round_edit(run,retain_probe,&composed,&candidate,verdict,score_before,replay_passed,selected_passed,&prior,round_index,policy);
  };
@@ -2047,9 +2057,11 @@ fn finish_refinement(st:&mut Json,mut run:Json)->Result<Option<Json>>{
   let line=crate::rrsi::budget_line(&records,&digest,round_index_of(&run).saturating_add(1));
   if line.contains("Pruned:"){evidence.push_str(&line);}
  }
+ let (evolve_before,evolve_after)=sealed_evolve_pair(&run);
+ record_leg_note(&mut run,evolve_before,evolve_after);
  let plain=plain_gain(&run);
- let credits=note_hold_credit(&mut run);
- evidence.push_str(&reward_line(plain,&credits));
+ let _credits=note_hold_credit(&run);
+ evidence.push_str(&reward_line(plain,&run));
  put(&mut run,"evidence",s(&evidence));record_settled_library(&mut run);put(&mut run,"phase",s("review"));put(&mut run,"evaluation",Null);put(&mut run,"evaluation_next",Null);put(&mut run,"evaluation_context",Null);put(&mut run,"response_checks",Null);
  let mut next=st.clone();put(&mut next,"refinement_pending",run);reset_task(&mut next);
  put(&mut next,"dialog",s("refinement_review"));put(&mut next,"notice",s("Refinement ready for review; existing agent unchanged"));

@@ -316,10 +316,14 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
     if job == 0 {
         return Err(format!("Cannot start {program}: process job unavailable"));
     }
+    // The job is only a container so TerminateJobObject can stop the child;
+    // no limit flags are set. This host rejects KILL_ON_JOB_CLOSE in
+    // SetInformationJobObject, and the flag is redundant because every path
+    // already terminates and waits on the child before closing the handle.
     let info = BasicLimit {
         per_process: 0,
         per_job: 0,
-        limit_flags: 0x2000,
+        limit_flags: 0,
         min_ws: 0,
         max_ws: 0,
         active_process: 0,
