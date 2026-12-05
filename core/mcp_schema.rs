@@ -1,8 +1,38 @@
 use super::{Json, Json::*, Result};
 
-pub(super) const VERSIONS: &[&str] = &["2025-03-26", "2025-06-18", "2025-11-25"];
+// The one list of protocol revisions this product speaks, oldest first. Both
+// stdio servers answer a client's revision from it and fall back to its last
+// entry, and this product's own client asks for PREFERRED.
+//
+// PREFERRED stays at the newest revision whose transport this product's own
+// client completes: it opens streamable HTTP with an `initialize` handshake,
+// and 2026-07-28 carries its revision per request instead of in a handshake.
+pub(super) const VERSIONS: &[&str] = &["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"];
 pub(super) const PREFERRED: &str = "2025-11-25";
-fn modern(version: &str) -> bool { matches!(version, "2025-06-18" | "2025-11-25") }
+/// The revision a server answers when a client names one it does not have.
+pub(super) fn negotiate(requested: &str) -> &str {
+    if VERSIONS.contains(&requested) { requested } else { VERSIONS[VERSIONS.len() - 1] }
+}
+pub(super) fn supported_revisions() -> Vec<Json> {
+    VERSIONS.iter().map(|revision| super::s(revision)).collect()
+}
+// Revision 2026-07-28 makes server/discover mandatory, and it answers before
+// any handshake because it is how a client learns which revision to open a
+// session at. Both stdio servers return this one shape, so the revisions,
+// capabilities and identity a client reads cannot differ between them. The
+// answer is static for the life of the process and holds no client data.
+pub(super) fn discover(identity: &Json, instructions: &str) -> Json {
+    super::obj(vec![
+        ("resultType", super::s("complete")),
+        ("supportedVersions", Arr(supported_revisions())),
+        ("capabilities", super::obj(vec![("tools", super::obj(vec![]))])),
+        ("_meta", super::obj(vec![("io.modelcontextprotocol/serverInfo", identity.clone())])),
+        ("instructions", super::s(instructions)),
+        ("ttlMs", super::Num("3600000".into())),
+        ("cacheScope", super::s("public")),
+    ])
+}
+fn modern(version: &str) -> bool { matches!(version, "2025-06-18" | "2025-11-25" | "2026-07-28") }
 
 const CATALOG_LIMIT: usize = 65536;
 

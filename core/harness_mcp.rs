@@ -3,10 +3,35 @@ use super::*;
 use std::io::Write;
 use std::sync::{mpsc, Arc, Mutex};
 
+// Revision 2026-07-28 carries the protocol revision on every request instead
+// of in the handshake, and refuses a revision it does not have with this code.
+const DECLARED_REVISION: &str = "io.modelcontextprotocol/protocolVersion";
+const UNSUPPORTED_REVISION: i64 = -32022;
+const INSTRUCTIONS: &str = "List saved connections, send a task to a named connection, or operate on supplied package data. Credentials are not exposed.";
+
 #[derive(Default)]
 struct TaskRequests {
     queued: Vec<(Json, bool)>,
     active: Option<Json>,
+}
+
+fn server_identity() -> Json {
+    obj(vec![("name", s("RLLM")), ("version", s("1"))])
+}
+
+fn unsupported_revision(id: &Json, requested: &str) -> Json {
+    obj(vec![
+        ("jsonrpc", s("2.0")),
+        ("id", id.clone()),
+        ("error", obj(vec![
+            ("code", Num(UNSUPPORTED_REVISION.to_string())),
+            ("message", s("Unsupported protocol version")),
+            ("data", obj(vec![
+                ("supported", Arr(mcp_schema::supported_revisions())),
+                ("requested", s(requested)),
+            ])),
+        ])),
+    ])
 }
 
 fn task_request_id(request: &Json) -> Option<&Json> {
@@ -112,15 +137,27 @@ fn handle(state: &mut Json, vault: &Vault, root: &str, request: &Json, initializ
         }
         return None;
     }
+    // A request that names its own revision in per-request metadata is served
+    // under that revision on its own; every other request belongs to the
+    // revision the initialize handshake negotiated for this session.
+    let declared = get(get(get(request, "params"), "_meta"), DECLARED_REVISION);
+    let declared = match declared { Str(value) => Some(value.as_str()), _ => None };
+    if let Some(requested) = declared {
+        if !mcp_schema::VERSIONS.contains(&requested) {
+            return Some(unsupported_revision(id, requested));
+        }
+    }
     let result = if method == "initialize" {
         *initialized = true;
         Ok(obj(vec![
-            ("protocolVersion", s("2025-03-26")),
+            ("protocolVersion", s(mcp_schema::negotiate(&text(get(request, "params"), "protocolVersion")))),
             ("capabilities", obj(vec![("tools", obj(vec![]))])),
-            ("serverInfo", obj(vec![("name", s("RLLM")), ("version", s("1"))])),
-            ("instructions", s("List saved connections, send a task to a named connection, or operate on supplied package data. Credentials are not exposed.")),
+            ("serverInfo", server_identity()),
+            ("instructions", s(INSTRUCTIONS)),
         ]))
-    } else if !*ready {
+    } else if method == "server/discover" {
+        Ok(mcp_schema::discover(&server_identity(), INSTRUCTIONS))
+    } else if declared.is_none() && !*ready {
         Err("Initialize the session and send notifications/initialized first".into())
     } else {
         match method.as_str() {
