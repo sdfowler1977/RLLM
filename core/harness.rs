@@ -1334,13 +1334,15 @@ pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
    if phase=="baseline" && get(&run,"baseline_score")!=&Null{
     if value!=Null{
      let task_key=improvement::task_key(&text(&run,"task"));let verifier=improvement::verifier_key(get(&run,"response_checks"));
-     improvement::record_base(&mut run,&task_key,&verifier,number(&value,"passed"));
+     let bits=improvement::score_rows(&value);
+     improvement::record_base(&mut run,&task_key,&verifier,number(&value,"passed"),bits.as_deref());
     }
     put(&mut run,"phase",s("propose"));
    }else{
     if phase=="baseline"&&value!=Null{
      let task_key=improvement::task_key(&text(&run,"task"));let verifier=improvement::verifier_key(get(&run,"response_checks"));
-     improvement::record_base(&mut run,&task_key,&verifier,number(&value,"passed"));
+     let bits=improvement::score_rows(&value);
+     improvement::record_base(&mut run,&task_key,&verifier,number(&value,"passed"),bits.as_deref());
     }
     put(&mut run,result,s(reply));put(&mut run,score,value);
     let next=if phase=="baseline" && boolean(&run,"evaluation_requested") && get(&run,"held_out_known")==&Null{"held_out"}else{next};
@@ -2015,7 +2017,8 @@ pub(super) fn evaluation_reply(st:&mut Json,reply:Option<&str>)->Result<Json>{
  put(&mut score,"context",get(&run,"evaluation_context").clone());
  if phase=="evaluation_base"{
   let task_key=improvement::task_key(&text(get(&run,"evaluation"),"task"));let verifier=improvement::verifier_key(checks);
-  improvement::record_base(&mut run,&task_key,&verifier,number(&score,"passed"));
+  let bits=improvement::score_rows(&score);
+  improvement::record_base(&mut run,&task_key,&verifier,number(&score,"passed"),bits.as_deref());
   put(&mut run,"evaluation_base_score",score);
   Ok(queue_evaluation(st,run,"evaluation_candidate")?.unwrap_or(Null))
  }else{
