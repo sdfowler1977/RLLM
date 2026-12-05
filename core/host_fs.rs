@@ -3143,6 +3143,7 @@ mod checks {
         }
     }
 
+    #[cfg(windows)]
     #[cfg_attr(not(rllm_module_tests), test)]
     fn all_zero_file_id_is_not_an_identity() {
         assert!(!super::win::file_id_usable(&[0u8; 16]));
