@@ -683,12 +683,19 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
     let side = pen.d(44);
     pen.glyph_button(cx + pen.d(6), composer[1] + tall - side - pen.d(6), side, "addition", "menu:open", pal.accent);
     let send = [cx + cw - side - pen.d(6), composer[1] + tall - side - pen.d(6), side, side];
-    pen.fill(send, 12, pal.accent);
-    if !boolean(ui, "capture_active") {
+    // A capture owns the composer, so the round control has no hit region for
+    // its whole length. It is painted in the renderer's inert Tonal treatment
+    // with the disabled ink, never the live accent disc it cannot answer to.
+    let live = !boolean(ui, "capture_active");
+    if live {
+        pen.fill(send, 12, pal.accent);
         pen.hit(send, if busy { "cancel" } else { "send" }, 12, true);
+    } else {
+        pen.fill(send, 12, pal.card);
+        pen.edge(send, 12, pal.border);
     }
     let mark = pen.d(22);
-    pen.icon(send[0] + (side - mark) / 2, send[1] + (side - mark) / 2, mark, if busy { "cancellation" } else { "arrow_up" }, pal.surface);
+    pen.icon(send[0] + (side - mark) / 2, send[1] + (side - mark) / 2, mark, if busy { "cancellation" } else { "arrow_up" }, if live { pal.surface } else { pal.dim });
     scene.draft = Some([cx + side + pen.d(14), composer[1] + (tall - lines * line) / 2, cw - side * 2 - pen.d(30), lines * line]);
     let mut floor = composer[1] - pen.d(4);
 

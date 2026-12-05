@@ -53,7 +53,10 @@ rustc %rust% --crate-name client --crate-type bin --extern rea_native="%out%\lib
 if errorlevel 1 exit /b 1
 call :require_icon "%out%\RLLM-Desktop.exe" || exit /b 1
 call :sign "%out%\RLLM-Desktop.exe" || exit /b 1
-endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%"
+rem Every later block compiles against the REA core, so its path has to cross this
+rem boundary too. Left behind, the x64 and x86 compiles are handed an empty source
+rem path and stop at "couldn't find file".
+endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%"
 
 setlocal
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"

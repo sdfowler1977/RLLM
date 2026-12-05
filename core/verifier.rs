@@ -31,6 +31,33 @@ fn clean(v: &str, n: usize) -> String {
 }
 fn pass_of(st: &Json) -> Json { get(st, PASS).clone() }
 fn save(st: &mut Json, pass: Json) { put(st, PASS, pass); }
+pub(super) fn task_verification_failed(output: &str) -> bool {
+    if let Ok(record) = parse(output.trim()) {
+        let verification_value = get(&record, "verification");
+        let check_value = get(&record, "check");
+        let test_value = get(&record, "test");
+        let verification = ["verification", "verify", "test", "check"].iter().any(|key| get(&record, key) != &Null);
+        let signals = [&record, verification_value, check_value, test_value];
+        let failed_flag = signals.iter().any(|signal| {
+            get(signal, "verification") == &Bool(false)
+                || ["verified", "passed", "success", "ok"].iter().any(|key| {
+                    get(signal, key) == &Bool(false) || text(signal, key).eq_ignore_ascii_case("false")
+                })
+        });
+        let failed_status = ["failed", "failure", "mismatch", "not_verified", "not verified"]
+            .iter().any(|value| signals.iter().any(|signal| {
+                text(signal, "status").eq_ignore_ascii_case(value)
+                    || text(signal, "result").eq_ignore_ascii_case(value)
+            }));
+        if verification && (failed_flag || failed_status) { return true; }
+    }
+    let lower = output.to_ascii_lowercase();
+    [
+        "verification failed", "verification failure", "verification mismatch",
+        "verification did not pass", "verification did not match", "readback did not match",
+        "tests failed", "test failed", "assertions failed", "assertion failed",
+    ].iter().any(|marker| lower.contains(marker))
+}
 fn chat_ok(st: &Json, pass: &Json) -> bool { text(pass, "chat") == crate::application::parallel_chat_id(st) }
 fn timed_out(pass: &Json) -> bool {
     let started: u128 = text(pass, "started").parse().unwrap_or(0);
