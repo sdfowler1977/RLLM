@@ -51,6 +51,11 @@ pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
     std::thread::Builder::new().spawn(move || {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
+        // A writer that prefixes a byte-order mark puts it in front of the
+        // first message, and str::trim does not remove it. Without this the
+        // first request fails to parse and every later request is refused for
+        // want of an initialize.
+        let mut opening = true;
         loop {
             let line = match next_line_bounded(&mut reader, 8 * 1024 * 1024) {
                 Ok(Some(line)) => line,
@@ -60,7 +65,9 @@ pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
                     break;
                 }
             };
+            let line = if opening { line.trim_start_matches('\u{feff}') } else { line.as_str() };
             if line.trim().is_empty() { continue; }
+            opening = false;
             let request = parse(line.trim());
             if let Ok(request) = &request {
                 if get(request, "id") == &Null && text(request, "method") == "notifications/cancelled" {

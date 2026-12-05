@@ -8,8 +8,16 @@ const LIMIT: usize = 8 * 1024 * 1024;
 
 // Oversized lines are drained without retaining their tail, so the next frame
 // remains usable. A short read and UTF-8 error cannot dispatch a partial call.
-fn line(reader: &mut impl BufRead) -> std::io::Result<Option<Result<String>>> {
-    line_limited(reader, LIMIT)
+// `opening` stays set until the first non-empty frame arrives. A writer that
+// prefixes a byte-order mark puts it in front of that frame, and dropping the
+// mark there costs the first request to the parser instead of the mark.
+fn line(reader: &mut impl BufRead, opening: &mut bool) -> std::io::Result<Option<Result<String>>> {
+    let frame = line_limited(reader, LIMIT)?;
+    Ok(frame.map(|frame| frame.map(|frame| {
+        let text = if *opening { frame.trim_start_matches('\u{feff}') } else { frame.as_str() };
+        *opening = !text.trim().is_empty();
+        text.to_string()
+    })))
 }
 pub(super) fn line_limited(reader: &mut impl BufRead, limit: usize) -> std::io::Result<Option<Result<String>>> {
     let mut bytes = Vec::new();
@@ -201,7 +209,8 @@ pub fn run() -> Result<()> {
     };
     let mut reader = std::io::BufReader::new(std::io::stdin().lock());
     let mut writer = std::io::BufWriter::new(std::io::stdout().lock());
-    while let Some(input) = line(&mut reader).map_err(|e| e.to_string())? {
+    let mut opening = true;
+    while let Some(input) = line(&mut reader, &mut opening).map_err(|e| e.to_string())? {
         let output = match (&mut server, input) {
             (Some(server), Ok(input)) => server.handle(&input),
             (Some(_), Err(error)) => Some(rpc_error(Null, -32700, &error)),
