@@ -506,20 +506,49 @@ fn seal_contrast(run:&mut Json){
   Err(error)=>put(run,"two_level_report",s(&error)),
  }
 }
+fn ledger_root_of(run:&Json)->String{
+ if text(run,"edit_ledger_root").is_empty(){crate::rrsi::default_root()}else{text(run,"edit_ledger_root")}
+}
+// The stored index is compared before any file is opened. A mismatch, a
+// stored index that is not a list, or a line-cap refusal keeps the existing
+// error text and does not retain, forget, or read the file library.
+fn install_loaded_files(run:&mut Json,root:&str){
+ match crate::rrsi::historical_section_checked(root,&text(run,"task"),get(run,"library_index")){
+  Ok(_)=>match crate::library::load_for_next(root,&text(run,"task")){
+   Ok(files)=>put(run,"loaded_files",crate::library::files_json(&files)),
+   Err(error)=>{put(run,"loaded_files",Arr(vec![]));put(run,"library_directory_error",s(&error));}
+  },
+  Err(_)=>put(run,"loaded_files",Arr(vec![])),
+ }
+}
+fn refresh_loaded_files(st:&mut Json){
+ if get(st,"task_run")==&Null{return;}
+ let mut run=get(st,"task_run").clone();
+ let root=ledger_root_of(&run);
+ install_loaded_files(&mut run,&root);
+ put(st,"task_run",run);
+}
 fn historical_experience(run:&Json)->String{
- let root=if text(run,"edit_ledger_root").is_empty(){crate::rrsi::default_root()}else{text(run,"edit_ledger_root")};
+ let root=ledger_root_of(run);
+ let task=text(run,"task");
  // The stored index is the library this run resumed. Compare it here, where
  // the propose and compose prompts already load that library, before the
  // round is shown history that disk no longer has.
- let historical=match crate::rrsi::historical_section_checked(&root,&text(run,"task"),get(run,"library_index")){
-  Ok(section)=>section,
-  Err(error)=>format!("\nHISTORICAL EXPERIENCE\n{error}"),
+ let (historical,files)=match crate::rrsi::historical_section_checked(&root,&task,get(run,"library_index")){
+  Ok(section)=>{
+   let loaded=match crate::library::load_for_next(&root,&task){
+    Ok(files)=>crate::library::prompt_section(&root,&files),
+    Err(error)=>format!("\nLOADED FILES\n{error}"),
+   };
+   (section,loaded)
+  }
+  Err(error)=>(format!("\nHISTORICAL EXPERIENCE\n{error}"),String::new()),
  };
- let later=match crate::two_level::lesson_section(std::path::Path::new(&root),&text(run,"task")){
+ let later=match crate::two_level::lesson_section(std::path::Path::new(&root),&task){
   Ok(section)=>section,
   Err(error)=>format!("\nTWO-LEVEL HARNESS\n{error}"),
  };
- format!("{historical}{later}")
+ format!("{historical}{files}{later}")
 }
 // A new process builds task_run with an empty ledger. The propose prompt
 // (request_messages) and gate_candidate/evaluate_pool both read that memory,
@@ -546,14 +575,14 @@ fn resume_durable_ledger(run:&mut Json)->Result<()>{
  }
  let task=text(run,"task");
  if task.is_empty(){return Ok(());}
- let records=match crate::rrsi::load_experience(&root){Ok(records)=>records,Err(_)=>return Ok(())};
+ let records=match crate::rrsi::load_experience(&root){Ok(records)=>records,Err(_)=>{put(run,"loaded_files",Arr(vec![]));return Ok(());}};
  let want=crate::rrsi::digest(task.as_bytes());
- let Some(entry)=records.iter().rev().find(|record|text(record,"key")==want) else {return Ok(());};
+ let Some(entry)=records.iter().rev().find(|record|text(record,"key")==want) else {install_loaded_files(run,&root);return Ok(());};
  let digest=text(entry,"run_digest");
- if digest.len()!=64{return Ok(());}
+ if digest.len()!=64{install_loaded_files(run,&root);return Ok(());}
  let name=format!("{digest}.jsonl");
  match crate::rrsi::load_file(&root,&name){
-  Ok(document) if document.is_empty()=>return Ok(()),
+  Ok(document) if document.is_empty()=>{install_loaded_files(run,&root);return Ok(());}
   Ok(_)=>{}
   Err(_)=>return crate::rrsi::resume_run(&root,&name,&task).map(|_|()),
  }
@@ -574,6 +603,7 @@ fn resume_durable_ledger(run:&mut Json)->Result<()>{
   Err(_) if !root_path.join("two-level.jsonl").is_file()=>{}
   Err(error)=>put(run,"two_level_resume_error",s(&error)),
  }
+ install_loaded_files(run,&root);
  Ok(())
 }
 fn record_settled_library(run:&mut Json){
@@ -585,7 +615,10 @@ fn record_settled_library(run:&mut Json){
  let file=crate::rrsi::load_file(&root,&text(run,"edit_ledger_path")).unwrap_or_default();
  let ledger=if !file.is_empty()&&file==document{file}else{document};
  match crate::rrsi::append_experience(&root,&text(run,"task"),&harness,&ledger,&run_digest){
-  Ok(saved)=>{put(run,"library_revision",get(&saved,"revision").clone());put(run,"library_key",get(&saved,"key").clone());},
+  Ok(saved)=>{
+   put(run,"library_revision",get(&saved,"revision").clone());put(run,"library_key",get(&saved,"key").clone());
+   if let Err(error)=crate::library::store_supported(&root,&text(run,"task"),&harness,run){put(run,"library_directory_error",s(&error));}
+  },
   Err(error)=>put(run,"library_error",s(&error)),
  }
 }
@@ -1208,7 +1241,10 @@ pub(super) fn parent_request_images(st:&Json)->Result<Vec<Json>>{
  else{let c=chat(st);let skip=mcp_history::summary_count(&c);for message in array(&c,"messages").into_iter().skip(skip){images.extend(crate::attachments::images(&message)?);}}
  let wrapper=obj(vec![("role",s("user")),("content",s("")),("attachments",Arr(images))]);crate::attachments::encoded_bytes(&[wrapper.clone()])?;crate::attachments::images(&wrapper)
 }
-pub(super) fn request_messages(st:&Json,mut messages:Vec<Json>)->Result<Vec<Json>>{
+pub(super) fn request_messages(st:&mut Json,mut messages:Vec<Json>)->Result<Vec<Json>>{
+ let phase_now=text(get(st,"task_run"),"phase");
+ let mode_now=text(get(st,"task_run"),"mode");
+ if mode_now=="refine"&&matches!(phase_now.as_str(),"propose"|"compose"){refresh_loaded_files(st);}
  let agent=if get(st,"task_run")==&Null{active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};
  let run=get(st,"task_run");let mode=text(run,"mode");
  if text(run,"phase")=="parallel_lane"{

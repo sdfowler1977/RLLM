@@ -47,6 +47,7 @@ const SKIP_DIRS: &[&str] = &[".git", "output", "target", "tooling", ".qwen"];
 // ledger, dispatch permits, or resource policy through either write surface.
 const POLICY_PATHS: &[&str] = &[
     "core/improvement.rs", "core/rrsi.rs", "core/harness.rs",
+    "core/library.rs",
     "core/self_build.rs", "core/application.rs", "core/lib.rs",
     "core/harness_rules.rs", "core/operation.rs", "core/approval_rules.rs",
     "core/resources.rs",
