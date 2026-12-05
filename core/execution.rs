@@ -312,37 +312,36 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
         fn TerminateJobObject(job: isize, code: u32) -> i32;
         fn CloseHandle(handle: isize) -> i32;
     }
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job == 0 {
-        return Err(format!("Cannot start {program}: process job unavailable"));
-    }
-    let info = BasicLimit {
-        per_process: 0,
-        per_job: 0,
-        limit_flags: 0x2000,
-        min_ws: 0,
-        max_ws: 0,
-        active_process: 0,
-        affinity: 0,
-        priority_class: 0,
-        scheduling_class: 0,
-    };
-    if unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
-        unsafe { CloseHandle(job); }
-        return Err(format!("Cannot start {program}: process job unavailable"));
+    // A host that already placed this process in a job can refuse a nested job.
+    // Git still has to run. The timeout below stops the child either way.
+    let mut job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job != 0 {
+        let info = BasicLimit {
+            per_process: 0,
+            per_job: 0,
+            limit_flags: 0x2000,
+            min_ws: 0,
+            max_ws: 0,
+            active_process: 0,
+            affinity: 0,
+            priority_class: 0,
+            scheduling_class: 0,
+        };
+        if unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
+            unsafe { CloseHandle(job); }
+            job = 0;
+        }
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            unsafe { CloseHandle(job); }
+            if job != 0 { unsafe { CloseHandle(job); } }
             return Err(format!("Cannot start {program}: {error}"));
         }
     };
-    if unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as isize) } == 0 {
-        let _ = child.kill();
-        let _ = child.wait();
+    if job != 0 && unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as isize) } == 0 {
         unsafe { CloseHandle(job); }
-        return Err(format!("Cannot start {program}: process job unavailable"));
+        job = 0;
     }
     let stdout = child.stdout.take().ok_or("Child output is unavailable")?;
     let stderr = child.stderr.take().ok_or("Child error output is unavailable")?;
@@ -368,28 +367,28 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
             last_output = Instant::now();
         }
         if cancelled() || start.elapsed() > timeout {
-            unsafe { TerminateJobObject(job, 1); }
+            if job != 0 { unsafe { TerminateJobObject(job, 1); } }
             let _ = child.kill();
             let _ = child.wait();
             let _ = out_thread.join();
             let _ = err_thread.join();
-            unsafe { CloseHandle(job); }
+            if job != 0 { unsafe { CloseHandle(job); } }
             return Err("Child process exceeded its time limit or was cancelled".into());
         }
         if last_output.elapsed() >= PROCESS_IDLE {
-            unsafe { TerminateJobObject(job, 1); }
+            if job != 0 { unsafe { TerminateJobObject(job, 1); } }
             let _ = child.kill();
             let _ = child.wait();
             let _ = out_thread.join();
             let _ = err_thread.join();
-            unsafe { CloseHandle(job); }
+            if job != 0 { unsafe { CloseHandle(job); } }
             return Err(idle_stop(program));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     let _ = out_thread.join();
     let _ = err_thread.join();
-    unsafe { CloseHandle(job); }
+    if job != 0 { unsafe { CloseHandle(job); } }
     let stdout = out.lock().map(|held| held.bytes.clone()).unwrap_or_default();
     let stderr = err.lock().map(|held| held.bytes.clone()).unwrap_or_default();
     let truncated = out.lock().map(|held| held.truncated).unwrap_or(false) || err.lock().map(|held| held.truncated).unwrap_or(false);

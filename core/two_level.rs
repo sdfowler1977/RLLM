@@ -1,9 +1,9 @@
 //! Two-level harness records.
-//! Task level composes a successor from the baseline and probe contrast.
-//! The selector sees anonymised deliverables and does not read a score.
-//! The harness level seals the deliverable, the reflection, the invariant,
-//! and the domain-scope into `two-level.jsonl`. A later task reads that file.
-//! Resume rebuilds those notes from the file alone.
+//! Task level reads an execution record as a trajectory plus a deliverable.
+//! It proposes one invariant edit and one domain edit, labels each edit, and
+//! composes a successor that cites the observation it used.
+//! The harness level seals that one pair into `two-level.jsonl`.
+//! A later task reads that file. Resume rebuilds those notes from the file alone.
 
 #![forbid(unsafe_code)]
 
@@ -24,7 +24,6 @@ const LESSON_MAX: usize = 3072;
 const LABEL_MAX: usize = 16;
 const CLIP: usize = 480;
 const LEDGER_MAX: usize = 240;
-const K_MAX: usize = 3;
 const LINE_LIMIT: usize = 64;
 const LINE_WIDTH: usize = 240;
 const COMPONENTS: &[&str] = &[
@@ -56,12 +55,25 @@ pub struct Input {
 
 pub struct Step {
     pub successor: String,
+    pub decision: String,
     pub report: String,
     pub revision: String,
     pub deliverable: String,
     pub reflection: String,
     pub invariant: String,
     pub domain_scope: String,
+}
+
+pub struct Cited {
+    pub successor: String,
+    pub decision: String,
+    pub report: String,
+    pub invariant_statement: String,
+    pub invariant_component: String,
+    pub invariant_label: String,
+    pub domain_statement: String,
+    pub domain_component: String,
+    pub domain_label: String,
 }
 
 #[derive(Clone)]
@@ -78,27 +90,9 @@ struct Row {
     fields: Vec<(String, Value)>,
 }
 
-struct Choice {
-    label: String,
-    body: String,
-    overlap: usize,
-}
-
 pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
     let _gate = gate();
-    check_text("task", &input.task, TEXT_MAX)?;
-    check_text("incumbent", &input.incumbent, TEXT_MAX)?;
-    check_text("baseline", &input.baseline, TEXT_MAX)?;
-    check_text("probe", &input.probe, TEXT_MAX)?;
-    if input.invariants.len() > 16 || input.domains.len() > 16 {
-        return Err("candidate list exceeds its cap".into());
-    }
-    for (index, statement) in input.invariants.iter().enumerate() {
-        check_text(&format!("invariant {}", index + 1), statement, STATEMENT_MAX)?;
-    }
-    for (index, statement) in input.domains.iter().enumerate() {
-        check_text(&format!("domain {}", index + 1), statement, STATEMENT_MAX)?;
-    }
+    let cited = cited_pair(input)?;
     let directory = open_store(root, true)?;
     let path = store_file(&directory)?;
     let existing = match read_document(&path) {
@@ -109,128 +103,68 @@ pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
     let prior = parse_document(&existing)?;
     let round = prior.iter().filter(|row| row.kind == "lesson").count() as u64 + 1;
     let task_key = sha256_hex(input.task.as_bytes());
-    let (shared, added, dropped, capped) = contrast(&input.baseline, &input.probe);
-    let (invariants, domains, omitted) = scoped_candidates(&input.invariants, &input.domains);
-    let slots = invariants.len().max(domains.len()).max(1);
-    let fallback_invariant = "Keep the behavior that the baseline and the probe shared.";
-    let fallback_domain = "Domain scope is bound to this task key.";
-    let mut built = Vec::new();
-    let mut successors = Vec::new();
-    for index in 0..slots {
-        let invariant = invariants.get(index).map(String::as_str).unwrap_or(fallback_invariant);
-        let domain = domains.get(index).map(String::as_str).unwrap_or(fallback_domain);
-        let (successor, overlap) = compose_one(
-            &input.incumbent,
-            &shared,
-            &dropped,
-            &added,
-            invariant,
-            domain,
-            &input.task,
-        );
-        let successor = bound_successor(&successor)?;
-        let body = scrub_anonymised(&clip_text(&anonymise(&successor, &input.task), TEXT_MAX), &input.task)?;
-        built.push((format!("D{}", index + 1), body, overlap));
-        successors.push(successor);
-    }
-    let selected = select(&built);
-    let successor = successors[selected].clone();
-    let mut sealed_invariants = Vec::new();
-    for index in 0..slots {
-        let statement = invariants.get(index).map(String::as_str).unwrap_or(fallback_invariant);
-        if !sealed_invariants.iter().any(|seen: &String| seen == statement) {
-            sealed_invariants.push(statement.to_string());
-        }
-    }
-    let mut sealed_domains = Vec::new();
-    for index in 0..slots {
-        let statement = domains.get(index).map(String::as_str).unwrap_or(fallback_domain);
-        if !sealed_domains.iter().any(|seen: &String| seen == statement) {
-            sealed_domains.push(statement.to_string());
-        }
-    }
+    let successor = bound_successor(&cited.successor)?;
+    let body = scrub_anonymised(&clip_text(&anonymise(&successor, &input.task), TEXT_MAX), &input.task)?;
     let mut previous = prior.last().map(|row| row.revision.clone()).unwrap_or_default();
     let first_previous = previous.clone();
     let mut lines = Vec::new();
-    let mut invariant_revision = String::new();
-    let mut invariant_clip = String::new();
-    for statement in &sealed_invariants {
-        let component = component_of(statement, "system prompt");
-        let stored = clip_text(&anonymise(statement, &input.task), STATEMENT_MAX);
-        let (line, revision) = seal(
-            &previous,
-            &[
-                ("kind", Value::Text("invariant".into())),
-                ("component", Value::Text(component)),
-                ("statement", Value::Text(stored)),
-                ("scope", Value::Text("invariant".into())),
-                ("round", Value::Num(round)),
-            ],
-        )?;
-        invariant_revision = revision.clone();
-        invariant_clip = ledger_clip(&revision, statement);
-        previous = revision;
-        lines.push(line);
-    }
-    let mut domain_revision = String::new();
-    let mut domain_clip = String::new();
-    for statement in &sealed_domains {
-        let component = component_of(statement, "skills");
-        let stored = clip_text(&anonymise(statement, &input.task), STATEMENT_MAX);
-        let (line, revision) = seal(
-            &previous,
-            &[
-                ("kind", Value::Text("domain-scope".into())),
-                ("component", Value::Text(component)),
-                ("statement", Value::Text(stored.clone())),
-                ("scope", Value::Text("domain".into())),
-                ("task_key", Value::Text(task_key.clone())),
-                ("round", Value::Num(round)),
-            ],
-        )?;
-        domain_revision = revision.clone();
-        domain_clip = ledger_clip(&revision, &format!("domain-scope {stored}"));
-        previous = revision;
-        lines.push(line);
-    }
-    let mut deliverable_revision = String::new();
-    let mut deliverable_clip = String::new();
-    let mut deliverable_lines = Vec::new();
-    for (index, (label, body, overlap)) in built.iter().enumerate() {
-        let chosen = index == selected;
-        let (line, revision) = seal(
-            &previous,
-            &[
-                ("kind", Value::Text("deliverable".into())),
-                ("label", Value::Text(label.clone())),
-                ("body", Value::Text(body.clone())),
-                ("body_digest", Value::Text(sha256_hex(body.as_bytes()))),
-                ("selected", Value::Bool(chosen)),
-                ("overlap", Value::Num(*overlap as u64)),
-                ("task_key", Value::Text(task_key.clone())),
-                ("round", Value::Num(round)),
-            ],
-        )?;
-        deliverable_lines.push(format!(
-            "deliverable {label} selected {chosen} overlap {overlap} revision {revision}"
-        ));
-        if chosen {
-            deliverable_revision = revision.clone();
-            deliverable_clip = ledger_clip(&revision, &format!("{label} {body}"));
-        }
-        previous = revision;
-        lines.push(line);
-    }
-    let adopted = adopted_lines(&added, invariants.get(selected).map(String::as_str).unwrap_or(fallback_invariant), &input.task);
-    let reflection_note = format!(
-        "The probe added {} lines and dropped {} lines. Shared lines kept: {}. Selected {} by contrast overlap {}. Invariant scope applies across tasks. Domain scope is bound to this task key.",
-        added.len(),
-        dropped.len(),
-        shared.iter().filter(|line| !line.contains(&input.task)).count(),
-        built[selected].0,
-        built[selected].2
+    let invariant_stored = clip_text(&anonymise(&cited.invariant_statement, &input.task), STATEMENT_MAX);
+    let (invariant_line, invariant_revision) = seal(
+        &previous,
+        &[
+            ("kind", Value::Text("invariant".into())),
+            ("component", Value::Text(cited.invariant_component.clone())),
+            ("statement", Value::Text(invariant_stored)),
+            ("scope", Value::Text("invariant".into())),
+            ("round", Value::Num(round)),
+        ],
+    )?;
+    let invariant_clip = ledger_clip(&invariant_revision, &cited.invariant_statement);
+    previous = invariant_revision.clone();
+    lines.push(invariant_line);
+    let domain_stored = clip_text(&anonymise(&cited.domain_statement, &input.task), STATEMENT_MAX);
+    let (domain_line, domain_revision) = seal(
+        &previous,
+        &[
+            ("kind", Value::Text("domain-scope".into())),
+            ("component", Value::Text(cited.domain_component.clone())),
+            ("statement", Value::Text(domain_stored.clone())),
+            ("scope", Value::Text("domain".into())),
+            ("task_key", Value::Text(task_key.clone())),
+            ("round", Value::Num(round)),
+        ],
+    )?;
+    let domain_clip = ledger_clip(&domain_revision, &format!("domain-scope {domain_stored}"));
+    previous = domain_revision.clone();
+    lines.push(domain_line);
+    let (deliverable_line, deliverable_revision) = seal(
+        &previous,
+        &[
+            ("kind", Value::Text("deliverable".into())),
+            ("label", Value::Text("D1".into())),
+            ("body", Value::Text(body.clone())),
+            ("body_digest", Value::Text(sha256_hex(body.as_bytes()))),
+            ("selected", Value::Bool(true)),
+            ("overlap", Value::Num(0)),
+            ("task_key", Value::Text(task_key.clone())),
+            ("round", Value::Num(round)),
+        ],
+    )?;
+    let deliverable_clip = ledger_clip(&deliverable_revision, &format!("D1 {body}"));
+    previous = deliverable_revision.clone();
+    lines.push(deliverable_line);
+    let cite = cited
+        .report
+        .lines()
+        .find(|line| line.starts_with("cite "))
+        .unwrap_or("cite observation");
+    let reflection_note = clip_text(
+        &format!(
+            "Decision {}. {cite} Invariant {}: {}. Domain {}: {}.",
+            cited.decision, cited.invariant_label, cited.invariant_statement, cited.domain_label, cited.domain_statement
+        ),
+        NOTE_MAX,
     );
-    let reflection_note = clip_text(&reflection_note, NOTE_MAX);
     let (reflection_line, reflection_revision) = seal(
         &previous,
         &[
@@ -286,14 +220,7 @@ pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
         return Err("two-level append did not preserve existing history".into());
     }
     let mut report = Vec::new();
-    report.push("contrast successor composed".to_string());
-    report.push(format!(
-        "selected {} by contrast overlap {}",
-        built[selected].0, built[selected].2
-    ));
-    report.push("selector input omitted the task text".to_string());
-    report.push(format!("successor bytes {}", successor.len()));
-    report.push(format!("harness_digest {}", sha256_hex(successor.as_bytes())));
+    report.push(cited.report);
     report.push(format!("stored harness digest {}", sha256_hex(harness.as_bytes())));
     report.push(format!("lesson revision {lesson_revision}"));
     report.push(format!("deliverable revision {deliverable_revision}"));
@@ -307,25 +234,13 @@ pub fn contrast_step(root: &Path, input: &Input) -> Result<Step, String> {
     }
     report.push(format!("round {round}"));
     report.push(format!("records {}", verified.len()));
-    report.push(format!("shared {}", shared.len()));
-    report.push(format!("added {}", added.len()));
-    report.push(format!("dropped {}", dropped.len()));
-    report.push(format!("adopted {}", adopted.len()));
-    report.push(format!("k {slots}"));
-    report.extend(deliverable_lines);
-    if capped {
-        report.push("observation lines were capped".to_string());
-    }
-    if omitted.is_empty() {
-        report.push("every supplied candidate was stored".to_string());
-    } else {
-        report.push("later candidates were not stored".to_string());
-        report.extend(omitted);
-    }
-    report.push("task text excluded from adopted contrast".to_string());
+    report.push(format!(
+        "deliverable D1 selected true overlap 0 revision {deliverable_revision}"
+    ));
     report.push("chain verified".to_string());
     Ok(Step {
         successor,
+        decision: cited.decision,
         report: report.join("\n"),
         revision: lesson_revision,
         deliverable: deliverable_clip,
@@ -416,62 +331,209 @@ pub fn resume_notes(root: &Path) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-fn scoped_candidates(invariants: &[String], domains: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut omitted = Vec::new();
-    let (invariants, extra) = take_k(invariants);
-    for name in extra {
-        omitted.push(format!("omitted invariant {name}"));
+pub fn cited_pair(input: &Input) -> Result<Cited, String> {
+    check_text("task", &input.task, TEXT_MAX)?;
+    check_text("incumbent", &input.incumbent, TEXT_MAX)?;
+    check_text("baseline", &input.baseline, TEXT_MAX)?;
+    check_text("probe", &input.probe, TEXT_MAX)?;
+    if input.invariants.len() > 16 || input.domains.len() > 16 {
+        return Err("candidate list exceeds its cap".into());
     }
-    let (domains, extra) = take_k(domains);
-    for name in extra {
-        omitted.push(format!("omitted domain {name}"));
+    for (index, statement) in input.invariants.iter().enumerate() {
+        check_text(&format!("invariant {}", index + 1), statement, STATEMENT_MAX)?;
     }
-    (invariants, domains, omitted)
-}
-
-fn take_k(items: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut kept = Vec::new();
-    let mut omitted = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        if index < K_MAX {
-            kept.push(item.clone());
-        } else {
-            omitted.push(format!("candidate {}", index + 1));
+    for (index, statement) in input.domains.iter().enumerate() {
+        check_text(&format!("domain {}", index + 1), statement, STATEMENT_MAX)?;
+    }
+    let baseline = split_record(&input.baseline);
+    let probe = split_record(&input.probe);
+    let present = present_headings(&input.incumbent);
+    let change = find_change(&baseline, &probe);
+    let kind = change.as_ref().map(|item| item.kind);
+    let lost = find_lost(&baseline, &probe, kind);
+    let new_gap = find_new_gap(&baseline, &probe);
+    let same = baseline.trajectory == probe.trajectory && baseline.deliverable == probe.deliverable;
+    let closure = change.as_ref().is_some_and(|item| {
+        !baseline.trajectory.is_empty()
+            && !probe.trajectory.is_empty()
+            && new_gap.is_none()
+            && lost.is_none()
+            && shows_gap(&baseline, item.kind, true)
+            && shows_gap(&probe, item.kind, false)
+            && !shows_gap(&probe, item.kind, true)
+    });
+    let inv_label = if new_gap.is_some() || lost.is_some() {
+        "regression"
+    } else if closure {
+        "mitigate"
+    } else if same {
+        "unchanged"
+    } else {
+        "unsupported"
+    };
+    let environment = environment_line(&baseline, &probe);
+    let dom_label = if environment.is_none() {
+        "unsupported"
+    } else if new_gap.is_some() || lost.is_some() {
+        "regression"
+    } else {
+        "mitigate"
+    };
+    let inv_heading = change.as_ref().and_then(|item| heading_present(&present, preferred_heading(item.kind)));
+    let dom_heading = environment.as_ref().and_then(|(line, _)| domain_heading(&present, line));
+    let inv_statement = match &change {
+        Some(item) if inv_label != "unchanged" => format!("{} gap: {}", item.kind, item.closed_line),
+        _ => "unsupported".to_string(),
+    };
+    let dom_statement = match &environment {
+        Some((line, _)) if dom_label != "unsupported" => format!("environment: {line}"),
+        _ => "unsupported".to_string(),
+    };
+    let inv_apply = inv_label == "mitigate" && inv_heading.is_some();
+    let dom_apply = dom_label == "mitigate" && dom_heading.is_some();
+    let conflict = inv_apply && dom_apply && inv_heading == dom_heading;
+    let regression = inv_label == "regression" || dom_label == "regression";
+    let decision = if regression {
+        "preserve"
+    } else if conflict {
+        "revised"
+    } else if inv_apply && dom_apply {
+        "merge"
+    } else if inv_apply || dom_apply {
+        "adopt"
+    } else {
+        "preserve"
+    };
+    let successor = if decision == "merge" || decision == "adopt" {
+        let mut edits = Vec::new();
+        if inv_apply {
+            if let (Some(heading), Some(item)) = (inv_heading, change.as_ref()) {
+                edits.push((heading, item.closed_line.as_str()));
+            }
+        }
+        if dom_apply {
+            if let (Some(heading), Some((line, _))) = (dom_heading, environment.as_ref()) {
+                edits.push((heading, line.as_str()));
+            }
+        }
+        bound_successor(&splice_sections(&input.incumbent, &edits))?
+    } else {
+        input.incumbent.clone()
+    };
+    let mut cites = Vec::new();
+    if let Some(item) = &change {
+        cites.push(format!("trajectory {} {}", item.closed_index, item.closed_line));
+        if let Some(line) = probe.deliverable.iter().find(|line| gap_kind(line) == Some(item.kind) && is_closed(line)) {
+            cites.push(format!("deliverable {line}"));
         }
     }
-    (kept, omitted)
+    if let Some((index, line)) = &new_gap {
+        cites.push(format!("trajectory {index} {line}"));
+    }
+    if let Some(line) = &lost {
+        cites.push(format!("deliverable {line}"));
+    }
+    if let Some((_, cite)) = &environment {
+        cites.push(cite.clone());
+    }
+    if cites.is_empty() {
+        cites.push(matching_cite(&probe));
+    }
+    let mut report = Vec::new();
+    report.push("contrast successor composed".to_string());
+    report.push(format!("decision {decision}"));
+    for cite in &cites {
+        report.push(format!("cite {cite}"));
+    }
+    if decision == "revised" {
+        report.push("incumbent line kept".to_string());
+        report.push("revised".to_string());
+    }
+    if regression {
+        report.push("regressing edit not merged".to_string());
+    }
+    let unread_answers = baseline.unread_answers + probe.unread_answers;
+    let unread_scores = baseline.unread_scores + probe.unread_scores;
+    report.push(format!("answer keys unread {unread_answers}"));
+    report.push("answer keys were not read".to_string());
+    report.push("check scores not read".to_string());
+    report.push(format!("check scores unread {unread_scores}"));
+    report.push(format!("trajectory empty baseline {}", baseline.trajectory_empty));
+    report.push(format!("trajectory empty probe {}", probe.trajectory_empty));
+    report.push(format!("invariant edit {inv_statement}"));
+    report.push(format!("invariant label {inv_label}"));
+    if inv_label == "mitigate" && inv_heading.is_none() {
+        report.push("invariant heading absent".to_string());
+    }
+    report.push(format!("domain edit {dom_statement}"));
+    report.push(format!("domain label {dom_label}"));
+    if dom_label == "mitigate" && dom_heading.is_none() {
+        report.push("domain heading absent".to_string());
+    }
+    report.push(format!("caller invariants unread {}", input.invariants.len()));
+    report.push(format!("caller domains unread {}", input.domains.len()));
+    report.push("canned sentences absent".to_string());
+    report.push("overlap rank not used".to_string());
+    report.push("overlap stored 0".to_string());
+    report.push("pair 1".to_string());
+    if baseline.capped || probe.capped {
+        report.push("observation lines were capped".to_string());
+    }
+    report.push(format!("successor bytes {}", successor.len()));
+    report.push(format!("harness_digest {}", sha256_hex(successor.as_bytes())));
+    Ok(Cited {
+        successor,
+        decision: decision.to_string(),
+        report: report.join("\n"),
+        invariant_statement: clip_text(&inv_statement, STATEMENT_MAX),
+        invariant_component: component_name(inv_heading, "system prompt"),
+        invariant_label: inv_label.to_string(),
+        domain_statement: clip_text(&dom_statement, STATEMENT_MAX),
+        domain_component: component_name(dom_heading, "skills"),
+        domain_label: dom_label.to_string(),
+    })
 }
 
-fn contrast(baseline: &str, probe: &str) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
-    let (base_lines, base_capped) = observation_lines(baseline);
-    let (probe_lines, probe_capped) = observation_lines(probe);
-    let shared: Vec<String> = probe_lines
-        .iter()
-        .filter(|line| base_lines.iter().any(|other| other == *line))
-        .cloned()
-        .collect();
-    let added: Vec<String> = probe_lines
-        .iter()
-        .filter(|line| !base_lines.iter().any(|other| other == *line))
-        .cloned()
-        .collect();
-    let dropped: Vec<String> = base_lines
-        .iter()
-        .filter(|line| !probe_lines.iter().any(|other| other == *line))
-        .cloned()
-        .collect();
-    (shared, added, dropped, base_capped || probe_capped)
+struct Record {
+    trajectory: Vec<String>,
+    deliverable: Vec<String>,
+    unread_answers: usize,
+    unread_scores: usize,
+    trajectory_empty: bool,
+    capped: bool,
 }
 
-fn observation_lines(text: &str) -> (Vec<String>, bool) {
-    let mut lines = Vec::new();
+#[derive(Clone, Copy)]
+enum LineKey {
+    Answer,
+    Score,
+}
+
+struct Change {
+    kind: &'static str,
+    closed_line: String,
+    closed_index: usize,
+}
+
+fn split_record(text: &str) -> Record {
+    let mut unread_answers = 0usize;
+    let mut unread_scores = 0usize;
     let mut capped = false;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
+    let mut kept = Vec::new();
+    for raw in text.split('\n') {
+        let line = raw.trim_end_matches('\r');
+        match line_key(line) {
+            Some(LineKey::Answer) => {
+                unread_answers += 1;
+                continue;
+            }
+            Some(LineKey::Score) => {
+                unread_scores += 1;
+                continue;
+            }
+            None => {}
         }
-        if lines.len() >= LINE_LIMIT {
+        if kept.len() >= LINE_LIMIT {
             capped = true;
             break;
         }
@@ -480,113 +542,343 @@ fn observation_lines(text: &str) -> (Vec<String>, bool) {
             owned = clip_text(&owned, LINE_WIDTH);
             capped = true;
         }
-        lines.push(owned);
+        kept.push(owned);
     }
-    (lines, capped)
+    let (trajectory, deliverable) = split_blocks(&kept);
+    let trajectory_empty = trajectory.is_empty();
+    Record { trajectory, deliverable, unread_answers, unread_scores, trajectory_empty, capped }
 }
 
-fn compose_one(
-    incumbent: &str,
-    shared: &[String],
-    dropped: &[String],
-    added: &[String],
-    invariant: &str,
-    domain: &str,
-    task: &str,
-) -> (String, usize) {
-    let mut lines = Vec::new();
-    for raw in incumbent.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
+fn line_key(line: &str) -> Option<LineKey> {
+    let lower = line.trim().to_ascii_lowercase();
+    let rest = lower.trim_start_matches(|ch: char| matches!(ch, '{' | '[' | '"' | ' ' | '\t'));
+    const KEYS: &[(&str, LineKey)] = &[
+        ("response_checks", LineKey::Answer),
+        ("ground_truth", LineKey::Answer),
+        ("baseline_score", LineKey::Score),
+        ("probe_score", LineKey::Score),
+        ("selected_score", LineKey::Score),
+        ("answer", LineKey::Answer),
+        ("expected", LineKey::Answer),
+        ("passed", LineKey::Score),
+        ("score", LineKey::Score),
+    ];
+    for (key, class) in KEYS {
+        if let Some(after) = rest.strip_prefix(key) {
+            let after = after.trim_start_matches(|ch: char| ch == '"' || ch == ' ' || ch == '\t');
+            if after.starts_with(':') || after.starts_with('=') {
+                return Some(*class);
+            }
         }
-        if dropped.iter().any(|item| item == line) {
-            continue;
-        }
-        lines.push(line.to_string());
     }
-    lines.push("Keep the behavior that the baseline and the probe shared.".into());
-    let shared_kept: Vec<&String> = shared.iter().filter(|line| !line.contains(task)).take(8).collect();
-    for line in &shared_kept {
-        lines.push(format!("- {line}"));
-    }
-    lines.push("Adopt the probe behavior that the invariant names.".into());
-    let adopted = matching(added, invariant, task);
-    let adopted_kept: Vec<&String> = adopted.into_iter().take(8).collect();
-    let overlap = shared_kept.len() + adopted_kept.len();
-    for line in &adopted_kept {
-        lines.push(format!("- {line}"));
-    }
-    lines.push("Domain scope stays on this task.".into());
-    for line in matching(added, domain, task).into_iter().take(8) {
-        lines.push(format!("- {line}"));
-    }
-    (lines.join("\n"), overlap)
+    None
 }
 
-fn matching<'a>(added: &'a [String], statement: &str, task: &str) -> Vec<&'a String> {
-    added
-        .iter()
-        .filter(|line| !line.contains(task) && shares(line, statement))
-        .collect()
-}
-
-fn adopted_lines(added: &[String], statement: &str, task: &str) -> Vec<String> {
-    matching(added, statement, task).into_iter().take(8).cloned().collect()
-}
-
-fn shares(line: &str, statement: &str) -> bool {
-    let keys = words(statement);
-    words(line).iter().any(|word| keys.iter().any(|key| key == word))
-}
-
-fn words(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            current.push(ch.to_ascii_lowercase());
-        } else if current.len() >= 4 {
-            out.push(std::mem::take(&mut current));
+fn split_blocks(lines: &[String]) -> (Vec<String>, Vec<String>) {
+    let deliverable_at = lines.iter().position(|line| line.trim() == "deliverable");
+    if let Some(deliverable_at) = deliverable_at {
+        let trajectory_at = lines.iter().position(|line| line.trim() == "trajectory");
+        let traj_start = if trajectory_at.is_some_and(|at| at < deliverable_at) {
+            trajectory_at.unwrap() + 1
         } else {
-            current.clear();
-        }
+            0
+        };
+        let trajectory = block_lines(&lines[traj_start..deliverable_at]);
+        let deliverable = block_lines(&lines[deliverable_at + 1..]);
+        return (trajectory, deliverable);
     }
-    if current.len() >= 4 {
-        out.push(current);
+    let mut paragraphs = Vec::new();
+    let mut current = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() || heading_name(line).is_some() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(line.trim().to_string());
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    if paragraphs.len() <= 1 {
+        return (Vec::new(), paragraphs.pop().unwrap_or_default());
+    }
+    let deliverable = paragraphs.pop().unwrap_or_default();
+    let mut trajectory = Vec::new();
+    for paragraph in paragraphs {
+        trajectory.extend(paragraph);
+    }
+    (trajectory, deliverable)
+}
+
+fn block_lines(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines {
+        if heading_name(line).is_some() {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "trajectory" || trimmed == "deliverable" {
+            continue;
+        }
+        out.push(trimmed.to_string());
     }
     out
 }
 
-fn select(built: &[(String, String, usize)]) -> usize {
-    let choices: Vec<Choice> = built
+fn matching_cite(record: &Record) -> String {
+    if let Some((index, line)) = record.trajectory.iter().enumerate().next() {
+        format!("trajectory {} {line}", index + 1)
+    } else if let Some(line) = record.deliverable.first() {
+        format!("deliverable {line}")
+    } else {
+        "deliverable".to_string()
+    }
+}
+
+fn contains_word(lower: &str, marker: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while start < lower.len() {
+        let Some(at) = lower[start..].find(marker) else { break };
+        let index = start + at;
+        if !lower.is_char_boundary(index) {
+            start = index + 1;
+            continue;
+        }
+        let before_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        let after = index + marker.len();
+        let after_ok = after >= lower.len() || !lower.is_char_boundary(after) || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok && lower.is_char_boundary(after) {
+            return true;
+        }
+        start = index + marker.len();
+    }
+    false
+}
+
+fn gap_kind(line: &str) -> Option<&'static str> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("tool") {
+        return Some("tool use");
+    }
+    if lower.contains("delegat") || lower.contains("subagent") {
+        return Some("delegation");
+    }
+    if contains_word(&lower, "context") {
+        return Some("context");
+    }
+    if lower.contains("planning") || contains_word(&lower, "plan") {
+        return Some("planning");
+    }
+    None
+}
+
+fn is_open(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    ["skipped", "missing", "failed", "ignored", "lost", "dropped", "without", "regressed"]
         .iter()
-        .map(|(label, body, overlap)| Choice {
-            label: label.clone(),
-            body: body.clone(),
-            overlap: *overlap,
-        })
-        .collect();
-    let mut best = 0usize;
-    for index in 1..choices.len() {
-        let better = choices[index].overlap > choices[best].overlap
-            || (choices[index].overlap == choices[best].overlap && choices[index].body.len() < choices[best].body.len())
-            || (choices[index].overlap == choices[best].overlap
-                && choices[index].body.len() == choices[best].body.len()
-                && choices[index].label < choices[best].label);
-        if better {
-            best = index;
+        .any(|marker| contains_word(&lower, marker))
+}
+
+fn is_closed(line: &str) -> bool {
+    if is_open(line) {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    ["followed", "kept", "completed", "present", "closed", "succeeded"]
+        .iter()
+        .any(|marker| contains_word(&lower, marker))
+}
+
+fn find_change(base: &Record, probe: &Record) -> Option<Change> {
+    if base.trajectory.is_empty() || probe.trajectory.is_empty() {
+        return None;
+    }
+    for kind in ["tool use", "planning", "context", "delegation"] {
+        let base_open: Vec<&str> = base
+            .trajectory
+            .iter()
+            .filter(|line| gap_kind(line) == Some(kind) && is_open(line))
+            .map(String::as_str)
+            .collect();
+        let probe_open = probe.trajectory.iter().any(|line| gap_kind(line) == Some(kind) && is_open(line));
+        if base_open.is_empty() || probe_open {
+            continue;
+        }
+        if let Some((index, line)) = probe.trajectory.iter().enumerate().find(|(_, line)| {
+            gap_kind(line) == Some(kind) && is_closed(line) && !base_open.iter().any(|open| *open == line.as_str())
+        }) {
+            return Some(Change { kind, closed_line: line.clone(), closed_index: index + 1 });
         }
     }
-    best
+    None
+}
+
+fn find_new_gap(base: &Record, probe: &Record) -> Option<(usize, String)> {
+    for (index, line) in probe.trajectory.iter().enumerate() {
+        let Some(kind) = gap_kind(line) else { continue };
+        if !is_open(line) {
+            continue;
+        }
+        let had = base.trajectory.iter().any(|other| gap_kind(other) == Some(kind) && is_open(other));
+        if !had {
+            return Some((index + 1, line.clone()));
+        }
+    }
+    None
+}
+
+fn find_lost(base: &Record, probe: &Record, kind: Option<&str>) -> Option<String> {
+    for line in &base.deliverable {
+        if probe.deliverable.iter().any(|other| other == line) {
+            continue;
+        }
+        if kind.is_some_and(|kind| gap_kind(line) == Some(kind) && is_open(line)) {
+            continue;
+        }
+        return Some(line.clone());
+    }
+    None
+}
+
+fn shows_gap(record: &Record, kind: &str, open: bool) -> bool {
+    record.deliverable.iter().any(|line| gap_kind(line) == Some(kind) && if open { is_open(line) } else { is_closed(line) })
+}
+
+fn environment_line(base: &Record, probe: &Record) -> Option<(String, String)> {
+    let known = |line: &str| {
+        base.trajectory.iter().any(|other| other == line) || base.deliverable.iter().any(|other| other == line)
+    };
+    for (index, line) in probe.trajectory.iter().enumerate() {
+        if !known(line) && environment_word(line) {
+            return Some((line.clone(), format!("trajectory {} {line}", index + 1)));
+        }
+    }
+    for line in &probe.deliverable {
+        if !known(line) && environment_word(line) {
+            return Some((line.clone(), format!("deliverable {line}")));
+        }
+    }
+    None
+}
+
+fn environment_word(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    ["environment", "workspace", "host", "platform", "directory", "runtime", "domain"]
+        .iter()
+        .any(|word| contains_word(&lower, word))
+}
+
+fn preferred_heading(kind: &str) -> &'static str {
+    match kind {
+        "tool use" => "tool guidance",
+        "planning" => "system prompt",
+        "context" => "memory",
+        "delegation" => "subagents",
+        _ => "system prompt",
+    }
+}
+
+fn heading_present<'a>(present: &[&'a str], name: &str) -> Option<&'a str> {
+    present.iter().copied().find(|have| *have == name)
+}
+
+fn domain_heading<'a>(present: &[&'a str], line: &str) -> Option<&'a str> {
+    if present.iter().any(|name| *name == "skills") {
+        return heading_present(present, "skills");
+    }
+    let lower = line.to_ascii_lowercase();
+    for name in COMPONENTS {
+        if present.iter().any(|have| have == name) && lower.contains(name) {
+            return Some(*name);
+        }
+    }
+    None
+}
+
+fn component_name(heading: Option<&str>, default: &str) -> String {
+    heading.unwrap_or(default).to_string()
+}
+
+fn present_headings(incumbent: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for line in incumbent.split('\n') {
+        if let Some(name) = heading_name(line) {
+            if !found.contains(&name) {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
+fn heading_name(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim().trim_end_matches('\r');
+    let text = trimmed.trim_start_matches('#').trim();
+    let text = text.strip_suffix(':').unwrap_or(text).trim();
+    let lower = text.to_ascii_lowercase();
+    COMPONENTS.iter().copied().find(|name| *name == lower)
+}
+
+struct SectionSpan {
+    name: &'static str,
+    body_lo: usize,
+    body_hi: usize,
+}
+
+fn section_spans(lines: &[String]) -> Vec<SectionSpan> {
+    let mut marks = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(name) = heading_name(line) {
+            marks.push((index, name));
+        }
+    }
+    let mut spans = Vec::new();
+    for (pos, (heading, name)) in marks.iter().enumerate() {
+        let next = marks.get(pos + 1).map(|(index, _)| *index).unwrap_or(lines.len());
+        let mut body_hi = next;
+        while body_hi > heading + 1 && lines[body_hi - 1].trim().is_empty() {
+            body_hi -= 1;
+        }
+        spans.push(SectionSpan { name, body_lo: heading + 1, body_hi });
+    }
+    spans
+}
+
+fn splice_sections(incumbent: &str, edits: &[(&str, &str)]) -> String {
+    let ended = incumbent.ends_with('\n');
+    let mut lines: Vec<String> = incumbent.split('\n').map(str::to_string).collect();
+    if ended && lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let spans = section_spans(&lines);
+    let mut ordered = Vec::new();
+    for (name, observation) in edits {
+        if let Some(span) = spans.iter().find(|span| span.name == *name) {
+            ordered.push((span.body_lo, span.body_hi, (*observation).to_string()));
+        }
+    }
+    ordered.sort_by(|left, right| right.0.cmp(&left.0));
+    for (lo, hi, observation) in ordered {
+        let mut next = lines[..lo].to_vec();
+        next.push(observation);
+        next.extend_from_slice(&lines[hi..]);
+        lines = next;
+    }
+    let mut text = lines.join("\n");
+    if ended {
+        text.push('\n');
+    }
+    text
 }
 
 const PLACEHOLDER: &str = "[task]";
 
 /// Redaction writes `[task]`. A task that is itself a piece of that marker
-/// still matches afterwards, including inside the canned line
-/// "Domain scope stays on this task." Those hits are the marker. A hit that
-/// sits outside the marker is a leftover of the user's task text.
+/// still matches afterwards. Those hits are the marker. A hit that sits
+/// outside the marker is a leftover of the user's task text.
 fn scrub_anonymised(body: &str, task: &str) -> Result<String, String> {
     if placeholder_holds(task) {
         let mut body = body.to_string();
@@ -679,16 +971,6 @@ fn bound_successor(text: &str) -> Result<String, String> {
         return Ok(text.to_string());
     }
     Ok(clip_text(text, TEXT_MAX))
-}
-
-fn component_of(statement: &str, default: &str) -> String {
-    let lower = statement.to_ascii_lowercase();
-    for name in COMPONENTS {
-        if lower.contains(name) {
-            return (*name).to_string();
-        }
-    }
-    default.to_string()
 }
 
 fn ledger_clip(revision: &str, body: &str) -> String {

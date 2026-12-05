@@ -495,13 +495,17 @@ fn seal_contrast(run:&mut Json){
  match crate::two_level::contrast_step(std::path::Path::new(&root),&input){
   Ok(step)=>{
    put(run,"model_compose",get(run,"composition").clone());
-   put(run,"composition",s(&step.successor));
    put(run,"contrast_successor",s(&step.successor));
+   put(run,"contrast_decision",s(&step.decision));
    put(run,"two_level_report",s(&step.report));
    put(run,"deliverable",s(&step.deliverable));
    put(run,"reflection",s(&step.reflection));
    put(run,"invariant",s(&step.invariant));
    put(run,"domain_scope",s(&step.domain_scope));
+   match step.decision.as_str(){
+    "merge"|"adopt"|"revised"=>put(run,"composition",s(&step.successor)),
+    _=>{}
+   }
   }
   Err(error)=>put(run,"two_level_report",s(&error)),
  }
@@ -1482,6 +1486,7 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
    put(run,"composition",s(&incumbent));
    put(run,"incumbent_kept",Bool(true));
    put(run,"round_note",s("incumbent kept because no candidate was admissible"));
+   put(run,"two_level_report",s(&error));
    return Ok(());
   }
  }};
@@ -1517,32 +1522,17 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
  let winner=judged.iter().position(|item|item.admissible);
  let root_ref=git.as_ref();
  let slots=RoundSlots{root:root_ref};
+ let mut git_base=None;
+ let mut git_recorded=None;
  if let Some(root)=root_ref{
-  let recorded=if !text(run,"source_digest").is_empty(){Ok(text(run,"source_digest"))}else{crate::rrsi::recorded_source(root)};
+  git_recorded=Some(if !text(run,"source_digest").is_empty(){Ok(text(run,"source_digest"))}else{crate::rrsi::recorded_source(root)});
   match crate::rrsi::incumbent_base(root){
    Ok(base)=>{
+    git_base=Some(base.clone());
     for (index,item) in judged.iter_mut().enumerate(){
      match crate::rrsi::commit_candidate(root,index,&item.reply,&base){
       Ok(digest)=>item.commit=digest,
       Err(error)=>refuse_pool(item,"commit_candidate",&error,false),
-     }
-    }
-    if let Some(index)=winner{
-     if judged[index].admissible&&!judged[index].commit.is_empty(){
-      match crate::rrsi::fast_forward_evolve(root,&judged[index].commit){
-       Ok(())=>{
-        let reply=judged[index].reply.clone();
-        let applied=match &recorded{
-         Ok(digest)=>crate::rrsi::apply_accepted(root,&reply,digest),
-         Err(error)=>Err(error.clone()),
-        };
-        match applied{
-         Ok(())=>judged[index].branch=crate::rrsi::EVOLVE_BRANCH.into(),
-         Err(error)=>refuse_pool(&mut judged[index],"apply_accepted",&error,true),
-        }
-       }
-       Err(error)=>refuse_pool(&mut judged[index],"fast_forward_evolve",&error,true),
-      }
      }
     }
    }
@@ -1561,14 +1551,113 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
   }
   push_pool_row(run,&row,&incumbent,round as usize);
  }
- let adopted=winner.filter(|&index| judged[index].admissible&&judged[index].branch==crate::rrsi::EVOLVE_BRANCH);
- if let Some(index)=adopted{put(run,"selected_score",judged[index].score.clone());}
- let kept=if let Some(index)=adopted{judged[index].reply.clone()}else{incumbent.clone()};
- put(run,"composition",s(&kept));
- put(run,"incumbent_kept",Bool(adopted.is_none()));
- let note=if let Some(index)=adopted{format!("kept candidate {index}")}else{"incumbent kept because no candidate was admissible".into()};
- put(run,"round_note",s(&note));
+ if let Some(index)=winner{
+  if judged[index].admissible{put(run,"selected_score",judged[index].score.clone());}
+ }
+ hold_composition(run,&incumbent,&judged,git.as_ref(),git_base.as_deref(),git_recorded.as_ref());
  Ok(())
+}
+fn hold_composition(run:&mut Json,incumbent:&str,judged:&[PoolJudgement],git:Option<&crate::rrsi::GitRoot>,base:Option<&str>,recorded:Option<&std::result::Result<String,String>>){
+ let task=text(run,"task");
+ let mut hits=Vec::new();
+ let mut notes=Vec::new();
+ for (index,item) in judged.iter().enumerate(){
+  if item.early{continue;}
+  let input=crate::two_level::Input{task:task.clone(),incumbent:incumbent.to_string(),baseline:incumbent.to_string(),probe:item.reply.clone(),invariants:Vec::new(),domains:Vec::new()};
+  match crate::two_level::cited_pair(&input){
+   Ok(cited)=>{
+    notes.push(format!("pool candidate {index} decision {}",cited.decision));
+    let changes=cited.successor!=incumbent && matches!(cited.decision.as_str(),"merge"|"adopt"|"revised");
+    hits.push((index,cited.decision,cited.successor,cited.report,changes));
+   }
+   Err(error)=>notes.push(format!("pool candidate {index} contrast error {error}")),
+  }
+ }
+ let mut distinct=Vec::new();
+ for hit in hits.iter().filter(|hit|hit.4){
+  if !distinct.iter().any(|seen: &String| seen==&hit.2){distinct.push(hit.2.clone());}
+ }
+ let (mut composition,decision,source,mut kept)=if distinct.len()==1{
+  let hit=hits.iter().find(|item|item.4&&item.2==distinct[0]).unwrap();
+  (hit.2.clone(),hit.1.clone(),Some(hit.0),false)
+ }else if distinct.len()>1{
+  notes.push("passed count did not break the cited tie".into());
+  (incumbent.to_string(),"preserve".into(),None,true)
+ }else if let Some(hit)=hits.iter().find(|item|item.1=="revised"){
+  (incumbent.to_string(),hit.1.clone(),Some(hit.0),true)
+ }else{
+  (incumbent.to_string(),"preserve".into(),None,true)
+ };
+ if !kept && composition!=incumbent{
+  let records=crate::rrsi::records_of(&text(run,"edit_ledger")).unwrap_or_default();
+  let clean=match critic_against(run,&records,incumbent,&composition){
+   Ok(critic)=>!critic.refused,
+   Err(_)=>false,
+  };
+  if !clean{
+   composition=incumbent.to_string();
+   kept=true;
+   notes.push("cited text refused by the leakage screen".into());
+  }else if let (Some(root),Some(base))= (git,base){
+   let slot=judged.len();
+   if slot<crate::rrsi::WORKTREE_MAX{
+    match crate::rrsi::commit_candidate(root,slot,&composition,base){
+     Ok(digest)=>{
+      match crate::rrsi::fast_forward_evolve(root,&digest){
+       Ok(())=>{
+        let applied=match recorded{
+         Some(Ok(source))=>crate::rrsi::apply_accepted(root,&composition,source),
+         Some(Err(error))=>Err(error.clone()),
+         None=>Err("source digest absent".into()),
+        };
+        match applied{
+         Ok(())=>notes.push("cited text applied".into()),
+         Err(error)=>{
+          composition=incumbent.to_string();
+          kept=true;
+          notes.push(format!("apply_accepted kept the incumbent: {error}"));
+         }
+        }
+       }
+       Err(error)=>{
+        composition=incumbent.to_string();
+        kept=true;
+        notes.push(format!("fast_forward_evolve kept the incumbent: {error}"));
+       }
+      }
+     }
+     Err(error)=>{
+      composition=incumbent.to_string();
+      kept=true;
+      notes.push(format!("commit_candidate kept the incumbent: {error}"));
+     }
+    }
+   }
+  }
+ }
+ let report=hits.iter().find(|hit|source==Some(hit.0)).map(|hit|hit.3.clone()).unwrap_or_default();
+ let mut stored=if report.is_empty(){String::new()}else{report};
+ if !stored.is_empty(){stored.push('\n');}
+ stored.push_str(&notes.join("\n"));
+ if !stored.is_empty(){stored.push('\n');}
+ stored.push_str("passed count not used");
+ if let Some(index)=source{
+  stored.push_str(&format!("\npool source {index}"));
+ }else{
+  stored.push_str("\npool source none");
+ }
+ put(run,"composition",s(&composition));
+ put(run,"incumbent_kept",Bool(kept));
+ put(run,"contrast_decision",s(&decision));
+ put(run,"two_level_report",s(&stored));
+ let note=if kept{
+  "incumbent kept; passed count not used".to_string()
+ }else if let Some(index)=source{
+  format!("cited {decision} from pool source {index}; passed count not used")
+ }else{
+  format!("cited {decision}; passed count not used")
+ };
+ put(run,"round_note",s(&note));
 }
 fn judged_acceptance(run:&Json,reference:&Json,selected:&Json,reply:&str,prior:&str,floor:u64,cost_before:Option<u64>,cost_after:Option<u64>,records:&[Json])->Json{
  let (component,claim,body)=declared_edit(reply);

@@ -2033,14 +2033,27 @@ fn path_text(path: &Path) -> Result<String> {
     Ok(text.to_string())
 }
 
+/// Git on Windows rejects the `\\?\` prefix that `canonicalize` emits.
+/// The recorded workspace path stays canonical. Only the spelling handed to git changes.
+fn git_visible(path: &Path) -> Result<String> {
+    let text = path_text(path)?;
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return Ok(format!(r"\\{}", rest));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return Ok(rest.to_string());
+    }
+    Ok(text)
+}
+
 fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::execution::BoundedOutput> {
     let hooks = git_dir.join("rllm-empty-hooks");
     fs::create_dir_all(&hooks).map_err(|error| error.to_string())?;
     let mut full = vec![
         "--git-dir".to_string(),
-        path_text(git_dir)?,
+        git_visible(git_dir)?,
         "--work-tree".to_string(),
-        path_text(work_tree)?,
+        git_visible(work_tree)?,
         "-c".into(),
         "safe.directory=*".into(),
         "-c".into(),
@@ -2050,7 +2063,7 @@ fn git_run(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<super::exe
         "-c".into(),
         "commit.gpgsign=false".into(),
         "-c".into(),
-        format!("core.hooksPath={}", path_text(&hooks)?),
+        format!("core.hooksPath={}", git_visible(&hooks)?),
     ];
     full.extend(args.iter().copied().map(str::to_string));
     let output = super::execution::bounded_process(
@@ -2214,7 +2227,7 @@ fn rllm_worktree_count(root: &GitRoot) -> Result<usize> {
     let mut count = 0usize;
     for line in output.stdout.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
-            if path.contains(".rllm-worktrees/") {
+            if path.contains(".rllm-worktrees/") || path.contains(r".rllm-worktrees\") {
                 count += 1;
             }
         }
@@ -2229,7 +2242,7 @@ fn remove_slot(root: &GitRoot, path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.to_string()),
     }
-    let shown = path_text(path)?;
+    let shown = git_visible(path)?;
     let _ = git_run(&root.git_dir, &root.workspace, &["worktree", "remove", "--force", &shown])?;
     if path.exists() {
         fs::remove_dir_all(path).map_err(|error| error.to_string())?;
@@ -2289,7 +2302,7 @@ pub(crate) fn commit_candidate(root: &GitRoot, slot: usize, body: &str, base: &s
         return Err(format!("refusing to create more than {WORKTREE_MAX} worktrees"));
     }
     fs::create_dir_all(root.workspace.join(".rllm-worktrees")).map_err(|error| error.to_string())?;
-    let shown = path_text(&path)?;
+    let shown = git_visible(&path)?;
     let created = commit_in_slot(root, &path, &shown, body, base);
     if created.is_err() {
         let _ = remove_slot(root, &path);
