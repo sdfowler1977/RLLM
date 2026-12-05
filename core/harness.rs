@@ -1,6 +1,6 @@
 //! User-owned agent configuration and bounded request orchestration.
 use super::*;
-const TOOLS:&[&str]=&["service","delegate","list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
+pub(super) const TOOLS:&[&str]=&["service","delegate","list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
 pub(super) fn known_tool(name:&str)->bool{name=="rea"||TOOLS.contains(&name)}
 // Names added in this process sit beside TOOLS. The static list is never rewritten.
 fn added_slots()->&'static std::sync::Mutex<Vec<String>>{
@@ -1208,6 +1208,7 @@ pub(super) fn parent_request_images(st:&Json)->Result<Vec<Json>>{
  else{let c=chat(st);let skip=mcp_history::summary_count(&c);for message in array(&c,"messages").into_iter().skip(skip){images.extend(crate::attachments::images(&message)?);}}
  let wrapper=obj(vec![("role",s("user")),("content",s("")),("attachments",Arr(images))]);crate::attachments::encoded_bytes(&[wrapper.clone()])?;crate::attachments::images(&wrapper)
 }
+fn observed_brief(run:&Json)->String{let stored=text(run,"trace_brief");if stored.is_empty(){super::trace_reader::produce(run).0}else{stored}}
 pub(super) fn request_messages(st:&Json,mut messages:Vec<Json>)->Result<Vec<Json>>{
  let agent=if get(st,"task_run")==&Null{active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};
  let run=get(st,"task_run");let mode=text(run,"mode");
@@ -1251,8 +1252,8 @@ pub(super) fn request_messages(st:&Json,mut messages:Vec<Json>)->Result<Vec<Json
  let mut prompt=match phase.as_str(){
  "compact"=>"Summarize the supplied original transcript messages, preserving their roles, source content and recorded decisions.".into(),
  "baseline"|"delegate"|"probe"|"verify"=>task,
- "propose"=>format!("Propose improved agent instructions for the task below, using the baseline and measured evidence. Return only the proposed instructions, at most 16000 characters. Use the baseline and observed evidence to formulate the candidate.\nTASK: {task}\nBASELINE: {contrast}\nOBSERVATIONS: {}\nCURRENT INSTRUCTIONS: {}",obj(vec![("requests",get(run,"observations").clone()),("tools",get(run,"tool_evidence").clone()),("question_evidence",inquiry::phase_evidence(st))]).string(),instructions),
- "compose"=>format!("Compare baseline and candidate probe on the same task. Produce improved agent instructions only, at most 16000 characters. Compare the actual observations and preserve current tool permissions.\nTASK: {task}\nBASELINE: {contrast}\nCANDIDATE INSTRUCTIONS: {}\nPROBE: {}\nOBSERVATIONS: {}",text(run,"candidate"),text(run,"probe"),obj(vec![("requests",get(run,"observations").clone()),("tools",get(run,"tool_evidence").clone()),("question_evidence",inquiry::phase_evidence(st))]).string()),
+ "propose"=>format!("Propose improved agent instructions for the task below, using the baseline and measured evidence. Return only the proposed instructions, at most 16000 characters. Use the baseline and observed evidence to formulate the candidate.\nTASK: {task}\nBASELINE: {contrast}\nOBSERVATIONS:\n{}\nCURRENT INSTRUCTIONS: {}",observed_brief(run),instructions),
+ "compose"=>format!("Compare baseline and candidate probe on the same task. Produce improved agent instructions only, at most 16000 characters. Compare the actual observations and preserve current tool permissions.\nTASK: {task}\nBASELINE: {contrast}\nCANDIDATE INSTRUCTIONS: {}\nPROBE: {}\nOBSERVATIONS:\n{}",text(run,"candidate"),text(run,"probe"),observed_brief(run)),
  _=>return Err("Unknown task phase".into())};
  if mode=="refine"&&matches!(phase.as_str(),"propose"|"compose"){
   if get(run,"baseline_score")!=&Null{prompt.push_str(&format!("\nAPP RESPONSE CHECK OUTCOMES\n{}\nUse partial progress to target the next rewrite. Reserve completion for all required checks.",improvement::refinement_summary(run)));}
@@ -1264,7 +1265,7 @@ pub(super) fn request_messages(st:&Json,mut messages:Vec<Json>)->Result<Vec<Json
  let mut messages=vec![obj(vec![("role",s("system")),("content",s(&system))]),obj(vec![("role",s("user")),("content",s(&prompt))])];
  if phase=="compact"{for mut original in array(&chat(st),"messages").into_iter().take(number(run,"count")){mcp_history::project(&mut original);let images=crate::attachments::images(&original)?;let mut item=obj(vec![("role",s("user")),("content",s(&format!("Original {} message:\n{}",text(&original,"role"),text(&original,"content"))))]);if !images.is_empty(){put(&mut item,"attachments",Arr(images));}messages.push(item);}}
  else if !array(run,"attachments").is_empty(){put(&mut messages[1],"attachments",Arr(array(run,"attachments")));}
- messages.extend(array(run,"tool_trail"));crate::attachments::encoded_bytes(&messages)?;Ok(messages)
+ if phase!="propose"&&phase!="compose"{messages.extend(array(run,"tool_trail"));}crate::attachments::encoded_bytes(&messages)?;Ok(messages)
 }
 #[cfg(not(target_os = "android"))]
 fn dispatch_rea(st:&mut Json,reply:&str)->Result<Option<Json>>{

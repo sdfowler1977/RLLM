@@ -788,7 +788,6 @@ pub(super) fn refinement_summary(run: &Json) -> String {
         rows.push(format!("Out-of-distribution scoring pass failed: {}", text(run, "ood_error")));
     }
     rows.extend(ledger_cost_formulas(run));
-    rows.push(live_prompt_files(run));
     rows.join("\n")
 }
 
