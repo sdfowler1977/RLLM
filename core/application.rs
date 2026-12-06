@@ -1667,6 +1667,13 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         let tools = harness::available_tools(st, &active);
         super::provider_calls::declare_task_chat(&mut body, &tools, shell_offered)?;
         super::provider_calls::project_task_chat(&mut body, &messages, &index.to_string())?;
+    } else if !hosted && !responses && text(get(st,"task_run"),"phase")=="parallel_lane" {
+        // A parallel lane declares its permitted web operations natively when the
+        // selected connection speaks aicore with reported function calling. The
+        // lane prompt carries the matching wait-for-results contract from the
+        // same gate, so the declared wire tools and the prompt never disagree.
+        let tools=harness::lane_native_web_tools(st,&active);
+        if !tools.is_empty() { super::provider_calls::declare(&mut body,&protocol,&tools)?; }
     } else if !hosted && !responses && text(&p,"tool_format")=="structured"&&tool_format::proposal_phase(st){
         let mut tools=harness::available_tools(st,&active);
         tools.sort();tools.dedup();
@@ -2133,14 +2140,15 @@ fn parallel_network(st: &mut Json, original: &Json, inputs: &Json, bytes: &[u8])
     }
     if purpose == "model" && crate::verifier::expects_model(st) {
         put(st, "stream_text", Null);
-        let (reply, failure) = match network::decoded(bytes) {
+        let (reply, proposal, failure) = match network::decoded(bytes) {
             Ok((status, body)) if (200..300).contains(&status) => match super::provider::reply(&text(st, "request_protocol"), &body) {
-                Ok(reply) if !reply.text.trim().is_empty() => (Some(reply.text), None),
-                Ok(_) => (None, Some("empty reply".to_string())),
-                Err(error) => (None, Some(error)),
+                Ok(reply) if reply.proposal.is_some() => (None, reply.proposal, None),
+                Ok(reply) if !reply.text.trim().is_empty() => (Some(reply.text), None, None),
+                Ok(_) => (None, None, Some("empty reply".to_string())),
+                Err(error) => (None, None, Some(error)),
             },
-            Ok((status, _)) => (None, Some(format!("HTTP {status}"))),
-            Err(error) => (None, Some(error)),
+            Ok((status, _)) => (None, None, Some(format!("HTTP {status}"))),
+            Err(error) => (None, None, Some(error)),
         };
         let effect = if let Some(error) = failure {
             if let Some(next) = failover_unavailable_model(st, original, inputs, "network_result", &error)? {
@@ -2148,6 +2156,9 @@ fn parallel_network(st: &mut Json, original: &Json, inputs: &Json, bytes: &[u8])
             }
             put(st, "parallel_model_request", Null);
             crate::verifier::on_failure(st, &parallel_failure_inputs("model", &error))?
+        } else if let Some(proposal) = proposal {
+            put(st, "parallel_model_request", Null);
+            crate::verifier::on_model_proposal(st, &proposal)?
         } else if let Some(reply) = reply {
             put(st, "parallel_model_request", Null);
             crate::verifier::on_model(st, &reply)?
