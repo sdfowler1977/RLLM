@@ -16,10 +16,12 @@ struct Flow{target:Target,binding:String,csrf:String,verifier:String,redirect:St
 static FLOWS:OnceLock<Mutex<BTreeMap<String,Flow>>>=OnceLock::new();
 static RENEWALS:OnceLock<Mutex<BTreeMap<String,(String,Instant)>>>=OnceLock::new();
 static LOOPBACK:OnceLock<Mutex<BTreeMap<String,String>>>=OnceLock::new();
+static LISTENERS:OnceLock<Mutex<BTreeMap<String,u16>>>=OnceLock::new();
 const GROK_CLIENT:&str="b1a00492-073a-47ea-816f-4c329264a828";
 pub(crate) fn is_grok(p:&Json)->bool{text(get(p,"oauth"),"client_id")==GROK_CLIENT||text(get(p,"oauth"),"provider")=="xai"}
 fn flows()->&'static Mutex<BTreeMap<String,Flow>>{FLOWS.get_or_init(||Mutex::new(BTreeMap::new()))}
 fn loopback_returns()->&'static Mutex<BTreeMap<String,String>>{LOOPBACK.get_or_init(||Mutex::new(BTreeMap::new()))}
+fn listeners()->&'static Mutex<BTreeMap<String,u16>>{LISTENERS.get_or_init(||Mutex::new(BTreeMap::new()))}
 fn epoch()->Result<u64>{SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs()).map_err(|_|"System clock is before the supported epoch".into())}
 fn secret()->Result<String>{let bytes=crate::state_crypto::random_bytes(32).map_err(|_| "Secure authorization randomness is unavailable".to_string())?;Ok(network::b64(&bytes).trim_end_matches('=').replace('+',"-").replace('/',"_"))}
 fn challenge(verifier:&str)->Result<String>{let hex=harness_rules::sha256(verifier.as_bytes());let bytes=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).map_err(|_|"Authorization digest failed".to_string())).collect::<Result<Vec<_>>>()?;Ok(network::b64(&bytes).trim_end_matches('=').replace('+',"-").replace('/',"_"))}
@@ -98,13 +100,39 @@ pub(crate) fn model_headers(p:&Json)->Vec<(String,String)>{
 }
 pub(super) fn reconcile(st:&mut Json,action:&str){let ticket=owner(st);if ticket.is_empty(){return;}let valid=flows().lock().ok().and_then(|held|held.get(&ticket).map(|f|(f.target,f.binding.clone(),f.phase.clone(),f.created.elapsed(),f.device.as_ref().is_some_and(|d|d.expired()))));let Some((index,bound,phase,age,expired))=valid else{put(st,"oauth_expected",Null);return};let changed=current(st,index).map(|p|flow_binding(st,index,&p)!=bound).unwrap_or(true);if changed||expired||age>Duration::from_secs(600)||["cancel","oauth_cancel"].contains(&action)||((phase=="browser"||phase=="device_wait")&&(boolean(st,"busy")||text(st,"dialog")!=if phase=="browser"{"oauth_wait"}else{"oauth_device"})){interrupt(st);}}
 pub(super) fn prepare_resume(st:&mut Json){if text(get(st,"oauth_expected"),"phase")=="device_wait"{return;}let pending=get(st,"oauth_pending").clone();let expected=get(st,"oauth_expected").clone();interrupt(st);if text(&pending,"phase")=="browser"&&text(&expected,"phase")=="browser"&&text(&pending,"ticket")==text(&expected,"ticket"){put(st,"oauth_pending",pending);}}
+// A pending browser sign-in is restored only for the destination it was
+// started for. The loopback case carries the port the browser was sent to, so
+// the same listener is revived and the pending sign-in can still be finished.
+fn restore_pending(st:&mut Json,index:Target,bound:String,pending:&Json,age:u64,loopback:bool)->Result<()>{
+ let ticket=text(pending,"ticket");let csrf=text(pending,"csrf");let verifier=text(pending,"verifier");let redirect=text(pending,"redirect");
+ let mut held=flows().lock().map_err(|_|"Authorization is unavailable")?;held.retain(|_,f|f.created.elapsed()<Duration::from_secs(600));if held.len()>=4{return Err("Authorization sessions are occupied".into());}held.insert(ticket.clone(),Flow{target:index,binding:bound,csrf,verifier,redirect,phase:"browser".into(),refresh:false,model:None,context:String::new(),dialog:s("oauth_settings"),created:Instant::now().checked_sub(Duration::from_secs(age)).ok_or("Pending authorization age is invalid")?,device:None,request:String::new(),loopback});drop(held);select_target(st,index);put(st,"oauth_expected",obj(vec![("ticket",s(&ticket)),("phase",s("browser"))]));put(st,"dialog",s("oauth_wait"));put(st,"notice",s("Pending sign-in restored; complete its matching browser return or cancel authorization"));Ok(())
+}
+// A loopback record names the port the browser was given. Rebinding that port
+// is what makes the pending sign-in resumable after a restart. A record with
+// no port is not a loopback one and keeps the existing scheme return path.
+fn recover_loopback(st:&mut Json,pending:&Json)->Option<Result<()>>{
+ let port=match get(pending,"port"){
+  Null=>return None,
+  Num(value)|Str(value)=>match value.parse::<u16>(){Ok(0)=>return None,Ok(port)=>port,Err(_)=>return Some(Err("Pending authorization port is invalid".into()))},
+  _=>return Some(Err("Pending authorization port is invalid".into())),
+ };
+ Some((||->Result<()>{
+  if pending.string().len()>4096||text(pending,"phase")!="browser"{return Err("Pending authorization is invalid".into());}let ticket=text(pending,"ticket");let csrf=text(pending,"csrf");let verifier=text(pending,"verifier");for value in [&ticket,&csrf,&verifier]{if value.len()!=43||!value.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)){return Err("Pending authorization proof is invalid".into());}}
+  let age=epoch()?.checked_sub(number(pending,"created")as u64).filter(|age|*age<600).ok_or("Pending authorization expired")?;let index=Target::recover(pending)?;let p=current(st,index)?;configuration(get(&p,"oauth"))?;let bound=flow_binding(st,index,&p);if text(pending,"binding")!=bound||text(pending,"redirect")!=loopback_uri(port){return Err("Pending authorization destination changed".into());}
+  // A listener that already serves this ticket keeps the port it holds.
+  let live=listeners().lock().ok().and_then(|map|map.get(&ticket).copied());
+  if live!=Some(port){spawn_loopback(&ticket,Some(port))?;}
+  restore_pending(st,index,bound,pending,age,true)
+ })())
+}
 pub(super) fn recover(st:&mut Json){
  device_authorization::recover(st);
  let pending=get(st,"oauth_pending").clone();if pending==Null{return;}
+ if let Some(outcome)=recover_loopback(st,&pending){if let Err(reason)=outcome{interrupt(st);put(st,"dialog",s("oauth_settings"));put(st,"notice",s(&format!("{reason}; start sign-in again. Existing credentials were retained.")));}return;}
  let restored=(||->Result<()>{
   if pending.string().len()>4096||text(&pending,"phase")!="browser"{return Err("Pending authorization is invalid".into());}let ticket=text(&pending,"ticket");let csrf=text(&pending,"csrf");let verifier=text(&pending,"verifier");for value in [&ticket,&csrf,&verifier]{if value.len()!=43||!value.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)){return Err("Pending authorization proof is invalid".into());}}
   let age=epoch()?.checked_sub(number(&pending,"created")as u64).filter(|age|*age<600).ok_or("Pending authorization expired")?;let index=Target::recover(&pending)?;let p=current(st,index)?;configuration(get(&p,"oauth"))?;let bound=flow_binding(st,index,&p);if text(&pending,"binding")!=bound||text(&pending,"redirect")!=redirect(st)?{return Err("Pending authorization destination changed".into());}
-  let mut held=flows().lock().map_err(|_|"Authorization is unavailable")?;held.retain(|_,f|f.created.elapsed()<Duration::from_secs(600));if held.len()>=4{return Err("Authorization sessions are occupied".into());}held.insert(ticket.clone(),Flow{target:index,binding:bound,csrf,verifier,redirect:text(&pending,"redirect"),phase:"browser".into(),refresh:false,model:None,context:String::new(),dialog:s("oauth_settings"),created:Instant::now().checked_sub(Duration::from_secs(age)).ok_or("Pending authorization age is invalid")?,device:None,request:String::new(),loopback:false});drop(held);select_target(st,index);put(st,"oauth_expected",obj(vec![("ticket",s(&ticket)),("phase",s("browser"))]));put(st,"dialog",s("oauth_wait"));put(st,"notice",s("Pending sign-in restored; complete its matching browser return or cancel authorization"));Ok(())
+  restore_pending(st,index,bound,&pending,age,false)?;Ok(())
  })();if let Err(reason)=restored{interrupt(st);put(st,"dialog",s("oauth_settings"));put(st,"notice",s(&format!("{reason}; start sign-in again. Existing credentials were retained.")));}
 }
 fn token_request(st:&mut Json,ticket:&str,cfg:&Json,fields:Vec<(&str,String)>)->Result<Json>{
@@ -155,12 +183,18 @@ fn ensure_grok(st:&mut Json)->Result<usize>{
  };
  put(st,"profiles",Arr(list));select_primary(st,index)?;select_target(st,Target::Model(index));put(st,"form_inputs",Null);put(st,"capability_mode",s("assisted"));Ok(index)
 }
-fn spawn_loopback(ticket:&str)->Result<String>{
- let listener=std::net::TcpListener::bind("127.0.0.1:0").map_err(|e|format!("Loopback sign-in could not start: {e}"))?;
+// The browser returns to a local port the product owns. That port is part of the
+// redirect the authorization server was given, so a resumed sign-in revives the
+// same port instead of leaving the browser aimed at a listener that is gone.
+fn loopback_uri(port:u16)->String{format!("http://127.0.0.1:{port}/callback")}
+fn spawn_loopback(ticket:&str,port:Option<u16>)->Result<u16>{
+ let address=match port{Some(value)=>format!("127.0.0.1:{value}"),None=>"127.0.0.1:0".into()};
+ let listener=std::net::TcpListener::bind(&address).map_err(|e|format!("Loopback sign-in could not start: {e}"))?;
  listener.set_nonblocking(true).map_err(|e|format!("Loopback sign-in could not start: {e}"))?;
  let port=listener.local_addr().map_err(|e|format!("Loopback sign-in could not start: {e}"))?.port();
  if let Ok(mut map)=loopback_returns().lock(){if map.len()>=8{map.clear();}}
  let ticket=ticket.to_string();
+ if let Ok(mut map)=listeners().lock(){map.insert(ticket.clone(),port);}
  std::thread::Builder::new().name("rllm-oauth-loopback".into()).spawn(move||{
   let deadline=Instant::now()+Duration::from_secs(600);let mut accepted=None;
   while Instant::now()<deadline{
@@ -170,17 +204,18 @@ fn spawn_loopback(ticket:&str)->Result<String>{
     Err(_)=>break,
    }
   }
-  let Some(mut stream)=accepted else{return;};
+  let Some(mut stream)=accepted else{if let Ok(mut map)=listeners().lock(){map.remove(&ticket);}return;};
   let _=stream.set_read_timeout(Some(Duration::from_secs(5)));let _=stream.set_write_timeout(Some(Duration::from_secs(5)));
   let mut buf=[0u8;8192];let mut n=0usize;
   while n<buf.len(){match stream.read(&mut buf[n..]){Ok(0)=>break,Ok(k)=>{n+=k;if buf[..n].windows(4).any(|w|w==b"\r\n\r\n"){break;}},Err(_)=>break,}}
   let head=String::from_utf8_lossy(&buf[..n]);let request=head.lines().next().unwrap_or("");let target=request.split_whitespace().nth(1).unwrap_or("");
-  if request.starts_with("GET ")&&target.starts_with("/callback?")&&target.len()<=4096&&!target.contains('#'){if let Ok(mut map)=loopback_returns().lock(){map.insert(ticket,format!("http://127.0.0.1:{port}{target}"));}}
+  if request.starts_with("GET ")&&target.starts_with("/callback?")&&target.len()<=4096&&!target.contains('#'){if let Ok(mut map)=loopback_returns().lock(){map.insert(ticket.clone(),format!("http://127.0.0.1:{port}{target}"));}}
   let body="<!DOCTYPE html><html><body><p>Return to RLLM. This window can be closed.</p></body></html>";
   let resp=format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
   let _=stream.write_all(resp.as_bytes());
+  if let Ok(mut map)=listeners().lock(){map.remove(&ticket);}
  }).map_err(|e|format!("Loopback sign-in could not start: {e}"))?;
- Ok(format!("http://127.0.0.1:{port}/callback"))
+ Ok(port)
 }
 pub(super) fn handles(a:&str,input:&Json)->bool{callback(a,input)||["storage_oauth_settings","oauth_settings","oauth_save","oauth_sign_in","oauth_refresh","oauth_cancel","oauth_key_mode","oauth_device_start","oauth_device_poll","oauth_device_open","oauth_grok","oauth_loopback_finish"].contains(&a)}
 pub(super) fn event(st:&mut Json,a:&str,input:&Json)->Result<Json>{
@@ -206,8 +241,13 @@ pub(super) fn event(st:&mut Json,a:&str,input:&Json)->Result<Json>{
    held.insert(ticket.clone(),Flow{target:index,binding:flow_binding(st,index,&p),csrf:csrf.clone(),verifier:verifier.clone(),redirect:redirect.clone(),phase:if refresh{"token"}else if device{"device_request"}else{"browser"}.into(),refresh,model:None,context:String::new(),dialog:get(st,"dialog").clone(),created:Instant::now(),device:if device{Some(device_authorization::Device::new())}else{None},request:String::new(),loopback:use_loopback});drop(held);
    if device{return token_request(st,&ticket,cfg,vec![("client_id",text(cfg,"client_id")),("scope",text(cfg,"scope"))]);}
    if refresh{return token_request(st,&ticket,cfg,vec![("grant_type","refresh_token".into()),("refresh_token",text(get(&p,"oauth_tokens"),"refresh_token")),("client_id",text(cfg,"client_id"))]);}
-   let redirect=if use_loopback{match spawn_loopback(&ticket){Ok(value)=>{flows().lock().map_err(|_|"Authorization is unavailable")?.get_mut(&ticket).ok_or("Authorization session expired")?.redirect=value.clone();value}Err(error)=>{if let Ok(mut held)=flows().lock(){held.remove(&ticket);}return Err(error);}}}else{redirect};
-   if !use_loopback{put(st,"oauth_pending",obj(vec![("phase",s("browser")),("ticket",s(&ticket)),("target",s(index.kind())),("index",index.pending_index()),("binding",s(&flow_binding(st,index,&p))),("csrf",s(&csrf)),("verifier",s(&verifier)),("redirect",s(&redirect)),("created",Num(epoch()?.to_string()))]));}
+   let mut port=0u16;
+   let redirect=if use_loopback{match spawn_loopback(&ticket,None){Ok(value)=>{port=value;let uri=loopback_uri(value);flows().lock().map_err(|_|"Authorization is unavailable")?.get_mut(&ticket).ok_or("Authorization session expired")?.redirect=uri.clone();uri}Err(error)=>{if let Ok(mut held)=flows().lock(){held.remove(&ticket);}return Err(error);}}}else{redirect};
+   // The pending record is what a restarted host reads back. A loopback sign-in
+   // keeps the bound port in it, because the browser was sent to that port.
+   let mut pending=obj(vec![("phase",s("browser")),("ticket",s(&ticket)),("target",s(index.kind())),("index",index.pending_index()),("binding",s(&flow_binding(st,index,&p))),("csrf",s(&csrf)),("verifier",s(&verifier)),("redirect",s(&redirect)),("created",Num(epoch()?.to_string()))]);
+   if port>0{put(&mut pending,"port",Num(port.to_string()));}
+   put(st,"oauth_pending",pending);
    let mut url=text(cfg,"authorization_endpoint");let separator=if url.contains('?'){"&"}else{"?"};url.push_str(separator);let mut fields=vec![("response_type","code".into()),("client_id",text(cfg,"client_id")),("redirect_uri",redirect),("scope",text(cfg,"scope")),("state",csrf),("code_challenge",challenge(&verifier)?),("code_challenge_method","S256".into())];if text(cfg,"provider")=="xai"{fields.push(("nonce",secret()?));fields.push(("referrer","grok-build".into()));}url.push_str(&fields.into_iter().map(|(k,v)|format!("{k}={}",network::encoded(&v))).collect::<Vec<_>>().join("&"));put(st,"oauth_expected",obj(vec![("ticket",s(&ticket)),("phase",s("browser"))]));put(st,"dialog",s("oauth_wait"));return Ok(obj(vec![("kind",s("oauth_browser")),("url",s(&url))]));
   },_=>return Err("Unknown authorization action".into())
  }Ok(Null)
