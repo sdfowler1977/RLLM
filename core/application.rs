@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use super::workspace_command;
-#[path="harness.rs"] mod harness;
+#[path="harness.rs"] pub(super) mod harness;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
 #[path="mcp_image.rs"] mod mcp_image;
@@ -1455,6 +1455,12 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     } else if !hosted && !responses && text(&p,"tool_format")=="structured"&&tool_format::proposal_phase(st){
         let mut tools=harness::available_tools(st,&active);
         tools.sort();tools.dedup();super::provider_calls::declare(&mut body,&protocol,&tools)?;
+    }
+    // The AICore protocol carries typed native web declarations whenever the
+    // active agent permits them, independent of the structured tool format gate.
+    if protocol=="aicore" {
+        let web:Vec<String>=harness::available_tools(st,&active).into_iter().filter(|tool|tool=="web_search"||tool=="web_read").collect();
+        super::provider_calls::declare_web_aicore(&mut body,&web)?;
     }
     generation::apply(&p,&mut body,&messages)?;
     if protocol=="aicore" {
