@@ -21,7 +21,6 @@ mod provider_calls;
 mod hosted_search;
 mod attachments;
 mod generation;
-#[cfg(target_os = "android")]
 mod aicore;
 mod resources;
 mod stream;
@@ -501,12 +500,10 @@ fn request(v: &Json) -> Result<Json> {
     let mut messages = Vec::new();
     let mut system = Vec::new();
     let mut contents = Vec::new();
-    #[cfg(target_os = "android")]
     let mut aicore_roles = Vec::new();
-    #[cfg(target_os = "android")]
     let mut aicore_texts = Vec::new();
-    #[cfg(target_os = "android")]
     let mut aicore_images = Vec::new();
+    let mut aicore_calls = Vec::new();
     for m in source {
         let role = field(m, "role")?;
         let content = field(m, "content")?;
@@ -530,7 +527,6 @@ fn request(v: &Json) -> Result<Json> {
                 ),
                 ("parts", Arr(vec![obj(vec![("text", s(content))])])),
             ]));
-            #[cfg(target_os = "android")]
             if protocol == "aicore" {
                 aicore_roles.push(s(role));
                 aicore_texts.push(s(content));
@@ -541,6 +537,7 @@ fn request(v: &Json) -> Result<Json> {
                     ("bytes", image.get("bytes").unwrap_or(&Null).clone()),
                     ("data", image.get("data").unwrap_or(&Null).clone()),
                 ])).collect()));
+                aicore_calls.push(aicore::row(m)?.unwrap_or(Null));
             }
         }
     }
@@ -575,19 +572,17 @@ fn request(v: &Json) -> Result<Json> {
             }
             Ok(obj(fields))
         }
-        #[cfg(target_os = "android")]
         "aicore" => {
             aicore::encoded_bytes(source)?;
             Ok(obj(vec![
                 ("roles", Arr(aicore_roles)),
                 ("texts", Arr(aicore_texts)),
                 ("images", Arr(aicore_images)),
+                ("calls", Arr(aicore_calls)),
                 ("system_instruction", s(&system.join("\n\n"))),
                 ("generation", obj(vec![])),
             ]))
         }
-        #[cfg(not(target_os = "android"))]
-        "aicore" => Err(provider::AICORE_UNAVAILABLE.into()),
         _ => Err("Unknown API format".into()),
     };
     let mut body = body_result?;
