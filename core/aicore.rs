@@ -204,6 +204,7 @@ pub fn declare_web_tools(body: &mut Json, available: &[String]) -> Result<()> {
     let mut tools = body.get("tools").and_then(Json::array).cloned().unwrap_or_default();
     let mut add = |name: &str, description: &str, permission: &str, argument: &str| {
         if !available.iter().any(|tool| tool == permission) { return; }
+        if tools.iter().any(|entry| entry.get("function").and_then(|function| function.get("name")).ok().and_then(|value| value.text().ok()) == Some(name)) { return; }
         let parameters = obj(vec![
             ("type", s("object")),
             ("properties", obj(vec![(argument, obj(vec![("type", s("string")), ("description", s(description))]))])),
