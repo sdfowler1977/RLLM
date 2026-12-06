@@ -2313,7 +2313,38 @@ fn commit_in_slot(root: &GitRoot, path: &Path, shown: &str, body: &str, base: &s
     if !commit_hex(&digest) {
         return Err("candidate commit digest is not hexadecimal".into());
     }
+    let judged = harness_body_id(&work_git, path)?;
+    let committed = committed_harness_id(&work_git, path, &digest)?;
+    if judged != committed {
+        return Err("candidate commit does not carry the judged harness bytes".into());
+    }
     Ok(digest)
+}
+
+/// The object id the written body has when git stores it unchanged.
+fn harness_body_id(work_git: &Path, work_tree: &Path) -> Result<String> {
+    let output = git_ok(work_git, work_tree, &["hash-object", "--no-filters", "--", HARNESS_FILE])?;
+    let id = output.stdout.trim().to_string();
+    if !commit_hex(&id) {
+        return Err("candidate harness object id is not hexadecimal".into());
+    }
+    Ok(id)
+}
+
+/// The object id the harness file has inside `commit`.
+///
+/// The candidate is read back out of git so the recorded commit is known to hold
+/// the bytes the pool judged. A clean filter, or any change between the write
+/// and the commit, would otherwise leave a candidate whose content is not the
+/// content that was scored.
+fn committed_harness_id(work_git: &Path, path: &Path, commit: &str) -> Result<String> {
+    let spec = format!("{commit}:{HARNESS_FILE}");
+    let output = git_ok(work_git, path, &["rev-parse", &spec])?;
+    let id = output.stdout.trim().to_string();
+    if !commit_hex(&id) {
+        return Err("candidate harness object id is not hexadecimal".into());
+    }
+    Ok(id)
 }
 
 /// Move `rllm-evolve` to `commit` only when that is a fast-forward and the caller is not on that branch.
