@@ -14,7 +14,7 @@ use super::workspace_command;
 #[path="media_stream.rs"] mod media_stream;
 #[path="media_input.rs"] mod media_input;
 #[path="media_upload.rs"] mod media_upload;
-#[path="connection_migration.rs"] mod connection_migration;
+#[path="connection_migration.rs"] pub(super) mod connection_migration;
 #[path="approval_rules.rs"] mod approval_rules;
 #[path="permissions.rs"] mod permissions;
 #[path="answer_mode.rs"] mod answer_mode;
@@ -3128,10 +3128,14 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         st = blank()
     }
     if get(&st,"monitor_theme_revision")==&Null {put(&mut st,"theme",s("dark"));put(&mut st,"monitor_theme_revision",Num("1".into()));}
-    if number(&st, "version") != 1 {
+    // A saved state at or below this build's version is supported: the bounded
+    // forward migration chain below migrates it instead of refusing it. A state
+    // above the build's version belongs to a newer build and is still refused.
+    if number(&st, "version") > connection_migration::SAVED_STATE_VERSION {
         return Err("Unsupported saved-state version; original state is preserved".into());
     }
     connection_migration::apply(&mut st);
+    let requested_action = field(v, "action")?;
     harness_rules::adopt_current(&mut st)?;
     harness::migrate_refinement(&mut st);
     if get(&st,"connection_revision")==&Null {
@@ -3139,13 +3143,18 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         for p in &mut profiles {let endpoint=text(p,"endpoint");if text(p,"protocol")=="local"&&endpoint.trim_end_matches('/').ends_with("/v1"){let mut migrated=p.clone();put(&mut migrated,"protocol",s("chat"));if let Ok(valid)=super::provider::normalized(&migrated){*p=valid;}}}
         put(&mut st,"profiles",Arr(profiles));put(&mut st,"connection_revision",Num("1".into()));
     }
+    // The bounded forward migration chain runs on the resume/load path only,
+    // never mid-turn, so the profiles[index] value comparison at request_index
+    // and the recorded approval bindings cannot be invalidated by a live merge.
+    if requested_action == "resume" {
+        connection_migration::migrate_saved_state(&mut st);
+    }
     let inputs = get(v, "inputs");
     let callback_original=st.clone();
     let observation_descriptor=get(get(&st,"operation_expected"),"observation").clone();
     let experiment_descriptor=get(get(&st,"operation_expected"),"experiment").clone();
     let observation_format=boolean(get(&st,"operation_expected"),"observation_format");
     approval_rules::namespace(&mut st,&text(v,"root"));harness_rules::identity_refresh(&mut st);
-    let requested_action = field(v, "action")?;
     if cfg!(target_os="android") && requested_action=="apk_install_result" {
         // This can arrive while the user is in another chat or a turn is running.
         let mut captured=obj(vec![]);
