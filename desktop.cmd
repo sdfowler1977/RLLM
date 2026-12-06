@@ -11,7 +11,12 @@ rem (installs the native build for the PC's processor), RLLM-Setup-x64.exe and t
 rem x64 zip, plus static musl Linux desktop binaries for x86_64 and aarch64.
 rem Every Windows executable is signed with the RLLM certificate when it is installed.
 rem Each desktop executable embeds desktop.manifest, including longPathAware.
-if not defined REA_CORE set "REA_CORE=C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\service.rs"
+rem REA lives only on bodhi at /home/shawn/REA. Never default to the deleted cursor-rea path.
+rem Set REA_CORE to that clone's core\service.rs, or compile against a bodhi-built librea_native.rlib.
+if not defined REA_CORE (
+  echo Set REA_CORE to REA's core\service.rs (bodhi: /home/shawn/REA/core/service.rs). On this laptop, either set REA_CORE to a copy of that file or point rustc --extern rea_native at a bodhi-built librea_native.rlib.
+  exit /b 1
+)
 if not exist "%REA_CORE%" (
   echo REA core was not found at %REA_CORE%. Set REA_CORE to the REA clone's core\service.rs.
   exit /b 1
@@ -129,7 +134,7 @@ rem On 32-bit the pointer-sized window-long import is the long import.
 call :frida windows-x86 frida-core.lib "-C target-feature=+crt-static" "-l shell32 -l shlwapi -l psapi -l dnsapi -C link-arg=/SAFESEH:NO"
 rustc %rust% %frida_rea% --crate-name rea_native --crate-type rlib "%REA_CORE%" -o "%out%\x86\librea_native.rlib"
 if errorlevel 1 goto :x86_failed
-rustc %rust% %frida_link% --crate-name client --crate-type bin --extern rea_native="%out%\x86\librea_native.rlib" -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" -C link-arg=/ALTERNATENAME:__imp__SetWindowLongPtrW@12=__imp__SetWindowLongW@12 "%project_dir%\core\desktop.rs" -o "%out%\x86\RLLM-Desktop.exe"
+rustc %rust% %frida_link% --crate-name client --crate-type bin --extern rea_native="%out%\x86\librea_native.rlib" -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" -C link-arg=/ALTERNATENAME:__imp__SetWindowLongPtrW@12=__imp__SetWindowLongW@12 -C link-arg=/ALTERNATENAME:__imp__GetWindowLongPtrW@8=__imp__GetWindowLongW@8 "%project_dir%\core\desktop.rs" -o "%out%\x86\RLLM-Desktop.exe"
 if errorlevel 1 goto :x86_failed
 call :require_icon "%out%\x86\RLLM-Desktop.exe"
 if errorlevel 1 goto :x86_failed

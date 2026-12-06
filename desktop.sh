@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 project_dir=$(cd "$(dirname "$0")" && pwd)
-REA_CORE=${REA_CORE:-C:/Users/sdfow/AppData/Local/Cursor/AgentStores/cursor_agent_stores/u406651632/files/cursor-rea/core/service.rs}
+# REA lives only on bodhi at /home/shawn/REA. Never default to the deleted cursor-rea path.
+if [[ -z "${REA_CORE:-}" ]]; then
+  if [[ -f /home/shawn/REA/core/service.rs ]]; then
+    REA_CORE=/home/shawn/REA/core/service.rs
+  else
+    printf '%s\n' "Set REA_CORE to REA's core/service.rs (bodhi: /home/shawn/REA/core/service.rs)." >&2
+    exit 1
+  fi
+fi
 if [[ ! -f "$REA_CORE" ]]; then
   printf '%s\n' "REA core was not found at $REA_CORE. Set REA_CORE to the REA clone's core/service.rs." >&2
   exit 1
@@ -45,7 +53,7 @@ build_target() {
       --extern rea_native="$rea_rlib" \
       "${frida_link[@]}" \
       --remap-path-prefix "$project_dir=RLLM" -C opt-level=2 -C codegen-units=1 \
-      --target "$target" \
+      -C linker=aarch64-linux-gnu-gcc --target "$target" \
       "$project_dir/core/desktop.rs" -o "$dest"
   else
     LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
