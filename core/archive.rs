@@ -27,51 +27,20 @@ const HISTORICAL_ENTRIES: u64 = 500;
 thread_local! {
     static BUDGET_OVERRIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
-fn query_installed_ram() -> u64 {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct Memory { length: u32, load: u32, total: u64, avail: u64, page: u64, page_avail: u64, virt: u64, virt_avail: u64, ext: u64 }
-        #[link(name = "kernel32")]
-        unsafe extern "system" { fn GlobalMemoryStatusEx(memory: *mut Memory) -> i32; }
-        let mut memory = Memory { length: std::mem::size_of::<Memory>() as u32, load: 0, total: 0, avail: 0, page: 0, page_avail: 0, virt: 0, virt_avail: 0, ext: 0 };
-        if unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 && memory.total > 0 { return memory.total; }
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        if let Ok(text) = fs::read_to_string("/proc/meminfo") {
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    if let Ok(kb) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>() {
-                        if kb > 0 { return kb.saturating_mul(1024); }
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" { fn sysconf(name: i32) -> i64; }
-        let page = unsafe { sysconf(29) };
-        let pages = unsafe { sysconf(200) };
-        if page > 0 && pages > 0 { return (page as u64).saturating_mul(pages as u64); }
-    }
-    32 << 30
-}
-fn installed_ram() -> u64 {
-    static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(query_installed_ram)
-}
-/// Half of installed memory (R16). A caller may set a lower ceiling for this thread.
-/// A missing override uses the measured memory; it never blocks the operation.
+/// Narrow the published memory budget for this thread. Zero restores the
+/// published policy. A missing override never blocks the operation.
 pub(crate) fn configure_project_budget(bytes: u64) {
     BUDGET_OVERRIDE.with(|slot| slot.set(bytes));
 }
+/// The memory budget the product admits work against (R16). The published
+/// policy in `resources` is the one source, and it already carries the
+/// configured mode and percentage, so Performance mode raises this limit
+/// instead of only being able to lower it. The measured usable memory bounds
+/// it, so no reader ever claims more than the host holds.
 pub(crate) fn project_budget() -> u64 {
-    let half = installed_ram() / 2;
-    let ceiling = if half == 0 { 16 << 30 } else { half };
     let chosen = BUDGET_OVERRIDE.with(|slot| slot.get());
-    if chosen == 0 { ceiling } else { chosen.min(ceiling) }
+    let budget = if chosen == 0 { super::resources::published_budget() } else { chosen };
+    budget.min(super::resources::measured_memory())
 }
 fn file_limit() -> u64 { project_budget() }
 fn data_limit() -> u64 { project_budget() }
@@ -1687,6 +1656,7 @@ mod checks {
         windows_import_writes_stored_zip_and_refuses_escape();
         windows_save_round_trip_preserves_nested_empty_binary_and_utf8();
         wide_file_length_is_judged_before_narrowing();
+        the_configured_memory_percentage_reaches_the_archive_limit();
         deflated_members_follow_the_project_budget();
         zip64_sentinel_size_is_recorded_at_the_boundary();
         export_bounds_peak_memory_and_entry_handles();
@@ -1723,6 +1693,59 @@ mod checks {
         assert!(admits_file(100));
         configure_project_budget(0);
         assert!(admits_file(5 * 1024 * 1024 + 1));
+    }
+    /// The memory control the user configures reaches the archive admission
+    /// limit and not only the panel (R16 and R4). Both readings come from the
+    /// real control: a saved resource configuration through the application
+    /// event, then the limit the archive itself admits work against.
+    #[cfg_attr(not(rllm_module_tests), test)]
+    fn the_configured_memory_percentage_reaches_the_archive_limit() {
+        let root = std::env::temp_dir().join(format!("rllm-memory-policy-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let measured = super::super::resources::measured_memory();
+        let field = |value: &Json, key: &str| -> Json { value.get(key).cloned().unwrap_or(Null) };
+        let saved = |performance: bool, percent: &str| -> (u64, u64) {
+            let request = obj(vec![
+                ("state", Null),
+                ("action", s("resources_save")),
+                (
+                    "inputs",
+                    obj(vec![
+                        (
+                            "device",
+                            obj(vec![
+                                ("memory_bytes", Num(measured.to_string())),
+                                ("heap_bytes", Num(measured.to_string())),
+                                ("cores", Num("4".into())),
+                            ]),
+                        ),
+                        ("performance", Bool(performance)),
+                        ("percent", s(percent)),
+                    ]),
+                ),
+                ("root", s(root.to_str().unwrap())),
+            ]);
+            let result = super::super::application::event(&request).unwrap_or_else(|error| panic!("resources_save: {error}"));
+            let policy = field(&field(&result, "state"), "policy");
+            let budget = match policy.get("budget_bytes") {
+                Ok(Num(amount)) | Ok(Str(amount)) => amount.parse().unwrap_or(0),
+                _ => 0,
+            };
+            (budget, project_budget())
+        };
+        let (standard, standard_at_archive) = saved(false, "50");
+        let (performance, performance_at_archive) = saved(true, "95");
+        assert!(standard > 0 && performance > standard, "Standard {standard} must be below Performance {performance}");
+        assert_eq!(standard_at_archive, standard.min(measured), "the archive must admit the published Standard budget");
+        assert_eq!(
+            performance_at_archive,
+            performance.min(measured),
+            "the archive must admit the published Performance budget"
+        );
+        assert!(performance_at_archive > standard_at_archive, "Performance must raise the archive limit");
+        println!(
+            "measured memory {measured}; Standard 50 policy {standard} archive {standard_at_archive}; Performance 95 policy {performance} archive {performance_at_archive}"
+        );
     }
     static CASE_ID:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     #[cfg(all(any(target_os="linux",target_os="android"),target_pointer_width="64"))]
