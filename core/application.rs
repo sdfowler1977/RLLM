@@ -6111,6 +6111,7 @@ fn phone_snapshot_result(st: &mut Json, output: &str) -> Result<Json> {
     Err("Conversation snapshot is not in a verifiable state. It is partial and is not reported as saved.".into())
 }
 fn validate_tool(v: &Json) -> Result<()> {
+    if text(v,"tool")=="rea" && super::rea_owned::TOOLS.iter().any(|(name,_)|*name==text(get(v,"args"),"name")){return Ok(());}
     #[cfg(not(target_os = "android"))]
     if text(v, "tool") == "rea" {
         return crate::rea_tool::validate_proposal(v);
@@ -6428,6 +6429,7 @@ pub(crate) fn workspace_task_tool(v:&Json,identity:(u64,u64),cancel:std::sync::A
 fn tool_access(v:&Json,inspection_access:operation::InspectionAccess)->Result<Json>{
     if !super::execution::scoped_token(inspection_access.cancellation_token){super::execution::reset();}
     validate_tool(v)?;
+    if text(v,"tool")=="rea" && super::rea_owned::TOOLS.iter().any(|(name,_)|*name==text(get(v,"args"),"name")){return super::rea_owned::operation(get(v,"args")).map(|v|s(&v.string()));}
     #[cfg(not(target_os = "android"))]
     if text(v, "tool") == "rea" {
         // Approval stored the state path here. Empty lets resolve use RLLM_REA_BIN.

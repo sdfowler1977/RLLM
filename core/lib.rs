@@ -37,6 +37,13 @@ mod mcp_schema;
 mod mcp_identity;
 mod document;
 mod har_evidence;
+mod rea_owned;
+mod usb_protocol;
+mod har_sender;
+mod har_code;
+mod owner_software;
+mod owner_network;
+mod owner_control;
 mod dotnet_evidence;
 mod lifted_block;
 mod call_sites;
@@ -1155,6 +1162,9 @@ fn operation(input: &str) -> Result<Json> {
         "self_chain" => self_build::chain(&v, &|| false).map(|text| s(&text)),
         #[cfg(not(target_os = "android"))]
         "rea" => rea_tool::operation(&v),
+        #[cfg(target_os = "android")]
+        "rea" => rea_owned::operation(&v),
+        "rea_builtin" => rea_owned::operation(&v),
         "two_level" => two_level_operation(&v),
         "turn" => turn_operation(&v),
         _ => Err("Unknown operation".into()),

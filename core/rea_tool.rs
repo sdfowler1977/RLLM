@@ -117,6 +117,9 @@ fn call_named(args: &Json) -> Result<String> {
         Ok(value) => value,
         Err(error) => return Ok(error),
     };
+    if let Some(result) = super::rea_owned::run(&name, &arguments) {
+        return result.map(|v| obj(vec![("content", Json::Arr(vec![obj(vec![("type",s("text")),("text",s(&v.string()))])])),("isError",Json::Bool(false))]).string());
+    }
     let params = obj(vec![("name", s(&name)), ("arguments", arguments)]);
     offload::route(&name, &text_of(args, "execution"), &data_dir(), params, |params| rpc("tools/call", params))
 }
@@ -198,14 +201,20 @@ fn schema(name: &str) -> Result<String> {
 }
 
 fn cached_catalog() -> Result<String> {
-    if let Ok(guard) = host().lock() {
+    let cached = if let Ok(guard) = host().lock() {
         if guard.ready {
-            if let Some(hit) = &guard.catalog {
-                return Ok(hit.clone());
-            }
+            guard.catalog.clone()
+        } else { None }
+    } else { None };
+    let raw = match cached { Some(raw)=>raw, None=>rpc("tools/list", obj(vec![]))? };
+    let mut value = parse(&raw)?;
+    if let Obj(fields) = &mut value {
+        if let Some(Json::Arr(tools)) = fields.get_mut("tools") {
+            tools.retain(|tool| !super::rea_owned::TOOLS.iter().any(|(name,_)|text_of(tool,"name")==*name));
+            tools.extend(super::rea_owned::definitions());
         }
     }
-    rpc("tools/list", obj(vec![]))
+    Ok(value.string())
 }
 
 struct Host {

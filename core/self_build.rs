@@ -94,7 +94,7 @@ fn self_write_set(root: &Path, target: &Path) -> Result<()> {
     write_set(root, target).map_err(|reason| format!("Self-build refuses protected policy source: {reason}"))
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     super::application::workspace_digest(bytes)
 }
 fn get<'a>(value: &'a Json, key: &str) -> &'a Json {
