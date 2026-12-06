@@ -382,6 +382,8 @@ final class AiCore {
             builder.setMaxOutputTokens(outputTokens);
             request = builder.build();
             if (!isActive(handle, active)) return;
+            // The SDK count is fixed once the request is built; -1 (accounting unavailable) is reported as not measured.
+            final int measuredInputTokens = Math.max(0, inputTokens);
 
             StringBuilder streamed = new StringBuilder();
             StringBuilder streamedThoughts = new StringBuilder();
@@ -462,7 +464,7 @@ final class AiCore {
                         String finish = finishReason(candidate.getFinishReason(), calls != null && !calls.isEmpty());
                         long elapsedMs = (System.nanoTime() - generationStarted) / 1000000L;
                         terminal(handle, active, new JSONObject().put("finish_reason", finish)
-                                .put("input_tokens", inputTokens).put("elapsed_ms", elapsedMs).toString(), COMPLETE);
+                                .put("input_tokens", measuredInputTokens).put("elapsed_ms", elapsedMs).toString(), COMPLETE);
                     } catch (Throwable problem) {
                         terminalError(handle, active, problem);
                     } finally {
