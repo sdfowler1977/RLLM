@@ -1304,6 +1304,68 @@ fn aicore_control_effect(st:&mut Json,operation:&str,target:&str)->Result<Json>{
     #[cfg(not(target_os="android"))]
     {let _=(st,operation,target);Err(super::provider::AICORE_UNAVAILABLE.into())}
 }
+// The device states its own function-calling capability. Native function
+// declarations need that feature; where it is absent the same operation
+// travels as the text envelope the tool_format scanner already recovers.
+// The value is per device and per model, so it is never carried across
+// devices or treated as a property of the connection.
+fn aicore_capability(st:&Json)->&'static str {
+    match text(st,"aicore_function_calling").as_str() {
+        "supported"=>"supported",
+        "unavailable"=>"unavailable",
+        _=>"unknown",
+    }
+}
+/// The wire this device can carry for a structured request.
+pub(super) fn aicore_wire(st:&Json,protocol:&str)->&'static str {
+    if protocol!="aicore" {return "native";}
+    if aicore_capability(st)=="unavailable" {return "text_envelope";}
+    "native"
+}
+/// The operation contract a request carries when the device cannot carry
+/// function declarations. The envelope owner states the recovered shape.
+pub(super) fn aicore_envelope_contract(tools:&[String])->String {
+    tool_format::envelope_contract(tools)
+}
+/// The capability verdict a device returns when it cannot carry the request's
+/// function declarations. The verdict names the tools the request asked for.
+pub(super) fn aicore_capability_verdict(error:&str)->Option<Json> {
+    let verdict=parse(error.trim()).ok()?;
+    if text(&verdict,"capability")!="function_calling" {return None;}
+    if boolean(&verdict,"supported") {return None;}
+    Some(verdict)
+}
+/// A device that cannot carry native function declarations refuses the
+/// structured request. The refusal names the requested tools, so the request
+/// continues on the wire this device supports instead of failing. The refusal
+/// stays scoped to this request: no other connection, workflow or device
+/// state changes, and the deterministic CPU baseline is untouched.
+pub(super) fn aicore_capability_fallback(st:&mut Json,original:&Json,inputs:&Json,error:&str)->Result<Option<Json>> {
+    if text(original,"request_protocol")!="aicore" {return Ok(None);}
+    if aicore_capability(st)=="unavailable" {return Ok(None);}
+    let Some(verdict)=aicore_capability_verdict(error) else{return Ok(None);};
+    put(st,"aicore_function_calling",s("unavailable"));
+    let tools:Vec<String>=array(&verdict,"tools").iter()
+        .map(|tool|match tool{Str(name)=>name.clone(),_=>text(tool,"name")})
+        .filter(|name|!name.is_empty()).collect();
+    harness::finish_attempt(st,inputs,"error");
+    put(st,"model_expected",Null);
+    put(st,"busy",Bool(false));
+    put(st,"stream_text",Null);
+    put(st,"hosted_request",Null);
+    let index=number(st,"request_index");
+    let notice=if tools.is_empty(){"This device does not support function calling. The request continues with the JSON text form of the same operations.".to_string()}else{format!("This device does not support function calling. The request continues with the JSON text form of the same operations: {}.",tools.join(", "))};
+    put(st,"notice",s(&notice));
+    put(st,"notice_error",Bool(false));
+    let effect=model_request_at(st,index,false)?;
+    // The re-issued request states its own progress notice, so the reason for
+    // the negotiated wire is stated again after it.
+    if effect!=Null {
+        put(st,"notice",s(&notice));
+        put(st,"notice_error",Bool(false));
+    }
+    Ok(Some(effect))
+}
 fn aicore_result(st:&mut Json,inputs:&Json)->Result<Json>{
     let handle=super::aicore_callback_handle(get(inputs,"handle"))?;
     if get(st,"aicore_expected_handle")!=&Num(handle.to_string()){return Ok(Null);}
@@ -1335,6 +1397,10 @@ fn aicore_result(st:&mut Json,inputs:&Json)->Result<Json>{
         let status=if ["AVAILABLE","DOWNLOADABLE","DOWNLOADING","UNAVAILABLE"].contains(&availability.as_str()){availability}else{"UNAVAILABLE".to_string()};
         let features=format!("Device status: {status}. Separate system instructions: {}; function calling: {}.",if boolean(&report,"system_prompt"){"supported"}else{"unavailable"},if boolean(&report,"function_calling"){"supported"}else{"unavailable"});
         put(st,"aicore_status",s(&status));put(st,"aicore_detail",s(&features));
+        // The device report carries the feature set. A model that is not
+        // available states nothing about function calling, so the capability
+        // stays unknown rather than becoming a claim about this device.
+        put(st,"aicore_function_calling",s(if status!="AVAILABLE"{"unknown"}else if boolean(&report,"function_calling"){"supported"}else{"unavailable"}));
         let notice=if status=="AVAILABLE"{"Gemini Nano is available on this device. This check sent no prompt and did not generate a reply.".to_string()}else{format!("Gemini Nano status is {status}. Enable Developer mode, enable AICore, and download the AICore model before using this provider.")};
         put(st,"notice",s(&notice));
     }else{
@@ -1468,6 +1534,19 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         || evidence_only && text(&answer_prepare,"protocol")=="responses";
     let protocol=if responses{"responses".to_owned()}else{configured_protocol.clone()};
     let active=if get(st,"task_run")==&Null{harness::active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};put(st,"request_agent_name",s(&text(&active,"name")));
+    // A device that cannot carry function declarations receives the same
+    // operation contract in the text envelope the scanner recovers. The
+    // contract names the permitted operations this request may propose.
+    if aicore_wire(st,&configured_protocol)=="text_envelope" {
+        let mut tools=harness::available_tools(st,&active);
+        tools.sort();tools.dedup();
+        if !tools.is_empty() {
+            if let Some(system)=messages.iter_mut().find(|message|text(message,"role")=="system") {
+                let content=format!("{}\n{}",text(system,"content"),aicore_envelope_contract(&tools));
+                put(system,"content",s(&content));
+            }
+        }
+    }
     // The recorded tool-use penalty rides into this proposal with its reason and
     // its allowed fix. The note is delivered once and then clears.
     let penalty=text(st,"tool_penalty_note");
@@ -1486,13 +1565,18 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         super::provider_calls::project_task_chat(&mut body, &messages, &index.to_string())?;
     } else if !hosted && !responses && text(&p,"tool_format")=="structured"&&tool_format::proposal_phase(st){
         let mut tools=harness::available_tools(st,&active);
-        tools.sort();tools.dedup();super::provider_calls::declare(&mut body,&protocol,&tools)?;
+        tools.sort();tools.dedup();
+        // A device without function calling cannot carry the declaration. The
+        // same operation travels as the text envelope instead, and the request
+        // keeps the user's chosen tool format as its proposal shape.
+        if aicore_wire(st,&protocol)=="native" {super::provider_calls::declare(&mut body,&protocol,&tools)?;}
     }
     // AICore web tools are declared once, natively, whenever the active agent
     // permits them, independent of the structured tool format gate. The single
     // declarer is aicore::declare_web_tools; it skips a name already declared.
+    // A device without function calling receives them in the text envelope.
     #[cfg(target_os="android")]
-    if protocol=="aicore" {
+    if protocol=="aicore" && aicore_wire(st,&protocol)=="native" {
         let web:Vec<String>=harness::available_tools(st,&active).into_iter().filter(|tool|tool=="web_search"||tool=="web_read").collect();
         super::aicore::declare_web_tools(&mut body,&web)?;
     }
@@ -3904,6 +3988,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             }
             "failure" => {
                 if text(inputs,"purpose")=="model" { release_model_route_seat(&mut st); }
+                if text(inputs,"purpose")=="model"{if let Some(next)=aicore_capability_fallback(&mut st,&callback_original,inputs,&text(inputs,"error"))?{effect=next;return Ok(());}}
                 if text(inputs,"purpose")=="model"{let error=text(inputs,"error");if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}}
                 if crate::verifier::expects_failure(&st, inputs) {
                     put(&mut st, "busy", Bool(false));

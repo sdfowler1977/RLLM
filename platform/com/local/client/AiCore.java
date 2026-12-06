@@ -316,7 +316,16 @@ final class AiCore {
             }
 
             List<FunctionDeclaration> declarations = declarations(input.optJSONArray("tools"));
-            if (!declarations.isEmpty() && features.contains(Feature.FUNCTION_CALLING)) {
+            if (!declarations.isEmpty()) {
+                if (!features.contains(Feature.FUNCTION_CALLING)) {
+                    // A scoped refusal for this request. The device cannot carry
+                    // native function declarations, so the verdict names the
+                    // requested tools and the caller negotiates the wire this
+                    // device supports. No other request or connection changes.
+                    recycleBitmaps(bitmaps);
+                    terminal(handle, active, capabilityVerdict(input.optJSONArray("tools")), ERROR);
+                    return;
+                }
                 builder.setTools(declarations);
             }
 
@@ -440,6 +449,32 @@ final class AiCore {
 
     private static void recycleBitmaps(List<Bitmap> bitmaps) {
         for (Bitmap bitmap : bitmaps) if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+    }
+
+    /**
+     * The capability verdict for a device that cannot carry the request's
+     * function declarations. It names the requested tools so the caller can
+     * choose the wire this device supports.
+     */
+    private static String capabilityVerdict(JSONArray tools) {
+        JSONArray names = new JSONArray();
+        if (tools != null) for (int i = 0; i < tools.length(); i++) {
+            JSONObject wrapper = tools.optJSONObject(i);
+            JSONObject function = wrapper == null ? null : wrapper.optJSONObject("function");
+            String name = function == null ? "" : function.optString("name", "");
+            if (!name.isEmpty()) names.put(name);
+        }
+        try {
+            return new JSONObject()
+                    .put("capability", "function_calling")
+                    .put("supported", false)
+                    .put("tools", names)
+                    .put("fallback", "text_envelope")
+                    .put("reason", "This AICore model does not support function calling.")
+                    .toString();
+        } catch (JSONException impossible) {
+            return "{\"capability\":\"function_calling\",\"supported\":false}";
+        }
     }
 
     private static List<FunctionDeclaration> declarations(JSONArray tools) throws Exception {

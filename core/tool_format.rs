@@ -4,6 +4,26 @@ use super::*;
 pub(super) const FEEDBACK: &str = "Proposal format review: if the current task needs a tool, return one bare JSON object containing tool and args. If the previous JSON was only an example, answer in ordinary text and keep examples fenced or quoted. The controller returns the actual results of permitted operations.";
 const NOTICE: &str = "Tool-shaped JSON inside text was not registered as a proposal. Tap this message for the raw response. Conversation actions → Request format correction sends one explicit correction request; a corrected local tool proposal still requires approval.";
 
+/// The text-envelope contract for a device that cannot carry native function
+/// declarations. It names the same operations the native declaration would
+/// carry, in the bare JSON object shape the scanner recovers.
+pub(super) fn envelope_contract(tools:&[String])->String {
+    let mut shapes:Vec<String>=Vec::new();
+    let mut others:Vec<String>=Vec::new();
+    for tool in tools {
+        match tool.as_str() {
+            "web_search"=>shapes.push("web_search with {\"query\":\"focused query\"}".to_string()),
+            "web_read"=>shapes.push("web_read with {\"url\":\"https://example\"}".to_string()),
+            other=>others.push(other.to_string()),
+        }
+    }
+    let mut contract=String::from("This device has no function-calling support, so an operation travels as text. Reply with one bare JSON object and nothing else, with a \"tool\" name and its \"args\".");
+    for shape in shapes {contract.push_str(&format!(" Use {shape}."));}
+    if !others.is_empty(){contract.push_str(&format!(" The other permitted operations are {}.",others.join(", ")));}
+    contract.push_str(" Do not wrap the object in prose or a code fence. The controller returns the actual results of permitted operations.");
+    contract
+}
+
 fn envelope(value: &Json) -> bool {
     matches!(value,Obj(o) if o.len()==2 && matches!(o.get("tool"),Some(Str(name)) if harness::known_tool(name)) && matches!(o.get("args"),Some(Obj(_))))
 }
