@@ -15,8 +15,8 @@ if /i not "%CLIENT_VARIANT%"=="lab" if /i not "%CLIENT_VARIANT%"=="main" (
   goto :refused
 )
 if not defined CLIENT_JDK set "CLIENT_JDK=%project_dir%\tooling\windows\jdk-17.0.21.1+2"
-if not defined CLIENT_ANDROID set "CLIENT_ANDROID=%project_dir%\tooling\platform\android-35"
-if not defined CLIENT_TOOLS set "CLIENT_TOOLS=%project_dir%\tooling\windows\android-15"
+if not defined CLIENT_ANDROID set "CLIENT_ANDROID=%project_dir%\tooling\platform\android-37"
+if not defined CLIENT_TOOLS set "CLIENT_TOOLS=%project_dir%\tooling\windows\android-37.0"
 if not defined CLIENT_NDK set "CLIENT_NDK=%project_dir%\tooling\windows\android-ndk-r28c"
 if not defined CLIENT_SIGNING_DIR set "CLIENT_SIGNING_DIR=%project_dir%\private"
 if not defined REA_CORE set "REA_CORE=C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\service.rs"
@@ -84,9 +84,9 @@ set "ANDROID_HOME=%out%\aicore-sdk"
 set "ANDROID_SDK_ROOT=%ANDROID_HOME%"
 set "GRADLE_USER_HOME=%out%\gradle-home"
 mkdir "%ANDROID_HOME%\platforms" "%ANDROID_HOME%\build-tools"
-mklink /J "%ANDROID_HOME%\platforms\android-35" "%CLIENT_ANDROID%" >nul
+mklink /J "%ANDROID_HOME%\platforms\android-37" "%CLIENT_ANDROID%" >nul
 if errorlevel 1 goto :failed
-mklink /J "%ANDROID_HOME%\build-tools\35.0.0" "%CLIENT_TOOLS%" >nul
+mklink /J "%ANDROID_HOME%\build-tools\37.0.0" "%CLIENT_TOOLS%" >nul
 if errorlevel 1 goto :failed
 call "%project_dir%\platform\aicore-stage\gradlew.bat" -p "%project_dir%\platform\aicore-stage" --project-cache-dir "%out%\gradle-project-cache" --no-daemon -PrllmManifest="%manifest%" -PrllmStageDir="%out%\aicore-stage" -PrllmBuildDir="%out%\gradle-build" stageAicore
 if errorlevel 1 goto :failed
@@ -206,7 +206,9 @@ if errorlevel 1 goto :failed
 call "%CLIENT_TOOLS%\apksigner.bat" verify --verbose --print-certs "%out%\RLLM.apk" > "%out%\signature.txt"
 if errorlevel 1 goto :failed
 type "%out%\signature.txt"
-findstr /x /c:"Signer #1 certificate SHA-256 digest: %expected_certificate%" "%out%\signature.txt" >nul || (
+rem The build-tools 37 apksigner labels the certificate line "V3.0 Signer:"
+rem instead of "Signer #1", so match the digest line rather than the whole line.
+findstr /c:"certificate SHA-256 digest: %expected_certificate%" "%out%\signature.txt" >nul || (
   echo Signed APK identity verification failed.
   goto :refused
 )

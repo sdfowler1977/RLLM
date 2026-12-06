@@ -159,7 +159,7 @@ if [[ "${1:-}" == '--render-manifest' ]]; then
 fi
 : "${CLIENT_JDK:?Set CLIENT_JDK to a JDK 17 directory}"
 : "${CLIENT_ANDROID:?Set CLIENT_ANDROID to the Android platform directory containing android.jar}"
-: "${CLIENT_TOOLS:?Set CLIENT_TOOLS to Android build-tools 35.0.0}"
+: "${CLIENT_TOOLS:?Set CLIENT_TOOLS to Android build-tools 37.0.0}"
 : "${CLIENT_NDK:?Set CLIENT_NDK to Android NDK r28c}"
 : "${CLIENT_RUST:?Set CLIENT_RUST to Rust with Android standard-library targets installed}"
 if [[ "${CLIENT_UNSIGNED:-0}" != 1 ]]; then
@@ -206,8 +206,8 @@ case "$CLIENT_VARIANT" in
 esac
 android_sdk="$out/aicore-sdk"
 mkdir -p "$android_sdk/platforms" "$android_sdk/build-tools"
-ln -s "$CLIENT_ANDROID" "$android_sdk/platforms/android-35"
-ln -s "$CLIENT_TOOLS" "$android_sdk/build-tools/35.0.0"
+ln -s "$CLIENT_ANDROID" "$android_sdk/platforms/android-37"
+ln -s "$CLIENT_TOOLS" "$android_sdk/build-tools/37.0.0"
 export ANDROID_HOME="$android_sdk" ANDROID_SDK_ROOT="$android_sdk" GRADLE_USER_HOME="$out/gradle-home"
 bash "$project_dir/platform/aicore-stage/gradlew" -p "$project_dir/platform/aicore-stage" --project-cache-dir "$out/gradle-project-cache" --no-daemon -PrllmManifest="$manifest" -PrllmStageDir="$out/aicore-stage" -PrllmBuildDir="$out/gradle-build" stageAicore
 manifest="$out/aicore-stage/AndroidManifest.xml"
@@ -290,7 +290,9 @@ cmp -s "$out/signing.apk" "$out/$artifact.apk"
 "$CLIENT_TOOLS/apksigner" verify --verbose --print-certs "$out/$artifact.apk" > "$out/signature.txt"
 cat "$out/signature.txt"
 if [[ -n "$expected_certificate" ]]; then
- grep -Fqx "Signer #1 certificate SHA-256 digest: $expected_certificate" "$out/signature.txt" || { printf '%s\n' 'Signed APK identity verification failed.' >&2; exit 2; }
+ # The build-tools 37 apksigner labels the certificate line "V3.0 Signer:"
+ # instead of "Signer #1", so match the digest rather than the whole line.
+ grep -Fq "certificate SHA-256 digest: $expected_certificate" "$out/signature.txt" || { printf '%s\n' 'Signed APK identity verification failed.' >&2; exit 2; }
 fi
 "$CLIENT_TOOLS/zipalign" -c -P 16 4 "$out/$artifact.apk"
 advance_baseline "$CLIENT_VERSION_CODE"

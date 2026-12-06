@@ -15,10 +15,11 @@ def appNamespace = packageMatcher.group(1)
 
 android {
     namespace appNamespace
-    compileSdk 35
+    compileSdk 37
+    buildToolsVersion '37.0.0'
     defaultConfig {
         minSdk 26
-        targetSdk 35
+        targetSdk 37
     }
     buildFeatures { buildConfig false }
     sourceSets {
@@ -121,6 +122,18 @@ tasks.register('stageAicore') {
         def merged = fileTree(manifestRoot).matching { include '**/AndroidManifest.xml' }.files.toList().sort { it.path }
         if (merged.isEmpty()) throw new GradleException("Manifest merger output was not found under ${manifestRoot}")
         java.nio.file.Files.copy(merged.first().toPath(), new File(stage, 'AndroidManifest.xml').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        // The AGP library merger drops targetSdkVersion from the merged manifest,
+        // but this packager uses that merged file as the APK manifest, so the
+        // value from the rendered application manifest is re-injected here.
+        File stagedManifest = new File(stage, 'AndroidManifest.xml')
+        String stagedText = stagedManifest.getText('UTF-8')
+        if (!stagedText.contains('android:targetSdkVersion')) {
+            def targetMatcher = new File(inputManifest).getText('UTF-8') =~ /android:targetSdkVersion="(\d+)"/
+            if (targetMatcher.find()) {
+                def targetSdk = targetMatcher.group(1)
+                stagedManifest.setText(stagedText.replaceFirst('(<uses-sdk\\b[^>]*?)\\s*/>', '$1 android:targetSdkVersion="' + targetSdk + '" />'), 'UTF-8')
+            }
+        }
         new File(stage, 'runtime-dependencies.txt').setText(coordinates.join('\n') + '\n', 'UTF-8')
     }
 }

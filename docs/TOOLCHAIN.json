@@ -33,17 +33,17 @@
     },
     {
       "component": "buildtools",
-      "url": "https://dl.google.com/android/repository/build-tools_r35_linux.zip",
-      "official_sha1": "2cfaa0bbb2336e9ec18ed3ecea84fa2e2af607bc",
-      "sha256": "bd3a4966912eb8b30ed0d00b0cda6b6543b949d5ffe00bea54c04c81e1561d88",
-      "bytes": 61958799
+      "url": "https://dl.google.com/android/repository/build-tools_r37_linux.zip",
+      "official_sha1": "70954e99f4c3d9d46ee70fa32624672fe7cd6ebe",
+      "sha256": "01af179347cbcd9c208b7f8171f7b21f6dd1d2f85bcd15e88caa51d5d7b86060",
+      "bytes": 66135704
     },
     {
       "component": "platform",
-      "url": "https://dl.google.com/android/repository/platform-35_r02.zip",
-      "official_sha1": "0bb560a90a7a2cbd0dd8348224d518b638fe7949",
-      "sha256": "0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0",
-      "bytes": 64273788
+      "url": "https://dl.google.com/android/repository/platform-37.0_r02.zip",
+      "official_sha1": "ed8ebf7f8822a4de5686d427f237d2fa30ff7410",
+      "sha256": "840b23e827f96e64aea4c89a1194aac3dc5f6bad37edb231c5c795d890330e8d",
+      "bytes": 67281901
     },
     {
       "component": "jdk",
@@ -66,6 +66,6 @@
       "containment": "validated paths, names, member kinds, bounded sizes/ratios, contained symlinks; files first, links last"
     }
   ],
-  "target": "Linux x86-64 build host; Android Arm64 and x86-64;API26minimum;SDK35;16KiBZIP+ELFalignment",
+  "target": "Linux x86-64 build host; Android Arm64 and x86-64;API26minimum;SDK37;16KiBZIP+ELFalignment",
   "host_compilation": "This sandbox requires -C linker-features=-lld for host cdylib validation; Android NDK linking is unchanged."
 }

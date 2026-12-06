@@ -593,8 +593,8 @@ options:
 const ENV_SH: &str = "project_tooling=$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\n\
 export CLIENT_RUST=\"$project_tooling/rust\"\n\
 export CLIENT_JDK=\"$project_tooling/jdk/jdk-17.0.21+9\"\n\
-export CLIENT_ANDROID=\"$project_tooling/platform/android-35\"\n\
-export CLIENT_TOOLS=\"$project_tooling/buildtools/android-15\"\n\
+export CLIENT_ANDROID=\"$project_tooling/platform/android-37.0\"\n\
+export CLIENT_TOOLS=\"$project_tooling/buildtools/android-37.0\"\n\
 export CLIENT_NDK=\"$project_tooling/ndk/android-ndk-r28c\"\n\
 export LD_LIBRARY_PATH=\"$CLIENT_RUST/lib:$CLIENT_TOOLS/lib64:$CLIENT_JDK/lib:$CLIENT_JDK/lib/server:${LD_LIBRARY_PATH:-}\"\n";
 const S_IFREG: u32 = 0o100000;
