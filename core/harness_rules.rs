@@ -152,7 +152,7 @@ pub(super) fn connection_unavailable(st:&Json,index:usize,role:&str)->Option<Str
  let profiles=array(st,"profiles");let Some(p)=profiles.get(index)else{return Some(format!("Connection {index} no longer exists"));};
  let label=harness::connection_status_label(st,p);
  if matches!(role,"primary"|"subagent")&&!super::provider::allows(p,role){return Some(format!("{label} is set to {}",if role=="primary"{"sub-agent only"}else{"primary agent only"}));}
- if text(p,"protocol")=="aicore"&&(!cfg!(target_os="android")||text(st,"aicore_status")!="AVAILABLE"){return Some(format!("{label} is unavailable for this turn"));}
+ if text(p,"protocol")=="aicore"&&!crate::ondevice_capability::runnable(crate::ondevice_capability::AICORE){return Some(format!("{label} is unavailable for this turn"));}
  None
 }
 /// Project a profile's ordered entries into the existing pool selector. Nothing

@@ -1,6 +1,10 @@
 //! Explicit per-connection generation capabilities and non-token context budgets.
 use super::*;
 fn value<'a>(p:&'a Json,k:&str)->Result<&'a str>{match p.get(k){Err(_)|Ok(Null)=>Ok(""),Ok(Str(v))|Ok(Num(v))=>Ok(v.trim()),_=>Err(format!("Invalid {k}"))}}
+/// The output ceiling of the on-device provider, read from its measured record.
+pub fn output_ceiling(protocol:&str)->usize{
+ match protocol{"aicore"=>ondevice_capability::limits(ondevice_capability::AICORE).max_output_tokens,_=>i32::MAX as usize}
+}
 pub fn integer(p:&Json,k:&str,max:usize)->Result<Option<usize>>{
  let v=value(p,k)?;if v.is_empty(){return Ok(None)}
  if !v.bytes().all(|b|b.is_ascii_digit()){return Err(format!("{k}: enter a positive whole number or leave blank"))}
@@ -17,7 +21,7 @@ pub fn validate(p:&Json,protocol:&str)->Result<()> {
   "content"=>["","content_low","content_high"].contains(&r),
   "aicore"=>["","default","aicore_thinking"].contains(&r),_=>false};
  if !valid{return Err("Reasoning selection is not supported by this API type. Return to Thinking and context and choose Server default or a supported capability.".into())}
- let output=integer(p,"output_tokens",if protocol=="aicore"{4096}else{i32::MAX as usize})?;
+ let output=integer(p,"output_tokens",output_ceiling(protocol))?;
  if protocol=="aicore" {
   let temperature=value(p,"temperature")?;
   if !temperature.is_empty() {

@@ -57,7 +57,8 @@ pub(crate) fn document(st: &Json) -> Json {
 /// The on-device availability the writing build reported. The reading build
 /// treats these as facts about the source, never as facts about itself.
 fn availability(st: &Json) -> Json {
-    let status = text(st, "aicore_status");
+    let availability = crate::ondevice_capability::availability(crate::ondevice_capability::AICORE);
+    let status = if availability == crate::ondevice_capability::Availability::Unchecked { String::new() } else { availability.as_str().to_string() };
     let reported = if cfg!(target_os = "android") {
         if status.trim().is_empty() {
             "NOT CHECKED".to_string()

@@ -2,21 +2,16 @@ use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 pub const MAX_CALLBACK_UTF16_UNITS: usize = 128 * 1024;
 const MAX_HANDLES: usize = 16;
-const MAX_REQUEST_BYTES: usize = 256 * 1024;
-// Raw image bytes use a 128 KiB budget. Base64 is about 171 KiB, leaving room
-// for text and tools under the existing 256 KiB serialized request ceiling.
-const MAX_IMAGE_BYTES: usize = 128 * 1024;
-const MAX_IMAGES: usize = 10;
 const MAX_QUEUE_PER_HANDLE: usize = 512 * 1024;
 const MAX_QUEUE_TOTAL: usize = 2 * 1024 * 1024;
 const ERROR_RESERVE: usize = MAX_HANDLES * 64;
-// Rust uses this conservative estimate only to choose a first projection.
+// Rust uses the record's conservative token budget only to choose a first projection.
 // Android validates every serialized request with the actual AICore tokenizer
 // and runtime token limit before calling generateContent.
-const MAX_CONTEXT_ESTIMATE: usize = 2400;
 const MAX_MODEL_INPUT_TOKENS: usize = 4000;
 const MAX_PROJECTION_LEVEL: usize = 18;
 const MEMORY_SUMMARY_MAX_CHARS: usize = 1800;
@@ -32,6 +27,11 @@ const FUNCTION: i32 = 5;
 const DOWNLOAD_DONE: i32 = 6;
 const WARMUP_DONE: i32 = 7;
 const THOUGHT: i32 = 8;
+
+/// The bounds of this provider, read from its measured capability record.
+fn limits() -> ondevice_capability::Limits {
+    ondevice_capability::limits(ondevice_capability::AICORE)
+}
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static CALLBACKS: OnceLock<Mutex<Callbacks>> = OnceLock::new();
@@ -55,16 +55,16 @@ pub fn encoded_bytes(messages: &[Json]) -> Result<usize> {
     for message in messages {
         for image in images(message)? {
             image_count = image_count.checked_add(1).ok_or("AICore image count overflow")?;
-            if image_count > MAX_IMAGES {
-                return Err("AICore accepts at most ten images in one replay".into());
+            if image_count > limits().max_images {
+                return Err(format!("AICore accepts at most {} images in one replay", limits().max_images).into());
             }
             let bytes = match image.get("bytes")? {
                 Num(value) => value.parse::<usize>().map_err(|_| "Invalid AICore image byte count")?,
                 _ => return Err("Invalid AICore image byte count".into()),
             };
             image_bytes = image_bytes.checked_add(bytes).ok_or("AICore image byte count overflow")?;
-            if image_bytes > MAX_IMAGE_BYTES {
-                return Err("AICore images exceed the 128 KiB raw image budget; reduce image size or remove images".into());
+            if image_bytes > limits().max_image_bytes {
+                return Err(format!("AICore images exceed the {} KiB raw image budget; reduce image size or remove images", limits().max_image_bytes / 1024).into());
             }
             encoded_bytes = encoded_bytes.checked_add(field(&image, "data")?.len()).ok_or("AICore encoded image size overflow")?;
         }
@@ -170,7 +170,7 @@ fn single_turn_messages_level(messages: &[Json], level: usize) -> Result<Vec<Jso
             result.push(current);
             deduplicate_images(&mut result)?;
             compact_historical_images(&mut result, &messages[..current_index], &messages[current_index])?;
-            if estimate_messages(&result)? <= MAX_CONTEXT_ESTIMATE { return Ok(result); }
+            if estimate_messages(&result)? <= limits().context_budget_tokens { return Ok(result); }
             if max_chars > 96 {
                 max_chars = (max_chars / 2).max(96);
                 max_messages = (max_messages / 2).max(2);
@@ -271,7 +271,7 @@ fn compact_historical_images(projected: &mut [Json], history: &[Json], current: 
     }
     for candidate in candidates {
         let (count, bytes) = image_totals(projected)?;
-        if count <= MAX_IMAGES && bytes <= MAX_IMAGE_BYTES { break; }
+        if count <= limits().max_images && bytes <= limits().max_image_bytes { break; }
         for message in projected.iter_mut() {
             let Obj(fields) = message else { continue; };
             let Some(Arr(attachments)) = fields.get_mut("attachments") else { continue; };
@@ -330,6 +330,7 @@ struct Entry {
     done: bool,
     retry_body: Option<Json>,
     retry_level: usize,
+    started: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -350,7 +351,7 @@ fn allocate() -> Result<i64> {
     if state.entries.len() >= MAX_HANDLES {
         return Err("Too many active AICore requests; finish or cancel the current operation first".into());
     }
-    state.entries.insert(handle as i64, Entry::default());
+    state.entries.insert(handle as i64, Entry { started: Some(Instant::now()), ..Entry::default() });
     Ok(handle as i64)
 }
 
@@ -469,7 +470,7 @@ fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
             let estimate = estimate_messages(&projected)?;
             selected = Some(projected.clone());
             selected_level = level;
-            if estimate.saturating_add(tool_tokens) <= MAX_CONTEXT_ESTIMATE || level==MAX_PROJECTION_LEVEL {
+            if estimate.saturating_add(tool_tokens) <= limits().context_budget_tokens || level==MAX_PROJECTION_LEVEL {
                 break;
             }
         }
@@ -515,12 +516,12 @@ fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
                 _ => return Err("Invalid AICore image byte count".into()),
             };
             image_count = image_count.checked_add(1).ok_or("AICore image count overflow")?;
-            if image_count > MAX_IMAGES {
-                return Err("AICore accepts at most ten images in one replay".into());
+            if image_count > limits().max_images {
+                return Err(format!("AICore accepts at most {} images in one replay", limits().max_images).into());
             }
             image_bytes = image_bytes.checked_add(bytes).ok_or("AICore image byte count overflow")?;
-            if image_bytes > MAX_IMAGE_BYTES {
-                return Err("AICore images exceed the 128 KiB raw image budget; reduce image size or remove images".into());
+            if image_bytes > limits().max_image_bytes {
+                return Err(format!("AICore images exceed the {} KiB raw image budget; reduce image size or remove images", limits().max_image_bytes / 1024).into());
             }
         }
         let content = content.text()?;
@@ -555,7 +556,7 @@ fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
         }
     }
     if let Obj(fields) = body { fields.insert("projected_context_bytes".into(), Num(projected_bytes.to_string())); }
-    let drop_tools = estimate.saturating_add(tool_tokens) > MAX_CONTEXT_ESTIMATE && tool_tokens > 0;
+    let drop_tools = estimate.saturating_add(tool_tokens) > limits().context_budget_tokens && tool_tokens > 0;
     if let Ok(output) = generation.get("max_output_tokens") {
         let output = generation_number(output, "AICore output-token limit")?.parse::<usize>().map_err(|_| "Invalid AICore output-token limit")?;
         if !(1..=4096).contains(&output) {
@@ -579,8 +580,9 @@ fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
     }
     let mut wire_body = body.clone();
     if let Obj(fields) = &mut wire_body { fields.remove("source_messages"); fields.remove("tools_omitted"); fields.remove("context_bytes_limit"); fields.remove("projected_context_bytes"); fields.remove("projection_level"); }
-    if wire_body.string().len() > MAX_REQUEST_BYTES {
-        return Err("AICore replay request exceeds 256 KiB; no conversation turns were removed".into());
+    let request_ceiling = limits().max_request_bytes;
+    if wire_body.string().len() > request_ceiling {
+        return Err(format!("AICore replay request exceeds {} KiB; no conversation turns were removed.", request_ceiling / 1024));
     }
     Ok(())
 }
@@ -665,6 +667,7 @@ pub fn operation(v: &Json) -> Result<Json> {
                 return Ok(obj(vec![("event", s("pending"))]));
             };
             entry.bytes = entry.bytes.saturating_sub(callback.text.len());
+            let elapsed = if terminal(callback.kind) { entry.started.map(|started| started.elapsed().as_millis() as u64).unwrap_or(0) } else { 0 };
             state.bytes = state.bytes.saturating_sub(callback.text.len());
             if callback.kind == ERROR && exact_count(&callback.text).is_some() {
                 let count = exact_count(&callback.text).unwrap_or(4000);
@@ -714,7 +717,11 @@ pub fn operation(v: &Json) -> Result<Json> {
                 release(handle);
                 return Ok(obj(vec![("event", s("error")), ("text", s(&format!("AICore input remains {count} exact tokens after maximum compaction; system instructions plus the current user turn must fit under 4,000 tokens.")))]));
             }
-            let result = obj(vec![("event", s(event_name(callback.kind).unwrap_or("error"))), ("text", s(&callback.text))]);
+            let mut fields = vec![("event", s(event_name(callback.kind).unwrap_or("error"))), ("text", s(&callback.text))];
+            if terminal(callback.kind) {
+                fields.push(("elapsed_ms", Num(elapsed.to_string())));
+            }
+            let result = obj(fields);
             if terminal(callback.kind) {
                 state.entries.remove(&handle);
             }

@@ -22,6 +22,7 @@ mod a2a;
 mod network;
 mod provider;
 mod provider_calls;
+mod ondevice_capability;
 mod hosted_search;
 mod attachments;
 mod generation;
@@ -571,13 +572,16 @@ fn request(v: &Json) -> Result<Json> {
         }
         #[cfg(target_os = "android")]
         "aicore" => {
+            if !ondevice_capability::runnable(ondevice_capability::AICORE) {
+                return Err(ondevice_capability::refusal(ondevice_capability::AICORE).into());
+            }
             Ok(obj(vec![
                 ("source_messages", Arr(source_messages.to_vec())),
                 ("generation", obj(vec![])),
             ]))
         }
         #[cfg(not(target_os = "android"))]
-        "aicore" => Err(provider::AICORE_UNAVAILABLE.into()),
+        "aicore" => Err(ondevice_capability::refusal(ondevice_capability::AICORE).into()),
         _ => Err("Unknown API format".into()),
     };
     let mut body = body_result?;
@@ -1085,6 +1089,7 @@ fn operation(input: &str) -> Result<Json> {
         "aicore_poll" | "aicore_close" | "aicore_cancel" => aicore::operation(&v),
         #[cfg(not(target_os = "android"))]
         "aicore_poll" | "aicore_close" | "aicore_cancel" => Err(provider::AICORE_UNAVAILABLE.into()),
+        "ondevice_capability" => Ok(ondevice_capability::records_value()),
         "mcp_cleanup_response" => mcp_lifecycle::response(&v),
         "mcp_cleanup_plan" => mcp_lifecycle::plan(v.get("context")?,field(v.get("context")?,"session")?,false),
         "phone_revision_check" => document::operation(&v),
@@ -1215,6 +1220,18 @@ pub unsafe extern "C" fn client_process(data: *const u8, len: usize) -> *mut c_c
 pub unsafe extern "C" fn client_free(ptr: *mut c_char) {
     if !ptr.is_null() {
         drop(CString::from_raw(ptr));
+    }
+}
+
+/// The measured on-device capability record, for the layer that reads the
+/// shared limits from that record instead of repeating them.
+#[no_mangle]
+pub unsafe extern "C" fn client_ondevice_capability() -> *mut c_char {
+    let result = std::panic::catch_unwind(|| ondevice_capability::limits_text())
+        .unwrap_or_else(|_| "{}".to_string());
+    match CString::new(result) {
+        Ok(value) => value.into_raw(),
+        Err(_) => std::ptr::null_mut(),
     }
 }
 

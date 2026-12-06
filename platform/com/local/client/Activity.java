@@ -2362,10 +2362,13 @@ public final class Activity extends android.app.Activity {
             try{
                 if(model){
                     long[] metrics={0,-1,-1,-1};JSONObject result=new JSONObject();
-                    byte[] response=readStream(new AiCoreInputStream(handle,token,deadline),token,2*1024*1024,"aicore",started,deadline,metrics,effect.optString("model_ticket"),null,result);
+                    AiCoreInputStream source=new AiCoreInputStream(handle,token,deadline);
+                    byte[] response=readStream(source,token,2*1024*1024,"aicore",started,deadline,metrics,effect.optString("model_ticket"),null,result);
                     result.put("purpose","model").put("model_ticket",effect.optString("model_ticket")).put("handle",handle)
                             .put("status",200).put("sent",true).put("received_bytes",response.length)
                             .put("data",Base64.encodeToString(response,Base64.NO_WRAP));
+                    if(source.inputTokens()>0)result.put("aicore_input_tokens",source.inputTokens());
+                    if(source.elapsedMs()>0)result.put("aicore_elapsed_ms",source.elapsedMs());
                     addMeasurements(result,started,metrics);complete=true;
                     if(token==generation&&!closed)runOnUiThread(()->{if(!closed&&token==generation){activeAiCoreHandle=0;try{dispatch("network_result",result);}catch(Exception problem){fatal(safe(problem));}}});
                 }else{
@@ -2409,6 +2412,10 @@ public final class Activity extends android.app.Activity {
         private int offset;
         private boolean opened;
         private boolean finished;
+        private int inputTokens;
+        private long elapsedMs;
+        int inputTokens(){return inputTokens;}
+        long elapsedMs(){return elapsedMs;}
         AiCoreInputStream(long handle,int token,long deadline){this.handle=handle;this.token=token;this.deadline=deadline;}
         @Override public int read()throws IOException {byte[] one=new byte[1];int count=read(one,0,1);return count<0?-1:one[0]&255;}
         @Override public int read(byte[] output,int start,int length)throws IOException {
@@ -2440,6 +2447,7 @@ public final class Activity extends android.app.Activity {
                     }
                     if("complete".equals(event)){
                         JSONObject metadata=new JSONObject(polled.optString("text"));String reason=metadata.optString("finish_reason","stop");
+                        inputTokens=metadata.optInt("input_tokens",0);elapsedMs=metadata.optLong("elapsed_ms",0);
                         String ending=sse(chatDelta(new JSONObject(),reason))+"data: [DONE]\n\n";
                         byte[] chunk=frame(ending);byte[] tail="0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
                         ByteArrayOutputStream all=new ByteArrayOutputStream(chunk.length+tail.length);all.write(chunk);all.write(tail);finished=true;return all.toByteArray();

@@ -63,10 +63,28 @@ final class AiCore {
     // Google documents Prompt API input as under 4,000 tokens. Rust uses a
     // conservative first projection; this SDK count enforces the exact boundary.
     private static final int MAX_INPUT_TOKENS = 3999;
-    private static final int MAX_OUTPUT_TOKENS = 4096;
     private static final int FALLBACK_OUTPUT_TOKENS = 256;
-    private static final int MAX_IMAGE_BYTES = 128 * 1024;
-    private static final int MAX_IMAGES = 10;
+    /**
+     * The shared limits live in the core's measured capability record. This
+     * layer reads that record instead of repeating them.
+     */
+    private static JSONObject limits() throws IOException {
+        JSONObject record;
+        try { record = Core.onDeviceCapabilityRecord(); }
+        catch (Exception problem) { throw new IOException("The on-device capability record is unavailable: " + problem.getMessage()); }
+        JSONObject provider = record.optJSONObject("aicore");
+        JSONObject values = provider == null ? null : provider.optJSONObject("limits");
+        if (values == null) throw new IOException("The on-device capability record has no limits for this provider");
+        return values;
+    }
+
+    /** The model identity comes from the same measured record. */
+    private static String providerModel() {
+        try {
+            JSONObject provider = Core.onDeviceCapabilityRecord().optJSONObject("aicore");
+            return provider == null ? "" : provider.optString("model", "");
+        } catch (Exception problem) { return ""; }
+    }
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "rllm-aicore");
         thread.setDaemon(true);
@@ -110,10 +128,15 @@ final class AiCore {
                 GenerativeModelFutures client = client();
                 int status = Futures.getUnchecked(client.checkStatus());
                 JSONObject result = new JSONObject().put("availability", statusName(status));
+                result.put("model", providerModel());
+                result.put("modalities", new JSONArray().put("text").put("image"));
+                result.put("accelerator", "unknown");
+                result.put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
                 if (status == FeatureStatus.AVAILABLE) {
                     List<Integer> features = Futures.getUnchecked(client.getAvailableFeatures());
                     result.put("system_prompt", features.contains(Feature.SYSTEM_PROMPT));
                     result.put("function_calling", features.contains(Feature.FUNCTION_CALLING));
+                    result.put("token_limit", Futures.getUnchecked(client.getTokenLimit()));
                 }
                 if (status != FeatureStatus.AVAILABLE) clearClient();
                 terminal(handle, active, result.toString(), STATUS);
@@ -228,7 +251,11 @@ final class AiCore {
         List<Bitmap> bitmaps = new ArrayList<>();
         try {
             if (!isActive(handle, active)) return;
-            JSONObject input = decode(bytes);
+            JSONObject capability = limits();
+            int maxOutputTokens = capability.getInt("max_output_tokens");
+            int maxImages = capability.getInt("max_images");
+            int maxImageBytes = capability.getInt("max_image_bytes");
+            JSONObject input = decode(bytes, capability.getInt("max_request_bytes"));
             JSONArray roles = input.getJSONArray("roles");
             JSONArray texts = input.getJSONArray("texts");
             JSONArray imageTurns = input.optJSONArray("images");
@@ -280,8 +307,8 @@ final class AiCore {
                     }
                     imageBytes += raw.length;
                     imageCount++;
-                    if (imageCount > MAX_IMAGES || imageBytes > MAX_IMAGE_BYTES) {
-                        throw new IOException("AICore images exceed ten images or the 128 KiB raw image budget.");
+                    if (imageCount > maxImages || imageBytes > maxImageBytes) {
+                        throw new IOException("AICore images exceed " + maxImages + " images or the " + (maxImageBytes / 1024) + " KiB raw image budget.");
                     }
                     Bitmap bitmap = BitmapFactory.decodeByteArray(raw, 0, raw.length);
                     if (bitmap == null) throw new IOException("AICore could not decode an input image.");
@@ -301,8 +328,8 @@ final class AiCore {
             if (systemFeature && !system.isEmpty()) builder.setSystemInstruction(new SystemInstruction(system));
 
             builder.setEnableThinking(enableThinking);
-            int outputTokens = generation == null ? MAX_OUTPUT_TOKENS : generation.optInt("max_output_tokens", MAX_OUTPUT_TOKENS);
-            if (outputTokens < 1 || outputTokens > MAX_OUTPUT_TOKENS) throw new IOException("AICore output-token limit must be 1–4096.");
+            int outputTokens = generation == null ? maxOutputTokens : generation.optInt("max_output_tokens", maxOutputTokens);
+            if (outputTokens < 1 || outputTokens > maxOutputTokens) throw new IOException("AICore output-token limit must be 1–" + maxOutputTokens + ".");
             builder.setMaxOutputTokens(outputTokens);
             if (generation != null && generation.has("temperature")) {
                 double temperature = generation.getDouble("temperature");
@@ -315,7 +342,7 @@ final class AiCore {
                 builder.setTopK(topK);
             }
 
-            List<FunctionDeclaration> declarations = declarations(input.optJSONArray("tools"));
+            List<FunctionDeclaration> declarations = declarations(input.optJSONArray("tools"), capability.getInt("max_function_declarations"), capability.getInt("max_schema_properties"));
             if (!declarations.isEmpty()) {
                 if (!features.contains(Feature.FUNCTION_CALLING)) {
                     // A scoped refusal for this request. The device cannot carry
@@ -385,6 +412,7 @@ final class AiCore {
                     }
                 }
             };
+            final long generationStarted = System.nanoTime();
             ListenableFuture<GenerateContentResponse> future = client.generateContent(request, stream);
             REQUESTS.put(handle, future);
             Futures.addCallback(future, new FutureCallback<GenerateContentResponse>() {
@@ -432,7 +460,9 @@ final class AiCore {
                             }
                         }
                         String finish = finishReason(candidate.getFinishReason(), calls != null && !calls.isEmpty());
-                        terminal(handle, active, new JSONObject().put("finish_reason", finish).toString(), COMPLETE);
+                        long elapsedMs = (System.nanoTime() - generationStarted) / 1000000L;
+                        terminal(handle, active, new JSONObject().put("finish_reason", finish)
+                                .put("input_tokens", inputTokens).put("elapsed_ms", elapsedMs).toString(), COMPLETE);
                     } catch (Throwable problem) {
                         terminalError(handle, active, problem);
                     } finally {
@@ -477,9 +507,9 @@ final class AiCore {
         }
     }
 
-    private static List<FunctionDeclaration> declarations(JSONArray tools) throws Exception {
+    private static List<FunctionDeclaration> declarations(JSONArray tools, int maxDeclarations, int maxSchemaProperties) throws Exception {
         if (tools == null || tools.length() == 0) return Collections.emptyList();
-        if (tools.length() > 16) throw new IOException("AICore accepts at most 16 structured function declarations.");
+        if (tools.length() > maxDeclarations) throw new IOException("AICore accepts at most " + maxDeclarations + " structured function declarations.");
         List<FunctionDeclaration> result = new ArrayList<>();
         for (int i = 0; i < tools.length(); i++) {
             JSONObject wrapper = tools.getJSONObject(i);
@@ -489,12 +519,12 @@ final class AiCore {
             String description = function.optString("description", "");
             JSONObject parameters = function.optJSONObject("parameters");
             if (parameters == null || !"object".equals(parameters.optString("type"))) throw new IOException("AICore function parameters must use an object schema.");
-            result.add(new FunctionDeclaration(name, description, schema(parameters)));
+            result.add(new FunctionDeclaration(name, description, schema(parameters, maxSchemaProperties)));
         }
         return result;
     }
 
-    private static FunctionSchema schema(JSONObject source) throws Exception {
+    private static FunctionSchema schema(JSONObject source, int maxProperties) throws Exception {
         String typeName = source.optString("type", "object");
         int type;
         if ("object".equals(typeName)) type = FunctionType.OBJECT;
@@ -507,11 +537,11 @@ final class AiCore {
         Map<String, FunctionSchema> properties = new HashMap<>();
         JSONObject propertyJson = source.optJSONObject("properties");
         if (propertyJson != null) {
-            if (propertyJson.length() > 64) throw new IOException("AICore function schema has too many properties.");
+            if (propertyJson.length() > maxProperties) throw new IOException("AICore function schema has more than " + maxProperties + " properties.");
             java.util.Iterator<String> names = propertyJson.keys();
             while (names.hasNext()) {
                 String key = names.next();
-                properties.put(key, schema(propertyJson.getJSONObject(key)));
+                properties.put(key, schema(propertyJson.getJSONObject(key), maxProperties));
             }
         }
         List<String> required = new ArrayList<>();
@@ -520,7 +550,7 @@ final class AiCore {
         List<String> enumValues = new ArrayList<>();
         JSONArray enumJson = source.optJSONArray("enum");
         if (enumJson != null) for (int i = 0; i < enumJson.length(); i++) enumValues.add(enumJson.getString(i));
-        FunctionSchema items = source.has("items") ? schema(source.getJSONObject("items")) : null;
+        FunctionSchema items = source.has("items") ? schema(source.getJSONObject("items"), maxProperties) : null;
         return new FunctionSchema(type, source.optString("description", ""), properties, required, enumValues,
                 source.optString("format", null), null, items);
     }
@@ -561,8 +591,8 @@ final class AiCore {
         return (call.getId() == null ? "" : call.getId()) + "\n" + encoded.toString();
     }
 
-    private static JSONObject decode(byte[] bytes) throws Exception {
-        if (bytes == null || bytes.length == 0 || bytes.length > 256 * 1024) throw new IOException("AICore replay request is empty or exceeds 256 KiB.");
+    private static JSONObject decode(byte[] bytes, int maxRequestBytes) throws Exception {
+        if (bytes == null || bytes.length == 0 || bytes.length > maxRequestBytes) throw new IOException("AICore replay request is empty or exceeds " + (maxRequestBytes / 1024) + " KiB.");
         String json = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
         return new JSONObject(json);
