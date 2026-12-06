@@ -516,11 +516,10 @@ fn tab(label: &str, event: &str, icon: &str) -> Json {
     obj(vec![("label",s(label)),("event",s(event)),("icon",s(icon))])
 }
 fn menu(title: &str, buttons: Vec<Json>) -> Json {
-    // The connection picker and the main-agent picker are the main-page dropdowns.
-    let dropdown=(title=="Connection"&&buttons.iter().any(|b|text(b,"event")=="profile_new"||text(b,"event").starts_with("chat_model:")))
-        ||(title=="Main agent"&&buttons.iter().any(|b|text(b,"event")=="agent_new"||text(b,"event").starts_with("chat_agent:")));
+    // Every menu is a stack of pill selectors. The connection and main-agent
+    // pickers were the last list-row dropdowns; they are pills like every other menu.
     let mut value=modal(title,vec![],buttons);
-    put(&mut value,"presentation",s(if dropdown{"list"}else{"pills"}));value
+    put(&mut value,"presentation",s("pills"));value
 }
 fn app_settings_menu() -> Json {
     menu("App settings",vec![button("Harness rules","harness_settings"),button("Permissions","permissions"),button("LLM connections","connections"),button("Files and storage","storage_settings"),button("Voice and microphone","voice_settings"),button("Appearance","appearance"),button("Resources","resources_edit"),button("Network services","services"),button("Diagnostics","observability")])

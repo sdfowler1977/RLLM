@@ -1270,9 +1270,8 @@ fn paint(app: &mut App) {
     let standard = px(10, app.dpi);
     let modal = get(&app.ui, "modal");
     let presentation = text(modal, "presentation");
-    let dropdown = text(modal, "title") == "Connection" || text(modal, "title") == "Main agent";
     let button_pills = modal != &Null && presentation == "pills";
-    let list_pills = modal != &Null && presentation == "list" && !dropdown;
+    let list_pills = modal != &Null && presentation == "list";
     let composer = app.menu && modal == &Null;
     let submenu_events: BTreeSet<String> = rows(modal, "buttons").into_iter().map(|button| text(&button, "event")).collect();
     let composer_events: BTreeSet<String> = rows(&app.ui, "composer_menu").into_iter().map(|choice| text(&choice, "event")).collect();
@@ -2146,9 +2145,30 @@ fn capture_pill_proof(app: &mut App, dir: &str) -> Result<()> {
         ("jobs_menu", "Generation jobs", "generation-jobs", "list rows"),
         ("media_files", "Local media files", "local-media-files", "list rows"),
         ("apps_view", "App inspection", "app-inspection", "list rows"),
+        ("chat_models", "Connection", "connection", "list rows"),
+        ("chat_agents", "Main agent", "main-agent", "list rows"),
     ];
     for (action, title, file, old) in menus {
-        let mut state = Null;
+        let mut state = if action == "chat_models" {
+            // Two seeded connections, the first selected, so the Connection
+            // picker is captured with its real contents instead of an empty
+            // list. The event pipeline only accepts version-1 state objects,
+            // so the seed carries the same base fields as a blank state.
+            obj(vec![
+                ("version", Num("1".to_string())),
+                ("page", s("chat")),
+                ("theme", s("dark")),
+                ("profiles", super::Arr(vec![
+                    obj(vec![("name", s("Evidence connection")), ("model", s("evidence-model")), ("protocol", s("chat"))]),
+                    obj(vec![("name", s("Second connection")), ("model", s("second-model")), ("protocol", s("chat"))]),
+                ])),
+                ("chats", super::Arr(vec![])),
+                ("selected", Num("0".to_string())),
+                ("notice", s("Connect to LLM to start chatting. Workspace tools also work without a model.")),
+            ])
+        } else {
+            Null
+        };
         let opened = if action == "media_files" {
             match media_workspace(dir) {
                 Ok(root) => open_menu_at(&mut state, action, &root),
@@ -2212,8 +2232,26 @@ fn capture_pill_proof(app: &mut App, dir: &str) -> Result<()> {
             Err(error) => notes.push_str(&format!("Conversation actions\ticon list rows\tpill buttons\tconversation-actions.png\t{error}\n")),
         }
     }
-    notes.push_str("Connection\tlist rows\tlist rows, main-page dropdown\t\tunchanged\n");
-    notes.push_str("Main agent\tlist rows\tlist rows, main-page dropdown\t\tunchanged\n");
+    // A choice field is a pill selector too: capture the Appearance dialog with
+    // its theme on Dark, then switch the theme to Light and capture again, so
+    // the filled face moving from one pill to the other is on disk.
+    let mut state = Null;
+    if let Ok(ui) = open_menu(&mut state, "appearance") {
+        let mut before = ui.clone();
+        alter_field(&mut before, "theme", |_| "dark".to_string());
+        match save_menu(app, dir, "choice-pills", &before, false) {
+            Ok(()) => notes.push_str("Appearance choice pills\tsegmented buttons\tpill selectors\tchoice-pills.png\tok\n"),
+            Err(error) => notes.push_str(&format!("Appearance choice pills\tsegmented buttons\tpill selectors\tchoice-pills.png\t{error}\n")),
+        }
+        let mut after = before.clone();
+        alter_field(&mut after, "theme", |_| "light".to_string());
+        match save_menu(app, dir, "choice-pills-switched", &after, false) {
+            Ok(()) => notes.push_str("Appearance after switching theme\tsegmented buttons\tpill selectors\tchoice-pills-switched.png\ttheme dark then light\tok\n"),
+            Err(error) => notes.push_str(&format!("Appearance after switching theme\tsegmented buttons\tpill selectors\tchoice-pills-switched.png\ttheme dark then light\t{error}\n")),
+        }
+    } else {
+        notes.push_str("Appearance choice pills\tsegmented buttons\tpill selectors\t\tThe Appearance dialog did not open\n");
+    }
     std::fs::write(std::path::Path::new(dir).join("submenu-forms.txt"), notes).map_err(|error| error.to_string())?;
     Ok(())
 }
