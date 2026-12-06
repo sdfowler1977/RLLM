@@ -68,7 +68,13 @@ if %CLIENT_VERSION_CODE% GTR 2100000000 (
   goto :refused
 )
 set "baseline="
-for /f "delims=" %%b in ('"%tools%\apk.exe" --release-baseline --root "%project_dir%" --package "%variant_package%"') do set "baseline=%%b"
+"%tools%\apk.exe" --release-baseline --root "%project_dir%" --package "%variant_package%" > "%TEMP%\rllm-release-baseline.txt"
+if errorlevel 1 (
+  echo The release floor cannot be derived for package %variant_package%.
+  goto :refused
+)
+set /p baseline=<"%TEMP%\rllm-release-baseline.txt"
+del /q "%TEMP%\rllm-release-baseline.txt" >nul 2>&1
 echo(%baseline%| findstr /r /x "[0-9][0-9]*" >nul || (
   echo The release floor cannot be derived for package %variant_package%.
   goto :refused
