@@ -1,0 +1,68 @@
+before keys: 16,3,5,21,18,12,10,2,22,8,17,11,1,9,14,7,15,20,6,4,19,13
+after keys: 16,3,5,21,18,12,10,2,22,8,17,11,1,9,14,7,15,20,6,4,19,13
+id=1  before isError=n/a  after isError=n/a  unchanged  same-payload
+    before: 
+    after : 
+id=2  before isError=n/a  after isError=n/a  unchanged  same-payload
+    before: 
+    after : 
+id=3  before isError=False  after isError=False  unchanged  same-payload
+    before: No saved connections.
+    after : No saved connections.
+id=4  before isError=True  after isError=True  unchanged  same-payload
+    before: agent_task requires name and task
+    after : agent_task requires name and task
+id=5  before isError=False  after isError=False  unchanged  same-payload
+    before: annotate_native_function	Atomically rename one function and/or change entry comments, verify readback, and return its refreshed complete dossier. Ghidra resolves interior addresses
+    after : annotate_native_function	Atomically rename one function and/or change entry comments, verify readback, and return its refreshed complete dossier. Ghidra resolves interior addresses
+id=6  before isError=False  after isError=False  unchanged  same-payload
+    before: {"tools":[{"name":"annotate_native_function","title":"Annotate Native Function","description":"Atomically rename one function and/or change entry comments, verify readback, and ret
+    after : {"tools":[{"name":"annotate_native_function","title":"Annotate Native Function","description":"Atomically rename one function and/or change entry comments, verify readback, and ret
+id=7  before isError=False  after isError=False  unchanged  same-payload
+    before: {"description":"Summarize the bound document, complete provider-inventory procedure/string row counts, and segments when supported. Counts do not establish discovery of every funct
+    after : {"description":"Summarize the bound document, complete provider-inventory procedure/string row counts, and segments when supported. Counts do not establish discovery of every funct
+id=8  before isError=False  after isError=True  CHANGED  same-payload
+    before: REA call needs a tool name. action list returns every live name. action schema with name returns one input schema. action catalog returns the raw tools list.
+    after : REA call needs a tool name. action list returns every live name. action schema with name returns one input schema. action catalog returns the raw tools list.
+id=9  before isError=True  after isError=True  unchanged  same-payload
+    before: Missing apk_b64
+    after : Missing apk_b64
+id=10  before isError=True  after isError=True  unchanged  same-payload
+    before: Missing apk_b64
+    after : Missing apk_b64
+id=11  before isError=True  after isError=True  unchanged  same-payload
+    before: Missing apk_b64
+    after : Missing apk_b64
+id=12  before isError=False  after isError=True  CHANGED  same-payload
+    before: REA schema needs a name. action list returns every live name.
+    after : REA schema needs a name. action list returns every live name.
+id=13  before isError=True  after isError=True  unchanged  same-payload
+    before: Missing apk_b64
+    after : Missing apk_b64
+id=14  before isError=True  after isError=True  unchanged  same-payload
+    before: Missing apk_b64
+    after : Missing apk_b64
+id=15  before isError=False  after isError=True  CHANGED  same-payload
+    before: REA arguments must be an object. Use action list, action schema with name, action catalog, or name plus arguments.
+    after : REA arguments must be an object. Use action list, action schema with name, action catalog, or name plus arguments.
+id=16  before isError=False  after isError=True  CHANGED  changed-payload
+    before: REA call needs a tool name. action list returns every live name. action schema with name returns one input schema. action catalog returns the raw tools list.
+    after : REA action must be list, schema, catalog, or a named call with name and arguments. Unknown action: frobnicate
+id=17  before isError=True  after isError=True  unchanged  same-payload
+    before: REA core rejected the call: {"code":-32602,"message":"The requested MCP tool is not advertised by this REA server. Call tools/list, select an advertised tool, and retry; do not rep
+    after : REA core rejected the call: {"code":-32602,"message":"The requested MCP tool is not advertised by this REA server. Call tools/list, select an advertised tool, and retry; do not rep
+id=18  before isError=False  after isError=True  CHANGED  changed-payload
+    before: {"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool decompile_all do not match its a
+    after : The arguments for MCP tool decompile_all do not match its advertised input schema.
+id=19  before isError=False  after isError=True  CHANGED  changed-payload
+    before: {"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"target_unavailable\",\"category\":\"unavailab
+    after : No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+id=20  before isError=False  after isError=False  unchanged  same-payload
+    before: {"content":[{"type":"text","text":"{\"revision\":0,\"scope\":\"rea-runtime\",\"active_values\":{\"status\":\"not_observed\"},\"settings\":[{\"setting\":\"ghidra.decompile_max_paylo
+    after : {"content":[{"type":"text","text":"{\"revision\":0,\"scope\":\"rea-runtime\",\"active_values\":{\"status\":\"not_observed\"},\"settings\":[{\"setting\":\"ghidra.decompile_max_paylo
+id=21  before isError=False  after isError=True  CHANGED  same-payload
+    before: REA catalog has no tool named no_such_tool.
+    after : REA catalog has no tool named no_such_tool.
+id=22  before isError=False  after isError=True  CHANGED  same-payload
+    before: REA arguments must be one JSON object: Invalid literal
+    after : REA arguments must be one JSON object: Invalid literal

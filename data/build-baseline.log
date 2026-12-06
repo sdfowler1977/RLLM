@@ -1,0 +1,2169 @@
+Pinned Rust toolchain OK: rustc 1.100.1.
+info: component rust-std for target i686-pc-windows-msvc is up to date
+warning: unused import: `super::*`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\device.rs:8:5
+  |
+8 | use super::*;
+  |     ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Null`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\unknowns\guidance.rs:3:19
+  |
+3 | use crate::Json::{Null, Num, Obj, Str};
+  |                   ^^^^
+
+warning: unused import: `std::collections::BTreeMap`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\unknowns\guidance.rs:4:5
+  |
+4 | use std::collections::BTreeMap;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `crate::Json::*`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\evidence_bundle\application_versions.rs:4:5
+  |
+4 | use crate::Json::*;
+  |     ^^^^^^^^^^^^^^
+
+warning: unused import: `std::os::windows::io::FromRawHandle`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:166:63
+    |
+166 |  use std::ffi::c_void;use std::os::windows::ffi::OsStrExt;use std::os::windows::io::FromRawHandle;use std::ptr;
+    |                                                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `IpAddr`, `SocketAddr`, and `TcpStream`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web.rs:9:16
+  |
+9 | use std::net::{IpAddr, SocketAddr, TcpStream};
+  |                ^^^^^^  ^^^^^^^^^^  ^^^^^^^^^
+
+warning: unused import: `evidence_envelope`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\desktop_app\feature_trace.rs:6:55
+  |
+6 |     authenticate_evidence, digest_bytes, digest_json, evidence_envelope,
+  |                                                       ^^^^^^^^^^^^^^^^^
+
+warning: unused import: `dictionary::Dictionary`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel\zstd_decoder\src\decoding\mod.rs:7:9
+  |
+7 | pub use dictionary::Dictionary;
+  |         ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `DEFAULT_MAX_WINDOW_SIZE`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel\zstd_decoder\src\decoding\mod.rs:8:62
+  |
+8 | pub use frame_decoder::{BlockDecodingStrategy, FrameDecoder, DEFAULT_MAX_WINDOW_SIZE};
+  |                                                              ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `Arg`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cli\guidance.rs:2:13
+  |
+2 | use super::{Arg, Bind, Command, Dest, Kind, Opt};
+  |             ^^^
+
+warning: unused import: `Arg`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cli\guided_workflow.rs:2:13
+  |
+2 | use super::{Arg, Bind, Command, Dest, Kind, Opt};
+  |             ^^^
+
+warning: unused import: `Opt`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cli\pcap.rs:2:45
+  |
+2 | use super::{Arg, Bind, Command, Dest, Kind, Opt};
+  |                                             ^^^
+
+warning: unused import: `Arg`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cli\setup.rs:2:13
+  |
+2 | use super::{Arg, Bind, Command, Dest, Kind, Opt};
+  |             ^^^
+
+warning: unused import: `Opt`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cli\web_script.rs:2:45
+  |
+2 | use super::{Arg, Bind, Command, Dest, Kind, Opt};
+  |                                             ^^^
+
+warning: unused import: `Stdio`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cli\native.rs:7:47
+  |
+7 | use std::process::{Command as ProcessCommand, Stdio};
+  |                                               ^^^^^
+
+warning: unused import: `c_void`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\owner_device.rs:287:31
+    |
+287 |     use std::os::raw::{c_int, c_void};
+    |                               ^^^^^^
+
+warning: unused import: `c_void`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\owner_device.rs:332:39
+    |
+332 |     use std::os::raw::{c_char, c_int, c_void};
+    |                                       ^^^^^^
+
+warning: unreachable statement
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:1429:5
+     |
+1428 |     return live_list_browser_targets(args);
+     |     -------------------------------------- any code following this expression is unreachable
+1429 |     let map = as_map(args)?;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+     |
+     = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable statement
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:1793:5
+     |
+1792 |     return live_observe_web_session(args);
+     |     ------------------------------------- any code following this expression is unreachable
+1793 |     let map = as_map(args)?;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+
+warning: unreachable statement
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:1892:5
+     |
+1891 |     return live_discover_webmcp(args);
+     |     --------------------------------- any code following this expression is unreachable
+1892 |     let map = as_map(args)?;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+
+warning: unreachable statement
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:1945:5
+     |
+1944 |     return live_capture_web_screenshot(args);
+     |     ---------------------------------------- any code following this expression is unreachable
+1945 |     let map = as_map(args)?;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+
+warning: unreachable statement
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:2012:5
+     |
+2011 |     return live_inspect_listeners(args);
+     |     ----------------------------------- any code following this expression is unreachable
+2012 |     let map = as_map(args)?;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+
+warning: unreachable statement
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:2100:5
+     |
+2099 |     return live_observe_execution(args);
+     |     ----------------------------------- any code following this expression is unreachable
+2100 |     let map = as_map(args)?;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+
+warning: unreachable statement
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:2195:5
+     |
+2194 |     return live_compare_web_captures(args);
+     |     -------------------------------------- any code following this expression is unreachable
+2195 |     let map = as_map(args)?;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+
+warning: unreachable statement
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:2429:5
+     |
+2428 |     return live_compare_web_screenshots(args);
+     |     ----------------------------------------- any code following this expression is unreachable
+2429 |     let map = as_map(args)?;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+
+warning: unreachable statement
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\engine.rs:224:5
+    |
+222 |           return Err(persistent_gdb_unavailable());
+    |           ---------------------------------------- any code following this expression is unreachable
+223 |       }
+224 | /     let target = match selected {
+225 | |         Some(path) => Some(load_target(path)?),
+226 | |         None => None,
+227 | |     };
+    | |______^ unreachable statement
+
+warning: unreachable statement
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\rizin_session\debugger.rs:306:5
+    |
+304 |         return error_result(capability_error("rizin","start_rizin_debug_session","Persistent Rizin debugger sessions require Linux /proc descriptor readback to verify inferior detachment and output routing."));
+    |         --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- any code following this expression is unreachable
+305 |     }
+306 |     let path_value=text(args,"path").ok_or("path is required")?;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+
+warning: unused import: `Read`
+ --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel.rs:7:15
+  |
+7 | use std::io::{Read,Write};
+  |               ^^^^
+
+warning: unused import: `Read`
+  --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\evidence_bundle.rs:10:15
+   |
+10 | use std::io::{Read, Write};
+   |               ^^^^
+
+warning: variable does not need to be mutable
+  --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:71:9
+   |
+71 |     let mut archive_object_unexamined = false;
+   |         ----^^^^^^^^^^^^^^^^^^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:128:13
+    |
+128 |         let mut hierarchy_omitted = hierarchy.omitted;
+    |             ----^^^^^^^^^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:129:13
+    |
+129 |         let mut hierarchy_truncated = false;
+    |             ----^^^^^^^^^^^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable `values_partial` is assigned to, but never used
+  --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:83:9
+   |
+83 |     let mut values_partial = false;
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+   = note: consider using `_values_partial` instead
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable `name_limited` is assigned to, but never used
+  --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:84:9
+   |
+84 |     let mut name_limited = false;
+   |         ^^^^^^^^^^^^^^^^
+   |
+   = note: consider using `_name_limited` instead
+
+warning: variable `expansion_limited` is assigned to, but never used
+  --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:85:9
+   |
+85 |     let mut expansion_limited = false;
+   |         ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: consider using `_expansion_limited` instead
+
+warning: unused variable: `hierarchy_supported`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:127:13
+    |
+127 |         let hierarchy_supported = !hierarchy.edges.is_empty();
+    |             ^^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_hierarchy_supported`
+
+warning: unused variable: `hierarchy_omitted`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:128:13
+    |
+128 |         let mut hierarchy_omitted = hierarchy.omitted;
+    |             ^^^^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_hierarchy_omitted`
+
+warning: unused variable: `hierarchy_truncated`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:129:13
+    |
+129 |         let mut hierarchy_truncated = false;
+    |             ^^^^^^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_hierarchy_truncated`
+
+warning: unused variable: `position`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:148:14
+    |
+148 |         for (position, object) in retained_objects.iter().enumerate() {
+    |              ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_position`
+
+warning: unused variable: `omitted_documents`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:271:9
+    |
+271 |     let omitted_documents = unattempted_documents.saturating_add(invalid_document_count);
+    |         ^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_omitted_documents`
+
+warning: value assigned to `values_partial` is never read
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:105:13
+    |
+105 |             values_partial = true;
+    |             ^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `name_limited` is never read
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:111:13
+    |
+111 |             name_limited = true;
+    |             ^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+155 |                     name_limited = true;
+    |                     ------------------- `name_limited` is overwritten here before the previous value is read
+
+warning: value assigned to `name_limited` is never read
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:155:21
+    |
+155 |                     name_limited = true;
+    |                     ^^^^^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+warning: value assigned to `expansion_limited` is never read
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\nib.rs:102:13
+    |
+102 |             expansion_limited = true;
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+warning: unused variable: `include_sources`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\js_unpack.rs:5896:9
+     |
+5896 |     let include_sources = optional_bool(args, "include_script_sources", false)?;
+     |         ^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_include_sources`
+
+warning: value assigned to `code` is never read
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_observations.rs:918:20
+    |
+918 |     let mut code = 1u32;
+    |                    ^^^^ this value is reassigned later and never used
+...
+931 |             3 => { code = u32::from(packet.data.first().copied().unwrap_or(1)); break; }
+    |                    ----------------------------------------------------------- `code` is overwritten here before the previous value is read
+
+warning: value assigned to `saw_digit` is never read
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_observations.rs:1727:25
+     |
+1727 |     let mut saw_digit = false;
+     |                         ^^^^^ this value is reassigned later and never used
+...
+1738 |         saw_digit = true;
+     |         ---------------- `saw_digit` is overwritten here before the previous value is read
+
+warning: unused variable: `found`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace_compare.rs:202:18
+    |
+202 |             Some(found) if verdict == Some("equivalent") && dimensions.get(dimension).copied() == Some("unchanged") => None,
+    |                  ^^^^^ help: if this is intentional, prefix it with an underscore: `_found`
+
+warning: variable does not need to be mutable
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:403:9
+    |
+403 |     let mut process_samples = vec![obj([
+    |         ----^^^^^^^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:423:9
+    |
+423 |     let mut truncation_details = obj([
+    |         ----^^^^^^^^^^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: unused variable: `limitations`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:9545:53
+     |
+9545 | fn row_from_reported(ordinal: i64, reported: &Json, limitations: Vec<String>) -> Option<EnvRow> {
+     |                                                     ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_limitations`
+
+warning: variable does not need to be mutable
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:9659:9
+     |
+9659 |     let mut unrepresented = 0i64;
+     |         ----^^^^^^^^^^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_web_observe.inc.rs:1248:9
+     |
+1248 |     let mut ledger = Ledger::new();
+     |         ----^^^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: unreachable pattern
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\dissect.rs:2754:107
+     |
+2754 | ...' | b'P' | b'B' | b'D' | b'E' | b'C' | b'S' | b'X' | b'R' | b'K' | b'Z' | b'T' | b'D' | b'G' | b'H' | b'W' | b'1' | b'2' | b'3'...
+     |                      ---- matches all the relevant values                           ^^^^ no value can reach this
+     |
+     = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `field`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\native_procedures\analysis_view.rs:2754:25
+     |
+2754 |             if let Some(field) = requested.iter().find(|field| !allowed.contains(&field.as_str())) {
+     |                         ^^^^^ help: if this is intentional, prefix it with an underscore: `_field`
+
+warning: unused variable: `field`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\native_procedures\analysis_view.rs:2885:25
+     |
+2885 |             if let Some(field) = requested.iter().find(|field| !allowed.contains(&field.as_str())) {
+     |                         ^^^^^ help: if this is intentional, prefix it with an underscore: `_field`
+
+warning: variable does not need to be mutable
+     --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\native_procedures\analysis_view.rs:15143:9
+      |
+15143 |     let mut segments: Vec<String> = path.split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect();
+      |         ----^^^^^^^^
+      |         |
+      |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+     --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\native_procedures\analysis_view.rs:15698:9
+      |
+15698 |     let mut minted_values = |ordinal: i64| -> Option<BTreeMap<String, String>> {
+      |         ----^^^^^^^^^^^^^
+      |         |
+      |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+     --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\native_procedures\analysis_view.rs:18880:9
+      |
+18880 |     let mut state_budget = EnvStateBudget {
+      |         ----^^^^^^^^^^^^
+      |         |
+      |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session.rs:1417:9
+     |
+1417 |     let mut keep = |end: usize, output: &mut String, cursor: &mut usize, output_bytes: &mut u64| -> bool {
+     |         ----^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\gdb_runtime.rs:262:13
+    |
+262 |         let mut observation = Observation {
+    |             ----^^^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:1347:13
+     |
+1347 |         let mut inferior = Self {
+     |             ----^^^^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:1370:13
+     |
+1370 |         let mut inferior = Self {
+     |             ----^^^^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: unused variable: `point_address`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\engine.rs:1827:15
+     |
+1827 |         Some((point_address, was_enabled, software)) => {
+     |               ^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_point_address`
+
+warning: unused variable: `was_enabled`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\engine.rs:1827:30
+     |
+1827 |         Some((point_address, was_enabled, software)) => {
+     |                              ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_was_enabled`
+
+warning: unused variable: `software`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\engine.rs:1827:43
+     |
+1827 |         Some((point_address, was_enabled, software)) => {
+     |                                           ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_software`
+
+warning: value assigned to `output_bytes` is never read
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\rizin_session\debugger.rs:472:29
+    |
+472 | ...                   output_bytes=RIZIN_COMMAND_OUTPUT_LIMIT;
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+warning: unused variable: `operation`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\jeb_client\jeb_mcp.rs:1076:19
+     |
+1076 | fn protocol_error(operation: &str, spelling: &str, reason: &str, upstream: &Json) -> String {
+     |                   ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_operation`
+
+warning: variable does not need to be mutable
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\evidence_bundle\reconstruction.rs:121:9
+    |
+121 |     let mut required_claim_ids: BTreeSet<String> = text_vec(boundary, "required_claim_ids").into_iter().collect();
+    |         ----^^^^^^^^^^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: unused variable: `index`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\evidence_bundle\reconstruction.rs:1064:48
+     |
+1064 | fn evaluate_reconstruction_claim(claim: &Json, index: usize, records: &BTreeMap<String, &Json>, heads: &BTreeMap<String, &Json>) -...
+     |                                                ^^^^^ help: if this is intentional, prefix it with an underscore: `_index`
+
+warning: variable does not need to be mutable
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\evidence_bundle\exposure.rs:382:61
+    |
+382 | fn read_prefix(path:&Path,count:usize)->Result<Vec<u8>>{let mut file=File::open(path).map_err(|error|error.to_string())?;let mut by...
+    |                                                             ----^^^^
+    |                                                             |
+    |                                                             help: remove this `mut`
+
+warning: unused variable: `parent`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\evidence_bundle.rs:327:55
+    |
+327 | fn regex_field(issues: &mut Vec<Json>, path: &[Json], parent: &Json, key: &str, ok: bool, message: &str) {
+    |                                                       ^^^^^^ help: if this is intentional, prefix it with an underscore: `_parent`
+
+warning: value assigned to `stopped` is never read
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture.rs:2682:23
+     |
+2682 |     let mut stopped = "decided";
+     |                       ^^^^^^^^^ this value is reassigned later and never used
+...
+2686 |             stopped = if reason.is_empty() { "decided" } else { reason };
+     |             ------------------------------------------------------------ `stopped` is overwritten here before the previous value is read
+
+warning: variable does not need to be mutable
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:184:817
+    |
+184 | ...ent.extend(wide(&value));}environment.push(0);let mut info_job=unsafe{CreateJobObjectW(ptr::null_mut(),ptr::null())};if info_job...
+    |                                                      ----^^^^^^^^
+    |                                                      |
+    |                                                      help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:248:6
+    |
+248 |  let mut limits=Extended{basic:Basic{per_process_user_time:0,per_job_user_time:0,limit_flags:KILL_CLOSE|ACTIVE|PROCESS_MEMORY|JOB_M...
+    |      ----^^^^^^
+    |      |
+    |      help: remove this `mut`
+
+warning: unused variable: `output_text`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\analysis.rs:130:9
+    |
+130 |     let output_text = path_text(&root);
+    |         ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_output_text`
+
+warning: variable does not need to be mutable
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\analysis.rs:1945:13
+     |
+1945 |         let mut state = if profile_known { "supported" } else { "unknown" };
+     |             ----^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: unused variable: `bytes`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel\uefi.rs:500:20
+    |
+500 | fn add_file_output(bytes:&[u8],file:&FileInfo,out:&mut Vec<Publish>,gaps:&mut Vec<Json>,include_compressed:bool){
+    |                    ^^^^^ help: if this is intentional, prefix it with an underscore: `_bytes`
+
+warning: unused variable: `error`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel\kernel_config.rs:299:60
+    |
+299 | ...a,cfg_coverage,all_entries,error,marker,gzip,end_marker,examined):(String,Option<String>,Option<String>,String,Option<Vec<Json>>...
+    |                               ^^^^^ help: if this is intentional, prefix it with an underscore: `_error`
+
+warning: variable does not need to be mutable
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel.rs:918:9
+    |
+918 |     let mut mft=inspect_mft(&mft_bytes,mft_limit,mft_start)?;let mft_digest=sha256_hex(&mft_bytes);let journal_digest=sha256_hex(&j...
+    |         ----^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: unused variable: `integer`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel.rs:1085:9
+     |
+1085 |     let integer=|raw:&[u8],big:bool|->Json{let value=if big{u64::from_be_bytes(raw.try_into().unwrap())}else{u64::from(u32::from_b...
+     |         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_integer`
+
+warning: variable does not need to be mutable
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel.rs:1276:81
+     |
+1276 | ...   let kernel_id=format!("sym:{section_index}:{symbol_index}");let mut kernel=gpu_kernel_row(object_id,format!("{object_id}/{ke...
+     |                                                                       ----^^^^^^
+     |                                                                       |
+     |                                                                       help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel.rs:1331:33
+     |
+1331 | ...   let mut kernel=gpu_kernel_row(object_id,format!("{object_id}/note:{section_index}:{cursor}:{kernel_index}"),name.to_string()...
+     |           ----^^^^^^
+     |           |
+     |           help: remove this `mut`
+
+warning: unused variable: `analysis`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel.rs:1245:45
+     |
+1245 | fn gpu_elf_facts(bytes:&[u8],object_id:&str,analysis:&str)->Result<(Option<String>,Json,Json,Vec<Json>,bool,Vec<String>),String>{
+     |                                             ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_analysis`
+
+warning: unused variable: `selected`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel.rs:1512:37
+     |
+1512 | ...   let selected=object_selected&&targets.is_empty();let child_id=format!("{id}/decoded");let child_complete=gpu_scan_decoded_pa...
+     |           ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_selected`
+
+warning: value assigned to `discovery` is never read
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel.rs:1535:161
+     |
+1535 | ...and was not added as a source range.",section.index));discovery="partial";continue;}
+     |                                                          ^^^^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `payloads` is never read
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel.rs:1485:511
+     |
+1485 | ...atic declarations only; no GPU execution, SASS disassembly, host launch correlation or runtime compatibility was verified.".to_string(),"Object IDs are positional identities scoped to artifact.sha256. Locations inside decoded objects name their containing object; they are not file offsets.".into()];let mut objects=Vec::new();let mut kernels=Vec::new();let mut ptx_artifacts=Vec::new();let mut discovery="partial";let mut payloads=if analysis=="inventory"{"not-requested"}else{"partial"};l...
+     |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  ^^^^^^^^^ this value is reassigned later and never used
+...
+1488 | ...ry;payloads=parsed.payloads;limitations.extend(parsed.limitations);
+     |       ------------------------ `payloads` is overwritten here before the previous value is read
+
+warning: value assigned to `payloads` is never read
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\firmware_kernel.rs:1485:490
+     |
+1485 | ...atic declarations only; no GPU execution, SASS disassembly, host launch correlation or runtime compatibility was verified.".to_string(),"Object IDs are positional identities scoped to artifact.sha256. Locations inside decoded objects name their containing object; they are not file offsets.".into()];let mut objects=Vec::new();let mut kernels=Vec::new();let mut ptx_artifacts=Vec::new();let mut discovery="partial";let mut payloads=if analysis=="inventory"{"not-requested"}el...
+     |                                                                                                                                                                                                                                                                                                                                                                                                                                                                             ^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+1488 | ...ry;payloads=parsed.payloads;limitations.extend(parsed.limitations);
+     |       ------------------------ `payloads` is overwritten here before the previous value is read
+
+warning: value assigned to `cursor` is never read
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\artifact_formats\inventory.rs:2031:13
+     |
+2031 |             cursor = add_component(&mut members, "signature", cursor, signature)?;
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `cursor` is never read
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\artifact_formats\inventory.rs:2027:17
+     |
+2027 |                 cursor = add_component(&mut members, "dtb", cursor, size)?;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `cursor` is never read
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\artifact_formats\inventory.rs:2113:17
+     |
+2113 |                 cursor = align_extent(end, page)?;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `table_end` is never read
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\artifact_formats\inventory.rs:2054:29
+     |
+2054 |         let mut table_end = section_end;
+     |                             ^^^^^^^^^^^ this value is reassigned later and never used
+...
+2073 |             table_end = span_end(cursor, table_size, "vendor ramdisk table")?;
+     |             ----------------------------------------------------------------- `table_end` is overwritten here before the previous value is read
+
+warning: value assigned to `basis` is never read
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\artifact_formats\inventory.rs:2471:21
+     |
+2471 |     let mut basis = "unknown";
+     |                     ^^^^^^^^^ this value is reassigned later and never used
+...
+2487 |         let fallback = if let Some(index) = factory { basis = "factory-fallback"; selected_index = number(index); }
+     |                                                       -------------------------- `basis` is overwritten here before the previous value is read
+
+warning: unused variable: `length`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\artifact_formats\codec_brotli.rs:148:14
+    |
+148 |         for (length, &count) in counts.iter().enumerate().skip(1) {
+    |              ^^^^^^ help: if this is intentional, prefix it with an underscore: `_length`
+
+warning: value assigned to `next_index` is never read
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\artifact_formats\deno.rs:346:56
+    |
+346 |     if !vfs_listed { members.clear(); claimed.clear(); next_index = 0; }
+    |                                                        ^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+warning: variable does not need to be mutable
+  --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cli\build_archive.rs:95:9
+   |
+95 |     let mut file = writer.finish().map_err(|error| format!("Cannot finish native XZ stream: {error}"))?;
+   |         ----^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: unused variable: `byte`
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cli\build_archive.rs:372:17
+    |
+372 |     for (index, byte) in path.bytes().enumerate().filter(|(_, byte)| *byte == b'/').rev() {
+    |                 ^^^^ help: if this is intentional, prefix it with an underscore: `_byte`
+
+warning: unused variable: `inventory`
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cli\native.rs:1195:9
+     |
+1195 |     let inventory = CLIENT_IDS.iter().filter_map(|client| client_state(client).ok().map(|(state, detected, configured)| (client.to...
+     |         ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_inventory`
+
+warning: variable does not need to be mutable
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cli\native.rs:1830:9
+     |
+1830 |     let mut runtime_checks = Vec::new();
+     |         ----^^^^^^^^^^^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: unused `std::result::Result` that must be used
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_web_observe.inc.rs:5976:13
+     |
+5976 |             kill_owned_child(&mut child);
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+     = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+     |
+5976 |             let _ = kill_owned_child(&mut child);
+     |             +++++++
+
+warning: unused `std::result::Result` that must be used
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_web_observe.inc.rs:5982:17
+     |
+5982 |                 kill_owned_child(&mut child);
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+     |
+5982 |                 let _ = kill_owned_child(&mut child);
+     |                 +++++++
+
+warning: unused `std::result::Result` that must be used
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_web_observe.inc.rs:5989:17
+     |
+5989 |                 kill_owned_child(&mut child);
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+     |
+5989 |                 let _ = kill_owned_child(&mut child);
+     |                 +++++++
+
+warning: comparison is useless due to type limits
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\dissect.rs:2047:52
+     |
+2047 |         if size <= data.len().saturating_sub(8) && size >= 0 && data[7 + size] == 0xce { return true; }
+     |                                                    ^^^^^^^^^
+     |
+     = note: `#[warn(unused_comparisons)]` on by default
+
+warning: constant `webcap_PROTOBUF_HIDDEN` should have an upper case name
+     --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\native_procedures\analysis_view.rs:11674:7
+      |
+11674 | const webcap_PROTOBUF_HIDDEN: &[&str] = &["frames", "fields", "pointer", "text", "schema_value", "schema_enum_values"];
+      |       ^^^^^^^^^^^^^^^^^^^^^^
+      |
+      = note: `#[warn(non_upper_case_globals)]` (part of `#[warn(nonstandard_style)]`) on by default
+help: convert the identifier to upper case
+      |
+11674 - const webcap_PROTOBUF_HIDDEN: &[&str] = &["frames", "fields", "pointer", "text", "schema_value", "schema_enum_values"];
+11674 + const WEBCAP_PROTOBUF_HIDDEN: &[&str] = &["frames", "fields", "pointer", "text", "schema_value", "schema_enum_values"];
+      |
+
+warning: constant `webcap_PROTOBUF_SKIP` should have an upper case name
+     --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\native_procedures\analysis_view.rs:11675:7
+      |
+11675 | const webcap_PROTOBUF_SKIP: &[&str] = &["frames", "fields", "pointer"];
+      |       ^^^^^^^^^^^^^^^^^^^^
+      |
+help: convert the identifier to upper case
+      |
+11675 - const webcap_PROTOBUF_SKIP: &[&str] = &["frames", "fields", "pointer"];
+11675 + const WEBCAP_PROTOBUF_SKIP: &[&str] = &["frames", "fields", "pointer"];
+      |
+
+warning: `GetFileInformationByHandleEx` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\keyed_archive.rs:340:9
+    |
+340 |         fn GetFileInformationByHandleEx(file: *mut std::ffi::c_void, class: i32, buffer: *mut std::ffi::c_void, size: u32) -> i32;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:481:9
+    |
+481 |         fn GetFileInformationByHandleEx(handle: *mut std::ffi::c_void, class: i32, buffer: *mut u8, size: u32) -> i32;
+    |         -------------------------------------------------------------------------------------------------------------- `GetFileInformationByHandleEx` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(*mut c_void, i32, *mut u8, u32) -> i32`
+               found `unsafe extern "system" fn(*mut c_void, i32, *mut c_void, u32) -> i32`
+    = note: `#[warn(clashing_extern_declarations)]` on by default
+
+warning: `CloseHandle` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ml_graph.rs:201:9
+    |
+201 |         fn CloseHandle(handle: isize) -> i32;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+    |
+669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    |         ----------------------------------------------------- `CloseHandle` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+               found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ml_graph.rs:221:9
+    |
+221 |         fn CloseHandle(handle: isize) -> i32;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+    |
+669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    |         ----------------------------------------------------- `CloseHandle` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+               found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_computer.rs:2623:9
+     |
+2623 |         fn CloseHandle(handle: isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `SetupDiGetClassDevsW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:3395:9
+     |
+3395 | ...   fn SetupDiGetClassDevsW(class_guid: *const Guid, enumerator: *const u16, hwnd: *mut core::ffi::c_void, flags: u32) -> *mut core::ffi::c_void;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\device.rs:129:9
+     |
+ 129 |         fn SetupDiGetClassDevsW(class: *const Guid, enumerator: *const u16, parent: isize, flags: u32) -> isize;
+     |         -------------------------------------------------------------------------------------------------------- `SetupDiGetClassDevsW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*const device::win::Guid, *const u16, isize, u32) -> isize`
+                found `unsafe extern "system" fn(*const usb_attached_setupapi::Guid, *const u16, *mut c_void, u32) -> *mut c_void`
+
+warning: `SetupDiGetDeviceInstanceIdW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:3398:9
+     |
+3398 | ...   fn SetupDiGetDeviceInstanceIdW(dev: *mut core::ffi::c_void, info: *mut SpDevinfoData, buf: *mut u16, size: u32, required: *mut u32) -> i32;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\device.rs:132:9
+     |
+ 132 |         fn SetupDiGetDeviceInstanceIdW(set: isize, data: *mut DevInfoData, id: *mut u16, size: u32, required: *mut u32) -> i32;
+     |         ----------------------------------------------------------------------------------------------------------------------- `SetupDiGetDeviceInstanceIdW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, *mut DevInfoData, *mut u16, u32, *mut u32) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, *mut SpDevinfoData, *mut u16, u32, *mut u32) -> i32`
+
+warning: `SetupDiDestroyDeviceInfoList` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:3399:9
+     |
+3399 |         fn SetupDiDestroyDeviceInfoList(dev: *mut core::ffi::c_void) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\device.rs:133:9
+     |
+ 133 |         fn SetupDiDestroyDeviceInfoList(set: isize) -> i32;
+     |         --------------------------------------------------- `SetupDiDestroyDeviceInfoList` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize) -> i32`
+                found `unsafe extern "system" fn(*mut c_void) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:4618:5
+     |
+4618 |     fn CloseHandle(handle: *mut u8) -> i32;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(*mut u8) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1935:9
+     |
+1935 |         fn CloseHandle(handle: Handle) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `GetProcessTimes` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3348:9
+     |
+3348 | ...   fn GetProcessTimes(process: isize, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1948:9
+     |
+1948 |         fn GetProcessTimes(handle: Handle, create: *mut i64, exit: *mut i64, kernel: *mut i64, user: *mut i64) -> i32;
+     |         -------------------------------------------------------------------------------------------------------------- `GetProcessTimes` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, *mut i64, *mut i64, *mut i64, *mut i64) -> i32`
+                found `unsafe extern "system" fn(isize, *mut windows_process_identity::FileTime, *mut windows_process_identity::FileTime, *mut windows_process_identity::FileTime, *mut windows_process_identity::FileTime) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3349:9
+     |
+3349 |         fn CloseHandle(handle: isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3393:9
+     |
+3393 |         fn CloseHandle(handle: Handle) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `GetProcessTimes` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3447:9
+     |
+3447 | ...   fn GetProcessTimes(process: isize, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1948:9
+     |
+1948 |         fn GetProcessTimes(handle: Handle, create: *mut i64, exit: *mut i64, kernel: *mut i64, user: *mut i64) -> i32;
+     |         -------------------------------------------------------------------------------------------------------------- `GetProcessTimes` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, *mut i64, *mut i64, *mut i64, *mut i64) -> i32`
+                found `unsafe extern "system" fn(isize, *mut terminate_windows_process_if_identity::FileTime, *mut terminate_windows_process_if_identity::FileTime, *mut terminate_windows_process_if_identity::FileTime, *mut terminate_windows_process_if_identity::FileTime) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3450:9
+     |
+3450 |         fn CloseHandle(handle: isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `CreateJobObjectW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3512:9
+     |
+3512 |         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> isize;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1957:9
+     |
+1957 |         fn CreateJobObjectW(attr: *mut SecurityAttributes, name: *const u16) -> Handle;
+     |         ------------------------------------------------------------------------------- `CreateJobObjectW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut proc_trace::win::SecurityAttributes, *const u16) -> isize`
+                found `unsafe extern "system" fn(*mut c_void, *const u16) -> isize`
+
+warning: `SetInformationJobObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3513:9
+     |
+3513 |         fn SetInformationJobObject(job: isize, class: u32, information: *const c_void, length: u32) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1958:9
+     |
+1958 |         fn SetInformationJobObject(job: Handle, class: i32, info: *const u8, len: Dword) -> i32;
+     |         ---------------------------------------------------------------------------------------- `SetInformationJobObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, i32, *const u8, u32) -> i32`
+                found `unsafe extern "system" fn(isize, u32, *const c_void, u32) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3514:9
+     |
+3514 |         fn CloseHandle(handle: isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `GetProcessTimes` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3538:9
+     |
+3538 | ...   fn GetProcessTimes(process: isize, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1948:9
+     |
+1948 |         fn GetProcessTimes(handle: Handle, create: *mut i64, exit: *mut i64, kernel: *mut i64, user: *mut i64) -> i32;
+     |         -------------------------------------------------------------------------------------------------------------- `GetProcessTimes` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, *mut i64, *mut i64, *mut i64, *mut i64) -> i32`
+                found `unsafe extern "system" fn(isize, *mut assign_windows_process_to_job::FileTime, *mut assign_windows_process_to_job::FileTime, *mut assign_windows_process_to_job::FileTime, *mut assign_windows_process_to_job::FileTime) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3540:9
+     |
+3540 |         fn CloseHandle(handle: isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\cdp_client.rs:3629:17
+     |
+3629 |                 fn CloseHandle(handle: isize) -> i32;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `GetCurrentThread` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\dissect.rs:404:9
+    |
+404 |         fn GetCurrentThread() -> *mut core::ffi::c_void;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\spectral.rs:899:9
+    |
+899 |         fn GetCurrentThread() -> isize;
+    |         ------------------------------- `GetCurrentThread` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn() -> isize`
+               found `unsafe extern "system" fn() -> *mut c_void`
+
+warning: `GetThreadTimes` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\dissect.rs:405:9
+    |
+405 | ...   fn GetThreadTimes(thread: *mut core::ffi::c_void, created: *mut i64, exited: *mut i64, kernel: *mut i64, user: *mut i64) -> i32;
+    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\spectral.rs:900:9
+    |
+900 | ...   fn GetThreadTimes(thread: isize, created: *mut FileTime, exited: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    |       ----------------------------------------------------------------------------------------------------------------------------------- `GetThreadTimes` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(isize, *mut windows_thread_cpu_ns::FileTime, *mut windows_thread_cpu_ns::FileTime, *mut windows_thread_cpu_ns::FileTime, *mut windows_thread_cpu_ns::FileTime) -> i32`
+               found `unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64, *mut i64, *mut i64) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session\engine.rs:245:9
+    |
+245 |         fn CloseHandle(handle: Handle) -> i32;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+    |
+669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    |         ----------------------------------------------------- `CloseHandle` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+               found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `CreateProcessW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session\engine.rs:255:9
+     |
+ 255 | /         fn CreateProcessW(
+ 256 | |             application: *const u16,
+ 257 | |             command_line: *mut u16,
+ 258 | |             process_attributes: *mut c_void,
+...    |
+ 265 | |             information: *mut ProcessInformation,
+ 266 | |         ) -> i32;
+     | |_________________^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1936:9
+     |
+1936 |   ...   fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: *mut SecurityAttributes, ta: *mut SecurityAttributes, inherit: i32, flags: Dword, env: *mut u16, cwd: *const u16, startup: *mut StartupInfoExW, info: *mut ProcessInformation) -> i32;
+     |         -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- `CreateProcessW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*const u16, *mut u16, *mut proc_trace::win::SecurityAttributes, *mut proc_trace::win::SecurityAttributes, i32, u32, *mut u16, *const u16, *mut proc_trace::win::StartupInfoExW, *mut proc_trace::win::ProcessInformation) -> i32`
+                found `unsafe extern "system" fn(*const u16, *mut u16, *mut c_void, *mut c_void, i32, u32, *mut c_void, *const u16, *mut platform::StartupInfoW, *mut platform::ProcessInformation) -> i32`
+
+warning: `CreateFileW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session\engine.rs:267:9
+     |
+ 267 | /         fn CreateFileW(
+ 268 | |             name: *const u16,
+ 269 | |             access: Dword,
+ 270 | |             sharing: Dword,
+...    |
+ 274 | |             template: Handle,
+ 275 | |         ) -> Handle;
+     | |____________________^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:3494:5
+     |
+3494 |       fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut u8, disp: u32, flags: u32, template: *mut u8) -> *mut u8;
+     |       ----------------------------------------------------------------------------------------------------------------------------- `CreateFileW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*const u16, u32, u32, *mut u8, u32, u32, *mut u8) -> *mut u8`
+                found `unsafe extern "system" fn(*const u16, u32, u32, *mut platform::SecurityAttributes, u32, u32, isize) -> isize`
+
+warning: `GetModuleHandleW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session\engine.rs:277:9
+     |
+ 277 |         fn GetModuleHandleW(name: *const u16) -> Handle;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\service.rs:1035:5
+     |
+1035 |     fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+     |     --------------------------------------------------------------- `GetModuleHandleW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*const u16) -> *mut c_void`
+                found `unsafe extern "system" fn(*const u16) -> isize`
+
+warning: `GetProcAddress` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session\engine.rs:278:9
+    |
+278 |         fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:646:13
+    |
+646 |             fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+    |             ------------------------------------------------------------------------------------------- `GetProcAddress` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(*mut c_void, *const u8) -> *mut c_void`
+               found `unsafe extern "system" fn(isize, *const u8) -> *mut c_void`
+
+warning: `CreatePipe` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:251:5
+     |
+ 251 |     fn CreatePipe(read: *mut Handle, write: *mut Handle, attributes: *mut SecurityAttributes, size: Dword) -> i32;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1931:9
+     |
+1931 |         fn CreatePipe(read: *mut Handle, write: *mut Handle, attr: *const SecurityAttributes, size: Dword) -> i32;
+     |         ---------------------------------------------------------------------------------------------------------- `CreatePipe` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut isize, *mut isize, *const proc_trace::win::SecurityAttributes, u32) -> i32`
+                found `unsafe extern "system" fn(*mut *mut c_void, *mut *mut c_void, *mut gdb_session::engine::windows::SecurityAttributes, u32) -> i32`
+
+warning: `SetHandleInformation` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:252:5
+     |
+ 252 |     fn SetHandleInformation(handle: Handle, mask: Dword, flags: Dword) -> i32;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1952:9
+     |
+1952 |         fn SetHandleInformation(handle: Handle, mask: Dword, flags: Dword) -> i32;
+     |         -------------------------------------------------------------------------- `SetHandleInformation` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, u32, u32) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32, u32) -> i32`
+
+warning: `CreateFileW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:253:5
+     |
+ 253 |     fn CreateFileW(path: *const u16, access: Dword, share: Dword, attributes: *mut SecurityAttributes, disposition: Dword, flags: Dword, template: Handle) -> Handle;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:3494:5
+     |
+3494 |     fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut u8, disp: u32, flags: u32, template: *mut u8) -> *mut u8;
+     |     ----------------------------------------------------------------------------------------------------------------------------- `CreateFileW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*const u16, u32, u32, *mut u8, u32, u32, *mut u8) -> *mut u8`
+                found `unsafe extern "system" fn(*const u16, u32, u32, *mut gdb_session::engine::windows::SecurityAttributes, u32, u32, *mut c_void) -> *mut c_void`
+
+warning: `CreateProcessW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:254:5
+     |
+ 254 |     fn CreateProcessW(application: *const u16, c...nformation: *mut ProcessInformation) -> i32;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^...^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1936:9
+     |
+1936 | ...   fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: *mut SecurityAttributes, ta: *mut SecurityAttributes, inherit: i32, flags: Dword, env: *mut u16, cwd: *const u16, startup: *mut StartupInfoExW, info: *mut ProcessInformation) -> i32;
+     |       -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- `CreateProcessW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*const u16, *mut u16, *mut proc_trace::win::SecurityAttributes, *mut proc_trace::win::SecurityAttributes, i32, u32, *mut u16, *const u16, *mut proc_trace::win::StartupInfoExW, *mut proc_trace::win::ProcessInformation) -> i32`
+                found `unsafe extern "system" fn(*const u16, *mut u16, *mut gdb_session::engine::windows::SecurityAttributes, *mut gdb_session::engine::windows::SecurityAttributes, i32, u32, *mut c_void, *const u16, *mut c_void, *mut gdb_session::engine::windows::ProcessInformation) -> i32`
+
+warning: `InitializeProcThreadAttributeList` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:255:5
+     |
+ 255 |     fn InitializeProcThreadAttributeList(list: *mut c_void, count: Dword, flags: Dword, size: *mut usize) -> i32;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1937:9
+     |
+1937 |         fn InitializeProcThreadAttributeList(attr: *mut u8, count: Dword, flags: Dword, size: *mut usize) -> i32;
+     |         --------------------------------------------------------------------------------------------------------- `InitializeProcThreadAttributeList` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut u8, u32, u32, *mut usize) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32, u32, *mut usize) -> i32`
+
+warning: `UpdateProcThreadAttribute` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:256:5
+     |
+ 256 |     fn UpdateProcThreadAttribute(list: *mut c_void, flags: Dword, attribute: usize, value: *mut c_void, size: usize, previous: *mut c_void, returned_size: *mut usize) -> i32;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1938:9
+     |
+1938 | ...   fn UpdateProcThreadAttribute(attr: *mut u8, flags: Dword, attribute: usize, value: *mut core::ffi::c_void, size: usize, previous: *mut core::ffi::c_void, returned: *mut usize) -> i32;
+     |       --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- `UpdateProcThreadAttribute` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut u8, u32, usize, *mut c_void, usize, *mut c_void, *mut usize) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32, usize, *mut c_void, usize, *mut c_void, *mut usize) -> i32`
+
+warning: `DeleteProcThreadAttributeList` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:257:5
+     |
+ 257 |     fn DeleteProcThreadAttributeList(list: *mut c_void);
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1939:9
+     |
+1939 |         fn DeleteProcThreadAttributeList(attr: *mut u8);
+     |         ------------------------------------------------ `DeleteProcThreadAttributeList` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut u8)`
+                found `unsafe extern "system" fn(*mut c_void)`
+
+warning: `TerminateProcess` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:264:5
+     |
+ 264 |     fn TerminateProcess(process: Handle, exit_code: Dword) -> i32;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_computer.rs:2622:9
+     |
+2622 |         fn TerminateProcess(process: isize, exit_code: u32) -> i32;
+     |         ----------------------------------------------------------- `TerminateProcess` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, u32) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32) -> i32`
+
+warning: `WaitForSingleObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:265:5
+     |
+ 265 |     fn WaitForSingleObject(handle: Handle, milliseconds: Dword) -> Dword;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1946:9
+     |
+1946 |         fn WaitForSingleObject(handle: Handle, millis: Dword) -> Dword;
+     |         --------------------------------------------------------------- `WaitForSingleObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, u32) -> u32`
+                found `unsafe extern "system" fn(*mut c_void, u32) -> u32`
+
+warning: `OpenProcess` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:266:5
+     |
+ 266 |     fn OpenProcess(access: Dword, inherit: i32, process_id: Dword) -> Handle;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_computer.rs:2621:9
+     |
+2621 |         fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> isize;
+     |         -------------------------------------------------------------------- `OpenProcess` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(u32, i32, u32) -> isize`
+                found `unsafe extern "system" fn(u32, i32, u32) -> *mut c_void`
+
+warning: `IsWow64Process` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:271:5
+    |
+271 |     fn IsWow64Process(process: Handle, wow64: *mut i32) -> i32;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session\engine.rs:276:9
+    |
+276 |         fn IsWow64Process(process: Handle, wow64: *mut i32) -> i32;
+    |         ----------------------------------------------------------- `IsWow64Process` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(isize, *mut i32) -> i32`
+               found `unsafe extern "system" fn(*mut c_void, *mut i32) -> i32`
+
+warning: `ReadProcessMemory` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:274:5
+    |
+274 |     fn ReadProcessMemory(process: Handle, address: *const c_void, buffer: *mut c_void, size: usize, read: *mut usize) -> i32;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session\engine.rs:279:9
+    |
+279 |         fn ReadProcessMemory(process: Handle, address: *const c_void, buffer: *mut c_void, size: usize, read: *mut usize) -> i32;
+    |         ------------------------------------------------------------------------------------------------------------------------- `ReadProcessMemory` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(isize, *const c_void, *mut c_void, usize, *mut usize) -> i32`
+               found `unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void, usize, *mut usize) -> i32`
+
+warning: `WriteProcessMemory` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:275:5
+    |
+275 |     fn WriteProcessMemory(process: Handle, address: *mut c_void, buffer: *const c_void, size: usize, written: *mut usize) -> i32;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session\engine.rs:280:9
+    |
+280 |         fn WriteProcessMemory(process: Handle, address: *mut c_void, buffer: *const c_void, size: usize, written: *mut usize) -> i32;
+    |         ----------------------------------------------------------------------------------------------------------------------------- `WriteProcessMemory` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(isize, *mut c_void, *const c_void, usize, *mut usize) -> i32`
+               found `unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, usize, *mut usize) -> i32`
+
+warning: `CreateFileMappingW` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:278:5
+    |
+278 |     fn CreateFileMappingW(file: Handle, attributes: *mut SecurityAttributes, protection: Dword, maximum_high: Dword, maximum_low: Dword, name: *const u16) -> Handle;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ml_graph.rs:199:9
+    |
+199 |         fn CreateFileMappingW(file: isize, attrs: *const u8, protect: u32, high: u32, low: u32, name: *const u16) -> isize;
+    |         ------------------------------------------------------------------------------------------------------------------- `CreateFileMappingW` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(isize, *const u8, u32, u32, u32, *const u16) -> isize`
+               found `unsafe extern "system" fn(*mut c_void, *mut gdb_session::engine::windows::SecurityAttributes, u32, u32, u32, *const u16) -> *mut c_void`
+
+warning: `ReadFile` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:282:5
+     |
+ 282 |     fn ReadFile(file: Handle, buffer: *mut c_void, size: Dword, read: *mut Dword, overlapped: *mut c_void) -> i32;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1940:9
+     |
+1940 |         fn ReadFile(handle: Handle, buf: *mut u8, len: Dword, read: *mut Dword, overlapped: *mut u8) -> i32;
+     |         ---------------------------------------------------------------------------------------------------- `ReadFile` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, *mut u8, u32, *mut u32, *mut u8) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32`
+
+warning: `GetProcAddress` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\rizin_session\dwarf.rs:127:67
+    |
+127 | ...oid;fn GetProcAddress(module:*mut c_void,name:*const i8)->*mut c_void;fn FreeLibrary(module:*mut c_void)->i32;}
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:646:13
+    |
+646 |             fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+    |             ------------------------------------------------------------------------------------------- `GetProcAddress` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(*mut c_void, *const u8) -> *mut c_void`
+               found `unsafe extern "system" fn(*mut c_void, *const i8) -> *mut c_void`
+
+warning: `CreateProcessW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\rizin_session\debugger.rs:851:9
+     |
+ 851 | ...   fn CreateProcessW(application:*const u16,com...W,information:*mut ProcessInformation)->i32;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^...^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1936:9
+     |
+1936 | ...   fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: *mut SecurityAttributes, ta: *mut SecurityAttributes, inherit: i32, flags: Dword, env: *mut u16, cwd: *const u16, startup: *mut StartupInfoExW, info: *mut ProcessInformation) -> i32;
+     |       -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- `CreateProcessW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*const u16, *mut u16, *mut proc_trace::win::SecurityAttributes, *mut proc_trace::win::SecurityAttributes, i32, u32, *mut u16, *const u16, *mut proc_trace::win::StartupInfoExW, *mut proc_trace::win::ProcessInformation) -> i32`
+                found `unsafe extern "system" fn(*const u16, *mut u16, *mut debugger::windows::SecurityAttributes, *mut debugger::windows::SecurityAttributes, i32, u32, *mut c_void, *const u16, *mut debugger::windows::StartupInfoW, *mut debugger::windows::ProcessInformation) -> i32`
+
+warning: `WaitForDebugEvent` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\rizin_session\debugger.rs:852:9
+    |
+852 |         fn WaitForDebugEvent(event:*mut c_void,milliseconds:u32)->i32;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:258:5
+    |
+258 |     fn WaitForDebugEvent(event: *mut DebugEvent, milliseconds: Dword) -> i32;
+    |     ------------------------------------------------------------------------- `WaitForDebugEvent` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(*mut DebugEvent, u32) -> i32`
+               found `unsafe extern "system" fn(*mut c_void, u32) -> i32`
+
+warning: `ReadProcessMemory` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\rizin_session\debugger.rs:858:9
+    |
+858 |         fn ReadProcessMemory(process:*mut c_void,address:*const c_void,buffer:*mut c_void,size:usize,read:*mut usize)->i32;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session\engine.rs:279:9
+    |
+279 |         fn ReadProcessMemory(process: Handle, address: *const c_void, buffer: *mut c_void, size: usize, read: *mut usize) -> i32;
+    |         ------------------------------------------------------------------------------------------------------------------------- `ReadProcessMemory` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(isize, *const c_void, *mut c_void, usize, *mut usize) -> i32`
+               found `unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void, usize, *mut usize) -> i32`
+
+warning: `WriteProcessMemory` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\rizin_session\debugger.rs:859:9
+    |
+859 |         fn WriteProcessMemory(process:*mut c_void,address:*mut c_void,buffer:*const c_void,size:usize,written:*mut usize)->i32;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\frida_session\engine.rs:280:9
+    |
+280 |         fn WriteProcessMemory(process: Handle, address: *mut c_void, buffer: *const c_void, size: usize, written: *mut usize) -> i32;
+    |         ----------------------------------------------------------------------------------------------------------------------------- `WriteProcessMemory` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(isize, *mut c_void, *const c_void, usize, *mut usize) -> i32`
+               found `unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, usize, *mut usize) -> i32`
+
+warning: `VirtualQueryEx` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\rizin_session\debugger.rs:861:9
+    |
+861 |         fn VirtualQueryEx(process:*mut c_void,address:*const c_void,information:*mut c_void,size:usize)->usize;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\gdb_session\windows.rs:284:5
+    |
+284 |     fn VirtualQueryEx(process: Handle, address: *const c_void, information: *mut MemoryBasicInformation, length: usize) -> usize;
+    |     ----------------------------------------------------------------------------------------------------------------------------- `VirtualQueryEx` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(*mut c_void, *const c_void, *mut MemoryBasicInformation, usize) -> usize`
+               found `unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void, usize) -> usize`
+
+warning: `TerminateJobObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:117:79
+     |
+ 117 | ...tem"{fn TerminateJobObject(job:*mut std::ffi::c_void,code:u32)->i32;fn CloseHandle(handle:*mut std::ffi::c_void)->i32;}unsafe{l...
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1960:9
+     |
+1960 |         fn TerminateJobObject(job: Handle, code: u32) -> i32;
+     |         ----------------------------------------------------- `TerminateJobObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, u32) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32) -> i32`
+
+warning: `CreateJobObjectW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:122:49
+     |
+ 122 | ...unsafe extern "system"{fn CreateJobObjectW(attrs:*mut c_void,name:*const u16)->*mut c_void;fn AssignProcessToJobObject(job:*mut...
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1957:9
+     |
+1957 |         fn CreateJobObjectW(attr: *mut SecurityAttributes, name: *const u16) -> Handle;
+     |         ------------------------------------------------------------------------------- `CreateJobObjectW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut proc_trace::win::SecurityAttributes, *const u16) -> isize`
+                found `unsafe extern "system" fn(*mut c_void, *const u16) -> *mut c_void`
+
+warning: `AssignProcessToJobObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:122:117
+     |
+ 122 | ...onst u16)->*mut c_void;fn AssignProcessToJobObject(job:*mut c_void,process:*mut c_void)->i32;fn TerminateJobObject(job:*mut c_v...
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1959:9
+     |
+1959 |         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+     |         ----------------------------------------------------------------- `AssignProcessToJobObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, isize) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32`
+
+warning: `TerminateJobObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:122:187
+     |
+ 122 | ...oid)->i32;fn TerminateJobObject(job:*mut c_void,code:u32)->i32;fn CreateToolhelp32Snapshot(flags:u32,pid:u32)->*mut c_void;fn T...
+     |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1960:9
+     |
+1960 |         fn TerminateJobObject(job: Handle, code: u32) -> i32;
+     |         ----------------------------------------------------- `TerminateJobObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, u32) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32) -> i32`
+
+warning: `CreateToolhelp32Snapshot` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:122:240
+     |
+ 122 | ...->i32;fn CreateToolhelp32Snapshot(flags:u32,pid:u32)->*mut c_void;fn Thread32First(snapshot:*mut c_void,entry:*mut ThreadEntry3...
+     |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_computer.rs:2618:9
+     |
+2618 |         fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> isize;
+     |         ------------------------------------------------------------------ `CreateToolhelp32Snapshot` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(u32, u32) -> isize`
+                found `unsafe extern "system" fn(u32, u32) -> *mut c_void`
+
+warning: `OpenThread` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:122:437
+     |
+ 122 | ...)->i32;fn OpenThread(access:u32,inherit:i32,tid:u32)->*mut c_void;fn ResumeThread(thread:*mut c_void)->u32;fn CloseHandle(handl...
+     |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1943:9
+     |
+1943 |         fn OpenThread(access: Dword, inherit: i32, thread_id: Dword) -> Handle;
+     |         ----------------------------------------------------------------------- `OpenThread` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(u32, i32, u32) -> isize`
+                found `unsafe extern "system" fn(u32, i32, u32) -> *mut c_void`
+
+warning: `ResumeThread` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:122:496
+     |
+ 122 | ...2)->*mut c_void;fn ResumeThread(thread:*mut c_void)->u32;fn CloseHandle(handle:*mut c_void)->i32;}
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1961:9
+     |
+1961 |         fn ResumeThread(thread: Handle) -> Dword;
+     |         ----------------------------------------- `ResumeThread` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize) -> u32`
+                found `unsafe extern "system" fn(*mut c_void) -> u32`
+
+warning: `TerminateJobObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:138:456
+     |
+ 138 | ...u32)->i32;fn TerminateJobObject(job:*mut c_void,code:u32)->i32;fn WaitForSingleObject(handle:*mut c_void,millis:u32)->u32;}let ...
+     |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1960:9
+     |
+1960 |         fn TerminateJobObject(job: Handle, code: u32) -> i32;
+     |         ----------------------------------------------------- `TerminateJobObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, u32) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32) -> i32`
+
+warning: `WaitForSingleObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:138:509
+     |
+ 138 | ...)->i32;fn WaitForSingleObject(handle:*mut c_void,millis:u32)->u32;}let active=||->u32{let mut info=Accounting{user:0,kernel:0,p...
+     |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1946:9
+     |
+1946 |         fn WaitForSingleObject(handle: Handle, millis: Dword) -> Dword;
+     |         --------------------------------------------------------------- `WaitForSingleObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, u32) -> u32`
+                found `unsafe extern "system" fn(*mut c_void, u32) -> u32`
+
+warning: `FreeSid` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:176:49
+     |
+ 176 |  #[link(name="advapi32")]unsafe extern "system"{fn FreeSid(sid:*mut c_void)->*mut c_void;}
+     |                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:4635:5
+     |
+4635 |     fn FreeSid(sid: *mut u8) -> *mut u8;
+     |     ------------------------------------ `FreeSid` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut u8) -> *mut u8`
+                found `unsafe extern "system" fn(*mut c_void) -> *mut c_void`
+
+warning: `CreateFileW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:49
+     |
+ 178 | ...m"{fn CreateFileW(path:*const u16,access:u32,share:u32,attrs:*mut SecurityAttributes,creation:u32,flags:u32,template:*mut c_void)->*mut c_void;fn ...
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:3494:5
+     |
+3494 |     fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut u8, disp: u32, flags: u32, template: *mut u8) -> *mut u8;
+     |     ----------------------------------------------------------------------------------------------------------------------------- `CreateFileW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*const u16, u32, u32, *mut u8, u32, u32, *mut u8) -> *mut u8`
+                found `unsafe extern "system" fn(*const u16, u32, u32, *mut isolated_windows::SecurityAttributes, u32, u32, *mut c_void) -> *mut c_void`
+
+warning: `CreateJobObjectW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:189
+     |
+ 178 | ...t c_void)->*mut c_void;fn CreateJobObjectW(attrs:*mut c_void,name:*const u16)->*mut c_void;fn SetInformationJobObject(job:*mut ...
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1957:9
+     |
+1957 |         fn CreateJobObjectW(attr: *mut SecurityAttributes, name: *const u16) -> Handle;
+     |         ------------------------------------------------------------------------------- `CreateJobObjectW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut proc_trace::win::SecurityAttributes, *const u16) -> isize`
+                found `unsafe extern "system" fn(*mut c_void, *const u16) -> *mut c_void`
+
+warning: `SetInformationJobObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:257
+     |
+ 178 | ...16)->*mut c_void;fn SetInformationJobObject(job:*mut c_void,class:u32,info:*const c_void,len:u32)->i32;fn AssignProcessToJobObj...
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1958:9
+     |
+1958 |         fn SetInformationJobObject(job: Handle, class: i32, info: *const u8, len: Dword) -> i32;
+     |         ---------------------------------------------------------------------------------------- `SetInformationJobObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, i32, *const u8, u32) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32`
+
+warning: `AssignProcessToJobObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:343
+     |
+ 178 | ...t c_void,len:u32)->i32;fn AssignProcessToJobObject(job:*mut c_void,process:*mut c_void)->i32;fn TerminateJobObject(job:*mut c_v...
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1959:9
+     |
+1959 |         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+     |         ----------------------------------------------------------------- `AssignProcessToJobObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, isize) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32`
+
+warning: `TerminateJobObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:413
+     |
+ 178 | ...oid)->i32;fn TerminateJobObject(job:*mut c_void,code:u32)->i32;fn WaitForSingleObject(handle:*mut c_void,millis:u32)->u32;fn Ge...
+     |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1960:9
+     |
+1960 |         fn TerminateJobObject(job: Handle, code: u32) -> i32;
+     |         ----------------------------------------------------- `TerminateJobObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, u32) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32) -> i32`
+
+warning: `WaitForSingleObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:466
+     |
+ 178 | ...)->i32;fn WaitForSingleObject(handle:*mut c_void,millis:u32)->u32;fn GetExitCodeProcess(process:*mut c_void,code:*mut u32)->i32...
+     |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1946:9
+     |
+1946 |         fn WaitForSingleObject(handle: Handle, millis: Dword) -> Dword;
+     |         --------------------------------------------------------------- `WaitForSingleObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, u32) -> u32`
+                found `unsafe extern "system" fn(*mut c_void, u32) -> u32`
+
+warning: `GetExitCodeProcess` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:525
+     |
+ 178 | ...>u32;fn GetExitCodeProcess(process:*mut c_void,code:*mut u32)->i32;fn ResumeThread(thread:*mut c_void)->u32;fn CloseHandle(hand...
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1945:9
+     |
+1945 |         fn GetExitCodeProcess(handle: Handle, code: *mut Dword) -> i32;
+     |         --------------------------------------------------------------- `GetExitCodeProcess` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, *mut u32) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, *mut u32) -> i32`
+
+warning: `ResumeThread` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:587
+     |
+ 178 | ...:*mut u32)->i32;fn ResumeThread(thread:*mut c_void)->u32;fn CloseHandle(handle:*mut c_void)->i32;fn InitializeProcThreadAttribu...
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1961:9
+     |
+1961 |         fn ResumeThread(thread: Handle) -> Dword;
+     |         ----------------------------------------- `ResumeThread` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize) -> u32`
+                found `unsafe extern "system" fn(*mut c_void) -> u32`
+
+warning: `InitializeProcThreadAttributeList` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:668
+     |
+ 178 | ...c_void)->i32;fn InitializeProcThreadAttributeList(list:*mut c_void,count:u32,flags:u32,size:*mut usize)->i32;fn UpdateProcThrea...
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1937:9
+     |
+1937 |         fn InitializeProcThreadAttributeList(attr: *mut u8, count: Dword, flags: Dword, size: *mut usize) -> i32;
+     |         --------------------------------------------------------------------------------------------------------- `InitializeProcThreadAttributeList` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut u8, u32, u32, *mut usize) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32, u32, *mut usize) -> i32`
+
+warning: `UpdateProcThreadAttribute` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:764
+     |
+ 178 | ...32;fn UpdateProcThreadAttribute(list:*mut c_void,flags:u32,key:usize,value:*mut c_void,size:usize,previous:*mut c_void,returned:*mut usize)->i32;fn ...
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1938:9
+     |
+1938 | ...   fn UpdateProcThreadAttribute(attr: *mut u8, flags: Dword, attribute: usize, value: *mut core::ffi::c_void, size: usize, previous: *mut core::ffi::c_void, returned: *mut usize) -> i32;
+     |       --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- `UpdateProcThreadAttribute` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut u8, u32, usize, *mut c_void, usize, *mut c_void, *mut usize) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32, usize, *mut c_void, usize, *mut c_void, *mut usize) -> i32`
+
+warning: `DeleteProcThreadAttributeList` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:906
+     |
+ 178 | ...size)->i32;fn DeleteProcThreadAttributeList(list:*mut c_void);fn CreateProcessW(app:*const u16,cmd:*mut u16,proc_sa:*mut c_void...
+     |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1939:9
+     |
+1939 |         fn DeleteProcThreadAttributeList(attr: *mut u8);
+     |         ------------------------------------------------ `DeleteProcThreadAttributeList` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut u8)`
+                found `unsafe extern "system" fn(*mut c_void)`
+
+warning: `CreateProcessW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:178:957
+     |
+ 178 | ...d);fn CreateProcessW(app:*const u16,cmd:*mut u16,proc_sa:*mut c_void,thread_sa:*mut c_void,inherit:i32,flags:u32,env:*mut c_void,cwd:*const u16,startup:*mut StartupInfo,info:*mut ProcessInfo)->i32;}
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1936:9
+     |
+1936 | ...   fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: *mut SecurityAttributes, ta: *mut SecurityAttributes, inherit: i32, flags: Dword, env: *mut u16, cwd: *const u16, startup: *mut StartupInfoExW, info: *mut ProcessInformation) -> i32;
+     |       -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- `CreateProcessW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*const u16, *mut u16, *mut proc_trace::win::SecurityAttributes, *mut proc_trace::win::SecurityAttributes, i32, u32, *mut u16, *const u16, *mut proc_trace::win::StartupInfoExW, *mut proc_trace::win::ProcessInformation) -> i32`
+                found `unsafe extern "system" fn(*const u16, *mut u16, *mut c_void, *mut c_void, i32, u32, *mut c_void, *const u16, *mut StartupInfo, *mut ProcessInfo) -> i32`
+
+warning: `CreateJobObjectW` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:244:49
+     |
+ 244 | ...unsafe extern "system"{fn CreateJobObjectW(attrs:*mut c_void,name:*const u16)->*mut c_void;fn SetInformationJobObject(job:*mut ...
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1957:9
+     |
+1957 |         fn CreateJobObjectW(attr: *mut SecurityAttributes, name: *const u16) -> Handle;
+     |         ------------------------------------------------------------------------------- `CreateJobObjectW` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut proc_trace::win::SecurityAttributes, *const u16) -> isize`
+                found `unsafe extern "system" fn(*mut c_void, *const u16) -> *mut c_void`
+
+warning: `SetInformationJobObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:244:117
+     |
+ 244 | ...16)->*mut c_void;fn SetInformationJobObject(job:*mut c_void,class:u32,info:*const c_void,len:u32)->i32;fn AssignProcessToJobObj...
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1958:9
+     |
+1958 |         fn SetInformationJobObject(job: Handle, class: i32, info: *const u8, len: Dword) -> i32;
+     |         ---------------------------------------------------------------------------------------- `SetInformationJobObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, i32, *const u8, u32) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32`
+
+warning: `AssignProcessToJobObject` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_capture\guest.rs:244:203
+     |
+ 244 | ...t c_void,len:u32)->i32;fn AssignProcessToJobObject(job:*mut c_void,process:*mut c_void)->i32;}
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1959:9
+     |
+1959 |         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+     |         ----------------------------------------------------------------- `AssignProcessToJobObject` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, isize) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32`
+
+warning: `GetProcessTimes` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:282:9
+     |
+ 282 | ...   fn GetProcessTimes(process: isize, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1948:9
+     |
+1948 |         fn GetProcessTimes(handle: Handle, create: *mut i64, exit: *mut i64, kernel: *mut i64, user: *mut i64) -> i32;
+     |         -------------------------------------------------------------------------------------------------------------- `GetProcessTimes` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, *mut i64, *mut i64, *mut i64, *mut i64) -> i32`
+                found `unsafe extern "system" fn(isize, *mut cdp::read_process_identity::FileTime, *mut cdp::read_process_identity::FileTime, *mut cdp::read_process_identity::FileTime, *mut cdp::read_process_identity::FileTime) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:283:9
+    |
+283 |         fn CloseHandle(handle: isize) -> i32;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+   ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+    |
+669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    |         ----------------------------------------------------- `CloseHandle` previously declared here
+    |
+    = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+               found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `GetProcessTimes` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:1130:9
+     |
+1130 | ...   fn GetProcessTimes(process: isize, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1948:9
+     |
+1948 |         fn GetProcessTimes(handle: Handle, create: *mut i64, exit: *mut i64, kernel: *mut i64, user: *mut i64) -> i32;
+     |         -------------------------------------------------------------------------------------------------------------- `GetProcessTimes` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, *mut i64, *mut i64, *mut i64, *mut i64) -> i32`
+                found `unsafe extern "system" fn(isize, *mut cdp::inspect_process_run_token::FileTime, *mut cdp::inspect_process_run_token::FileTime, *mut cdp::inspect_process_run_token::FileTime, *mut cdp::inspect_process_run_token::FileTime) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:1132:9
+     |
+1132 |         fn CloseHandle(handle: isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `GetProcessTimes` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:1250:9
+     |
+1250 | ...   fn GetProcessTimes(process: isize, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1948:9
+     |
+1948 |         fn GetProcessTimes(handle: Handle, create: *mut i64, exit: *mut i64, kernel: *mut i64, user: *mut i64) -> i32;
+     |         -------------------------------------------------------------------------------------------------------------- `GetProcessTimes` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, *mut i64, *mut i64, *mut i64, *mut i64) -> i32`
+                found `unsafe extern "system" fn(isize, *mut terminate_process_if_identity::FileTime, *mut terminate_process_if_identity::FileTime, *mut terminate_process_if_identity::FileTime, *mut terminate_process_if_identity::FileTime) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:1253:9
+     |
+1253 |         fn CloseHandle(handle: isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:1406:9
+     |
+1406 |         fn CloseHandle(handle: isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `OpenProcessToken` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:1458:9
+     |
+1458 |         fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:4624:5
+     |
+4624 |     fn OpenProcessToken(process: *mut u8, access: u32, token: *mut *mut u8) -> i32;
+     |     ------------------------------------------------------------------------------- `OpenProcessToken` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut u8, u32, *mut *mut u8) -> i32`
+                found `unsafe extern "system" fn(isize, u32, *mut isize) -> i32`
+
+warning: `GetTokenInformation` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:1459:9
+     |
+1459 |         fn GetTokenInformation(token: isize, class: u32, information: *mut c_void, length: u32, returned: *mut u32) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:4625:5
+     |
+4625 |     fn GetTokenInformation(token: *mut u8, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+     |     -------------------------------------------------------------------------------------------------- `GetTokenInformation` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut u8, u32, *mut u8, u32, *mut u32) -> i32`
+                found `unsafe extern "system" fn(isize, u32, *mut c_void, u32, *mut u32) -> i32`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:1460:9
+     |
+1460 |         fn CloseHandle(handle: isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `LocalFree` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:1461:9
+     |
+1461 |         fn LocalFree(memory: *mut c_void) -> *mut c_void;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\adb_client.rs:4619:5
+     |
+4619 |     fn LocalFree(ptr: *mut u8) -> *mut u8;
+     |     -------------------------------------- `LocalFree` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut u8) -> *mut u8`
+                found `unsafe extern "system" fn(*mut c_void) -> *mut c_void`
+
+warning: `CloseHandle` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\electron_web\cdp.rs:1495:9
+     |
+1495 |         fn CloseHandle(handle: isize) -> i32;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\ipa.rs:669:9
+     |
+ 669 |         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+     |         ----------------------------------------------------- `CloseHandle` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut c_void) -> i32`
+                found `unsafe extern "system" fn(isize) -> i32`
+
+warning: `OpenProcess` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\desktop_app\native_ui.rs:71:9
+     |
+  71 |         fn OpenProcess(access: u32, inherit: Bool32, process_id: u32) -> Handle;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\build_computer.rs:2621:9
+     |
+2621 |         fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> isize;
+     |         -------------------------------------------------------------------- `OpenProcess` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(u32, i32, u32) -> isize`
+                found `unsafe extern "system" fn(u32, i32, u32) -> *mut c_void`
+
+warning: `GetProcessTimes` redeclared with a different signature
+    --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\desktop_app\native_ui.rs:73:9
+     |
+  73 | ...   fn GetProcessTimes(process: Handle, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> Bool32;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+     |
+    ::: C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\proc_trace.rs:1948:9
+     |
+1948 |         fn GetProcessTimes(handle: Handle, create: *mut i64, exit: *mut i64, kernel: *mut i64, user: *mut i64) -> i32;
+     |         -------------------------------------------------------------------------------------------------------------- `GetProcessTimes` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(isize, *mut i64, *mut i64, *mut i64, *mut i64) -> i32`
+                found `unsafe extern "system" fn(*mut c_void, *mut native_ui::win::FileTime, *mut native_ui::win::FileTime, *mut native_ui::win::FileTime, *mut native_ui::win::FileTime) -> i32`
+
+warning: `GetAdaptersAddresses` redeclared with a different signature
+   --> C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\u406651632\files\cursor-rea\core\owner_device.rs:595:30
+    |
+522 | ... { fn GetAdaptersAddresses(family:u32,flags:u32,reserved:*mut c_void,addresses:*mut AdapterAddresses,size:*mut u32)->c_ulong; }
+    |       -------------------------------------------------------------------------------------------------------------------------- `GetAdaptersAddresses` previously declared here
+...
+595 | ... { fn GetAdaptersAddresses(family:u32,flags:u32,reserved:*mut c_void,addresses:*mut AdapterAddresses,size:*mut u32)->c_ulong; }
+    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this signature doesn't match the previous declaration
+    |
+    = note: expected `unsafe extern "system" fn(u32, u32, *mut c_void, *mut local_ipv6_interfaces::AdapterAddresses, *mut u32) -> u32`
+               found `unsafe extern "system" fn(u32, u32, *mut c_void, *mut local_ipv4_interfaces::AdapterAddresses, *mut u32) -> u32`
+
+warning: 193 warnings emitted
+
+error[E0425]: cannot find function `task_verification_failed` in module `super::verifier`
+   --> RLLM\core\delegation.rs:306:137
+    |
+306 | ...ack").is_empty()||!super::verifier::task_verification_failed(output){return Ok(None);}
+    |                                        ^^^^^^^^^^^^^^^^^^^^^^^^ not found in `super::verifier`
+
+warning: unused import: `CString`
+ --> RLLM\core\directory_observation.rs:4:17
+  |
+4 | use std::{ffi::{CString, OsString}, fs::{self, File, Metadata, OpenOptions},
+  |                 ^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Write`
+ --> RLLM\core\execution.rs:4:16
+  |
+4 |     io::{Read, Write},
+  |                ^^^^^
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> RLLM\core\harness_rules.rs:206:119
+    |
+206 | ...ic::AtomicU64=std::sync::atomic::AtomicU64::new(1);SERIAL.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::O...
+    |                                                              ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+206 - fn next_seat_id()->Option<u64>{static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);SERIAL.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|x|x.checked_add(1)).ok()}
+206 + fn next_seat_id()->Option<u64>{static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);SERIAL.try_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|x|x.checked_add(1)).ok()}
+    |
+
+warning: unused variable: `effect`
+   --> RLLM\core\delegation.rs:121:82
+    |
+121 | ...sted_connection,false){Ok(effect) if get(&tmp,"harness_route_waiting")!=&Null=>{put(&mut tmp,"harness_route_waiting",Null);put(&...
+    |                              ^^^^^^ help: if this is intentional, prefix it with an underscore: `_effect`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `effect`
+   --> RLLM\core\delegation.rs:261:6
+    |
+261 |   Ok(effect) if get(&state,"harness_route_waiting")!=&Null=>{put(&mut state,"harness_route_waiting",Null);put(&mut state,"busy",Boo...
+    |      ^^^^^^ help: if this is intentional, prefix it with an underscore: `_effect`
+
+warning: variable does not need to be mutable
+   --> RLLM\core\application.rs:730:66
+    |
+730 |  "aicore_status"=>{let availability=text(st,"aicore_status");let mut fields=vec![field_ui("availability","Gemini Nano availability"...
+    |                                                                  ----^^^^^^
+    |                                                                  |
+    |                                                                  help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `b`
+    --> RLLM\core\network.rs:1298:34
+     |
+1298 | ...   let step = |a: &mut u32, b: u32, c: u32, d: u32, f: u32, k: u32, word: u32, rot: u32| { *a = a.wrapping_add(f).wrapping_add(...
+     |                                ^ help: if this is intentional, prefix it with an underscore: `_b`
+
+warning: unused variable: `c`
+    --> RLLM\core\network.rs:1298:42
+     |
+1298 | ...   let step = |a: &mut u32, b: u32, c: u32, d: u32, f: u32, k: u32, word: u32, rot: u32| { *a = a.wrapping_add(f).wrapping_add(...
+     |                                        ^ help: if this is intentional, prefix it with an underscore: `_c`
+
+warning: unused variable: `d`
+    --> RLLM\core\network.rs:1298:50
+     |
+1298 | ...   let step = |a: &mut u32, b: u32, c: u32, d: u32, f: u32, k: u32, word: u32, rot: u32| { *a = a.wrapping_add(f).wrapping_add(...
+     |                                                ^ help: if this is intentional, prefix it with an underscore: `_d`
+
+warning: variable does not need to be mutable
+   --> RLLM\core\apk_sign.rs:181:9
+    |
+181 |     let mut signers = slice_lp(value)?.0;
+    |         ----^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> RLLM\core\apk_sign.rs:734:9
+    |
+734 |     let mut cursor = tbs;
+    |         ----^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> RLLM\core\smali.rs:2208:9
+     |
+2208 |     let mut data_off = 112 + string_count * 4 + type_count * 4 + proto_count * 12 + field_count * 8 + method_count * 8 + class_cou...
+     |         ----^^^^^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: unused variable: `ret`
+    --> RLLM\core\smali.rs:2409:14
+     |
+2409 |         let (ret, _) = &file.protos[i];
+     |              ^^^ help: if this is intentional, prefix it with an underscore: `_ret`
+
+warning: value assigned to `cursor` is never read
+    --> RLLM\core\smali.rs:2407:5
+     |
+2407 |     cursor += type_count * 4;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+2416 |         cursor += 0;
+     |         ----------- `cursor` is overwritten here before the previous value is read
+     |
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `cursor` is never read
+    --> RLLM\core\smali.rs:2416:9
+     |
+2416 |         cursor += 0;
+     |         ^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+error: aborting due to 1 previous error; 15 warnings emitted
+
+For more information about this error, try `rustc --explain E0425`.

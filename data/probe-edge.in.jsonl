@@ -1,0 +1,15 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"reatool-probe","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"rea","arguments":{"name":"no_such_rea_tool","arguments":{}}}}
+{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"rea","arguments":{"name":"binary_overview"}}}
+{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"rea","arguments":"just a string"}}}
+{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"rea","arguments":{}}}
+{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"rea","arguments":{"action":"schema"}}}
+{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"rea","arguments":{"action":"frobnicate"}}}
+{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"agent_task","arguments":{"name":"nope","task":"hi"}}}
+{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"connections","arguments":{}}}
+{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"apk_unpack","arguments":{}}}
+{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"apk_read_strings","arguments":{}}}
+{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"apk_verify","arguments":{}}}
+{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"apk_align","arguments":{}}}
+{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"apk_edit_string","arguments":{}}}

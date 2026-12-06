@@ -1,0 +1,900 @@
+warning: unused import: `CString`
+ --> RLLM\core\directory_observation.rs:4:17
+  |
+4 | use std::{ffi::{CString, OsString}, fs::{self, File, Metadata, OpenOptions},
+  |                 ^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Write`
+ --> RLLM\core\execution.rs:4:16
+  |
+4 |     io::{Read, Write},
+  |                ^^^^^
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> RLLM\core\harness_rules.rs:206:119
+    |
+206 | ...ic::AtomicU64=std::sync::atomic::AtomicU64::new(1);SERIAL.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::O...
+    |                                                              ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+206 - fn next_seat_id()->Option<u64>{static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);SERIAL.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|x|x.checked_add(1)).ok()}
+206 + fn next_seat_id()->Option<u64>{static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);SERIAL.try_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|x|x.checked_add(1)).ok()}
+    |
+
+warning: unused variable: `effect`
+   --> RLLM\core\delegation.rs:121:82
+    |
+121 | ...sted_connection,false){Ok(effect) if get(&tmp,"harness_route_waiting")!=&Null=>{put(&mut tmp,"harness_route_waiting",Null);put(&...
+    |                              ^^^^^^ help: if this is intentional, prefix it with an underscore: `_effect`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `effect`
+   --> RLLM\core\delegation.rs:261:6
+    |
+261 |   Ok(effect) if get(&state,"harness_route_waiting")!=&Null=>{put(&mut state,"harness_route_waiting",Null);put(&mut state,"busy",Boo...
+    |      ^^^^^^ help: if this is intentional, prefix it with an underscore: `_effect`
+
+warning: variable does not need to be mutable
+   --> RLLM\core\application.rs:730:66
+    |
+730 |  "aicore_status"=>{let availability=text(st,"aicore_status");let mut fields=vec![field_ui("availability","Gemini Nano availability"...
+    |                                                                  ----^^^^^^
+    |                                                                  |
+    |                                                                  help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `b`
+    --> RLLM\core\network.rs:1298:34
+     |
+1298 | ...   let step = |a: &mut u32, b: u32, c: u32, d: u32, f: u32, k: u32, word: u32, rot: u32| { *a = a.wrapping_add(f).wrapping_add(...
+     |                                ^ help: if this is intentional, prefix it with an underscore: `_b`
+
+warning: unused variable: `c`
+    --> RLLM\core\network.rs:1298:42
+     |
+1298 | ...   let step = |a: &mut u32, b: u32, c: u32, d: u32, f: u32, k: u32, word: u32, rot: u32| { *a = a.wrapping_add(f).wrapping_add(...
+     |                                        ^ help: if this is intentional, prefix it with an underscore: `_c`
+
+warning: unused variable: `d`
+    --> RLLM\core\network.rs:1298:50
+     |
+1298 | ...   let step = |a: &mut u32, b: u32, c: u32, d: u32, f: u32, k: u32, word: u32, rot: u32| { *a = a.wrapping_add(f).wrapping_add(...
+     |                                                ^ help: if this is intentional, prefix it with an underscore: `_d`
+
+warning: variable does not need to be mutable
+   --> RLLM\core\apk_sign.rs:181:9
+    |
+181 |     let mut signers = slice_lp(value)?.0;
+    |         ----^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> RLLM\core\apk_sign.rs:734:9
+    |
+734 |     let mut cursor = tbs;
+    |         ----^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> RLLM\core\smali.rs:2208:9
+     |
+2208 |     let mut data_off = 112 + string_count * 4 + type_count * 4 + proto_count * 12 + field_count * 8 + method_count * 8 + class_cou...
+     |         ----^^^^^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: unused variable: `ret`
+    --> RLLM\core\smali.rs:2409:14
+     |
+2409 |         let (ret, _) = &file.protos[i];
+     |              ^^^ help: if this is intentional, prefix it with an underscore: `_ret`
+
+warning: value assigned to `cursor` is never read
+    --> RLLM\core\smali.rs:2407:5
+     |
+2407 |     cursor += type_count * 4;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+2416 |         cursor += 0;
+     |         ----------- `cursor` is overwritten here before the previous value is read
+     |
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `cursor` is never read
+    --> RLLM\core\smali.rs:2416:9
+     |
+2416 |         cursor += 0;
+     |         ^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: struct `SoundFrame` is never constructed
+    --> RLLM\core\desktop.rs:2095:8
+     |
+2095 | struct SoundFrame {
+     |        ^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `SessionNegotiator` is never constructed
+    --> RLLM\core\desktop.rs:2103:8
+     |
+2103 | struct SessionNegotiator {
+     |        ^^^^^^^^^^^^^^^^^
+
+warning: constant `CORE_HELLO` is never used
+    --> RLLM\core\desktop.rs:2113:7
+     |
+2113 | const CORE_HELLO: u32 = 1;
+     |       ^^^^^^^^^^
+
+warning: constant `CORE_SYNC` is never used
+    --> RLLM\core\desktop.rs:2114:7
+     |
+2114 | const CORE_SYNC: u32 = 2;
+     |       ^^^^^^^^^
+
+warning: constant `CORE_PONG` is never used
+    --> RLLM\core\desktop.rs:2115:7
+     |
+2115 | const CORE_PONG: u32 = 3;
+     |       ^^^^^^^^^
+
+warning: constant `CORE_GET_REGISTRY` is never used
+    --> RLLM\core\desktop.rs:2116:7
+     |
+2116 | const CORE_GET_REGISTRY: u32 = 5;
+     |       ^^^^^^^^^^^^^^^^^
+
+warning: constant `CORE_CREATE_OBJECT` is never used
+    --> RLLM\core\desktop.rs:2117:7
+     |
+2117 | const CORE_CREATE_OBJECT: u32 = 6;
+     |       ^^^^^^^^^^^^^^^^^^
+
+warning: constant `CLIENT_UPDATE_PROPERTIES` is never used
+    --> RLLM\core\desktop.rs:2118:7
+     |
+2118 | const CLIENT_UPDATE_PROPERTIES: u32 = 2;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: constant `CORE_EVENT_DONE` is never used
+    --> RLLM\core\desktop.rs:2119:7
+     |
+2119 | const CORE_EVENT_DONE: u32 = 1;
+     |       ^^^^^^^^^^^^^^^
+
+warning: constant `CORE_EVENT_PING` is never used
+    --> RLLM\core\desktop.rs:2120:7
+     |
+2120 | const CORE_EVENT_PING: u32 = 2;
+     |       ^^^^^^^^^^^^^^^
+
+warning: constant `CORE_EVENT_ERROR` is never used
+    --> RLLM\core\desktop.rs:2121:7
+     |
+2121 | const CORE_EVENT_ERROR: u32 = 3;
+     |       ^^^^^^^^^^^^^^^^
+
+warning: constant `NODE_EVENT_SET_PARAM` is never used
+    --> RLLM\core\desktop.rs:2122:7
+     |
+2122 | const NODE_EVENT_SET_PARAM: u32 = 1;
+     |       ^^^^^^^^^^^^^^^^^^^^
+
+warning: constant `NODE_EVENT_PORT_BUFFERS` is never used
+    --> RLLM\core\desktop.rs:2123:7
+     |
+2123 | const NODE_EVENT_PORT_BUFFERS: u32 = 8;
+     |       ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: constant `CORE_VERSION` is never used
+    --> RLLM\core\desktop.rs:2124:7
+     |
+2124 | const CORE_VERSION: u32 = 4;
+     |       ^^^^^^^^^^^^
+
+warning: constant `POD_OBJECT` is never used
+    --> RLLM\core\desktop.rs:2125:7
+     |
+2125 | const POD_OBJECT: u32 = 15;
+     |       ^^^^^^^^^^
+
+warning: constant `POD_CHOICE` is never used
+    --> RLLM\core\desktop.rs:2126:7
+     |
+2126 | const POD_CHOICE: u32 = 19;
+     |       ^^^^^^^^^^
+
+warning: constant `SESSION_RATE` is never used
+    --> RLLM\core\desktop.rs:2127:7
+     |
+2127 | const SESSION_RATE: u32 = 16000;
+     |       ^^^^^^^^^^^^
+
+warning: constant `REGISTRY_VERSION` is never used
+    --> RLLM\core\desktop.rs:2128:7
+     |
+2128 | const REGISTRY_VERSION: u32 = 3;
+     |       ^^^^^^^^^^^^^^^^
+
+warning: constant `CLIENT_NODE_VERSION` is never used
+    --> RLLM\core\desktop.rs:2129:7
+     |
+2129 | const CLIENT_NODE_VERSION: u32 = 6;
+     |       ^^^^^^^^^^^^^^^^^^^
+
+warning: constant `POD_BOOL` is never used
+    --> RLLM\core\desktop.rs:2130:7
+     |
+2130 | const POD_BOOL: u32 = 2;
+     |       ^^^^^^^^
+
+warning: constant `POD_INT` is never used
+    --> RLLM\core\desktop.rs:2131:7
+     |
+2131 | const POD_INT: u32 = 4;
+     |       ^^^^^^^
+
+warning: constant `POD_STRING` is never used
+    --> RLLM\core\desktop.rs:2132:7
+     |
+2132 | const POD_STRING: u32 = 8;
+     |       ^^^^^^^^^^
+
+warning: constant `POD_BYTES` is never used
+    --> RLLM\core\desktop.rs:2133:7
+     |
+2133 | const POD_BYTES: u32 = 9;
+     |       ^^^^^^^^^
+
+warning: constant `POD_STRUCT` is never used
+    --> RLLM\core\desktop.rs:2134:7
+     |
+2134 | const POD_STRUCT: u32 = 14;
+     |       ^^^^^^^^^^
+
+warning: function `pod_align` is never used
+    --> RLLM\core\desktop.rs:2136:4
+     |
+2136 | fn pod_align(buf: &mut Vec<u8>) {
+     |    ^^^^^^^^^
+
+warning: function `pod_int` is never used
+    --> RLLM\core\desktop.rs:2142:4
+     |
+2142 | fn pod_int(value: u32) -> Vec<u8> {
+     |    ^^^^^^^
+
+warning: function `pod_bool` is never used
+    --> RLLM\core\desktop.rs:2151:4
+     |
+2151 | fn pod_bool(value: bool) -> Vec<u8> {
+     |    ^^^^^^^^
+
+warning: function `pod_string` is never used
+    --> RLLM\core\desktop.rs:2160:4
+     |
+2160 | fn pod_string(value: &str) -> Vec<u8> {
+     |    ^^^^^^^^^^
+
+warning: function `pod_struct` is never used
+    --> RLLM\core\desktop.rs:2171:4
+     |
+2171 | fn pod_struct(parts: &[Vec<u8>]) -> Vec<u8> {
+     |    ^^^^^^^^^^
+
+warning: function `pod_pairs` is never used
+    --> RLLM\core\desktop.rs:2184:4
+     |
+2184 | fn pod_pairs(pairs: &[(&str, &str)]) -> Vec<u8> {
+     |    ^^^^^^^^^
+
+warning: function `session_hello` is never used
+    --> RLLM\core\desktop.rs:2195:4
+     |
+2195 | fn session_hello() -> SoundFrame {
+     |    ^^^^^^^^^^^^^
+
+warning: function `session_client_properties` is never used
+    --> RLLM\core\desktop.rs:2200:4
+     |
+2200 | fn session_client_properties() -> SoundFrame {
+     |    ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `session_sync` is never used
+    --> RLLM\core\desktop.rs:2214:4
+     |
+2214 | fn session_sync(id: u32, seq: i32) -> SoundFrame {
+     |    ^^^^^^^^^^^^
+
+warning: function `session_start` is never used
+    --> RLLM\core\desktop.rs:2219:4
+     |
+2219 | fn session_start() -> Vec<SoundFrame> {
+     |    ^^^^^^^^^^^^^
+
+warning: function `pod_header` is never used
+    --> RLLM\core\desktop.rs:2223:4
+     |
+2223 | fn pod_header(body: &[u8], at: usize) -> Option<(usize, u32, usize)> {
+     |    ^^^^^^^^^^
+
+warning: function `pod_step` is never used
+    --> RLLM\core\desktop.rs:2237:4
+     |
+2237 | fn pod_step(at: usize, size: usize) -> Option<usize> {
+     |    ^^^^^^^^
+
+warning: function `session_strings` is never used
+    --> RLLM\core\desktop.rs:2246:4
+     |
+2246 | fn session_strings(body: &[u8]) -> Vec<String> {
+     |    ^^^^^^^^^^^^^^^
+
+warning: function `push_object_values` is never used
+    --> RLLM\core\desktop.rs:2267:4
+     |
+2267 | fn push_object_values(body: &[u8], mut at: usize, end: usize, depth: usize, stack: &mut Vec<(usize, usize, usize)>) {
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `session_has_rate` is never used
+    --> RLLM\core\desktop.rs:2287:4
+     |
+2287 | fn session_has_rate(body: &[u8]) -> bool {
+     |    ^^^^^^^^^^^^^^^^
+
+warning: associated items `new`, `alloc`, `push`, and `ready` are never used
+    --> RLLM\core\desktop.rs:2329:8
+     |
+2328 | impl SessionNegotiator {
+     | ---------------------- associated items in this implementation
+2329 |     fn new() -> SessionNegotiator {
+     |        ^^^
+...
+2334 |     fn alloc(&mut self) -> u32 {
+     |        ^^^^^
+...
+2340 |     fn push(&mut self, frame: &SoundFrame) -> Result<Vec<SoundFrame>> {
+     |        ^^^^
+...
+2421 |     fn ready(&self) -> bool {
+     |        ^^^^^
+
+warning: function `prove` is never used
+    --> RLLM\core\desktop.rs:6945:4
+     |
+6945 | fn prove(root: &str, tool: &str, args: Json) -> Result<String> {
+     |    ^^^^^
+
+warning: function `workspace_tool` is never used
+    --> RLLM\core\application.rs:6044:8
+     |
+6044 | pub fn workspace_tool(v:&Json,identity:(u64,u64))->Result<Json>{
+     |        ^^^^^^^^^^^^^^
+
+warning: function `parallel_agent_config` is never used
+   --> RLLM\core\harness.rs:561:15
+    |
+561 | pub(super) fn parallel_agent_config(profile:&Json)->(Vec<usize>,usize){(parallel_agent_indices(profile),parallel_agent_max_lanes(pr...
+    |               ^^^^^^^^^^^^^^^^^^^^^
+
+warning: method `last_decode_error` is never used
+   --> RLLM\core\duplex_speech.rs:176:12
+    |
+106 | impl Session {
+    | ------------ method in this implementation
+...
+176 |     pub fn last_decode_error(&self) -> Option<&str> {
+    |            ^^^^^^^^^^^^^^^^^
+
+warning: function `refused` is never used
+   --> RLLM\core\harness_rules.rs:447:15
+    |
+447 | pub(super) fn refused(st:&mut Json,reason:&str,raw_captured:bool){let reason=reason.chars().take(1024).collect::<String>();put(st,"...
+    |               ^^^^^^^
+
+warning: constant `O_PATH` is never used
+  --> RLLM\core\directory_observation.rs:91:7
+   |
+91 | const O_PATH:i32=0o10000000;
+   |       ^^^^^^
+
+warning: variant `Call` is never constructed
+  --> RLLM\core\instruction_decompile.rs:26:5
+   |
+14 | enum Expr {
+   |      ---- variant in this enum
+...
+26 |     Call { target: String, args: Vec<Expr> },
+   |     ^^^^
+   |
+   = note: `Expr` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: function `park_project_bytes` is never used
+    --> RLLM\core\project_store.rs:1064:4
+     |
+1064 | fn park_project_bytes(ticket:&str,bytes:Vec<u8>,alongside:u64)->Result<()>{
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: method `set_read_timeout` is never used
+   --> RLLM\core\secure.rs:216:12
+    |
+123 | impl Secure {
+    | ----------- method in this implementation
+...
+216 |     pub fn set_read_timeout(&self, wait: Option<std::time::Duration>) {
+    |            ^^^^^^^^^^^^^^^^
+
+warning: function `translate_linux_open_flags` is never used
+    --> RLLM\core\host_fs.rs:1267:10
+     |
+1267 | const fn translate_linux_open_flags(flags: i32, abi: LinuxOpenAbi) -> i32 {
+     |          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `create_directory` is never used
+    --> RLLM\core\host_fs.rs:1987:8
+     |
+1987 | pub fn create_directory(path: &Path, parents: bool) -> io::Result<()> {
+     |        ^^^^^^^^^^^^^^^^
+
+warning: struct `DesktopEntry` is never constructed
+    --> RLLM\core\host_fs.rs:2002:12
+     |
+2002 | pub struct DesktopEntry {
+     |            ^^^^^^^^^^^^
+
+warning: function `desktop_directory` is never used
+    --> RLLM\core\host_fs.rs:2008:8
+     |
+2008 | pub fn desktop_directory(path: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<DesktopEntry>>>> {
+     |        ^^^^^^^^^^^^^^^^^
+
+warning: function `directory_entries` is never used
+    --> RLLM\core\host_fs.rs:2025:4
+     |
+2025 | fn directory_entries(entries: std::fs::ReadDir) -> Box<dyn Iterator<Item = io::Result<DesktopEntry>>> {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `desktop_move` is never used
+    --> RLLM\core\host_fs.rs:2034:8
+     |
+2034 | pub fn desktop_move(source: &Path, destination: &Path) -> io::Result<()> {
+     |        ^^^^^^^^^^^^
+
+warning: method `mode` is never used
+  --> RLLM\core\host_fs.rs:51:12
+   |
+48 |     pub trait MetadataExt {
+   |               ----------- method in this trait
+...
+51 |         fn mode(&self) -> u32;
+   |            ^^^^
+
+warning: fields `address` and `token` are never read
+  --> RLLM\core\host_fs.rs:77:9
+   |
+76 |     struct ValueClaim {
+   |            ---------- fields in this struct
+77 |         address: usize,
+   |         ^^^^^^^
+78 |         token: u128,
+   |         ^^^^^
+   |
+   = note: `ValueClaim` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: function `attribute_mode` is never used
+   --> RLLM\core\host_fs.rs:243:8
+    |
+243 |     fn attribute_mode(attributes: u32) -> u32 {
+    |        ^^^^^^^^^^^^^^
+
+warning: field `access_mode` is never read
+   --> RLLM\core\host_fs.rs:325:9
+    |
+321 |     struct Resolved {
+    |            -------- field in this struct
+...
+325 |         access_mode: Option<u32>,
+    |         ^^^^^^^^^^^
+
+warning: function `reopen_extended` is never used
+   --> RLLM\core\host_fs.rs:682:19
+    |
+682 |     pub(super) fn reopen_extended(volume32: u32, file_id: &[u8; 16]) -> Option<(u64, u64, u64)> {
+    |                   ^^^^^^^^^^^^^^^
+
+warning: struct `Directory` is never constructed
+    --> RLLM\core\host_fs.rs:1700:16
+     |
+1700 |     pub struct Directory {
+     |                ^^^^^^^^^
+
+warning: associated items `open` and `next_entry` are never used
+    --> RLLM\core\host_fs.rs:1710:16
+     |
+1709 |     impl Directory {
+     |     -------------- associated items in this implementation
+1710 |         pub fn open(path: &Path) -> io::Result<Self> {
+     |                ^^^^
+...
+1718 |         fn next_entry(&mut self) -> io::Result<Option<DesktopEntry>> {
+     |            ^^^^^^^^^^
+
+warning: function `directory_root` is never used
+    --> RLLM\core\host_fs.rs:1874:8
+     |
+1874 |     fn directory_root(wide: &[u16]) -> io::Result<usize> {
+     |        ^^^^^^^^^^^^^^
+
+warning: function `ensure_dir` is never used
+    --> RLLM\core\host_fs.rs:1894:8
+     |
+1894 |     fn ensure_dir(wide: &[u16]) -> io::Result<()> {
+     |        ^^^^^^^^^^
+
+warning: function `create_directory` is never used
+    --> RLLM\core\host_fs.rs:1914:12
+     |
+1914 |     pub fn create_directory(path: &Path, parents: bool) -> io::Result<()> {
+     |            ^^^^^^^^^^^^^^^^
+
+warning: function `extended` is never used
+    --> RLLM\core\host_fs.rs:1936:8
+     |
+1936 |     fn extended(path: &Path) -> io::Result<Vec<u16>> {
+     |        ^^^^^^^^
+
+warning: function `move_entry` is never used
+    --> RLLM\core\host_fs.rs:1965:12
+     |
+1965 |     pub fn move_entry(source: &Path, destination: &Path) -> io::Result<()> {
+     |            ^^^^^^^^^^
+
+warning: function `GetFileInformationByHandleEx` is never used
+    --> RLLM\core\host_fs.rs:1688:12
+     |
+1688 |         fn GetFileInformationByHandleEx(handle: *mut c_void, class: i32, info: *mut c_void, size: u32) -> i32;
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `MoveFileExW` is never used
+    --> RLLM\core\host_fs.rs:1689:12
+     |
+1689 |         fn MoveFileExW(source: *const u16, destination: *const u16, flags: u32) -> i32;
+     |            ^^^^^^^^^^^
+
+warning: constant `MAX_DISCOVERY` is never used
+  --> RLLM\core\adb_client.rs:55:7
+   |
+55 | const MAX_DISCOVERY: usize = 64;
+   |       ^^^^^^^^^^^^^
+
+warning: constant `MAX_PACKETS` is never used
+  --> RLLM\core\adb_client.rs:56:7
+   |
+56 | const MAX_PACKETS: usize = 1_024;
+   |       ^^^^^^^^^^^
+
+warning: struct `ServiceAddress` is never constructed
+   --> RLLM\core\adb_client.rs:135:12
+    |
+135 | pub struct ServiceAddress {
+    |            ^^^^^^^^^^^^^^
+
+warning: methods `len` and `contains_key` are never used
+   --> RLLM\core\adb_client.rs:231:8
+    |
+222 | impl<T> SlotMap<T> {
+    | ------------------ methods in this implementation
+...
+231 |     fn len(&self) -> usize {
+    |        ^^^
+...
+235 |     fn contains_key(&self, id: &str) -> bool {
+    |        ^^^^^^^^^^^^
+
+warning: function `discover` is never used
+   --> RLLM\core\adb_client.rs:674:8
+    |
+674 | pub fn discover(timeout_ms: u64) -> Result<Vec<ServiceAddress>, String> {
+    |        ^^^^^^^^
+
+warning: methods `read`, `write`, and `install_apk` are never used
+    --> RLLM\core\adb_client.rs:828:12
+     |
+ 712 | impl Session {
+     | ------------ methods in this implementation
+...
+ 828 |     pub fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+     |            ^^^^
+...
+ 956 |     pub fn write(&mut self, path: &str, mode: u32, data: &[u8]) -> Result<(), String> {
+     |            ^^^^^
+...
+1063 |     pub fn install_apk(&mut self, apk: &[u8]) -> Result<(), String> {
+     |            ^^^^^^^^^^^
+
+warning: function `dns_query` is never used
+    --> RLLM\core\adb_client.rs:2474:4
+     |
+2474 | fn dns_query(id: u16, name: &str) -> Result<Vec<u8>, String> {
+     |    ^^^^^^^^^
+
+warning: function `encode_name` is never used
+    --> RLLM\core\adb_client.rs:2488:4
+     |
+2488 | fn encode_name(out: &mut Vec<u8>, name: &str) -> Result<(), String> {
+     |    ^^^^^^^^^^^
+
+warning: function `parse_dns` is never used
+    --> RLLM\core\adb_client.rs:2504:4
+     |
+2504 | fn parse_dns(packet: &[u8], from: &std::net::SocketAddr) -> Option<ServiceAddress> {
+     |    ^^^^^^^^^
+
+warning: function `skip_name` is never used
+    --> RLLM\core\adb_client.rs:2549:4
+     |
+2549 | fn skip_name(packet: &[u8], mut cursor: usize) -> Option<usize> {
+     |    ^^^^^^^^^
+
+warning: function `read_name` is never used
+    --> RLLM\core\adb_client.rs:2576:4
+     |
+2576 | fn read_name(packet: &[u8], cursor: usize) -> Option<String> {
+     |    ^^^^^^^^^
+
+warning: function `read_name_at` is never used
+    --> RLLM\core\adb_client.rs:2580:4
+     |
+2580 | fn read_name_at(packet: &[u8], mut cursor: usize, depth: usize) -> Option<String> {
+     |    ^^^^^^^^^^^^
+
+warning: associated items `from_le`, `to_le_fixed`, and `modpow_secret` are never used
+    --> RLLM\core\adb_tls.rs:1310:8
+     |
+1275 | impl Nat {
+     | -------- associated items in this implementation
+...
+1310 |     fn from_le(bytes: &[u8]) -> Self {
+     |        ^^^^^^^
+...
+1344 |     fn to_le_fixed(&self, len: usize) -> Vec<u8> {
+     |        ^^^^^^^^^^^
+...
+1518 |     fn modpow_secret(&self, exp: &Nat, modulus: &Nat) -> Result<Nat, String> {
+     |        ^^^^^^^^^^^^^
+
+warning: function `parse_key_update` is never used
+    --> RLLM\core\adb_tls.rs:2906:4
+     |
+2906 | fn parse_key_update(payload: &[u8]) -> Result<u8, String> {
+     |    ^^^^^^^^^^^^^^^^
+
+warning: constant `ELOOP` is never used
+  --> RLLM\core\self_build.rs:24:7
+   |
+24 | const ELOOP: i32 = 40;
+   |       ^^^^^
+
+warning: constant `ENOTDIR` is never used
+  --> RLLM\core\self_build.rs:25:7
+   |
+25 | const ENOTDIR: i32 = 20;
+   |       ^^^^^^^
+
+warning: function `drain_captured` is never used
+   --> RLLM\core\self_build.rs:706:4
+    |
+706 | fn drain_captured(input: &mut impl Read, stream: &mut Captured) -> Result<()> {
+    |    ^^^^^^^^^^^^^^
+
+warning: function `accept_path` is never used
+  --> RLLM\core\rea_tool.rs:18:4
+   |
+18 | fn accept_path(path: &str) -> Result<PathBuf> {
+   |    ^^^^^^^^^^^
+
+warning: function `resolve` is never used
+  --> RLLM\core\rea_tool.rs:34:8
+   |
+34 | pub fn resolve(hint: &str) -> Result<PathBuf> {
+   |        ^^^^^^^
+
+warning: function `configure_project_budget` is never used
+  --> RLLM\core\archive.rs:67:15
+   |
+67 | pub(crate) fn configure_project_budget(bytes: u64) {
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `zip` is never used
+    --> RLLM\core\archive.rs:1606:4
+     |
+1606 | fn zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+     |    ^^^
+
+warning: function `held_directory_rejects_rename` is never used
+    --> RLLM\core\archive.rs:1397:19
+     |
+1397 |     pub(super) fn held_directory_rejects_rename(root: &Path) -> Result<()> {
+     |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `decode` is never used
+    --> RLLM\core\archive.rs:4111:19
+     |
+4111 |     pub(super) fn decode(bytes: &[u8], expected: usize) -> Result<Vec<u8>> {
+     |                   ^^^^^^
+
+warning: function `history_probe` is never used
+    --> RLLM\core\archive.rs:4135:19
+     |
+4135 |     pub(super) fn history_probe(dict: &[u8], offset: u32, len: u32) -> Result<Vec<u8>> {
+     |                   ^^^^^^^^^^^^^
+
+warning: function `shannon_matches_example` is never used
+    --> RLLM\core\archive.rs:4704:19
+     |
+4704 |     pub(super) fn shannon_matches_example() -> Result<()> {
+     |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `Capture` is never constructed
+  --> RLLM\core\execution.rs:68:8
+   |
+68 | struct Capture {
+   |        ^^^^^^^
+
+warning: associated items `new` and `push` are never used
+  --> RLLM\core\execution.rs:75:8
+   |
+74 | impl Capture {
+   | ------------ associated items in this implementation
+75 |     fn new(limit: usize) -> Self { Self { bytes: Vec::new(), limit, truncated: false } }
+   |        ^^^
+76 |     fn push(&mut self, chunk: &[u8]) -> bool {
+   |        ^^^^
+
+warning: function `drain` is never used
+  --> RLLM\core\execution.rs:90:4
+   |
+90 | fn drain(input: &mut impl Read, out: &mut Capture) -> Result<bool> {
+   |    ^^^^^
+
+warning: function `file_share` is never used
+  --> RLLM\core\network.rs:85:8
+   |
+85 | pub fn file_share(text: &str) -> bool {
+   |        ^^^^^^^^^^
+
+warning: function `invoke_calls` is never used
+    --> RLLM\core\stream.rs:1062:4
+     |
+1062 | fn invoke_calls(text: &str) -> Vec<Json> { invoke_spans(text).into_iter().map(|(call, _, _)| call).collect() }
+     |    ^^^^^^^^^^^^
+
+warning: function `json_calls` is never used
+    --> RLLM\core\stream.rs:1063:4
+     |
+1063 | fn json_calls(text: &str) -> Vec<Json> { json_call_spans(text).into_iter().map(|(call, _, _)| call).collect() }
+     |    ^^^^^^^^^^
+
+warning: function `file_capture` is never used
+    --> RLLM\core\har_evidence.rs:3100:15
+     |
+3100 | pub(super) fn file_capture(bytes: &[u8], complete: bool) -> Json {
+     |               ^^^^^^^^^^^^
+
+warning: function `file_capture_until` is never used
+    --> RLLM\core\har_evidence.rs:3113:15
+     |
+3113 | pub(super) fn file_capture_until(bytes: &[u8], complete: bool, deadline: Instant) -> Json {
+     |               ^^^^^^^^^^^^^^^^^^
+
+warning: struct `ReachEdge` is never constructed
+  --> RLLM\core\reach_edges.rs:11:12
+   |
+11 | pub struct ReachEdge {
+   |            ^^^^^^^^^
+
+warning: constant `FIXTURE` is never used
+  --> RLLM\core\reach_edges.rs:18:7
+   |
+18 | const FIXTURE: &[u8] = &[
+   |       ^^^^^^^
+
+warning: function `fixture_reach_edges` is never used
+  --> RLLM\core\reach_edges.rs:24:8
+   |
+24 | pub fn fixture_reach_edges() -> Vec<ReachEdge> {
+   |        ^^^^^^^^^^^^^^^^^^^
+
+warning: function `listed_edges` is never used
+   --> RLLM\core\reach_edges.rs:201:4
+    |
+201 | fn listed_edges(bytes: &[u8]) -> Vec<ReachEdge> {
+    |    ^^^^^^^^^^^^
+
+warning: function `put_u16_at` is never used
+   --> RLLM\core\apk_build.rs:507:4
+    |
+507 | fn put_u16_at(out: &mut [u8], at: usize, value: u16) { out[at..at + 2].copy_from_slice(&value.to_le_bytes()); }
+    |    ^^^^^^^^^^
+
+warning: function `pkcs7_content` is never used
+   --> RLLM\core\apk_sign.rs:647:4
+    |
+647 | fn pkcs7_content(pkcs: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    |    ^^^^^^^^^^^^^
+
+warning: function `hex_long` is never used
+   --> RLLM\core\smali.rs:317:4
+    |
+317 | fn hex_long(value: i64) -> String {
+    |    ^^^^^^^^
+
+warning: field `base` is never read
+   --> RLLM\core\smali.rs:497:5
+    |
+494 | struct SwitchInsn {
+    |        ---------- field in this struct
+...
+497 |     base: u32,
+    |     ^^^^
+    |
+    = note: `SwitchInsn` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: function `ensure_shorty` is never used
+    --> RLLM\core\smali.rs:2506:4
+     |
+2506 | fn ensure_shorty(file: &mut Dex) {
+     |    ^^^^^^^^^^^^^
+
+warning: function `u64_at` is never used
+    --> RLLM\core\smali.rs:3107:4
+     |
+3107 | fn u64_at(bytes: &[u8], at: usize) -> Result<u64> {
+     |    ^^^^^^
+
+warning: method `rect` is never used
+  --> RLLM\core\raster.rs:87:12
+   |
+46 | impl<'a> Canvas<'a> {
+   | ------------------- method in this implementation
+...
+87 |     pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+   |            ^^^^
+
+warning: `NtCreateFile` redeclared with a different signature
+    --> RLLM\core\archive.rs:903:9
+     |
+ 903 | /         fn NtCreateFile(
+ 904 | |             file: *mut *mut c_void, access: u32, attributes: *const ObjectAttributes,
+ 905 | |             status: *mut IoStatus, size: *const i64, file_attributes: u32, share: u32,
+ 906 | |             disposition: u32, options: u32, ea: *const c_void, ea_length: u32,
+ 907 | |         ) -> i32;
+     | |_________________^ this signature doesn't match the previous declaration
+     |
+    ::: RLLM\core\host_fs.rs:1507:13
+     |
+1507 | /             fn NtCreateFile(
+1508 | |                 handle: *mut *mut std::ffi::c_void,
+1509 | |                 access: u32,
+1510 | |                 object: *const ObjectAttributes,
+...    |
+1518 | |                 ea_length: u32,
+1519 | |             ) -> i32;
+     | |_____________________- `NtCreateFile` previously declared here
+     |
+     = note: expected `unsafe extern "system" fn(*mut *mut c_void, u32, *const host_fs::open_at::ObjectAttributes, *mut host_fs::open_at::IoStatusBlock, *const i64, u32, u32, u32, u32, *mut c_void, u32) -> i32`
+                found `unsafe extern "system" fn(*mut *mut c_void, u32, *const windows_source::ObjectAttributes, *mut windows_source::IoStatus, *const i64, u32, u32, u32, u32, *const c_void, u32) -> i32`
+     = note: `#[warn(clashing_extern_declarations)]` on by default
+
+warning: 129 warnings emitted
+

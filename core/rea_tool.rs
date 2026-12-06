@@ -1,7 +1,7 @@
 //! In-process gateway to the REA core. The clone is linked into this binary as
 //! `rea_native` and serves its full MCP catalog. No external executable is started.
 use super::{obj, parse, s, Json, JsonObject, Result};
-use super::Json::{Null, Obj, Str};
+use super::Json::{Bool, Null, Obj, Str};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -71,17 +71,21 @@ pub fn operation(v: &Json) -> Result<Json> {
 
 pub fn invoke(_hint: &str, args: &Json) -> Result<String> {
     if !matches!(args, Obj(_)) {
-        return Ok("REA arguments must be an object. Use action list, action schema with name, action catalog, or name plus arguments.".into());
+        return Err("REA arguments must be an object. Use action list, action schema with name, action catalog, or name plus arguments.".into());
     }
     perform(args)
 }
 
 fn perform(args: &Json) -> Result<String> {
-    match text_of(args, "action").as_str() {
+    let action = text_of(args, "action");
+    match action.as_str() {
         "list" => list_tools(),
         "schema" => schema(&text_of(args, "name")),
         "catalog" => cached_catalog(),
-        _ => call_named(args),
+        "" => call_named(args),
+        other => Err(format!(
+            "REA action must be list, schema, catalog, or a named call with name and arguments. Unknown action: {other}"
+        )),
     }
 }
 
@@ -91,13 +95,14 @@ fn call_named(args: &Json) -> Result<String> {
         name = text_of(args, "tool");
     }
     if name.is_empty() {
-        return Ok("REA call needs a tool name. action list returns every live name. action schema with name returns one input schema. action catalog returns the raw tools list.".into());
+        return Err("REA call needs a tool name. action list returns every live name. action schema with name returns one input schema. action catalog returns the raw tools list.".into());
     }
-    let arguments = match call_arguments(args) {
-        Ok(value) => value,
-        Err(error) => return Ok(error),
-    };
-    rpc("tools/call", obj(vec![("name", s(&name)), ("arguments", arguments)]))
+    let arguments = call_arguments(args)?;
+    let value = rpc("tools/call", obj(vec![("name", s(&name)), ("arguments", arguments)]))?;
+    match rea_failure(&value) {
+        Some(message) => Err(message),
+        None => Ok(value),
+    }
 }
 
 fn call_arguments(args: &Json) -> Result<Json> {
@@ -122,6 +127,68 @@ fn call_arguments(args: &Json) -> Result<Json> {
         }
     }
     Ok(rest)
+}
+
+/// Detect an REA-level failure inside a transport-Ok result. REA reports a failed
+/// tool call with the MCP result still Ok at the JSON-RPC layer, carrying either an
+/// inner isError:true or an error envelope {"error":{"code","category","message",...}}
+/// (often serialized inside content[].text). Returns the failure message when present.
+fn rea_failure(value: &str) -> Option<String> {
+    let parsed = parse(value).ok()?;
+    if let Some(message) = error_envelope(&parsed) {
+        return Some(message);
+    }
+    if jget(&parsed, "isError") == &Bool(true) {
+        let text = first_text(&parsed);
+        return Some(if text.trim().is_empty() {
+            "REA core reported an error.".to_string()
+        } else {
+            text
+        });
+    }
+    None
+}
+
+fn error_envelope(payload: &Json) -> Option<String> {
+    if let Some(message) = envelope_message(jget(payload, "error")) {
+        return Some(message);
+    }
+    if let Ok(items) = jget(payload, "content").array() {
+        for item in items {
+            let text = jget(item, "text").text().unwrap_or("");
+            if let Ok(inner) = parse(text) {
+                if let Some(message) = envelope_message(jget(&inner, "error")) {
+                    return Some(message);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn envelope_message(error: &Json) -> Option<String> {
+    if !matches!(error, Obj(_)) {
+        return None;
+    }
+    let message = jget(error, "message").text().unwrap_or("").trim();
+    if !message.is_empty() {
+        return Some(message.to_string());
+    }
+    let code = jget(error, "code").text().unwrap_or("");
+    let category = jget(error, "category").text().unwrap_or("");
+    if code.is_empty() && category.is_empty() {
+        return None;
+    }
+    Some(format!("REA error {}.", if code.is_empty() { category } else { code }))
+}
+
+fn first_text(payload: &Json) -> String {
+    if let Ok(items) = jget(payload, "content").array() {
+        if let Some(item) = items.first() {
+            return jget(item, "text").text().unwrap_or("").to_string();
+        }
+    }
+    String::new()
 }
 
 fn list_tools() -> Result<String> {
@@ -153,7 +220,7 @@ fn list_tools() -> Result<String> {
 
 fn schema(name: &str) -> Result<String> {
     if name.is_empty() {
-        return Ok("REA schema needs a name. action list returns every live name.".into());
+        return Err("REA schema needs a name. action list returns every live name.".into());
     }
     let raw = cached_catalog()?;
     let parsed = match parse(&raw) {
@@ -173,7 +240,7 @@ fn schema(name: &str) -> Result<String> {
             ]).string());
         }
     }
-    Ok(format!("REA catalog has no tool named {name}."))
+    Err(format!("REA catalog has no tool named {name}."))
 }
 
 fn cached_catalog() -> Result<String> {

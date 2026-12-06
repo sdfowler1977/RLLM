@@ -1,0 +1,59 @@
+id=1  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: 
+id=100  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: {"content":[{"type":"text","text":"{\"revision\":0,\"scope\":\"rea-runtime\",\"active_values\":{\"status\":\"not_observed\"},\"settings\":[{\"setting\
+id=101  envelope=target_unavailable  before isError=False  after isError=True  expected=True  ok
+    after text: No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+id=102  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: {"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"normalized_result\":[]}"}],"structu
+id=103  envelope=target_unavailable  before isError=False  after isError=True  expected=True  ok
+    after text: No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+id=104  envelope=target_unavailable  before isError=False  after isError=True  expected=True  ok
+    after text: No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+id=105  envelope=target_unavailable  before isError=False  after isError=True  expected=True  ok
+    after text: No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+id=106  envelope=target_unavailable  before isError=False  after isError=True  expected=True  ok
+    after text: No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+id=107  envelope=target_unavailable  before isError=False  after isError=True  expected=True  ok
+    after text: No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+id=108  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: {"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"result\":{\"items\":[],\"total\":0,
+id=109  envelope=invalid_request  before isError=False  after isError=True  expected=True  ok
+    after text: Analysis input is invalid. Check the arguments and try again.
+id=110  envelope=invalid_request  before isError=False  after isError=True  expected=True  ok
+    after text: Analysis input is invalid. Check the arguments and try again.
+id=111  envelope=invalid_request  before isError=False  after isError=True  expected=True  ok
+    after text: Analysis input is invalid. Check the arguments and try again.
+id=112  envelope=target_unavailable  before isError=False  after isError=True  expected=True  ok
+    after text: No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+id=113  envelope=target_unavailable  before isError=False  after isError=True  expected=True  ok
+    after text: No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+id=114  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: {"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"selection\":{\"producer_limits\":{\
+id=115  envelope=invalid_request  before isError=False  after isError=True  expected=True  ok
+    after text: Analysis input is invalid. Check the arguments and try again.
+id=116  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: {"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"discovery\":\"mDNS IPv4/IPv6 + SSDP
+id=117  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: {"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"devices\":[],\"server\":{\"present\
+id=118  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: {"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"evidence_id\":\"ev_dc846dbb7f85fc68
+id=119  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: {"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"evidence_id\":\"ev_f3805134f29d0742
+id=120  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: {"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"analysis_profile\":null,\"authority
+id=121  envelope=-  before isError=False  after isError=False  expected=False  ok
+    after text: {"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"sessions\":[],\"bridge_directory\":
+id=122  envelope=invalid_request  before isError=False  after isError=True  expected=True  ok
+    after text: The arguments for MCP tool demangle_swift do not match its advertised input schema.
+id=123  envelope=invalid_request  before isError=False  after isError=True  expected=True  ok
+    after text: The arguments for MCP tool verify_reconstruction do not match its advertised input schema.
+id=124  envelope=target_unavailable  before isError=False  after isError=True  expected=True  ok
+    after text: No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+id=125  envelope=invalid_request  before isError=False  after isError=True  expected=True  ok
+    after text: The arguments for MCP tool audit_release_exposure do not match its advertised input schema.
+id=126  envelope=invalid_request  before isError=False  after isError=True  expected=True  ok
+    after text: The arguments for MCP tool search_strings do not match its advertised input schema.
+id=127  envelope=target_unavailable  before isError=False  after isError=True  expected=True  ok
+    after text: No app is open. Ask the user which app to investigate, then call open_binary with its local path.
+cases=29  mismatches=0

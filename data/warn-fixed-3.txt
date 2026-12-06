@@ -1,0 +1,127 @@
+unique RLLM-core warnings: 126
+`NtCreateFile` redeclared with a different signature @ RLLM\core\archive.rs
+193 warnings emitted @ RLLM\core\directory_observation.rs
+associated items `from_le`, `to_le_fixed`, and `modpow_secret` are never used @ RLLM\core\adb_tls.rs
+associated items `new` and `push` are never used @ RLLM\core\execution.rs
+associated items `new`, `alloc`, `push`, and `ready` are never used @ RLLM\core\desktop.rs
+associated items `open` and `next_entry` are never used @ RLLM\core\host_fs.rs
+constant `CLIENT_NODE_VERSION` is never used @ RLLM\core\desktop.rs
+constant `CLIENT_UPDATE_PROPERTIES` is never used @ RLLM\core\desktop.rs
+constant `CORE_CREATE_OBJECT` is never used @ RLLM\core\desktop.rs
+constant `CORE_EVENT_DONE` is never used @ RLLM\core\desktop.rs
+constant `CORE_EVENT_ERROR` is never used @ RLLM\core\desktop.rs
+constant `CORE_EVENT_PING` is never used @ RLLM\core\desktop.rs
+constant `CORE_GET_REGISTRY` is never used @ RLLM\core\desktop.rs
+constant `CORE_HELLO` is never used @ RLLM\core\desktop.rs
+constant `CORE_PONG` is never used @ RLLM\core\desktop.rs
+constant `CORE_SYNC` is never used @ RLLM\core\desktop.rs
+constant `CORE_VERSION` is never used @ RLLM\core\desktop.rs
+constant `ELOOP` is never used @ RLLM\core\self_build.rs
+constant `ENOTDIR` is never used @ RLLM\core\self_build.rs
+constant `FIXTURE` is never used @ RLLM\core\reach_edges.rs
+constant `MAX_DISCOVERY` is never used @ RLLM\core\adb_client.rs
+constant `MAX_PACKETS` is never used @ RLLM\core\adb_client.rs
+constant `NODE_EVENT_PORT_BUFFERS` is never used @ RLLM\core\desktop.rs
+constant `NODE_EVENT_SET_PARAM` is never used @ RLLM\core\desktop.rs
+constant `O_PATH` is never used @ RLLM\core\directory_observation.rs
+constant `POD_BOOL` is never used @ RLLM\core\desktop.rs
+constant `POD_BYTES` is never used @ RLLM\core\desktop.rs
+constant `POD_CHOICE` is never used @ RLLM\core\desktop.rs
+constant `POD_INT` is never used @ RLLM\core\desktop.rs
+constant `POD_OBJECT` is never used @ RLLM\core\desktop.rs
+constant `POD_STRING` is never used @ RLLM\core\desktop.rs
+constant `POD_STRUCT` is never used @ RLLM\core\desktop.rs
+constant `REGISTRY_VERSION` is never used @ RLLM\core\desktop.rs
+constant `SESSION_RATE` is never used @ RLLM\core\desktop.rs
+field `access_mode` is never read @ RLLM\core\host_fs.rs
+field `base` is never read @ RLLM\core\smali.rs
+fields `address` and `token` are never read @ RLLM\core\host_fs.rs
+function `accept_path` is never used @ RLLM\core\rea_tool.rs
+function `attribute_mode` is never used @ RLLM\core\host_fs.rs
+function `configure_project_budget` is never used @ RLLM\core\archive.rs
+function `create_directory` is never used @ RLLM\core\host_fs.rs
+function `decode` is never used @ RLLM\core\archive.rs
+function `desktop_directory` is never used @ RLLM\core\host_fs.rs
+function `desktop_move` is never used @ RLLM\core\host_fs.rs
+function `directory_entries` is never used @ RLLM\core\host_fs.rs
+function `directory_root` is never used @ RLLM\core\host_fs.rs
+function `discover` is never used @ RLLM\core\adb_client.rs
+function `dns_query` is never used @ RLLM\core\adb_client.rs
+function `drain_captured` is never used @ RLLM\core\self_build.rs
+function `drain` is never used @ RLLM\core\execution.rs
+function `encode_name` is never used @ RLLM\core\adb_client.rs
+function `ensure_dir` is never used @ RLLM\core\host_fs.rs
+function `ensure_shorty` is never used @ RLLM\core\smali.rs
+function `extended` is never used @ RLLM\core\host_fs.rs
+function `file_capture_until` is never used @ RLLM\core\har_evidence.rs
+function `file_capture` is never used @ RLLM\core\har_evidence.rs
+function `file_share` is never used @ RLLM\core\network.rs
+function `fixture_reach_edges` is never used @ RLLM\core\reach_edges.rs
+function `GetFileInformationByHandleEx` is never used @ RLLM\core\host_fs.rs
+function `held_directory_rejects_rename` is never used @ RLLM\core\archive.rs
+function `hex_long` is never used @ RLLM\core\smali.rs
+function `history_probe` is never used @ RLLM\core\archive.rs
+function `invoke_calls` is never used @ RLLM\core\stream.rs
+function `json_calls` is never used @ RLLM\core\stream.rs
+function `listed_edges` is never used @ RLLM\core\reach_edges.rs
+function `move_entry` is never used @ RLLM\core\host_fs.rs
+function `MoveFileExW` is never used @ RLLM\core\host_fs.rs
+function `parallel_agent_config` is never used @ RLLM\core\harness.rs
+function `park_project_bytes` is never used @ RLLM\core\project_store.rs
+function `parse_dns` is never used @ RLLM\core\adb_client.rs
+function `parse_key_update` is never used @ RLLM\core\adb_tls.rs
+function `pkcs7_content` is never used @ RLLM\core\apk_sign.rs
+function `pod_align` is never used @ RLLM\core\desktop.rs
+function `pod_bool` is never used @ RLLM\core\desktop.rs
+function `pod_header` is never used @ RLLM\core\desktop.rs
+function `pod_int` is never used @ RLLM\core\desktop.rs
+function `pod_pairs` is never used @ RLLM\core\desktop.rs
+function `pod_step` is never used @ RLLM\core\desktop.rs
+function `pod_string` is never used @ RLLM\core\desktop.rs
+function `pod_struct` is never used @ RLLM\core\desktop.rs
+function `prove` is never used @ RLLM\core\desktop.rs
+function `push_object_values` is never used @ RLLM\core\desktop.rs
+function `put_u16_at` is never used @ RLLM\core\apk_build.rs
+function `read_name_at` is never used @ RLLM\core\adb_client.rs
+function `read_name` is never used @ RLLM\core\adb_client.rs
+function `refused` is never used @ RLLM\core\harness_rules.rs
+function `reopen_extended` is never used @ RLLM\core\host_fs.rs
+function `resolve` is never used @ RLLM\core\rea_tool.rs
+function `session_client_properties` is never used @ RLLM\core\desktop.rs
+function `session_has_rate` is never used @ RLLM\core\desktop.rs
+function `session_hello` is never used @ RLLM\core\desktop.rs
+function `session_start` is never used @ RLLM\core\desktop.rs
+function `session_strings` is never used @ RLLM\core\desktop.rs
+function `session_sync` is never used @ RLLM\core\desktop.rs
+function `shannon_matches_example` is never used @ RLLM\core\archive.rs
+function `skip_name` is never used @ RLLM\core\adb_client.rs
+function `translate_linux_open_flags` is never used @ RLLM\core\host_fs.rs
+function `u64_at` is never used @ RLLM\core\smali.rs
+function `workspace_tool` is never used @ RLLM\core\application.rs
+function `zip` is never used @ RLLM\core\archive.rs
+method `last_decode_error` is never used @ RLLM\core\duplex_speech.rs
+method `mode` is never used @ RLLM\core\host_fs.rs
+method `rect` is never used @ RLLM\core\raster.rs
+method `set_read_timeout` is never used @ RLLM\core\secure.rs
+methods `len` and `contains_key` are never used @ RLLM\core\adb_client.rs
+methods `read`, `write`, and `install_apk` are never used @ RLLM\core\adb_client.rs
+struct `Capture` is never constructed @ RLLM\core\execution.rs
+struct `DesktopEntry` is never constructed @ RLLM\core\host_fs.rs
+struct `Directory` is never constructed @ RLLM\core\host_fs.rs
+struct `ReachEdge` is never constructed @ RLLM\core\reach_edges.rs
+struct `ServiceAddress` is never constructed @ RLLM\core\adb_client.rs
+struct `SessionNegotiator` is never constructed @ RLLM\core\desktop.rs
+struct `SoundFrame` is never constructed @ RLLM\core\desktop.rs
+unused import: `CString` @ RLLM\core\directory_observation.rs
+unused import: `Write` @ RLLM\core\execution.rs
+unused variable: `b` @ RLLM\core\network.rs
+unused variable: `c` @ RLLM\core\network.rs
+unused variable: `d` @ RLLM\core\network.rs
+unused variable: `effect` @ RLLM\core\delegation.rs
+unused variable: `ret` @ RLLM\core\smali.rs
+use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency @ RLLM\core\harness_rules.rs
+value assigned to `cursor` is never read @ RLLM\core\smali.rs
+variable does not need to be mutable @ RLLM\core\apk_sign.rs
+variable does not need to be mutable @ RLLM\core\application.rs
+variable does not need to be mutable @ RLLM\core\smali.rs
+variant `Call` is never constructed @ RLLM\core\instruction_decompile.rs

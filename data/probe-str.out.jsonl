@@ -1,0 +1,5 @@
+{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"instructions":"List saved connections, send a task to a named connection, or operate on supplied package data. Credentials are not exposed.","protocolVersion":"2025-03-26","serverInfo":{"name":"RLLM","version":"1"}}}
+{"id":40,"jsonrpc":"2.0","result":{"content":[{"text":"REA arguments must be an object. Use action list, action schema with name, action catalog, or name plus arguments.","type":"text"}],"isError":false}}
+{"id":41,"jsonrpc":"2.0","result":{"content":[{"text":"REA arguments must be an object. Use action list, action schema with name, action catalog, or name plus arguments.","type":"text"}],"isError":false}}
+{"id":42,"jsonrpc":"2.0","result":{"content":[{"text":"REA arguments must be an object. Use action list, action schema with name, action catalog, or name plus arguments.","type":"text"}],"isError":false}}
+{"id":43,"jsonrpc":"2.0","result":{"content":[{"text":"REA arguments must be an object. Use action list, action schema with name, action catalog, or name plus arguments.","type":"text"}],"isError":false}}

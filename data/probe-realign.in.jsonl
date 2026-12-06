@@ -1,0 +1,8 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"reatool-probe","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"rea","arguments":{"name":"no_such_rea_tool","arguments":{}}}}
+{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"rea","arguments":"AAA"}}
+{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"rea","arguments":{"action":"list"}}}
+{"jsonrpc":"2.0","id":53,"method":"tools/call","params":{"name":"rea","arguments":"BBB"}}
+{"jsonrpc":"2.0","id":54,"method":"tools/call","params":{"name":"connections","arguments":{}}}
+{"jsonrpc":"2.0","id":55,"method":"tools/call","params":{"name":"rea","arguments":"CCC"}}

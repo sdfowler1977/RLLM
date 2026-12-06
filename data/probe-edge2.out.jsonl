@@ -1,0 +1,14 @@
+{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"instructions":"List saved connections, send a task to a named connection, or operate on supplied package data. Credentials are not exposed.","protocolVersion":"2025-03-26","serverInfo":{"name":"RLLM","version":"1"}}}
+{"id":20,"jsonrpc":"2.0","result":{"content":[{"text":"REA core rejected the call: {\"code\":-32602,\"message\":\"The requested MCP tool is not advertised by this REA server. Call tools/list, select an advertised tool, and retry; do not repeat the unknown tool name.\"}","type":"text"}],"isError":true}}
+{"id":21,"jsonrpc":"2.0","result":{"content":[{"text":"{\"_meta\":{\"provenance\":{\"untrusted_content\":true,\"source\":\"analysis_target\"}},\"content\":[{\"type\":\"text\",\"text\":\"{\\\"error\\\":{\\\"code\\\":\\\"target_unavailable\\\",\\\"category\\\":\\\"unavailable\\\",\\\"message\\\":\\\"No app is open. Ask the user which app to investigate, then call open_binary with its local path.\\\",\\\"retryable\\\":false,\\\"remediation\\\":{\\\"action\\\":\\\"No app is open. Ask the user which app to investigate, then call open_binary with its local path.\\\"}}}\"}],\"isError\":true}","type":"text"}],"isError":false}}
+{"error":{"code":-32700,"message":"Parse error: Trailing JSON data"},"id":null,"jsonrpc":"2.0"}
+{"id":23,"jsonrpc":"2.0","result":{"content":[{"text":"REA call needs a tool name. action list returns every live name. action schema with name returns one input schema. action catalog returns the raw tools list.","type":"text"}],"isError":false}}
+{"id":24,"jsonrpc":"2.0","result":{"content":[{"text":"REA schema needs a name. action list returns every live name.","type":"text"}],"isError":false}}
+{"id":25,"jsonrpc":"2.0","result":{"content":[{"text":"REA call needs a tool name. action list returns every live name. action schema with name returns one input schema. action catalog returns the raw tools list.","type":"text"}],"isError":false}}
+{"id":26,"jsonrpc":"2.0","result":{"content":[{"text":"No saved connection is named nope","type":"text"}],"isError":true}}
+{"id":27,"jsonrpc":"2.0","result":{"content":[{"text":"No saved connections.","type":"text"}],"isError":false}}
+{"id":28,"jsonrpc":"2.0","result":{"content":[{"text":"Missing apk_b64","type":"text"}],"isError":true}}
+{"id":29,"jsonrpc":"2.0","result":{"content":[{"text":"Missing apk_b64","type":"text"}],"isError":true}}
+{"id":30,"jsonrpc":"2.0","result":{"content":[{"text":"Missing apk_b64","type":"text"}],"isError":true}}
+{"id":31,"jsonrpc":"2.0","result":{"content":[{"text":"Missing apk_b64","type":"text"}],"isError":true}}
+{"id":32,"jsonrpc":"2.0","result":{"content":[{"text":"Missing apk_b64","type":"text"}],"isError":true}}

@@ -1,0 +1,23 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"reatool-proof","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"connections","arguments":{}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"agent_task","arguments":{}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rea","arguments":{"action":"list"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rea","arguments":{"action":"catalog"}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rea","arguments":{"action":"schema","name":"binary_overview"}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"rea","arguments":{}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"apk_unpack","arguments":{}}}
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"apk_read_strings","arguments":{}}}
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"apk_edit_string","arguments":{}}}
+{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"rea","arguments":{"action":"schema"}}}
+{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"apk_verify","arguments":{}}}
+{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"apk_align","arguments":{}}}
+{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"rea","arguments":"a bare string, not an object"}}
+{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"rea","arguments":{"action":"frobnicate"}}}
+{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"rea","arguments":{"name":"no_such_rea_tool","arguments":{}}}}
+{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"rea","arguments":{"name":"decompile_all","arguments":{}}}}
+{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"rea","arguments":{"name":"binary_overview","arguments":{}}}}
+{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"rea","arguments":{"name":"inspect_analysis_settings","arguments":{}}}}
+{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"rea","arguments":{"action":"schema","name":"no_such_tool"}}}
+{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"rea","arguments":{"name":"decompile_all","arguments":"not json"}}}

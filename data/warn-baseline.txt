@@ -1,0 +1,14 @@
+unique RLLM-core warnings: 13
+193 warnings emitted @ RLLM\core\delegation.rs
+unused import: `CString` @ RLLM\core\directory_observation.rs
+unused import: `Write` @ RLLM\core\execution.rs
+unused variable: `b` @ RLLM\core\network.rs
+unused variable: `c` @ RLLM\core\network.rs
+unused variable: `d` @ RLLM\core\network.rs
+unused variable: `effect` @ RLLM\core\delegation.rs
+unused variable: `ret` @ RLLM\core\smali.rs
+use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency @ RLLM\core\harness_rules.rs
+value assigned to `cursor` is never read @ RLLM\core\smali.rs
+variable does not need to be mutable @ RLLM\core\apk_sign.rs
+variable does not need to be mutable @ RLLM\core\application.rs
+variable does not need to be mutable @ RLLM\core\smali.rs
