@@ -31,6 +31,8 @@ fn clean(v: &str, n: usize) -> String {
 }
 fn pass_of(st: &Json) -> Json { get(st, PASS).clone() }
 fn save(st: &mut Json, pass: Json) { put(st, PASS, pass); }
+/// Whether an executor's returned text reports a verification that did not pass.
+/// A structured record decides first; prose is read for the same claim.
 pub(super) fn task_verification_failed(output: &str) -> bool {
     if let Ok(record) = parse(output.trim()) {
         let verification_value = get(&record, "verification");
@@ -110,6 +112,18 @@ fn armed_agent(st: &Json) -> Option<(Json, usize, bool)> {
     Some((agent, index, grounding))
 }
 
+/// The connection a request effect actually went to, which the saved route may
+/// have changed. The asked-for connection is the fallback.
+fn served_connection(effect: &Json, asked: usize) -> usize {
+    match effect.get("served_connection") {
+        Ok(value) => match value {
+            Num(raw) => raw.parse::<usize>().unwrap_or(asked),
+            _ => asked,
+        },
+        _ => asked,
+    }
+}
+
 pub fn begin(st: &mut Json) -> Result<Option<Json>> {
     let Some((agent, second, grounding)) = armed_agent(st) else { return Ok(None); };
     let primary = match crate::application::parallel_primary(st) {
@@ -133,8 +147,12 @@ pub fn begin(st: &mut Json) -> Result<Option<Json>> {
         Ok(effect) => effect,
         Err(error) => { note_banner(st, &format!("parallel check did not complete: {error}")); return Ok(None); }
     };
-    let primary_public = crate::application::parallel_public(st, primary);
-    let second_public = crate::application::parallel_public(st, second);
+    // The record names the connections that answered, which are the ones the
+    // saved route actually used.
+    let primary_served = served_connection(&primary_effect, primary);
+    let second_served = served_connection(&second_effect, second);
+    let primary_public = crate::application::parallel_public(st, primary_served);
+    let second_public = crate::application::parallel_public(st, second_served);
     let id = format!("parallel-{}", crate::application::parallel_now());
     let question = last_question(&input);
     let pass = obj(vec![
@@ -145,8 +163,8 @@ pub fn begin(st: &mut Json) -> Result<Option<Json>> {
         ("digest", s(&crate::application::parallel_digest(&input))),
         ("truncated", Bool(truncated)),
         ("question", s(&question)),
-        ("primary_index", Num(primary.to_string())),
-        ("second_index", Num(second.to_string())),
+        ("primary_index", Num(primary_served.to_string())),
+        ("second_index", Num(second_served.to_string())),
         ("primary_protocol", s(&text(&primary_effect, "stream_protocol"))),
         ("second_protocol", s(&text(&second_effect, "stream_protocol"))),
         ("primary_model", s(&text(&primary_public, "model"))),
@@ -875,12 +893,8 @@ fn numbers_of(value: &str) -> BTreeSet<String> {
     out
 }
 fn negated(value: &str) -> bool {
-    let lower = format!(" {} ", value.to_ascii_lowercase());
-    [" not ", " no ", " never ", " avoid ", " contraindicated ", " without ", " cannot ", " don't ", " shouldn't "].iter().any(|token| lower.contains(token))
-}
-fn shared(left: &[String], right: &[String]) -> usize {
-    let right: BTreeSet<_> = right.iter().collect();
-    left.iter().collect::<BTreeSet<_>>().intersection(&right).count()
+    let lower = format!(" {} ", expand_contractions(&value.to_ascii_lowercase()));
+    [" not ", " no ", " never ", " avoid ", " contraindicated ", " without ", " cannot ", " n't "].iter().any(|token| lower.contains(token))
 }
 fn jaccard(left: &[String], right: &[String]) -> f64 {
     let left: BTreeSet<_> = left.iter().collect();
@@ -889,17 +903,96 @@ fn jaccard(left: &[String], right: &[String]) -> f64 {
     if union == 0 { 1.0 } else { left.intersection(&right).count() as f64 / union as f64 }
 }
 fn norm(value: &str) -> String { value.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase() }
+/// The words that carry no claim of their own. A parallel check runs for every
+/// agent profile, so this list stays generic: no field of medicine, or of any
+/// other subject, may decide whether two answers agree.
+const CLAIM_FREE: &[&str] = &[
+    "the","a","an","and","or","but","if","then","than","that","this","these","those","of","to","in","on","at","for","with","by","from","as",
+    "is","are","was","were","be","been","being","am","do","does","did","have","has","had","will","would","shall","should","can","could","may","might","must",
+    "it","its","he","she","they","them","their","there","here","we","us","our","you","your","i","me","my","what","which","who","whom","when","where","why","how",
+    "into","onto","over","under","about","after","before","also","so","such","very","just","only","not","no","yes","please","thanks","thank","hello","hi",
+];
+/// Short answers whose meaning is their stance rather than their subject.
+const STANCE_AGREED: &[&str] = &["yes","yeah","yep","yup","ok","okay","sure","correct","right","true","indeed","affirmative","agreed","agree","good","fine","great","certainly","absolutely"];
+const STANCE_DISAGREED: &[&str] = &["no","nope","nah","false","wrong","incorrect","disagree","never","none","negative","cannot","cant","unable","unlikely","untrue"];
+fn expand_contractions(value: &str) -> String {
+    const CONTRACTIONS: &[(&str, &str)] = &[
+        ("don't","do not"),("doesn't","does not"),("didn't","did not"),("can't","cannot"),("won't","will not"),
+        ("isn't","is not"),("aren't","are not"),("wasn't","was not"),("weren't","were not"),("shouldn't","should not"),
+        ("wouldn't","would not"),("couldn't","could not"),("haven't","have not"),("hasn't","has not"),
+        ("hadn't","had not"),("mustn't","must not"),("needn't","need not"),
+    ];
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    loop {
+        let mut earliest: Option<(usize, &str, &str)> = None;
+        for (short, long) in CONTRACTIONS {
+            if let Some(at) = rest.find(short) {
+                if earliest.map(|(current, _, _)| at < current).unwrap_or(true) { earliest = Some((at, short, long)); }
+            }
+        }
+        let Some((at, short, long)) = earliest else { break };
+        out.push_str(&rest[..at]);
+        out.push_str(long);
+        rest = &rest[at + short.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+/// The singular form of a word, so that a plural and its singular are one claim.
+fn singular(word: &str) -> String {
+    if word.len() >= 5 && word.ends_with("ies") { return format!("{}y", &word[..word.len() - 3]); }
+    if word.len() >= 4 && word.ends_with('s') && !word.ends_with("ss") && !word.ends_with("us") { return word[..word.len() - 1].to_string(); }
+    word.to_string()
+}
+/// The claims a draft makes: every word that carries meaning, numbers included.
+fn claim_words(value: &str) -> Vec<String> {
+    expand_contractions(value)
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|word| word.to_ascii_lowercase())
+        .filter(|word| word.len() >= 2 && !CLAIM_FREE.contains(&word.as_str()))
+        .map(|word| singular(&word))
+        .collect()
+}
+/// The stance of a draft that says nothing but its stance, or zero when the
+/// draft says more than that.
+fn stance(words: &[String]) -> i32 {
+    let mut agreed = false;
+    let mut disagreed = false;
+    for word in words {
+        if STANCE_AGREED.contains(&word.as_str()) { agreed = true; }
+        else if STANCE_DISAGREED.contains(&word.as_str()) { disagreed = true; }
+        else { return 0; }
+    }
+    match (agreed, disagreed) {
+        (true, false) => 1,
+        (false, true) => -1,
+        _ => 0,
+    }
+}
+/// Whether two drafts differ in what they claim. A draft that claims something
+/// the other draft does not claim is a disagreement: a different city, a
+/// different number, a different stance. Two drafts that claim the same things
+/// in a different order agree.
 fn material(primary: &str, second: &str) -> bool {
     if norm(primary) == norm(second) { return false; }
     if primary.trim().is_empty() || second.trim().is_empty() { return true; }
-    let left = words(primary);
-    let right = words(second);
-    let share = shared(&left, &right);
-    if numbers_of(primary) != numbers_of(second) && share >= 1 { return true; }
-    if negated(primary) != negated(second) && share >= 2 { return true; }
-    let score = jaccard(&left, &right);
-    if score < 0.45 && share >= 2 { return true; }
-    score < 0.25 && (left.len() > 8 || right.len() > 8)
+    let left = claim_words(primary);
+    let right = claim_words(second);
+    if left.is_empty() || right.is_empty() { return true; }
+    let left_stance = stance(&left);
+    let right_stance = stance(&right);
+    if left_stance != 0 && right_stance != 0 { return left_stance != right_stance; }
+    if negated(primary) != negated(second) { return true; }
+    let only_left = left.iter().filter(|word| !right.contains(word)).count();
+    let only_right = right.iter().filter(|word| !left.contains(word)).count();
+    if only_left > 0 && only_right > 0 { return true; }
+    // One draft may claim only part of what the other claims. That is more
+    // detail rather than a contradiction, unless the drafts barely overlap.
+    let significant = words(primary);
+    let other_significant = words(second);
+    let score = jaccard(&significant, &other_significant);
+    score < 0.25 && (significant.len() > 8 || other_significant.len() > 8)
 }
 fn sentences(value: &str) -> Vec<String> {
     let mut out = vec![];
@@ -1036,4 +1129,47 @@ fn host_score(url: &str) -> i32 {
     if PREFER.iter().any(|name| host == *name || host.ends_with(&format!(".{name}"))) { 3 }
     else if host.ends_with(".gov") || host.ends_with(".edu") { 2 }
     else { 1 }
+}
+
+#[cfg(any(test, rllm_module_tests))] mod tests {
+    use super::*;
+    #[cfg(rllm_module_tests)]
+    #[no_mangle]
+    pub extern "C" fn g_parallel_verifier_tests() {
+        the_same_claim_in_two_wordings_agrees();
+        a_different_fact_is_a_disagreement();
+        a_different_number_is_a_disagreement();
+        a_different_stance_is_a_disagreement();
+        a_different_negation_is_a_disagreement();
+        a_different_answer_is_a_disagreement();
+        a_draft_that_claims_less_agrees();
+    }
+    #[cfg_attr(not(rllm_module_tests), test)] fn the_same_claim_in_two_wordings_agrees() {
+        assert!(!material("The capital of France is Paris.", "The capital of France is Paris."));
+        assert!(!material("Paris is the capital of France.", "The capital of France is Paris."));
+        assert!(!material("The mitochondria is the powerhouse of the cell.", "Mitochondria are the powerhouses of the cell."));
+    }
+    #[cfg_attr(not(rllm_module_tests), test)] fn a_different_fact_is_a_disagreement() {
+        assert!(material("The capital of France is Paris.", "The capital of France is Lyon."));
+    }
+    #[cfg_attr(not(rllm_module_tests), test)] fn a_different_number_is_a_disagreement() {
+        assert!(material("The answer is 42.", "The answer is 43."));
+        assert!(material("The boiling point of water is 100 C.", "The boiling point of water is 50 C."));
+    }
+    #[cfg_attr(not(rllm_module_tests), test)] fn a_different_stance_is_a_disagreement() {
+        assert!(material("Yes.", "No."));
+        assert!(material("Correct.", "Incorrect."));
+        assert!(!material("Ok.", "Sure."));
+    }
+    #[cfg_attr(not(rllm_module_tests), test)] fn a_different_negation_is_a_disagreement() {
+        assert!(material("The dose is 5 mg.", "The dose is not 5 mg."));
+        assert!(material("The server responds.", "The server doesn't respond."));
+    }
+    #[cfg_attr(not(rllm_module_tests), test)] fn a_different_answer_is_a_disagreement() {
+        assert!(material("Use asyncio.run() as the entry point.", "Call the event loop manually with uvloop."));
+    }
+    #[cfg_attr(not(rllm_module_tests), test)] fn a_draft_that_claims_less_agrees() {
+        assert!(!material("The capital of France is Paris.", "Paris is France's capital city."));
+        assert!(!material("It costs 5 dollars.", "It costs 5 dollars and 10 cents."));
+    }
 }

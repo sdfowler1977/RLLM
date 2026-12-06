@@ -1966,6 +1966,7 @@ const HYPHEN_PAIRS: &[&str] = &[
     "rrsi_loop",
     "release_numbering",
     "turn_runtime",
+    "parallel_mode",
 ];
 
 // The report file every runner group publishes.

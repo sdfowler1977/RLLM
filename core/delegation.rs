@@ -139,7 +139,6 @@ pub(super) fn start_parallel(st:&mut Json,p:&Json)->Result<Json>{
 /// because its wire can contain an authorization header.
 pub(super) fn plain_request(st:&Json,connection:usize,task:&str,agent:&Json)->Result<Json>{
  let profile=array(st,"profiles").get(connection).cloned().ok_or("Parallel model connection is missing")?;
- let limit=super::provider::streams(&profile).max(1);
  let mut tmp=st.clone();
  put(&mut tmp,"consult_plain",Bool(true));
  put(&mut tmp,"pending",Null);
@@ -147,8 +146,13 @@ pub(super) fn plain_request(st:&Json,connection:usize,task:&str,agent:&Json)->Re
  put(&mut tmp,"task_run",obj(vec![("mode",s("consult")),("phase",s("parallel_lane")),("task",s(task)),("agent",agent.clone()),("chat",get(st,"active").clone()),("connection",Num(connection.to_string()))]));
  let mut effect=model_request_at(&mut tmp,connection,false)?;
  if text(&effect,"purpose")!="model"{return Err("Parallel model request did not start".into());}
- put(&mut effect,"lane",Num(connection.to_string()));
- put(&mut effect,"lane_limit",Num(limit.to_string()));
+ // The saved route may serve the request from another connection. The lane and
+ // the record must name the connection that answers, not the one that was asked.
+ let served=match number(&tmp,"request_index"){candidate if (candidate as usize)<array(&tmp,"profiles").len()=>candidate as usize,_=>connection};
+ let served_profile=array(&tmp,"profiles").get(served).cloned().unwrap_or(profile);
+ put(&mut effect,"served_connection",Num(served.to_string()));
+ put(&mut effect,"lane",Num(served.to_string()));
+ put(&mut effect,"lane_limit",Num(super::provider::streams(&served_profile).max(1).to_string()));
  Ok(effect)
 }
 fn lane_state(st:&Json,batch:&Json,index:usize)->Result<Json>{
