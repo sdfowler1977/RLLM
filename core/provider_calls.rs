@@ -65,8 +65,9 @@ pub(super) fn proposal(protocol: &str, body: &Json) -> Result<Option<Json>> {
 
 fn proposals(protocol: &str, body: &Json) -> Result<Vec<Json>> {
     let mut out=Vec::new();
+    let protocol=if crate::ondevice::is_ondevice(protocol){"chat"}else{protocol};
     match protocol {
-        "chat"|"local"|"aicore" => {
+        "chat"|"local" => {
             let message=if protocol=="local"{body.get("message")?}else{choice(body)?.get("message")?};
             if value(message,"function_call")!=&Null {return Err("Legacy function_call is not a supported tool proposal".into());}
             if let Ok(calls)=message.get("tool_calls") {
@@ -103,7 +104,8 @@ pub(super) fn declare(body:&mut Json,protocol:&str,tools:&[String])->Result<()> 
     let function=obj(vec![("name",s("workspace")),("description",s(description)),("parameters",parameters.clone())]);
     let declaration=match protocol {
         "chat"|"local"=>obj(vec![("type",s("function")),("function",function)]),
-        "aicore"=>obj(vec![("type",s("function")),("function",function)]),
+        _ if crate::ondevice::is_ondevice(protocol)=>obj(vec![("type",s("function")),("function",function)]),
+
         "messages"=>obj(vec![("name",s("workspace")),("description",s(description)),("input_schema",parameters)]),
         "content"=>obj(vec![("functionDeclarations",Arr(vec![function]))]),
         _=>return Err("Unknown structured proposal format".into())

@@ -1528,8 +1528,8 @@ pub fn operation(v: &Json) -> Result<Json> {
         if sessions.entries.len() >= 4 { return Err("Too many active reply streams".into()); }
         let id = sessions.next; sessions.next = id.checked_add(1).ok_or("Stream identifier exhausted")?;
         let protocol=v.get("protocol").and_then(Json::text).unwrap_or("local");
-        if protocol=="aicore"&&!cfg!(target_os="android"){return Err(super::provider::AICORE_UNAVAILABLE.into());}
-        if !["local","chat","mcp","mcp_server","messages","content"].contains(&protocol) && !(cfg!(target_os="android")&&protocol=="aicore") {return Err("Unsupported incremental API format".into());}
+        if let Some(row)=super::ondevice::for_protocol(protocol){if !super::ondevice_capability::runnable(row.record){return Err(super::ondevice_capability::refusal(row.record).into());}}
+        if !["local","chat","mcp","mcp_server","messages","content"].contains(&protocol) && !super::ondevice::is_ondevice(protocol) {return Err("Unsupported incremental API format".into());}
         let control=if protocol=="mcp"||protocol=="mcp_server" {match v.get("mcp_control") {Ok(context)=>{
             let endpoint=field(context,"endpoint")?;network::url(endpoint,endpoint.starts_with("http://"))?;
             if endpoint.len()>8192||field(context,"key")?.len()>8192||field(context,"owner")?.is_empty()||field(context,"owner")?.len()>256||!super::mcp_schema::VERSIONS.contains(&field(context,"version")?){return Err("Invalid MCP control binding".into());}
@@ -1556,7 +1556,8 @@ pub fn operation(v: &Json) -> Result<Json> {
             let context=v.get("mcp_control")?;let token=match context.get("admission_token")?{Num(n)=>n.parse::<u64>().map_err(|_|"Invalid MCP opening ticket")?,_=>return Err("Invalid MCP opening ticket".into())};
             if sessions.openings.get(&token)!=Some(context){return Err("MCP GET opening was cancelled, consumed or changed".into());}sessions.openings.remove(&token);
         }
-        sessions.entries.insert(id,Transfer{resumable,cursor,resume_until,resumes,retry_ms,control,server_stream:protocol=="mcp_server",aicore:protocol=="aicore",chat:protocol!="local",mcp:protocol=="mcp"||protocol=="mcp_server",messages:protocol=="messages",content:protocol=="content",..Transfer::default()}); return Ok(Num(id.to_string()));
+        sessions.entries.insert(id,Transfer{resumable,cursor,resume_until,resumes,retry_ms,control,server_stream:protocol=="mcp_server",aicore:super::ondevice::is_ondevice(protocol),
+chat:protocol!="local",mcp:protocol=="mcp"||protocol=="mcp_server",messages:protocol=="messages",content:protocol=="content",..Transfer::default()}); return Ok(Num(id.to_string()));
     }
     let id = match v.get("id")? { Num(n)=>n.parse::<u64>().map_err(|_| "Invalid stream identifier")?, _=>return Err("Invalid stream identifier".into()) };
     if action=="stream_suspend" {return suspend(&mut sessions,id,v.get("owner")?,true);}

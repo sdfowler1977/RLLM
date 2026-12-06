@@ -23,6 +23,8 @@ mod network;
 mod provider;
 mod provider_calls;
 mod ondevice_capability;
+mod ondevice;
+mod litert;
 mod hosted_search;
 mod attachments;
 mod generation;
@@ -578,22 +580,29 @@ fn request(v: &Json) -> Result<Json> {
             }
             Ok(obj(fields))
         }
-        #[cfg(target_os = "android")]
-        "aicore" => {
-            if !ondevice_capability::runnable(ondevice_capability::AICORE) {
-                return Err(ondevice_capability::refusal(ondevice_capability::AICORE).into());
+        _ if ondevice::is_ondevice(protocol) => {
+            let Some(row)=ondevice::for_protocol(protocol) else{return Err("Unknown API format".into())};
+            #[cfg(target_os = "android")]
+            {
+                if !ondevice_capability::runnable(row.record) {
+                    return Err(ondevice_capability::refusal(row.record).into());
+                }
+                let mut body=obj(vec![
+                    ("source_messages", Arr(source_messages.to_vec())),
+                    ("generation", obj(vec![])),
+                ]);
+                if row.runtime==ondevice::Runtime::ModelBundle {
+                    if let Obj(fields)=&mut body{fields.insert("bundle".into(),s(model));}
+                }
+                Ok(body)
             }
-            Ok(obj(vec![
-                ("source_messages", Arr(source_messages.to_vec())),
-                ("generation", obj(vec![])),
-            ]))
+            #[cfg(not(target_os = "android"))]
+            { Err(ondevice_capability::refusal(row.record).into()) }
         }
-        #[cfg(not(target_os = "android"))]
-        "aicore" => Err(ondevice_capability::refusal(ondevice_capability::AICORE).into()),
         _ => Err("Unknown API format".into()),
     };
     let mut body = body_result?;
-    if protocol != "aicore" {
+    if !ondevice::is_ondevice(protocol) {
         provider::apply_attachments(&mut body, source, protocol)?;
         hosted_search::wire(&mut body, source, protocol)?;
     }
@@ -1095,8 +1104,12 @@ fn operation(input: &str) -> Result<Json> {
         "stream_open" | "stream_feed" | "stream_finish" | "stream_close" | "stream_control_ack" | "stream_control_probe" | "stream_abandon" | "stream_suspend" | "stream_resume" | "stream_resume_close" | "stream_resume_probe" | "stream_resume_summary" | "stream_prepare" | "stream_open_cleanup" | "stream_owner_cancel" => stream::operation(&v),
         #[cfg(target_os = "android")]
         "aicore_poll" | "aicore_close" | "aicore_cancel" => aicore::operation(&v),
+        #[cfg(target_os = "android")]
+        "litert_poll" | "litert_close" | "litert_cancel" => litert::operation(&v),
         #[cfg(not(target_os = "android"))]
         "aicore_poll" | "aicore_close" | "aicore_cancel" => Err(provider::AICORE_UNAVAILABLE.into()),
+        #[cfg(not(target_os = "android"))]
+        "litert_poll" | "litert_close" | "litert_cancel" => Err(provider::LITERT_UNAVAILABLE.into()),
         "ondevice_capability" => Ok(ondevice_capability::records_value()),
         "mcp_cleanup_response" => mcp_lifecycle::response(&v),
         "mcp_cleanup_plan" => mcp_lifecycle::plan(v.get("context")?,field(v.get("context")?,"session")?,false),
@@ -1262,6 +1275,27 @@ pub unsafe extern "C" fn client_aicore_on_token(handle: i64, utf16: *const u16, 
         match String::from_utf16(units) {
             Ok(text) => aicore::on_token(handle, text, event_kind),
             Err(_) => aicore::callback_error(handle, "AICore returned invalid UTF-16 text"),
+        }
+    });
+}
+
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "C" fn client_litert_on_token(handle: i64, utf16: *const u16, units: usize, event_kind: i32) {
+    let _ = std::panic::catch_unwind(|| {
+        if utf16.is_null() && units != 0 {
+            litert::callback_error(handle, "Invalid LiteRT-LM UTF-16 callback buffer");
+            return;
+        }
+        if units > aicore::MAX_CALLBACK_UTF16_UNITS {
+            litert::callback_error(handle, "LiteRT-LM callback exceeded its text limit");
+            return;
+        }
+        let units = if units == 0 { &[][..] } else { std::slice::from_raw_parts(utf16, units) };
+        match String::from_utf16(units) {
+            Ok(text) => litert::on_token(handle, text, event_kind),
+            Err(_) => litert::callback_error(handle, "LiteRT-LM returned invalid UTF-16 text"),
         }
     });
 }

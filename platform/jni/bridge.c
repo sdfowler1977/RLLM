@@ -112,6 +112,18 @@ void bridge_aicore_cancel(int64_t handle) {
     (void)aicore_schedule((jlong)handle, aicore_cancel_method, NULL, 0);
 }
 
+int bridge_litert_start(int64_t handle, const unsigned char *request, size_t length) {
+    (void)handle; (void)request; (void)length;
+    return -1;
+}
+int bridge_litert_check_status(int64_t handle) {
+    (void)handle;
+    return -1;
+}
+void bridge_litert_cancel(int64_t handle) {
+    (void)handle;
+}
+
 JNIEXPORT void JNICALL Java_com_local_client_AiCore_onToken(JNIEnv *env, jclass clazz,
         jlong handle, jstring text, jint event_kind) {
     (void)clazz;

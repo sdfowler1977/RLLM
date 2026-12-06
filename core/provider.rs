@@ -2,14 +2,15 @@ use super::*;
 /// Provider metadata describes interruption; generated prose cannot set it.
 pub const EMPTY_REPLY:&str="Server returned no text response";
 pub const AICORE_UNAVAILABLE:&str="AICore (On-Device) is available only in Android builds.";
+pub const LITERT_UNAVAILABLE:&str="LiteRT-LM (On-Device) is available only in Android builds.";
 
-fn normalize_aicore_web_calls(proposal: Json) -> Result<Json> {
+fn normalize_ondevice_web_calls(protocol: &str, proposal: Json) -> Result<Json> {
     let mut calls = match proposal { Arr(items) => items, single => vec![single] };
     for call in &mut calls {
         if text(call, "tool") == "web_fetch" {
             let args = call.get("args").unwrap_or(&Null);
             if !matches!(args, Obj(fields) if fields.len() == 1 && fields.contains_key("url")) {
-                return Err("AICore web_fetch requires only a url string".into());
+                return Err(format!("{} web_fetch requires only a url string", crate::ondevice::label(protocol)).into());
             }
             if let Obj(fields) = call { fields.insert("tool".into(), s("web_read")); }
         }
@@ -21,7 +22,7 @@ pub(super) const DOCUMENT_MEMORY: &str = "Insufficient memory to complete the pr
 /// The API formats a connection record may name. A record that names another
 /// format is kept and marked where it is imported, never rewritten into one
 /// of these and never dropped.
-pub const PROTOCOLS: [&str; 6] = ["chat", "local", "messages", "content", "speech", "aicore"];
+pub const PROTOCOLS: [&str; 7] = ["chat", "local", "messages", "content", "speech", "aicore", "litert"];
 
 /// The profile record as it travels: every field the record holds, with
 /// nothing dropped, renamed or rewritten, in the shape this build keeps a
@@ -212,7 +213,7 @@ fn write_stream_value(out: &mut String, value: &Json) -> Result<()> {
 }
 pub struct Reply {pub text:String,pub stop_reason:Option<String>,pub interrupted:bool,pub proposal:Option<Json>}
 pub(super) fn limit_reason(protocol:&str,reason:&str)->bool{
- match protocol{"chat"|"local"|"aicore"=>reason=="length"||protocol=="aicore"&&reason=="MAX_TOKENS","messages"=>matches!(reason,"max_tokens"|"model_context_window_exceeded"),"content"=>reason=="MAX_TOKENS","responses"=>reason=="max_tokens",_=>false}
+ match protocol{"chat"|"local"=>reason=="length",_ if crate::ondevice::is_ondevice(protocol)=>reason=="length"||reason=="MAX_TOKENS","messages"=>matches!(reason,"max_tokens"|"model_context_window_exceeded"),"content"=>reason=="MAX_TOKENS","responses"=>reason=="max_tokens",_=>false}
 }
 fn stop(value:&Json,key:&str)->Option<String>{
  // Missing or unknown optional metadata never gates an otherwise valid text
@@ -228,13 +229,13 @@ pub fn reply(protocol:&str,source:&str)->Result<Reply>{
 }
 
 pub(super) fn stream_reply(protocol: &str, body: &mut Json) -> Result<Reply> {
- if protocol=="aicore"&&!cfg!(target_os="android"){return Err(super::ondevice_capability::refusal(super::ondevice_capability::AICORE).into());}
+ if let Some(row)=super::ondevice::for_protocol(protocol){if !super::ondevice_capability::runnable(row.record){return Err(super::ondevice_capability::refusal(row.record).into());}}
  if let Ok(error)=body.get("error"){if error!=&Null{
      let mut message=String::from("Server error: ");
      write_stream_value(&mut message,error)?;
      return Err(message);
  }}
- let wire_protocol=if protocol=="aicore" {"chat"}else{protocol};
+ let wire_protocol=if super::ondevice::is_ondevice(protocol) {"chat"}else{protocol};
  stream::adopt_namespaced_calls(wire_protocol,body);
  let (text,reason)=match wire_protocol{
   "chat"=>{let choice=super::provider_calls::choice(body)?;(visible(choice.get("message")?,"content")?,stop(choice,"finish_reason"))},
@@ -254,7 +255,7 @@ pub(super) fn stream_reply(protocol: &str, body: &mut Json) -> Result<Reply> {
  };
  let interrupted=reason.as_ref().is_some_and(|reason|limit_reason(protocol,reason));
  let proposal=if interrupted||wire_protocol=="responses"{None}else{super::provider_calls::proposal(wire_protocol,body)?};
- let proposal=if protocol=="aicore"{proposal.map(|value|normalize_aicore_web_calls(value)).transpose()?}else{proposal};
+ let proposal=if super::ondevice::is_ondevice(protocol){proposal.map(|value|normalize_ondevice_web_calls(protocol,value)).transpose()?}else{proposal};
  if text.trim().is_empty()&&!interrupted&&proposal.is_none(){return Err(EMPTY_REPLY.into());}
  if proposal.is_some() && match wire_protocol{"chat"=>reason.as_deref()!=Some("tool_calls"),"messages"=>reason.as_deref()!=Some("tool_use"),"content"=>reason.as_deref()!=Some("STOP"),"local"=>body.get("done")!=Ok(&Bool(true)),_=>false}{return Err("Tool proposal has no completed provider turn".into());}
  Ok(Reply{text,stop_reason:reason,interrupted,proposal})
@@ -499,8 +500,8 @@ pub(crate) fn migrate_xai(p:&mut Json) {
 pub fn normalized(p: &Json) -> Result<Json> {
     let mut migrated=p.clone();migrate_xai(&mut migrated);let p=&migrated;
     let protocol = text(p, "protocol");
-    if protocol == "aicore" {
-        return normalize_aicore(p);
+    if let Some(row) = crate::ondevice::for_protocol(protocol) {
+        return (row.normalizer)(p);
     }
     if protocol == "speech" { return normalize_speech(p); }
     if !["chat", "local", "messages", "content"].contains(&protocol) {
@@ -623,17 +624,17 @@ pub fn fill_defaults(p: &Json) -> Json {
     }
     out
 }
-fn normalize_aicore(p: &Json) -> Result<Json> {
+pub(super) fn normalize_ondevice(protocol: &str, p: &Json, model: String) -> Result<Json> {
     if text(p,"key").len()>8192||text(p,"name").len()>128{return Err("Profile field exceeds its size limit".into());}
-    let model=super::ondevice_capability::model(super::ondevice_capability::AICORE);
     if model.is_empty(){return Err("The device has not reported a model identity for this on-device provider.".into());}
     let mut out=p.clone();
     if let Obj(fields)=&mut out {
         fields.0.retain(|(key,_)| !key.starts_with("oauth_") && !matches!(key.as_str(),"endpoint"|"key"|"auth_header"|"auth_prefix"|"plain"|"hosted_search"|"hosted_search_enabled"|"hosted_identity"|"hosted_binding"|"streams"|"model"|"name"));
-        fields.insert("protocol".into(),s("aicore"));
+        fields.insert("protocol".into(),s(protocol));
         fields.insert("model".into(),s(&model));
         let name=text(p,"name").trim();
-        fields.insert("name".into(),s(if name.is_empty(){"AICore (On-Device)"}else{name}));
+        let displayed=if name.is_empty(){crate::ondevice::label(protocol)}else{name.to_string()};
+        fields.insert("name".into(),s(&displayed));
         fields.insert("hosted_search".into(),s("off"));
         let role=agent_role(p);
         let raw_role=text(p,"agent_role");
@@ -645,6 +646,10 @@ fn normalize_aicore(p: &Json) -> Result<Json> {
     }
     application::generation::validate(&out)?;
     Ok(out)
+}
+pub(super) fn normalize_aicore(p: &Json) -> Result<Json> {
+    let model=super::ondevice_capability::model(super::ondevice_capability::AICORE);
+    normalize_ondevice(crate::ondevice::AICORE,p,model)
 }
 /// Derive the selected transport without changing the saved connection.
 /// Only the standard method suffix changes; custom proxy paths stay intact.
@@ -668,11 +673,11 @@ pub fn content_endpoint(endpoint:&str, streaming:bool)->Result<String> {
     Ok(if fields.is_empty(){path}else{format!("{path}?{}",fields.join("&"))})
 }
 pub fn authorization(p: &Json) -> Result<Option<(String, String)>> {
-    if text(p,"protocol")=="aicore" {
+    if let Some(row)=crate::ondevice::for_protocol(&text(p,"protocol")) {
         #[cfg(target_os = "android")]
-        { return Ok(None); }
+        { let _=row; return Ok(None); }
         #[cfg(not(target_os = "android"))]
-        { return Err(super::ondevice_capability::refusal(super::ondevice_capability::AICORE).into()); }
+        { return Err(super::ondevice_capability::refusal(row.record).into()); }
     }
     if p.get("oauth_enabled")==Ok(&Bool(true)){return application::oauth::authorization(p);}
     let key = text(p, "key");
@@ -742,7 +747,7 @@ pub fn probe_result(p:&Json,body:&str)->Result<String> {
 pub fn apply_attachments(body:&mut Json,source:&[Json],protocol:&str)->Result<()> {
     let encoded=attachments::encoded_bytes(source)?;
     if encoded==0{return Ok(());}
-    if protocol=="aicore"{return Err("AICore image attachments must use its native image-input request path.".into());}
+    if crate::ondevice::is_ondevice(protocol){return Err(format!("{} image attachments must use its native image-input request path.",crate::ondevice::label(protocol)).into());}
     if !["chat","local","messages","content"].contains(&protocol){return Err("This API cannot transport image attachments".into());}
     // Work transactionally so a malformed projection cannot partially replace text.
     let mut next=body.clone();

@@ -344,6 +344,10 @@ fn callbacks() -> &'static Mutex<Callbacks> {
     CALLBACKS.get_or_init(|| Mutex::new(Callbacks::default()))
 }
 
+pub fn allocate_handle() -> Result<i64> { allocate() }
+pub fn release_handle(handle: i64) { release(handle) }
+pub fn project(body: &mut Json, minimum_level: usize) -> Result<()> { preflight(body, minimum_level) }
+
 fn allocate() -> Result<i64> {
     let handle = NEXT_HANDLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
         (next > 0 && next <= i64::MAX as u64).then(|| next + 1)
