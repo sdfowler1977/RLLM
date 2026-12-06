@@ -138,7 +138,9 @@ mkdir "%out%\pack-assets"
 copy /y "%project_dir%\notices\monitor-MIT.txt" "%out%\pack-assets\" >nul
 copy /y "%project_dir%\notices\rust-stdlib.txt" "%out%\pack-assets\" >nul
 if exist "%out%\aicore-stage\assets" xcopy /e /i /y "%out%\aicore-stage\assets\*" "%out%\pack-assets\" >nul
-"%CLIENT_TOOLS%\aapt2.exe" link -o "%out%\resources.apk" -I "%CLIENT_ANDROID%\android.jar" --manifest "%manifest%" %resource_package% -A "%out%\pack-assets" --java "%out%\gen" !resource_inputs!
+set "debug_mode="
+if /i "%CLIENT_DEBUG%"=="1" set "debug_mode=--debug-mode"
+"%CLIENT_TOOLS%\aapt2.exe" link -o "%out%\resources.apk" -I "%CLIENT_ANDROID%\android.jar" --manifest "%manifest%" --min-sdk-version 26 --target-sdk-version 35 %debug_mode% %resource_package% -A "%out%\pack-assets" --java "%out%\gen" !resource_inputs!
 if errorlevel 1 goto :failed
 rem javac argument files treat a backslash as an escape, so the list uses forward slashes.
 (for /f "delims=" %%f in ('dir /s /b /a-d "%project_dir%\platform\*.java" "%out%\gen\*.java"') do (
@@ -164,9 +166,37 @@ rem d8.bat parses %1 before forwarding to Java, so keep the response-file path u
 call "%CLIENT_TOOLS%\d8.bat" @%d8_args%
 if errorlevel 1 goto :failed
 copy /y "%out%\resources.apk" "%out%\package.apk" >nul
-copy /y "%out%\dex\classes.dex" "%out%\stage\classes.dex" >nul
 if exist "%out%\aicore-stage\lib" xcopy /e /i /y "%out%\aicore-stage\lib\*" "%out%\stage\lib\" >nul
-for %%p in (classes.dex lib\arm64-v8a\libclient.so lib\x86_64\libclient.so) do (
+set "dex_count=0"
+for %%d in ("%out%\dex\classes*.dex") do if exist "%%~fd" set /a dex_count+=1
+if !dex_count! EQU 0 (
+  echo Missing D8 dex payload: classes.dex
+  goto :failed
+)
+set "dex_entries=classes.dex"
+for /l %%n in (1,1,!dex_count!) do (
+  if %%n EQU 1 (set "dex_name=classes.dex") else set "dex_name=classes%%n.dex"
+  if not exist "%out%\dex\!dex_name!" (
+    echo Missing D8 dex payload: !dex_name!
+    goto :failed
+  )
+  for %%s in ("%out%\dex\!dex_name!") do if %%~zs EQU 0 (
+    echo Empty D8 dex payload: !dex_name!
+    goto :failed
+  )
+  copy /y "%out%\dex\!dex_name!" "%out%\stage\!dex_name!" >nul
+  if errorlevel 1 goto :failed
+  if not exist "%out%\stage\!dex_name!" (
+    echo Missing staged D8 dex payload: !dex_name!
+    goto :failed
+  )
+  for %%s in ("%out%\stage\!dex_name!") do if %%~zs EQU 0 (
+    echo Empty staged D8 dex payload: !dex_name!
+    goto :failed
+  )
+  if %%n GTR 1 set "dex_entries=!dex_entries! !dex_name!"
+)
+for %%p in (lib\arm64-v8a\libclient.so lib\x86_64\libclient.so) do (
   if not exist "%out%\stage\%%p" (
     echo Missing APK payload: %%p
     goto :failed
@@ -177,7 +207,7 @@ for %%p in (classes.dex lib\arm64-v8a\libclient.so lib\x86_64\libclient.so) do (
   )
 )
 pushd "%out%\stage"
-"%CLIENT_TOOLS%\aapt.exe" add "%out%\package.apk" classes.dex lib/arm64-v8a/libclient.so lib/x86_64/libclient.so >nul
+"%CLIENT_TOOLS%\aapt.exe" add "%out%\package.apk" !dex_entries! lib/arm64-v8a/libclient.so lib/x86_64/libclient.so >nul
 set "added=%errorlevel%"
 popd
 if not "%added%"=="0" goto :failed

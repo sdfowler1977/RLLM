@@ -246,7 +246,9 @@ done
 mkdir -p "$out/pack-assets"
 cp "$project_dir/notices/monitor-MIT.txt" "$project_dir/notices/rust-stdlib.txt" "$out/pack-assets/"
 if [[ -d "$out/aicore-stage/assets" ]]; then cp -R "$out/aicore-stage/assets/." "$out/pack-assets/"; fi
-"$CLIENT_TOOLS/aapt2" link -o "$out/resources.apk" -I "$CLIENT_ANDROID/android.jar" --manifest "$manifest" "${resource_package[@]}" -A "$out/pack-assets" --java "$out/gen" "${resource_inputs[@]}"
+debug_args=()
+if [[ "${CLIENT_DEBUG:-0}" == 1 ]]; then debug_args=(--debug-mode); fi
+"$CLIENT_TOOLS/aapt2" link -o "$out/resources.apk" -I "$CLIENT_ANDROID/android.jar" --manifest "$manifest" --min-sdk-version 26 --target-sdk-version 35 "${debug_args[@]}" "${resource_package[@]}" -A "$out/pack-assets" --java "$out/gen" "${resource_inputs[@]}"
 find "$project_dir/platform" "$out/gen" -name '*.java' -print > "$out/sources.txt"
 "$CLIENT_JDK/bin/javac" --release 8 -cp "$CLIENT_ANDROID/android.jar:$out/aicore-stage/jars/*" -d "$out/classes" @"$out/sources.txt"
 "$CLIENT_JDK/bin/jar" cf "$out/classes.jar" -C "$out/classes" .
@@ -257,12 +259,31 @@ d8_args=(--lib "$CLIENT_ANDROID/android.jar" --min-api 26 --output "$out/dex" "$
 printf '%s\n' "${d8_args[@]}" > "$out/d8.args"
 "$CLIENT_TOOLS/d8" "@$out/d8.args"
 cp "$out/resources.apk" "$out/package.apk"
-cp "$out/dex/classes.dex" "$out/stage/classes.dex"
+shopt -s nullglob
+dex_outputs=("$out"/dex/classes*.dex)
+if (( ${#dex_outputs[@]} == 0 )) || [[ ! -s "$out/dex/classes.dex" ]]; then
+ printf '%s\n' 'Missing or empty D8 dex payload: classes.dex' >&2
+ exit 1
+fi
+dex_entries=(classes.dex)
+for ((dex_index = 1; dex_index <= ${#dex_outputs[@]}; dex_index++)); do
+ if (( dex_index == 1 )); then dex_name=classes.dex; else dex_name="classes${dex_index}.dex"; fi
+ if [[ ! -s "$out/dex/$dex_name" ]]; then
+  printf 'Missing or empty D8 dex payload: %s\n' "$dex_name" >&2
+  exit 1
+ fi
+ cp "$out/dex/$dex_name" "$out/stage/$dex_name"
+ if [[ ! -s "$out/stage/$dex_name" ]]; then
+  printf 'Missing or empty staged D8 dex payload: %s\n' "$dex_name" >&2
+  exit 1
+ fi
+ if (( dex_index > 1 )); then dex_entries+=("$dex_name"); fi
+done
 # zip can succeed while skipping missing inputs; require each runtime payload.
-for payload in classes.dex lib/arm64-v8a/libclient.so lib/x86_64/libclient.so; do
+for payload in "${dex_entries[@]}" lib/arm64-v8a/libclient.so lib/x86_64/libclient.so; do
  test -s "$out/stage/$payload" || { printf 'Missing APK payload: %s\n' "$payload" >&2; exit 1; }
 done
-(cd "$out/stage" && zip -q "$out/package.apk" classes.dex lib/arm64-v8a/libclient.so lib/x86_64/libclient.so)
+(cd "$out/stage" && zip -q "$out/package.apk" "${dex_entries[@]}" lib/arm64-v8a/libclient.so lib/x86_64/libclient.so)
 # The native aligner is the binary the rebuild at the top of this route built,
 # before the release floor was read. That rebuild sits inside the fingerprint
 # window opened above and closed by the check below, so the binary that aligns

@@ -21,14 +21,29 @@ build_target() {
   # Stable rejects linker-features on aarch64-unknown-linux-gnu, so that target
   # keeps the toolchain default. Other targets still opt out of the self-contained linker.
   local rea_rlib="$project_dir/output/desktop/linux/$arch/librea_native.rlib"
+  # Frida Core links in-process from the official static glibc devkit when it is vendored
+  # (linux-x86_64 or linux-arm64 beside the musl devkits). Without it REA Frida tools
+  # report capability_unavailable and the REA gateway offloads them to a REA MCP server.
+  local frida_dir="$(dirname "$REA_CORE")/frida_session/vendor/17.30.0/linux-${arch/aarch64/arm64}"
+  local frida=() frida_link=()
+  if [[ "${RLLM_REA_FRIDA:-1}" != 0 && ! -f "$frida_dir/libfrida-core.a" && -f "$frida_dir/../archives/frida-core-devkit-17.30.0-linux-${arch/aarch64/arm64}.tar.xz" ]]; then
+    mkdir -p "$frida_dir" && tar -xJf "$frida_dir/../archives/frida-core-devkit-17.30.0-linux-${arch/aarch64/arm64}.tar.xz" -C "$frida_dir"
+  fi
+  if [[ "${RLLM_REA_FRIDA:-1}" != 0 && -f "$frida_dir/libfrida-core.a" ]]; then
+    frida=(--cfg rea_frida -L "native=$frida_dir" -l dylib=m -l dylib=dl -l dylib=atomic -l dylib=rt -l dylib=resolv)
+    frida_link=(-C link-arg=-Wl,--export-dynamic)
+  else
+    printf '%s\n' "REA Frida Core is not linked for $arch; REA Frida tools offload to a configured REA MCP server." >&2
+  fi
   LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
-    "$rustc_bin" --edition=2021 --crate-name rea_native --crate-type rlib \
+    "$rustc_bin" --edition=2021 --crate-name rea_native --crate-type rlib "${frida[@]}" \
     --remap-path-prefix "$project_dir=RLLM" -C opt-level=2 -C codegen-units=1 \
     --target "$target" "$REA_CORE" -o "$rea_rlib"
   if [[ "$target" == "aarch64-unknown-linux-gnu" ]]; then
     LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
       "$rustc_bin" --edition=2021 --crate-name client --crate-type bin \
       --extern rea_native="$rea_rlib" \
+      "${frida_link[@]}" \
       --remap-path-prefix "$project_dir=RLLM" -C opt-level=2 -C codegen-units=1 \
       --target "$target" \
       "$project_dir/core/desktop.rs" -o "$dest"
@@ -36,6 +51,7 @@ build_target() {
     LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
       "$rustc_bin" --edition=2021 --crate-name client --crate-type bin \
       --extern rea_native="$rea_rlib" \
+      "${frida_link[@]}" \
       --remap-path-prefix "$project_dir=RLLM" -C opt-level=2 -C codegen-units=1 \
       -C linker-features=-lld --target "$target" \
       "$project_dir/core/desktop.rs" -o "$dest"
