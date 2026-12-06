@@ -412,6 +412,23 @@ pub(crate) fn is_xai(p:&Json)->bool {
         ["api.x.ai","x.ai","cli-chat-proxy.grok.com"].iter().any(|host|url.host.eq_ignore_ascii_case(host)))
 }
 pub(crate) fn fast_model(id:&str)->bool { id.as_bytes().windows(4).any(|part|part.eq_ignore_ascii_case(b"fast")) }
+/// The xAI site host answers API paths from its website edge, so an address
+/// naming it has to name the host that answers those paths.
+fn api_host(endpoint:&str)->String {
+    let (scheme,rest)=match endpoint.split_once("://") {
+        Some((scheme,rest)) => (format!("{scheme}://"),rest),
+        None => (String::new(),endpoint),
+    };
+    let cut=rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority=&rest[..cut];
+    // The port keeps its colon so an explicit port survives the rewrite, and an
+    // authority without one gets no colon of its own.
+    let (host,port)=match authority.rsplit_once(':') {
+        Some((host,port)) if !port.is_empty() => (host,format!(":{port}")),
+        _ => (authority,String::new()),
+    };
+    if host.eq_ignore_ascii_case("x.ai") { format!("{scheme}api.x.ai{port}{}",&rest[cut..]) } else { endpoint.to_string() }
+}
 /// Numeric version components compare numerically, including future major versions.
 fn model_version(id:&str)->Option<Vec<u64>> {
     if !id.get(..5)?.eq_ignore_ascii_case("grok-") { return None; }
@@ -457,7 +474,9 @@ pub(crate) fn migrate_xai(p:&mut Json) {
     } else { None };
     let choices=p.get("model_choices").ok().and_then(|v|v.array().ok()).map(|ids|
         model_choices(p,ids.iter().filter_map(|id|id.text().ok().map(str::to_string)).collect()));
+    let endpoint=api_host(&text(p,"endpoint"));
     if let Obj(fields)=p {
+        if !endpoint.is_empty() { fields.insert("endpoint".into(),s(&endpoint)); }
         if let Some(model)=model { fields.insert("model".into(),s(&model)); }
         if let Some(ids)=choices { fields.insert("model_choices".into(),Arr(ids.iter().map(|id|s(id)).collect())); }
     }
@@ -496,7 +515,6 @@ pub fn normalized(p: &Json) -> Result<Json> {
     } else {
         format!("{}://{}", if plain { "http" } else { "https" }, input)
     };
-    if endpoint.trim_end_matches('/')=="https://x.ai/v1" { endpoint="https://api.x.ai/v1".into(); }
     let parsed = network::url(&endpoint.replace("{model}", "model"), plain)?;
     let suffix = match (protocol, parsed.path.trim_end_matches('/')) {
         ("chat", "") => Some("/v1/chat/completions"),
