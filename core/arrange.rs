@@ -508,7 +508,11 @@ fn dialog_body(pen: &mut Pen, modal: &Json, buttons: &[Json], x: i32, top: i32, 
             y += small + pen.d(6);
         }
         if kind == "choice" {
+            // A choice is a row of pill selectors: the selected option carries the
+            // filled face, the rest the tonal one. The radius is in dp units and
+            // half the 36 dp control height, so every option is a stadium pill.
             let (mut left, tall, gap) = (x, pen.d(36), pen.d(8));
+            let radius = 18;
             for option in rows(&field, "options") {
                 let name = text(&option, "label");
                 let wide = pen.fit(BUTTON, &name, pen.d(28), pen.d(56), width);
@@ -517,7 +521,7 @@ fn dialog_body(pen: &mut Pen, modal: &Json, buttons: &[Json], x: i32, top: i32, 
                     y += tall + gap;
                 }
                 let style = if text(&option, "value") == value { Style::Primary } else { Style::Tonal };
-                pen.button([left, y, wide, tall], &name, &format!("choice:{key}:{}", text(&option, "value")), style, true);
+                pen.control([left, y, wide, tall], &name, &format!("choice:{key}:{}", text(&option, "value")), style, true, radius);
                 left += wide + gap;
             }
             y += tall + pen.d(14);
@@ -715,9 +719,9 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
 
     let high = pen.d(40);
     floor -= high;
-    let model = if text(ui, "connection_label").is_empty() { "Choose LLM  ▾".to_string() } else { format!("{}  ▾", text(ui, "connection_label")) };
-    let agent = format!("{}  ▾", caption(&text(ui, "agent_name"), "General"));
-    let mode = format!("{}  ▾", caption(&text(ui, "permission_label"), "Ask"));
+    let model = if text(ui, "connection_label").is_empty() { "Choose LLM".to_string() } else { text(ui, "connection_label") };
+    let agent = caption(&text(ui, "agent_name"), "General");
+    let mode = caption(&text(ui, "permission_label"), "Ask");
     let rate = caption(&text(get(ui, "local_rate"), "label"), "— tok/s");
     let rate_wide = pen.fit(BUTTON, &rate, pen.d(24), pen.d(72), cw / 3);
     let mut left = cx + pen.d(4);
