@@ -52,6 +52,8 @@ if /i "%CLIENT_VARIANT%"=="lab" (
 ) else (
   set "expected_certificate=0986a4fa6c571459d4df9a1a153b79e9e582776e11e30e3d29593768d5520643"
 )
+set "variant_package=%base_package%"
+if /i "%CLIENT_VARIANT%"=="lab" set "variant_package=%base_package%.lab"
 
 if not defined CLIENT_VERSION_CODE (
   echo Set CLIENT_VERSION_CODE to a version code from 1 through 2100000000.
@@ -63,6 +65,16 @@ echo(%CLIENT_VERSION_CODE%| findstr /r /x "[1-9][0-9]*" >nul || (
 )
 if %CLIENT_VERSION_CODE% GTR 2100000000 (
   echo Version code must be 1..2100000000
+  goto :refused
+)
+set "baseline="
+for /f "delims=" %%b in ('"%tools%\apk.exe" --release-baseline --root "%project_dir%" --package "%variant_package%"') do set "baseline=%%b"
+echo(%baseline%| findstr /r /x "[0-9][0-9]*" >nul || (
+  echo The release floor cannot be derived for package %variant_package%.
+  goto :refused
+)
+if %CLIENT_VERSION_CODE% LEQ %baseline% (
+  echo Version code %CLIENT_VERSION_CODE% is not above the release floor %baseline% of package %variant_package%; a release must carry a higher code.
   goto :refused
 )
 
@@ -244,6 +256,11 @@ findstr /x /c:"Signer #1 certificate SHA-256 digest: %expected_certificate%" "%o
 )
 "%CLIENT_TOOLS%\zipalign.exe" -c -P 16 4 "%out%\RLLM.apk"
 if errorlevel 1 goto :failed
+"%tools%\apk.exe" --advance-baseline %CLIENT_VERSION_CODE% --root "%project_dir%" --package "%variant_package%"
+if errorlevel 1 (
+  echo The release floor of package %variant_package% could not be advanced to %CLIENT_VERSION_CODE%.
+  goto :refused
+)
 echo %out%\RLLM.apk
 exit /b 0
 

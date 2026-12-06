@@ -11,6 +11,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::process::Command;
 
 #[derive(Debug)]
@@ -2204,6 +2205,61 @@ fn collect_apks(dir: &Path, out: &mut Vec<PathBuf>) {
 // carries, joined with the version and the baseline the publication record
 // holds. A missing record, or a record that names neither value, is a
 // refusal: a floor that cannot be derived must not become a default.
+/// Date-shaped version codes are YYYYMMDD * 100 plus a same-day sequence.
+/// A leftover APK from an earlier calendar day must not become the next
+/// suggestion once the current day's floor is already higher.
+fn calendar_version_floor() -> u64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    yyyymmdd_utc(secs).saturating_mul(100)
+}
+
+fn yyyymmdd_utc(secs: u64) -> u64 {
+    // Howard Hinnant civil_from_days, UTC.
+    let days = (secs / 86400) as i64;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as u64) * 10000 + m * 100 + d
+}
+
+/// Codes already shipped to a device, and therefore install-blocking,
+/// even when no retained APK for them remains in this tree. This build
+/// may use 2026120610 because that code is still strictly above 2026120601.
+/// After that APK is signed, --advance-baseline records 2026120610 so the
+/// next suggestion cannot go back.
+const KNOWN_SHIPPED_FLOORS: &[(&str, u64)] = &[("com.local.client.lab", 2026120601)];
+
+fn known_shipped_floor(package: &str) -> u64 {
+    KNOWN_SHIPPED_FLOORS
+        .iter()
+        .find(|(name, _)| *name == package)
+        .map(|(_, code)| *code)
+        .unwrap_or(0)
+}
+
+fn raise_floor(floor: u64, package: Option<&str>) -> u64 {
+    let mut floor = floor.max(calendar_version_floor());
+    if let Some(package) = package {
+        floor = floor.max(known_shipped_floor(package));
+    } else {
+        for (_, code) in KNOWN_SHIPPED_FLOORS {
+            if *code > floor {
+                floor = *code;
+            }
+        }
+    }
+    floor
+}
 fn scan_release(root: &Path) -> Result<ReleaseScan, String> {
     let mut paths = Vec::new();
     collect_apks(&root.join("APK"), &mut paths);
@@ -2254,6 +2310,7 @@ fn scan_release(root: &Path) -> Result<ReleaseScan, String> {
             floor = *value;
         }
     }
+    floor = raise_floor(floor, None);
     if recorded_version.is_none() && recorded_baseline.is_none() && recorded_baselines.is_empty() {
         return Err(format!(
             "{} records neither a version nor a distributed baseline",
@@ -2314,7 +2371,8 @@ fn package_floor(scan: &ReleaseScan, package: &str) -> u64 {
     }
     // An unpublished package must retain the prior tree-wide protection.
     // Intermediate versionCode=1 manifests cannot establish a release floor.
-    if evidence { floor } else { scan.floor }
+    let floor = if evidence { floor } else { scan.floor };
+    raise_floor(floor, Some(package))
 }
 
 // Every package the tree knows about: the package the record names, every
