@@ -53,7 +53,9 @@ rustc %rust% --crate-name client --crate-type bin --extern rea_native="%out%\lib
 if errorlevel 1 exit /b 1
 call :require_icon "%out%\RLLM-Desktop.exe" || exit /b 1
 call :sign "%out%\RLLM-Desktop.exe" || exit /b 1
-endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%"
+rem REA_CORE has to cross this endlocal with the rest: every later target compiles it,
+rem and an empty value reaches rustc as an empty file argument.
+endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%"
 
 setlocal
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
@@ -75,7 +77,7 @@ call :sign "%out%\RLLM-Setup.exe" || exit /b 1
 rustc %rust% --crate-name setup --crate-type bin -C link-arg="%out%\setup.res" "%windows%\setup.rs" -o "%out%\x64\RLLM-Setup-x64.exe"
 if errorlevel 1 exit /b 1
 call :sign "%out%\x64\RLLM-Setup-x64.exe" || exit /b 1
-endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%"
+endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%"
 
 call :build_x86
 if errorlevel 1 exit /b 1
