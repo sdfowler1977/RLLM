@@ -110,3 +110,220 @@ pub(super) fn apply(st:&mut Json){
  }
  inquiry::migrate_connection(st,&old,&prior_policy,&current_policy);
 }
+
+/// The saved-state version this build reads and writes. A saved state at or
+/// below this version is migrated forward by the chain below; a state above it
+/// belongs to a newer build and is reported, never guessed.
+pub(super) const SAVED_STATE_VERSION: usize = 1;
+
+/// The one date-named state field that records what the migration chain
+/// changed (R22: a date, never a V-label).
+const MIGRATION_RECORD: &str = "connections_migrated_2026_12_06";
+
+/// The only place a retired protocol token may live (R15, R18): a bounded map
+/// of retired tokens to their current equivalents. Each entry is
+/// (retired token, current token, endpoint fragment that proves the retirement;
+/// an empty fragment maps the token unconditionally).
+const RETIRED_PROTOCOLS: [(&str, &str, &str); 2] = [
+    ("responses", "chat", ""),
+    ("local", "chat", "/v1"),
+];
+
+/// The current protocol token for a record: the saved token unless the bounded
+/// retirement map replaces it.
+fn current_protocol(p: &Json) -> String {
+    let protocol = text(p, "protocol");
+    let endpoint = text(p, "endpoint");
+    for (retired, current, fragment) in RETIRED_PROTOCOLS {
+        if protocol == retired
+            && (fragment.is_empty() || endpoint.trim_end_matches('/').ends_with(fragment)) {
+            return current.to_string();
+        }
+    }
+    protocol.to_string()
+}
+
+/// Connection identity: protocol after the bounded map, endpoint, model and
+/// name together. The key never enters an identity, so no report or record
+/// ever carries it.
+fn identity(p: &Json) -> (String, String, String, String) {
+    (current_protocol(p), text(p, "endpoint"), text(p, "model"), text(p, "name"))
+}
+
+/// A label for reports: the connection name, or its model, never its key.
+fn label(p: &Json) -> String {
+    let name = text(p, "name");
+    if !name.trim().is_empty() { return name.trim().to_string(); }
+    let model = text(p, "model");
+    if !model.trim().is_empty() { model.trim().to_string() } else { "(unnamed connection)".to_string() }
+}
+
+/// One record through the migration pipeline: fill every field the current
+/// normalizer expects without dropping an unknown key, then map the protocol
+/// token through the bounded retirement map.
+fn migrate_record(record: &Json) -> Json {
+    let mut out = crate::provider::fill_defaults(record);
+    let current = current_protocol(&out);
+    if current != text(&out, "protocol") {
+        if let Obj(fields) = &mut out {
+            fields.insert("protocol".into(), s(&current));
+        }
+    }
+    out
+}
+
+/// Profile indices bound to a running turn. The chain never mutates these
+/// records; they keep their exact bytes until no turn holds them.
+fn bound_indices(st: &Json) -> std::collections::BTreeSet<usize> {
+    fn slot(value: &Json) -> Option<usize> {
+        match value {
+            Num(raw) | Str(raw) => {
+                let raw = raw.trim();
+                if !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                    raw.parse::<usize>().ok()
+                } else { None }
+            }
+            _ => None,
+        }
+    }
+    let mut bound = std::collections::BTreeSet::new();
+    for value in [
+        get(st, "request_index"),
+        get(get(st, "task_run"), "connection"),
+        get(get(st, "pending"), "child_connection"),
+    ] {
+        if let Some(index) = slot(value) { bound.insert(index); }
+    }
+    for frame in array(st, "delegation_stack") {
+        if let Some(index) = slot(get(&frame, "connection")) { bound.insert(index); }
+        if let Some(index) = slot(get(get(&frame, "run"), "connection")) { bound.insert(index); }
+    }
+    for lane in array(get(st, "consult_batch"), "lanes") {
+        if let Some(index) = slot(get(&lane, "connection")) { bound.insert(index); }
+    }
+    bound
+}
+
+/// The openings the merge report's lines carry. The merge puts one of them
+/// at the head of every line it produces, and the reader of the report reads
+/// the kind of a line back from that head, so the merge and its reader name
+/// the same kind the same way.
+const MERGE_APPENDED: &str = "appended ";
+const MERGE_DUPLICATE: &str = "duplicate incoming record ";
+const MERGE_COLLISION: &str = "collision: ";
+
+/// Append records present in `incoming` and absent from `profiles`, matched by
+/// identity. Existing positions are untouched, so edit_index, request_index,
+/// child_connection, lane connection and route seats stay valid. A collision —
+/// an incoming record whose identity matches one already here but whose
+/// content differs — is reported and the local record is kept; nothing is
+/// silently overwritten. Duplicate identities inside the incoming set are
+/// reported too. The report holds two kinds of line: a line that records a
+/// change the merge made, and a line that describes a condition it found in
+/// the incoming set.
+pub(crate) fn additive_merge(profiles: &mut Vec<Json>, incoming: &[Json]) -> Vec<String> {
+    let mut report = vec![];
+    let mut positions: std::collections::BTreeMap<(String, String, String, String), usize> =
+        std::collections::BTreeMap::new();
+    for (index, profile) in profiles.iter().enumerate() {
+        positions.entry(identity(profile)).or_insert(index);
+    }
+    let mut claimed: std::collections::BTreeSet<(String, String, String, String)> =
+        std::collections::BTreeSet::new();
+    for record in incoming {
+        let id = identity(record);
+        if !claimed.insert(id.clone()) {
+            report.push(format!("{MERGE_DUPLICATE}{} skipped", label(record)));
+            continue;
+        }
+        match positions.get(&id) {
+            Some(index) => {
+                if &profiles[*index] != record {
+                    report.push(format!("{MERGE_COLLISION}{} kept the record already at position {index}; the incoming record with the same identity was not adopted", label(record)));
+                }
+            }
+            None => {
+                positions.insert(id, profiles.len());
+                profiles.push(record.clone());
+                report.push(format!("{MERGE_APPENDED}{} at position {}", label(record), profiles.len() - 1));
+            }
+        }
+    }
+    report
+}
+
+/// A merge report line that records a change the merge made. The merge opens
+/// an appended line with MERGE_APPENDED and opens a condition line — a
+/// duplicate identity or a collision — with one of the other two openings, so
+/// a change is exactly a line that opens with MERGE_APPENDED.
+fn merge_line_is_change(line: &str) -> bool {
+    line.starts_with(MERGE_APPENDED)
+}
+
+/// The bounded forward migration chain for a saved state this build reads.
+/// It runs on the resume/load path only, never mid-turn. Every step is
+/// idempotent, so a state this build already migrated comes through
+/// unchanged: the fill step leaves complete records alone, the retirement map
+/// leaves current tokens alone, and the merge finds every incoming identity
+/// already present. Profiles bound to a running turn keep their exact bytes;
+/// existing array positions never move. What changed is recorded in the
+/// date-named field and connection_revision is bumped only when something
+/// changed: a merge line that describes a condition of the saved state rather
+/// than a change the chain made is not a change and is not recorded, so a
+/// resume over an unchanged state records nothing and moves nothing.
+pub(super) fn migrate_saved_state(st: &mut Json) {
+    if !matches!(st, Obj(_)) { return; }
+    let bound = bound_indices(st);
+    let mut changes: Vec<String> = vec![];
+    // Named step 1 and 2: fill the fields the current normalizer expects and
+    // map retired protocol tokens, on every record no running turn holds.
+    if let Obj(fields) = st {
+        if let Some(Arr(profiles)) = fields.get_mut("profiles") {
+            for (index, profile) in profiles.iter_mut().enumerate() {
+                if bound.contains(&index) { continue; }
+                let before = profile.clone();
+                let next = migrate_record(&before);
+                if next != before {
+                    let mapped = current_protocol(&before) != text(&before, "protocol");
+                    changes.push(format!(
+                        "{}: {}",
+                        label(&before),
+                        if mapped {
+                            format!("protocol {} mapped to {}", text(&before, "protocol"), current_protocol(&before))
+                        } else {
+                            "filled fields the saved record did not carry".to_string()
+                        }
+                    ));
+                    *profile = next;
+                }
+            }
+        }
+    }
+    // Named step 3: the additive merge. The incoming set this call site hands
+    // the merger is the very array the merger merges into — the saved profiles
+    // as they stand after steps one and two — so every incoming identity is
+    // already present: the merge appends nothing here and reports only the
+    // conditions it finds in the saved state. An externally carried record
+    // set reaches the merger when a build supplies one.
+    let incoming = array(st, "profiles");
+    if let Obj(fields) = st {
+        if let Some(Arr(profiles)) = fields.get_mut("profiles") {
+            for line in additive_merge(profiles, &incoming) {
+                // A line that records a change the merge made belongs in the
+                // change record. A line that describes a condition of the
+                // saved state — a duplicate identity or a collision — is not a
+                // change the chain made, so it stays out of the record and
+                // leaves connection_revision alone.
+                if merge_line_is_change(&line) { changes.push(line); }
+            }
+        }
+    }
+    if changes.is_empty() { return; }
+    if matches!(st, Obj(_)) {
+        let mut record = array(st, MIGRATION_RECORD);
+        record.extend(changes.into_iter().map(|change| s(&change)));
+        put(st, MIGRATION_RECORD, Arr(record));
+        let revision = number(st, "connection_revision");
+        put(st, "connection_revision", Num((revision + 1).to_string()));
+    }
+}

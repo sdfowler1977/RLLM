@@ -559,6 +559,58 @@ pub fn normalized(p: &Json) -> Result<Json> {
     application::generation::validate(&out)?;
     Ok(out)
 }
+/// Per-field fill-defaults normalizer for migration: fills every field the
+/// current normalizer expects without dropping a key this build does not know
+/// and without refusing a record the live normalizer would refuse. A saved
+/// value is kept unless the current normalizer would reject it; missing values
+/// receive the same default the live normalizer applies.
+pub fn fill_defaults(p: &Json) -> Json {
+    let mut out = p.clone();
+    if let Obj(fields) = &mut out {
+        // plain mirrors the live normalizer's derivation; a saved boolean wins.
+        if fields.get("plain") != Some(&Bool(true)) && fields.get("plain") != Some(&Bool(false)) {
+            let endpoint = text(p, "endpoint");
+            let plain = if endpoint.contains("://") {
+                endpoint.starts_with("http://")
+            } else {
+                text(p, "protocol") == "local" || local_address(endpoint)
+            };
+            fields.insert("plain".into(), Bool(plain));
+        }
+        if !fields.contains_key("name") {
+            fields.insert("name".into(), s(""));
+        }
+        // Connections saved before these fields existed act as both, with one stream.
+        if !AGENT_ROLES.contains(&text(p, "agent_role")) {
+            fields.insert("agent_role".into(), s("both"));
+        }
+        let streams = match p.get("streams") {
+            Ok(Num(v) | Str(v)) => v.trim().parse::<usize>().ok().filter(|n| (1..=MAX_STREAMS).contains(n)),
+            _ => None,
+        };
+        if streams.is_none() {
+            fields.insert("streams".into(), Num("1".into()));
+        }
+        // Legacy generation keys the generation normalizer reads.
+        if !fields.contains_key("thinking") {
+            let reasoning = text(p, "reasoning");
+            let value = reasoning.strip_prefix("chat_")
+                .or_else(|| reasoning.strip_prefix("local_"))
+                .or_else(|| reasoning.strip_prefix("messages_"))
+                .or_else(|| reasoning.strip_prefix("content_"))
+                .unwrap_or("");
+            fields.insert("thinking".into(), s(value));
+        }
+        if !fields.contains_key("output_field") {
+            fields.insert("output_field".into(), s(text(p, "output_parameter")));
+        }
+        if !fields.contains_key("context_tokens") && text(p, "protocol") == "local" {
+            let legacy = p.get("local_context_tokens").unwrap_or(&Null).clone();
+            fields.insert("context_tokens".into(), legacy);
+        }
+    }
+    out
+}
 #[cfg(target_os = "android")]
 fn normalize_aicore(p: &Json) -> Result<Json> {
     if text(p,"key").len()>8192||text(p,"name").len()>128{return Err("Profile field exceeds its size limit".into());}
