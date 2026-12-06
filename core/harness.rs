@@ -424,13 +424,17 @@ fn seal_contrast(run:&mut Json){
  match crate::two_level::contrast_step(std::path::Path::new(&root),&input){
   Ok(step)=>{
    put(run,"model_compose",get(run,"composition").clone());
-   put(run,"composition",s(&step.successor));
    put(run,"contrast_successor",s(&step.successor));
+   put(run,"contrast_decision",s(&step.decision));
    put(run,"two_level_report",s(&step.report));
    put(run,"deliverable",s(&step.deliverable));
    put(run,"reflection",s(&step.reflection));
    put(run,"invariant",s(&step.invariant));
    put(run,"domain_scope",s(&step.domain_scope));
+   match step.decision.as_str(){
+    "merge"|"adopt"|"revised"=>put(run,"composition",s(&step.successor)),
+    _=>{}
+   }
   }
   Err(error)=>put(run,"two_level_report",s(&error)),
  }
@@ -1429,6 +1433,7 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
    put(run,"composition",s(&incumbent));
    put(run,"incumbent_kept",Bool(true));
    put(run,"round_note",s("incumbent kept because no candidate was admissible"));
+   put(run,"two_level_report",s(&error));
    return Ok(());
   }
  }};
@@ -1515,6 +1520,23 @@ fn evaluate_pool(st:&Json,run:&mut Json,candidates:&[String],probes:&[String])->
  put(run,"incumbent_kept",Bool(adopted.is_none()));
  let note=if let Some(index)=adopted{format!("kept candidate {index}")}else{"incumbent kept because no candidate was admissible".into()};
  put(run,"round_note",s(&note));
+ // Cited two-level contrast is recorded beside the admission and git-adoption
+ // result already on main; it does not replace that decision.
+ let task=text(run,"task");
+ let mut reports=Vec::new();
+ for (index,item) in judged.iter().enumerate(){
+  if item.early{continue;}
+  let input=crate::two_level::Input{task:task.clone(),incumbent:incumbent.clone(),baseline:incumbent.clone(),probe:item.reply.clone(),invariants:Vec::new(),domains:Vec::new()};
+  match crate::two_level::cited_pair(&input){
+   Ok(cited)=>reports.push(format!("pool candidate {index} decision {}",cited.decision)),
+   Err(error)=>reports.push(format!("pool candidate {index} contrast error {error}")),
+  }
+ }
+ if !reports.is_empty(){
+  let existing=text(run,"two_level_report");
+  let combined=if existing.is_empty(){reports.join("\n")}else{format!("{existing}\n{}",reports.join("\n"))};
+  put(run,"two_level_report",s(&combined));
+ }
  Ok(())
 }
 fn judged_acceptance(run:&Json,reference:&Json,selected:&Json,reply:&str,prior:&str,floor:u64,cost_before:Option<u64>,cost_after:Option<u64>,records:&[Json])->Json{
