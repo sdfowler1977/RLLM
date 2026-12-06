@@ -87,6 +87,7 @@ public final class Activity extends android.app.Activity {
     private final Media media=new Media(this,workers,(action,input)->dispatch(action,input));
     private final Set<Socket> activeConnections=ConcurrentHashMap.newKeySet();
     private final Set<Socket> cleanupConnections=ConcurrentHashMap.newKeySet();
+    private boolean localNetworkAsked;
     private final ThreadPoolExecutor cleanupWorkers=new ThreadPoolExecutor(1,1,10,TimeUnit.SECONDS,new ArrayBlockingQueue<Runnable>(4));
     private final Set<android.os.CancellationSignal> documentSignals=ConcurrentHashMap.newKeySet();
     private final Set<android.os.ParcelFileDescriptor> documentFiles=ConcurrentHashMap.newKeySet();
@@ -2086,11 +2087,23 @@ public final class Activity extends android.app.Activity {
     private void loadWallpaper(String value,ImageView target){
         workers.execute(()->{try{Uri uri=Uri.parse(value);android.graphics.BitmapFactory.Options options=new android.graphics.BitmapFactory.Options();options.inJustDecodeBounds=true;try(InputStream input=getContentResolver().openInputStream(uri)){android.graphics.BitmapFactory.decodeStream(input,null,options);}if(options.outWidth<=0||options.outHeight<=0||options.outWidth>32768||options.outHeight>32768)throw new IOException("Unsupported background image");options.inSampleSize=1;while(Math.max(options.outWidth,options.outHeight)/options.inSampleSize>2048)options.inSampleSize*=2;options.inJustDecodeBounds=false;android.graphics.Bitmap bitmap;try(InputStream input=getContentResolver().openInputStream(uri)){bitmap=android.graphics.BitmapFactory.decodeStream(input,null,options);}if(bitmap==null)throw new IOException("Cannot read background image");runOnUiThread(()->{if(closed)return;customWallpaper=bitmap;customWallpaperUri=value;target.setImageBitmap(bitmap);});}catch(Exception problem){runOnUiThread(()->{if(!closed)Toast.makeText(this,"Background unavailable: "+safe(problem),Toast.LENGTH_LONG).show();});}});
     }
+    // Android 17 blocks local-network sockets for apps targeting API 37 until the
+    // ACCESS_LOCAL_NETWORK runtime permission is granted; without it those connects
+    // fail as timeouts. Ask once per Activity lifetime; a later grant in Settings
+    // still unblocks the sockets because the system enforces the permission itself.
+    private void askLocalNetworkPermission(){
+        if(android.os.Build.VERSION.SDK_INT<37||localNetworkAsked)return;
+        if(checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK")==android.content.pm.PackageManager.PERMISSION_GRANTED)return;
+        localNetworkAsked=true;
+        try{requestPermissions(new String[]{"android.permission.ACCESS_LOCAL_NETWORK"},57);}catch(RuntimeException unavailable){localNetworkAsked=false;}
+    }
     private byte[] exchangeWire(JSONObject command) throws Exception {
+        askLocalNetworkPermission();
         String host=command.getString("host");int port=command.getInt("port");Socket raw=new Socket();raw.connect(new InetSocketAddress(host,port),15000);raw.setSoTimeout(120000);Socket connection=raw;
         try{if(command.optBoolean("tls")){SSLSocket tls=(SSLSocket)((SSLSocketFactory)SSLSocketFactory.getDefault()).createSocket(raw,command.optString("tls_host",host),port,true);SSLParameters params=tls.getSSLParameters();params.setEndpointIdentificationAlgorithm("HTTPS");if(command.has("tls_host"))params.setServerNames(Collections.singletonList(new SNIHostName(command.getString("tls_host"))));tls.setSSLParameters(params);tls.startHandshake();connection=tls;}connection.getOutputStream().write(command.getString("wire").getBytes(StandardCharsets.ISO_8859_1));connection.getOutputStream().flush();ByteArrayOutputStream got=new ByteArrayOutputStream();byte[] buffer=new byte[8192];int n;while((n=connection.getInputStream().read(buffer))!=-1){if(got.size()+n>8*1024*1024)throw new IOException("Parallel reply exceeds 8 MiB");got.write(buffer,0,n);}return got.toByteArray();}finally{try{connection.close();}catch(IOException ignored){}}
     }
     private JSONObject exchangeWireResult(JSONObject command){
+        askLocalNetworkPermission();
         Socket raw=null,connection=null;boolean sent=false;
         try{
             String host=command.getString("host");int port=command.getInt("port");raw=new Socket();raw.connect(new InetSocketAddress(host,port),15000);raw.setSoTimeout(120000);connection=raw;
@@ -2198,7 +2211,7 @@ public final class Activity extends android.app.Activity {
         if(kind.equals("export_picker")){openSavedExport(e.getString("ticket"));return;}
         if(kind.equals("export_cancel")){cancelledExports.add(e.getString("ticket"));cancelExportDocuments();return;}
         if(kind.equals("export_discard")){String ticket=e.getString("ticket");documentJobs.execute(()->{try{exportStore.clear(key(),ticket);cancelledExports.remove(ticket);exportEvent("export_discarded",ticket,null);}catch(Exception problem){exportEvent("export_failed",ticket,safe(problem));}});return;}
-        if(kind.equals("gateway_start")){if(android.os.Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},45);startForegroundService(new Intent(this,Gateway.class).putExtra("config",e.getJSONObject("config").toString()));return;}
+        if(kind.equals("gateway_start")){if(android.os.Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},45);askLocalNetworkPermission();startForegroundService(new Intent(this,Gateway.class).putExtra("config",e.getJSONObject("config").toString()));return;}
         if(kind.equals("gateway_stop")){stopService(new Intent(this,Gateway.class));return;}
         if(kind.equals("mcp_pause")){mcpPauseOwner=e.getString("owner");for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}return;}
         if(kind.equals("cancel")){cancelAiCore();if(e.optBoolean("voice_only"))media.stopVoice();else media.cancel();pageDeadline.clear();mcpPauseOwner="";JSONObject pending=state.optJSONObject("export_pending");if(pending!=null)cancelledExports.add(pending.optString("ticket"));stopExecution();generation++;TurnService.abort();cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}Core.call(new JSONObject().put("op","cancel_tool"));return;}
@@ -2256,6 +2269,7 @@ public final class Activity extends android.app.Activity {
                 else work=(JSONObject)Core.call(new JSONObject().put("op","project_payload").put("record",e.getJSONObject("record")).put("stored",stored.getJSONObject("record")).put("archive",stored.getString("payload")));
                 snapshotHandle=work.getLong("snapshot_handle");operation=work.getString("kind");}
             if(!alive(token))throw new IOException("Cancelled before transfer");final JSONObject command=work;activeStorageProvider=storageProvider(command);if(!sourceAllowed(activeStorageProvider))throw new IOException("Source access is off in Setup");JSONObject result=new JSONObject();String callback;
+            if(operation.equals("network"))askLocalNetworkPermission();
             if(operation.equals("network")&&chunkedSnapshot){result=transferNetwork(command,token);snapshotHandle=0;callback="network_result";
             }else if(operation.equals("network")){String host=command.getString("host");int port=command.getInt("port");long transportDeadline=transportDeadline(command,started,model);networkActive(token,transportDeadline);
                 long searchDelay=command.optLong("search_delay_ms",0);
@@ -2759,6 +2773,7 @@ public final class Activity extends android.app.Activity {
     private JSONObject mcpControl(JSONObject command,long stream,int token,long started,long deadline)throws Exception{
         long remaining=deadline-(android.os.SystemClock.elapsedRealtime()-started);
         if(!alive(token)||remaining<=0)throw new IOException("MCP request cancelled or timed out");
+        askLocalNetworkPermission();
         String host=command.getString("host");int port=command.getInt("port");Socket raw=new Socket();activeConnections.add(raw);
         ScheduledFuture<?> timeout=deadlines.schedule(()->{try{raw.close();}catch(IOException ignored){}},remaining,TimeUnit.MILLISECONDS);
         try{
@@ -2795,6 +2810,7 @@ public final class Activity extends android.app.Activity {
     private void mcpCleanup(JSONObject command,long ending)throws Exception{
         long remaining=ending-android.os.SystemClock.elapsedRealtime();if(closed||remaining<=0)return;
         byte[] wire=command.getString("wire").getBytes(StandardCharsets.UTF_8);if(wire.length>24576)throw new IOException("MCP cleanup request exceeds bound");
+        askLocalNetworkPermission();
         String host=command.getString("host");int port=command.getInt("port");Socket raw=new Socket();cleanupConnections.add(raw);
         ScheduledFuture<?> timeout=null;
         try{
