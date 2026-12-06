@@ -1,5 +1,8 @@
-//! In-process gateway to the REA core. The clone is linked into this binary as
-//! `rea_native` and serves its full MCP catalog. No external executable is started.
+//! Gateway to REA. The REA core is linked into this binary as `rea_native` and
+//! serves its full MCP catalog in-process; no external executable is started.
+//! When a REA MCP server is configured (RLLM_REA_MCP_URL or `mcp-offload.json` in
+//! the REA data directory), `offload` routes work the local core cannot finish to
+//! that server and falls back to the local core whenever the server is absent.
 use super::{obj, parse, s, Json, JsonObject, Result};
 use super::Json::{Null, Obj, Str};
 use std::path::PathBuf;
@@ -82,6 +85,9 @@ fn perform(args: &Json) -> Result<String> {
         "schema" => schema(&text_of(args, "name")),
         "catalog" => cached_catalog(),
         "route" => route(&text_of(args, "path")),
+        "offload_status" => Ok(offload::status()),
+        "offload_configure" => Ok(offload::configure(args, &data_dir())),
+        "offload_clear" => Ok(offload::clear(&data_dir())),
         _ => call_named(args),
     }
 }
@@ -111,7 +117,8 @@ fn call_named(args: &Json) -> Result<String> {
         Ok(value) => value,
         Err(error) => return Ok(error),
     };
-    rpc("tools/call", obj(vec![("name", s(&name)), ("arguments", arguments)]))
+    let params = obj(vec![("name", s(&name)), ("arguments", arguments)]);
+    offload::route(&name, &text_of(args, "execution"), &data_dir(), params, |params| rpc("tools/call", params))
 }
 
 fn call_arguments(args: &Json) -> Result<Json> {
@@ -128,7 +135,7 @@ fn call_arguments(args: &Json) -> Result<Json> {
     let Obj(fields) = args else { return Err("REA arguments must be an object".into()); };
     let mut rest = Obj(JsonObject::new());
     for (key, value) in fields {
-        if matches!(key.as_str(), "action" | "name" | "tool" | "arguments") {
+        if matches!(key.as_str(), "action" | "name" | "tool" | "arguments" | "execution") {
             continue;
         }
         if let Obj(out) = &mut rest {
@@ -398,5 +405,576 @@ fn end_of_value(bytes: &[u8], start: usize) -> Option<usize> {
             while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') { i += 1; }
             if i == start { None } else { Some(i) }
         }
+    }
+}
+
+/// REA MCP offload. The in-process core always runs first unless the caller asks
+/// for `execution: "remote"` or the tool belongs to the remote-preferred set; a
+/// configured server takes over only when it answers its handshake. Any server
+/// absence, timeout, or transport error falls back to the local core.
+mod offload {
+    use super::{jget, obj, parse, s, take_result, text_of, Json, Result};
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const CONFIG_FILE: &str = "mcp-offload.json";
+    const PROTOCOL: &str = "2025-06-18";
+    const PROBE_TTL: Duration = Duration::from_secs(60);
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+    const DEFAULT_CALL_TIMEOUT_S: u64 = 900;
+    const MAX_RESPONSE: usize = 256 << 20;
+    /// Tools that launch or drive heavy host infrastructure go to the server first.
+    const REMOTE_PREFERRED: &[&str] = &[
+        "start_build_computer", "act_on_build_computer", "close_build_computer",
+        "start_build_capture", "stop_build_capture",
+    ];
+    /// Local outcomes that mean "this device cannot do it", not "the input is wrong".
+    const HANDOFF_MARKERS: &[&str] = &[
+        "capability_unavailable", "unsupported_provider", "provider_timeout",
+        "resource_exhausted", "address_space", "budget_exceeded", "not available on this platform",
+    ];
+
+    #[derive(Clone, PartialEq)]
+    enum Prefer { Auto, Local, Remote }
+
+    #[derive(Clone)]
+    struct Remote {
+        source: &'static str,
+        url: String,
+        host: String,
+        port: u16,
+        path: String,
+        https: bool,
+        token: String,
+        timeout: Duration,
+        prefer: Prefer,
+    }
+
+    struct Session {
+        url: String,
+        id: Option<String>,
+        checked: Option<Instant>,
+        available: bool,
+        server: String,
+        last_error: String,
+        next_id: u64,
+    }
+
+    fn session() -> &'static Mutex<Session> {
+        static SESSION: Mutex<Session> = Mutex::new(Session {
+            url: String::new(), id: None, checked: None, available: false,
+            server: String::new(), last_error: String::new(), next_id: 1,
+        });
+        &SESSION
+    }
+
+    fn prefer_of(text: &str) -> Prefer {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "local" => Prefer::Local,
+            "remote" => Prefer::Remote,
+            _ => Prefer::Auto,
+        }
+    }
+
+    fn split_url(url: &str) -> std::result::Result<(String, u16, String, bool), String> {
+        let url = url.trim();
+        let (rest, https) = if let Some(rest) = url.strip_prefix("http://") {
+            (rest, false)
+        } else if let Some(rest) = url.strip_prefix("https://") {
+            (rest, true)
+        } else {
+            return Err("REA MCP url must start with http:// or https://".into());
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(index) => (&rest[..index], rest[index..].to_string()),
+            None => (rest, "/mcp".to_string()),
+        };
+        if authority.is_empty() || authority.contains('@') || authority.chars().any(|ch| matches!(ch, '?' | '#' | '\\' | ' ')) || authority.chars().any(char::is_control) {
+            return Err("REA MCP url needs host[:port] without credentials".into());
+        }
+        let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+            let close = bracketed.find(']').ok_or("REA MCP url has an unclosed IPv6 bracket")?;
+            let host = bracketed[..close].to_string();
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err("REA MCP url has an invalid IPv6 host".into());
+            }
+            let tail = &bracketed[close + 1..];
+            let port = match tail {
+                "" => if https { 443 } else { 80 },
+                value if value.starts_with(':') => value[1..].parse().map_err(|_| "REA MCP url port is invalid")?,
+                _ => return Err("REA MCP url has invalid text after its IPv6 host".into()),
+            };
+            (host, port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((host, port)) => (host.to_string(), port.parse().map_err(|_| "REA MCP url port is invalid")?),
+                None => (authority.to_string(), if https { 443 } else { 80 }),
+            }
+        };
+        if host.is_empty() || port == 0 || path.len() > 16_384 || path.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '#') {
+            return Err("REA MCP url must have a host, a nonzero port, and a path without whitespace, fragments, or control characters".into());
+        }
+        Ok((host, port, if path.is_empty() { "/mcp".into() } else { path }, https))
+    }
+
+    fn build(source: &'static str, url: &str, token: &str, prefer: &str, timeout_s: u64) -> Option<Remote> {
+        if token.len() > 16_384 || token.chars().any(char::is_control) { return None; }
+        let (host, port, path, https) = split_url(url).ok()?;
+        Some(Remote {
+            source, url: url.trim().to_string(), host, port, path, https,
+            token: token.trim().to_string(),
+            timeout: Duration::from_secs(if timeout_s == 0 { DEFAULT_CALL_TIMEOUT_S } else { timeout_s }),
+            prefer: prefer_of(prefer),
+        })
+    }
+
+    fn file_config(dir: &Path) -> Option<(String, String, String, u64)> {
+        let raw = std::fs::read_to_string(dir.join(CONFIG_FILE)).ok()?;
+        let value = parse(&raw).ok()?;
+        let url = text_of(&value, "url");
+        if url.trim().is_empty() { return None; }
+        let timeout = match jget(&value, "timeout_s") { Json::Num(n) => n.parse().unwrap_or(0), _ => 0 };
+        Some((url, text_of(&value, "token"), text_of(&value, "prefer"), timeout))
+    }
+
+    /// Environment wins over the saved file so a desktop launcher can override it.
+    fn config(dir: &Path) -> Option<Remote> {
+        if let Ok(url) = std::env::var("RLLM_REA_MCP_URL") {
+            if !url.trim().is_empty() {
+                let token = std::env::var("RLLM_REA_MCP_TOKEN").unwrap_or_default();
+                let prefer = std::env::var("RLLM_REA_MCP_PREFER").unwrap_or_default();
+                let timeout = std::env::var("RLLM_REA_MCP_TIMEOUT_S").ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+                return build("environment", &url, &token, &prefer, timeout);
+            }
+        }
+        let (url, token, prefer, timeout) = file_config(dir)?;
+        build("mcp-offload.json", &url, &token, &prefer, timeout)
+    }
+
+    struct Reply { status: u16, session: Option<String>, content_type: String, body: Vec<u8> }
+
+    fn connect(remote: &Remote) -> std::result::Result<TcpStream, String> {
+        let addrs: Vec<SocketAddr> = (remote.host.as_str(), remote.port).to_socket_addrs()
+            .map_err(|error| format!("REA MCP host {} did not resolve: {error}", remote.host))?.collect();
+        let mut last = String::from("no address");
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = error.to_string(),
+            }
+        }
+        Err(format!("REA MCP server {} is unreachable: {last}", remote.url))
+    }
+
+    fn post(remote: &Remote, body: &str, sid: Option<&str>, timeout: Duration) -> std::result::Result<Reply, String> {
+        if remote.https {
+            #[cfg(windows)]
+            { return post_winhttps(remote, body, sid, timeout); }
+            #[cfg(not(windows))]
+            { return Err("HTTPS REA MCP offload is currently available on Windows through the native WinHTTP TLS stack; this platform has no linked native TLS provider".into()); }
+        }
+        let mut stream = connect(remote)?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let host = if remote.host.contains(':') { format!("[{}]:{}", remote.host, remote.port) } else { format!("{}:{}", remote.host, remote.port) };
+        let mut head = format!(
+            "POST {} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: {PROTOCOL}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            remote.path, body.len()
+        );
+        if !remote.token.is_empty() { head.push_str(&format!("Authorization: Bearer {}\r\n", remote.token)); }
+        if let Some(sid) = sid { head.push_str(&format!("Mcp-Session-Id: {sid}\r\n")); }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body.as_bytes())).and_then(|_| stream.flush())
+            .map_err(|error| format!("REA MCP request was not sent: {error}"))?;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 65536];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.len() > MAX_RESPONSE { return Err("REA MCP response exceeded 256 MiB".into()); }
+                    if let Some(done) = complete(&raw) { raw.truncate(done); break; }
+                }
+                Err(error) => return Err(format!("REA MCP response failed: {error}")),
+            }
+        }
+        decode(&raw)
+    }
+
+    /// Windows uses the operating system's certificate-validated TLS stack.
+    /// The handles and request buffers are local to this call; no TLS crate or
+    /// external executable is needed by the desktop build.
+    #[cfg(windows)]
+    fn post_winhttps(remote: &Remote, body: &str, sid: Option<&str>, timeout: Duration) -> std::result::Result<Reply, String> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::{null, null_mut};
+        use std::ffi::OsStr;
+        type H = *mut std::ffi::c_void;
+        type D = u32;
+        #[link(name = "winhttp")]
+        extern "system" {
+            fn WinHttpOpen(agent: *const u16, access: D, proxy: *const u16, bypass: *const u16, flags: D) -> H;
+            fn WinHttpConnect(session: H, server: *const u16, port: u16, reserved: D) -> H;
+            fn WinHttpOpenRequest(connect: H, verb: *const u16, path: *const u16, version: *const u16, referrer: *const u16, accept: *const *const u16, flags: D) -> H;
+            fn WinHttpSetTimeouts(handle: H, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
+            fn WinHttpSendRequest(request: H, headers: *const u16, header_len: D, optional: *mut std::ffi::c_void, optional_len: D, total_len: D, context: usize) -> i32;
+            fn WinHttpReceiveResponse(request: H, reserved: *mut std::ffi::c_void) -> i32;
+            fn WinHttpQueryHeaders(request: H, info: D, name: *const u16, buffer: *mut std::ffi::c_void, size: *mut D, index: *mut D) -> i32;
+            fn WinHttpQueryDataAvailable(request: H, available: *mut D) -> i32;
+            fn WinHttpReadData(request: H, buffer: *mut std::ffi::c_void, size: D, read: *mut D) -> i32;
+            fn WinHttpCloseHandle(handle: H) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" { fn GetLastError() -> D; }
+        fn wide(value: &OsStr) -> Vec<u16> { value.encode_wide().chain(Some(0)).collect() }
+        fn text(value: &str) -> Vec<u16> { wide(OsStr::new(value)) }
+        struct Handles(Vec<H>);
+        impl Drop for Handles {
+            fn drop(&mut self) { unsafe { for h in self.0.drain(..).rev() { if !h.is_null() { WinHttpCloseHandle(h); } } } }
+        }
+        fn fail(stage: &str) -> String { format!("WinHTTP {stage} failed (Windows error {})", unsafe { GetLastError() }) }
+        let agent = text("RLLM REA MCP/1");
+        let host = text(&remote.host);
+        let path = text(&remote.path);
+        let verb = text("POST");
+        let version = text("HTTP/1.1");
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let mut handles = Handles(Vec::new());
+        unsafe {
+            let session = WinHttpOpen(agent.as_ptr(), 0, null(), null(), 0);
+            if session.is_null() { return Err(fail("session open")); }
+            handles.0.push(session);
+            let _ = WinHttpSetTimeouts(session, 3000, 3000, timeout_ms, timeout_ms);
+            let connection = WinHttpConnect(session, host.as_ptr(), remote.port, 0);
+            if connection.is_null() { return Err(fail("connection")); }
+            handles.0.push(connection);
+            let request = WinHttpOpenRequest(connection, verb.as_ptr(), path.as_ptr(), version.as_ptr(), null(), null(), 0x0080_0000);
+            if request.is_null() { return Err(fail("secure request")); }
+            handles.0.push(request);
+            let host_header = if remote.host.contains(':') { format!("[{}]:{}", remote.host, remote.port) } else { format!("{}:{}", remote.host, remote.port) };
+            let mut headers = format!("Host: {host_header}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: {PROTOCOL}\r\nConnection: close\r\n");
+            if !remote.token.is_empty() { headers.push_str(&format!("Authorization: Bearer {}\r\n", remote.token)); }
+            if let Some(sid) = sid { headers.push_str(&format!("Mcp-Session-Id: {sid}\r\n")); }
+            let headers_w = text(&headers);
+            let payload = body.as_bytes();
+            if payload.len() > D::MAX as usize { return Err("REA MCP request exceeds WinHTTP's request-size limit".into()); }
+            if WinHttpSendRequest(request, headers_w.as_ptr(), (headers_w.len() - 1) as D, payload.as_ptr() as *mut _, payload.len() as D, payload.len() as D, 0) == 0 {
+                return Err(fail("send request"));
+            }
+            if WinHttpReceiveResponse(request, null_mut()) == 0 { return Err(fail("receive response")); }
+            let mut status: D = 0;
+            let mut status_size = std::mem::size_of::<D>() as D;
+            if WinHttpQueryHeaders(request, 19 | 0x2000_0000, null(), &mut status as *mut _ as *mut _, &mut status_size, null_mut()) == 0 {
+                return Err(fail("query status"));
+            }
+            let mut header_size = 0;
+            let _ = WinHttpQueryHeaders(request, 22, null(), null_mut(), &mut header_size, null_mut());
+            let mut header_buf = vec![0u16; (header_size as usize / 2).saturating_add(2)];
+            let mut header_bytes = (header_buf.len() * 2) as D;
+            let headers_text = if WinHttpQueryHeaders(request, 22, null(), header_buf.as_mut_ptr() as *mut _, &mut header_bytes, null_mut()) != 0 {
+                String::from_utf16_lossy(&header_buf[..(header_bytes as usize / 2).min(header_buf.len())]).replace('\0', "")
+            } else { String::new() };
+            let mut raw = format!("HTTP/1.1 {} WinHTTP\r\n{}\r\n", status, headers_text).into_bytes();
+            loop {
+                let mut available = 0;
+                if WinHttpQueryDataAvailable(request, &mut available) == 0 { return Err(fail("query response body")); }
+                if available == 0 { break; }
+                if raw.len().saturating_add(available as usize) > MAX_RESPONSE { return Err("REA MCP response exceeded 256 MiB".into()); }
+                let offset = raw.len();
+                raw.resize(offset + available as usize, 0);
+                let mut got = 0;
+                if WinHttpReadData(request, raw[offset..].as_mut_ptr() as *mut _, available, &mut got) == 0 { return Err(fail("read response body")); }
+                raw.truncate(offset + got as usize);
+            }
+            decode(&raw)
+        }
+    }
+
+    fn header_end(raw: &[u8]) -> Option<usize> {
+        raw.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+    }
+
+    fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    /// Byte length of a complete response when framing says it is complete.
+    fn complete(raw: &[u8]) -> Option<usize> {
+        let end = header_end(raw)?;
+        let head = String::from_utf8_lossy(&raw[..end]);
+        if let Some(len) = header(&head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
+            return (raw.len() >= end + len).then_some(end + len);
+        }
+        if header(&head, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+            return dechunk(&raw[end..]).ok().flatten().map(|(_, used)| end + used);
+        }
+        None
+    }
+
+    fn dechunk(mut data: &[u8]) -> std::result::Result<Option<(Vec<u8>, usize)>, String> {
+        let total = data.len();
+        let mut out = Vec::new();
+        loop {
+            let Some(line) = data.windows(2).position(|w| w == b"\r\n") else { return Ok(None); };
+            let size_text = String::from_utf8_lossy(&data[..line]);
+            let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| "REA MCP sent a malformed chunk size".to_string())?;
+            data = &data[line + 2..];
+            if size == 0 {
+                let Some(trailer) = data.windows(2).position(|w| w == b"\r\n") else { return Ok(None); };
+                let used = total - data.len() + trailer + 2;
+                return Ok(Some((out, used)));
+            }
+            if data.len() < size + 2 { return Ok(None); }
+            out.extend_from_slice(&data[..size]);
+            data = &data[size + 2..];
+        }
+    }
+
+    fn decode(raw: &[u8]) -> std::result::Result<Reply, String> {
+        let end = header_end(raw).ok_or("REA MCP response had no complete header")?;
+        let head = String::from_utf8_lossy(&raw[..end]).to_string();
+        let status = head.split_whitespace().nth(1).and_then(|code| code.parse().ok()).ok_or("REA MCP response had no status")?;
+        let chunked = header(&head, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let body = if chunked {
+            dechunk(&raw[end..])?.map(|(body, _)| body).ok_or("REA MCP chunked response was truncated")?
+        } else {
+            raw[end..].to_vec()
+        };
+        Ok(Reply {
+            status,
+            session: header(&head, "mcp-session-id").map(str::to_string),
+            content_type: header(&head, "content-type").unwrap_or("").to_ascii_lowercase(),
+            body,
+        })
+    }
+
+    /// The JSON-RPC message carried by a JSON or SSE body.
+    fn message(reply: &Reply) -> std::result::Result<String, String> {
+        let text = String::from_utf8_lossy(&reply.body).to_string();
+        if reply.status == 401 || reply.status == 403 {
+            return Err(format!("REA MCP server refused the bearer token (HTTP {})", reply.status));
+        }
+        if !(200..300).contains(&reply.status) {
+            return Err(format!("REA MCP server answered HTTP {}: {}", reply.status, text.chars().take(400).collect::<String>()));
+        }
+        if reply.content_type.contains("text/event-stream") {
+            let mut last = None;
+            for event in text.split("\n\n") {
+                let data: Vec<&str> = event.lines().filter_map(|line| line.strip_prefix("data:")).map(str::trim_start).collect();
+                if !data.is_empty() {
+                    let joined = data.join("\n");
+                    if joined.contains("\"result\"") || joined.contains("\"error\"") { last = Some(joined); }
+                }
+            }
+            return last.ok_or_else(|| "REA MCP event stream carried no response".into());
+        }
+        Ok(text)
+    }
+
+    fn envelope(id: u64, method: &str, params: Json) -> String {
+        obj(vec![("jsonrpc", s("2.0")), ("id", Json::Num(id.to_string())), ("method", s(method)), ("params", params)]).string()
+    }
+
+    fn handshake(remote: &Remote, state: &mut Session) -> std::result::Result<(), String> {
+        let id = state.next_id;
+        state.next_id += 1;
+        let init = envelope(id, "initialize", obj(vec![
+            ("protocolVersion", s(PROTOCOL)),
+            ("capabilities", obj(vec![])),
+            ("clientInfo", obj(vec![("name", s("rllm-rea-offload")), ("version", s("1"))])),
+        ]));
+        let reply = post(remote, &init, None, PROBE_TIMEOUT)?;
+        let sid = reply.session.clone();
+        let value = take_result(&message(&reply)?).map_err(|error| error.to_string())?;
+        if !value.contains("serverInfo") && !value.contains("protocolVersion") {
+            return Err(format!("REA MCP initialize returned no server info: {}", value.chars().take(300).collect::<String>()));
+        }
+        let server = parse(&value).ok().map(|v| text_of(jget(&v, "serverInfo"), "name")).unwrap_or_default();
+        let _ = post(remote, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, sid.as_deref(), PROBE_TIMEOUT);
+        state.id = sid;
+        state.server = server;
+        Ok(())
+    }
+
+    /// Cached availability: a handshake at most once per minute per endpoint.
+    fn available(remote: &Remote) -> bool {
+        let mut state = session().lock().unwrap_or_else(|poison| poison.into_inner());
+        if state.url != remote.url {
+            *state = Session { url: remote.url.clone(), id: None, checked: None, available: false, server: String::new(), last_error: String::new(), next_id: state.next_id };
+        }
+        if let Some(at) = state.checked {
+            if at.elapsed() < PROBE_TTL { return state.available; }
+        }
+        let outcome = handshake(remote, &mut state);
+        state.checked = Some(Instant::now());
+        state.available = outcome.is_ok();
+        state.last_error = outcome.err().unwrap_or_default();
+        state.available
+    }
+
+    fn mark_down(error: &str) {
+        let mut state = session().lock().unwrap_or_else(|poison| poison.into_inner());
+        state.available = false;
+        state.id = None;
+        state.checked = Some(Instant::now());
+        state.last_error = error.to_string();
+    }
+
+    fn call(remote: &Remote, method: &str, params: &Json) -> std::result::Result<String, String> {
+        if !available(remote) {
+            let state = session().lock().unwrap_or_else(|poison| poison.into_inner());
+            return Err(state.last_error.clone());
+        }
+        for attempt in 0..2 {
+            let (sid, id) = {
+                let mut state = session().lock().unwrap_or_else(|poison| poison.into_inner());
+                let id = state.next_id;
+                state.next_id += 1;
+                (state.id.clone(), id)
+            };
+            let reply = match post(remote, &envelope(id, method, params.clone()), sid.as_deref(), remote.timeout) {
+                Ok(reply) => reply,
+                Err(error) => { mark_down(&error); return Err(error); }
+            };
+            if reply.status == 404 && sid.is_some() && attempt == 0 {
+                let mut state = session().lock().unwrap_or_else(|poison| poison.into_inner());
+                if let Err(error) = handshake(remote, &mut state) { drop(state); mark_down(&error); return Err(error); }
+                continue;
+            }
+            let text = match message(&reply) { Ok(text) => text, Err(error) => { mark_down(&error); return Err(error); } };
+            return take_result(&text).map_err(|error| error.to_string());
+        }
+        Err("REA MCP session could not be re-established".into())
+    }
+
+    fn needs_handoff(result: &str) -> bool {
+        result.contains("\"isError\":true") && HANDOFF_MARKERS.iter().any(|marker| result.contains(marker))
+    }
+
+    /// Adds `rllm_execution` to an object result so the model sees where it ran.
+    fn tag(result: String, path: &str, remote: Option<&Remote>, note: &str) -> String {
+        let mut meta = vec![("path", s(path))];
+        if let Some(remote) = remote { meta.push(("server", s(&remote.url))); meta.push(("config", s(remote.source))); }
+        if !note.is_empty() { meta.push(("note", s(note))); }
+        let meta = obj(meta).string();
+        let trimmed = result.trim_start();
+        match trimmed.strip_prefix('{') {
+            Some(rest) if rest.trim_start().starts_with('}') => format!("{{\"rllm_execution\":{meta}{rest}"),
+            Some(rest) => format!("{{\"rllm_execution\":{meta},{rest}"),
+            None => result,
+        }
+    }
+
+    pub(super) fn route(name: &str, execution: &str, dir: &Path, params: Json, local: impl Fn(Json) -> Result<String>) -> Result<String> {
+        let Some(remote) = config(dir) else {
+            return local(params);
+        };
+        if execution.trim().eq_ignore_ascii_case("workflow") {
+            let prompt_name = match &params { Json::Obj(map) => map.get("workflow").and_then(|v| v.text().ok()).unwrap_or(name), _ => name };
+            let prompt_args = obj(vec![("name", s(prompt_name)), ("arguments", params.clone())]);
+            let prompt = call(&remote, "prompts/get", &prompt_args);
+            let result = call(&remote, "tools/call", &params);
+            return match (prompt, result) {
+                (Ok(prompt), Ok(result)) => Ok(tag(format!("{{\"workflow\":{},\"tool_result\":{}}}", prompt, result), "remote-workflow", Some(&remote), "REA MCP prompts/get followed by tools/call")),
+                (Err(error), _) | (_, Err(error)) => local(params).map(|r| tag(r, "local", Some(&remote), &format!("REA workflow route unavailable: {error}"))),
+            };
+        }        let requested = if execution.trim().is_empty() { remote.prefer.clone() } else { prefer_of(execution) };
+        if requested == Prefer::Local {
+            return local(params).map(|r| tag(r, "local", None, "local execution requested"));
+        }
+        let remote_first = requested == Prefer::Remote || REMOTE_PREFERRED.contains(&name);
+        if remote_first {
+            return match call(&remote, "tools/call", &params) {
+                Ok(result) => Ok(tag(result, "remote", Some(&remote), "")),
+                Err(error) => local(params).map(|r| tag(r, "local", Some(&remote), &format!("REA MCP server unavailable, ran on this device: {error}"))),
+            };
+        }
+        let result = local(params.clone())?;
+        if !needs_handoff(&result) {
+            return Ok(result);
+        }
+        match call(&remote, "tools/call", &params) {
+            Ok(remote_result) if !needs_handoff(&remote_result) => Ok(tag(remote_result, "remote", Some(&remote), "this device lacked the capability; offloaded to the REA MCP server")),
+            Ok(_) => Ok(tag(result, "local", Some(&remote), "the REA MCP server also lacked the capability")),
+            Err(error) => Ok(tag(result, "local", Some(&remote), &format!("REA MCP server unavailable: {error}"))),
+        }
+    }
+
+    pub(super) fn status() -> String {
+        let dir = super::data_dir();
+        let Some(remote) = config(&dir) else {
+            let invalid = file_config(&dir).map(|(url, ..)| url).or_else(|| std::env::var("RLLM_REA_MCP_URL").ok().filter(|u| !u.trim().is_empty()));
+            let mut fields = vec![
+                ("configured", Json::Bool(false)),
+                ("mode", s("standalone")),
+                ("detail", s("No REA MCP server is configured; every REA tool runs in-process on this device. Use action offload_configure with url (http://host:port/mcp) and token to add one.")),
+            ];
+            if let Some(url) = invalid { fields.push(("invalid_url", s(&url))); fields.push(("url_error", s(&split_url(&url).err().unwrap_or_default()))); }
+            return obj(fields).string();
+        };
+        {
+            let mut state = session().lock().unwrap_or_else(|poison| poison.into_inner());
+            state.checked = None;
+        }
+        let up = available(&remote);
+        let state = session().lock().unwrap_or_else(|poison| poison.into_inner());
+        obj(vec![
+            ("configured", Json::Bool(true)),
+            ("config", s(remote.source)),
+            ("url", s(&remote.url)),
+            ("token_set", Json::Bool(!remote.token.is_empty())),
+            ("prefer", s(match remote.prefer { Prefer::Auto => "auto", Prefer::Local => "local", Prefer::Remote => "remote" })),
+            ("available", Json::Bool(up)),
+            ("server", s(&state.server)),
+            ("session", Json::Bool(state.id.is_some())),
+            ("mode", s(if up { "offload" } else { "standalone-fallback" })),
+            ("error", s(&state.last_error)),
+        ]).string()
+    }
+
+    pub(super) fn configure(args: &Json, dir: &Path) -> String {
+        let url = text_of(args, "url");
+        if let Err(error) = split_url(&url) { return format!("REA offload was not configured: {error}"); }
+        let mut token = text_of(args, "token");
+        if token.is_empty() {
+            token = file_config(dir).map(|(_, token, ..)| token).unwrap_or_default();
+        }
+        if token.len() > 16_384 || token.chars().any(char::is_control) {
+            return "REA offload was not configured: bearer token contains invalid header characters or exceeds 16384 bytes".into();
+        }
+        let prefer = match prefer_of(&text_of(args, "prefer")) { Prefer::Local => "local", Prefer::Remote => "remote", Prefer::Auto => "auto" };
+        let timeout = match jget(args, "timeout_s") { Json::Num(n) => n.parse::<u64>().unwrap_or(0), _ => 0 };
+        let mut fields = vec![("url", s(url.trim())), ("token", s(token.trim())), ("prefer", s(prefer))];
+        if timeout > 0 { fields.push(("timeout_s", Json::Num(timeout.to_string()))); }
+        let path: PathBuf = dir.join(CONFIG_FILE);
+        if let Err(error) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, obj(fields).string())) {
+            return format!("REA offload was not saved: {error}");
+        }
+        {
+            let mut state = session().lock().unwrap_or_else(|poison| poison.into_inner());
+            state.url.clear();
+            state.checked = None;
+        }
+        status()
+    }
+
+    pub(super) fn clear(dir: &Path) -> String {
+        let path = dir.join(CONFIG_FILE);
+        let removed = std::fs::remove_file(&path).is_ok();
+        let mut state = session().lock().unwrap_or_else(|poison| poison.into_inner());
+        state.url.clear();
+        state.checked = None;
+        state.id = None;
+        drop(state);
+        format!("REA offload {}; {}", if removed { "configuration removed" } else { "had no saved configuration" }, status())
     }
 }

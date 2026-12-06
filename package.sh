@@ -257,12 +257,31 @@ d8_args=(--lib "$CLIENT_ANDROID/android.jar" --min-api 26 --output "$out/dex" "$
 printf '%s\n' "${d8_args[@]}" > "$out/d8.args"
 "$CLIENT_TOOLS/d8" "@$out/d8.args"
 cp "$out/resources.apk" "$out/package.apk"
-cp "$out/dex/classes.dex" "$out/stage/classes.dex"
+shopt -s nullglob
+dex_outputs=("$out"/dex/classes*.dex)
+if (( ${#dex_outputs[@]} == 0 )) || [[ ! -s "$out/dex/classes.dex" ]]; then
+ printf '%s\n' 'Missing or empty D8 dex payload: classes.dex' >&2
+ exit 1
+fi
+dex_entries=(classes.dex)
+for ((dex_index = 1; dex_index <= ${#dex_outputs[@]}; dex_index++)); do
+ if (( dex_index == 1 )); then dex_name=classes.dex; else dex_name="classes${dex_index}.dex"; fi
+ if [[ ! -s "$out/dex/$dex_name" ]]; then
+  printf 'Missing or empty D8 dex payload: %s\n' "$dex_name" >&2
+  exit 1
+ fi
+ cp "$out/dex/$dex_name" "$out/stage/$dex_name"
+ if [[ ! -s "$out/stage/$dex_name" ]]; then
+  printf 'Missing or empty staged D8 dex payload: %s\n' "$dex_name" >&2
+  exit 1
+ fi
+ if (( dex_index > 1 )); then dex_entries+=("$dex_name"); fi
+done
 # zip can succeed while skipping missing inputs; require each runtime payload.
-for payload in classes.dex lib/arm64-v8a/libclient.so lib/x86_64/libclient.so; do
+for payload in "${dex_entries[@]}" lib/arm64-v8a/libclient.so lib/x86_64/libclient.so; do
  test -s "$out/stage/$payload" || { printf 'Missing APK payload: %s\n' "$payload" >&2; exit 1; }
 done
-(cd "$out/stage" && zip -q "$out/package.apk" classes.dex lib/arm64-v8a/libclient.so lib/x86_64/libclient.so)
+(cd "$out/stage" && zip -q "$out/package.apk" "${dex_entries[@]}" lib/arm64-v8a/libclient.so lib/x86_64/libclient.so)
 # The native aligner is the binary the rebuild at the top of this route built,
 # before the release floor was read. That rebuild sits inside the fingerprint
 # window opened above and closed by the check below, so the binary that aligns

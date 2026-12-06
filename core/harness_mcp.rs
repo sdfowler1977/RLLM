@@ -144,11 +144,15 @@ fn tool_definitions() -> Vec<Json> {
         ]),
         tool(
             "rea",
-            "Call the native REA core compiled into this process and return that core's own result. No external REA executable is required. action route with path reads the subject's own bytes and returns the family they show, the observations that decided it, the core operations that fit that family and the traps that family hides; it is the shortest way to choose the right operations instead of reading the whole catalog. action list returns every live tool. action schema with name returns one description and inputSchema. action catalog returns the raw tools/list result. A call is name plus arguments.",
+            "Call the native REA core compiled into this process and return that core's own result. No external REA executable is required. action route with path reads the subject's own bytes and returns the family they show, the observations that decided it, the core operations that fit that family and the traps that family hides; it is the shortest way to choose the right operations instead of reading the whole catalog. action list returns every live tool. action schema with name returns one description and inputSchema. action catalog returns the raw tools/list result. A call is name plus arguments. When a REA MCP server is configured (action offload_configure with url http://host:port/mcp and token, or RLLM_REA_MCP_URL and RLLM_REA_MCP_TOKEN), work this device cannot finish is offloaded to it automatically and the result carries rllm_execution; add execution \"remote\" or \"local\" to choose. action offload_status reports detection and offload_clear removes it. Without a server every tool still runs on this device.",
             &[],
             vec![
-                ("action", obj(vec![("type", s("string")), ("description", s("route, list, schema, catalog, or omit for a named call"))])),
+                ("action", obj(vec![("type", s("string")), ("description", s("route, list, schema, catalog, offload_status, offload_configure, offload_clear, or omit for a named call"))])),
                 ("path", obj(vec![("type", s("string")), ("description", s("Absolute path of the subject to route from its own bytes"))])),
+                ("execution", obj(vec![("type", s("string")), ("enum", Arr(vec![s("auto"), s("local"), s("remote")])), ("description", s("Where a named call runs when a REA MCP server is configured; auto by default"))])),
+                ("url", obj(vec![("type", s("string")), ("description", s("offload_configure: REA MCP server URL, http://host:port/mcp"))])),
+                ("token", obj(vec![("type", s("string")), ("description", s("offload_configure: bearer token the server expects (REA_MCP_TOKEN)"))])),
+                ("prefer", obj(vec![("type", s("string")), ("enum", Arr(vec![s("auto"), s("local"), s("remote")])), ("description", s("offload_configure: default execution"))])),
                 ("name", obj(vec![("type", s("string")), ("description", s("REA tool name"))])),
                 ("arguments", obj(vec![("type", s("object")), ("description", s("Arguments object the REA tool accepts"))])),
             ],

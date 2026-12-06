@@ -62,7 +62,12 @@ Control{id:(5787775650370682881,3018100839),kind:1,field:Some(23),text:"Rail Nav
 Control{id:(5787775650370682881,3018100838),kind:1,field:Some(24),text:"Status Indicator",x:0,y:0,w:8,h:8,parent_high:0,parent_low:0,order:0,depth:0,visible:1,gate:0,sx:0,sy:0,sw:8,sh:8},
 Control{id:(5787775650370682881,3018100837),kind:1,field:Some(25),text:"Metric Strip",x:0,y:0,w:8,h:8,parent_high:0,parent_low:0,order:0,depth:0,visible:1,gate:0,sx:0,sy:0,sw:8,sh:8},
 Control{id:(5787775650370682881,3018100836),kind:1,field:Some(26),text:"Job Monitor",x:0,y:0,w:8,h:8,parent_high:0,parent_low:0,order:0,depth:0,visible:1,gate:0,sx:0,sy:0,sw:8,sh:8},
+Control{id:(5787775650370682881,3018100835),kind:2,field:None,text:"Harness settings",x:24,y:520,w:360,h:42,parent_high:0,parent_low:0,order:0,depth:1,visible:1,gate:0,sx:0,sy:0,sw:360,sh:42},
+Control{id:(5787775650370682881,3018100834),kind:2,field:None,text:"Orchestration",x:24,y:572,w:360,h:42,parent_high:0,parent_low:0,order:1,depth:1,visible:1,gate:0,sx:0,sy:0,sw:360,sh:42},
+Control{id:(5787775650370682881,3018100833),kind:2,field:None,text:"Agent profiles",x:24,y:624,w:360,h:42,parent_high:0,parent_low:0,order:2,depth:1,visible:1,gate:0,sx:0,sy:0,sw:360,sh:42},
 ]}
+fn projection_action(c:&Control)->Option<&'static str>{match c.text{"Harness settings"=>Some("harness_settings"),"Orchestration"=>Some("harness_pools"),"Agent profiles"=>Some("agents"),_=>None}}
+fn emit_projection_action(action:&str){use std::io::Write;let mut out=std::io::stdout().lock();let _=writeln!(out,"{{\"action\":\"{action}\"}}");let _=out.flush();}
 fn caption(c:&Control,f:&[i64])->String {let label=open_text(c);match c.field {Some(i)=>format!("{}: {}",label,f[i]),None=>label}}
 fn activate(c:&Control,f:&mut [i64]) { if let Some(i)=c.field { match c.kind {2=>{if let Some(v)=f[i].checked_add(1){f[i]=v;}},3=>f[i]=if f[i]==0 {1}else{0},_=>{}} } }
 fn held_key()->Option<[u8;32]>{static KEY:std::sync::OnceLock<Option<[u8;32]>>=std::sync::OnceLock::new();*KEY.get_or_init(read_held_key)}
@@ -878,7 +883,7 @@ fn headless()->bool {
  if args[i]=="--show"{
   if args.len()!=i+1{eprintln!("usage: --activate <id-high> <id-low>");std::process::exit(2);}
   if signed{ if !prove(&name,&secret){std::process::exit(2);} begin_session(now_secs().saturating_add(SESSION_SECONDS)); }
-  for c in controls(){ if c.visible==0||!admit(&c){continue;} println!("{} {} {}",c.id.0,c.id.1,open_text(&c)); }
+  for c in controls(){ if c.visible==0||!admit(&c){continue;}if let Some(action)=projection_action(&c){println!("{} {} action={} {}",c.id.0,c.id.1,action,open_text(&c));}else{println!("{} {} {}",c.id.0,c.id.1,open_text(&c));} }
   return true;
  }
  if args.len()-i!=3||args[i]!="--activate"{eprintln!("usage: --activate <id-high> <id-low>");std::process::exit(2);}
@@ -886,6 +891,7 @@ fn headless()->bool {
  let id=match(args[i+1].parse::<u64>(),args[i+2].parse::<u64>()){(Ok(a),Ok(b))=>(a,b),_=>{eprintln!("invalid control identity");std::process::exit(2);}};
  let cs=controls(); let Some(c)=cs.iter().find(|c|c.id==id) else {eprintln!("action unavailable");std::process::exit(2);};
  if !admit(c){eprintln!("sign in required");std::process::exit(2);}
+  if let Some(action)=projection_action(c){emit_projection_action(action);return true;}
  if c.kind==1{ if c.gate==2&&!c.text.is_empty(){ let f=fields(); println!("{}",caption(c,&f)); return true; } eprintln!("action unavailable");std::process::exit(2);}
  let mut f=fields();activate(c,&mut f);println!("{}",caption(c,&f));true
 }
@@ -946,7 +952,7 @@ fn main() {if headless(){return;} unsafe {
    XSetForeground(d,g,0x162536);let text=entry_caption(c,&f,&entries[i]);XDrawString(d,w,g,c.x+8,c.y+c.h/2+5,text.as_ptr().cast(),text.len() as i32);}
   XFlush(d);let mut e=Event{pad:[0;24]}; XNextEvent(d,&mut e);
   let mut submit=false;
-  if e.type_==4 { let b=&e.button; if b.button==1 {for(i,c)in cs.iter().enumerate(){if c.visible==0||!admit(c){continue;}if b.x>=c.x&&b.x<c.x+c.w&&b.y>=c.y&&b.y<c.y+c.h {focus=i;match login_role(c){0=>{activate(c,&mut f);let t=format!("{} — {}",TITLE,caption(c,&f));XStoreName(d,w,CString::new(t).unwrap().as_ptr());},3=>{submit=true;},_=>{}}}}}}
+  if e.type_==4 { let b=&e.button; if b.button==1 {for(i,c)in cs.iter().enumerate(){if c.visible==0||!admit(c){continue;}if b.x>=c.x&&b.x<c.x+c.w&&b.y>=c.y&&b.y<c.y+c.h {focus=i;match login_role(c){0=>{if let Some(action)=projection_action(c){emit_projection_action(action);}else{activate(c,&mut f);}let t=format!("{} — {}",TITLE,caption(c,&f));XStoreName(d,w,CString::new(t).unwrap().as_ptr());},3=>{submit=true;},_=>{}}}}}}
   if e.type_==2 { // Key events share button-event coordinates and keycode slot.
    let shifted=(e.button.state&1)!=0;
    let code=XLookupKeysym(&mut *e.button,if shifted {1} else {0});
@@ -958,7 +964,7 @@ fn main() {if headless(){return;} unsafe {
    else if (role==1||role==2)&&code==0xff0d {submit=true;}
    else if (role==1||role==2)&&(0x20..0x7f).contains(&code) {if entries[focus].len()<128{entries[focus].push(code as u8 as char);}}
    else if role==3&&(code==0xff0d||code==0x20) {submit=true;}
-   else if (code==0xff0d||code==0x20)&&!cs.is_empty()&&cs[focus].visible!=0&&admit(&cs[focus]){activate(&cs[focus],&mut f);}
+   else if (code==0xff0d||code==0x20)&&!cs.is_empty()&&cs[focus].visible!=0&&admit(&cs[focus]){if let Some(action)=projection_action(&cs[focus]){emit_projection_action(action);}else{activate(&cs[focus],&mut f);}}
   }
   if submit {
    let ok=submit_sign_in(&cs,&mut entries);

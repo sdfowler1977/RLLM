@@ -577,6 +577,7 @@ struct ExchangeFailure {
     retry: Option<RetryDelay>,
     attempts: u32,
     received_bytes: usize,
+    sent: bool,
     server_failure: bool,
 }
 
@@ -606,15 +607,15 @@ enum RetryDelay {
 
 impl ExchangeFailure {
     fn permanent(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retry: None, attempts: 0, received_bytes: 0, server_failure: false }
+        Self { message: message.into(), retry: None, attempts: 0, received_bytes: 0, sent: false, server_failure: false }
     }
 
     fn transient(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retry: Some(RetryDelay::Backoff), attempts: 0, received_bytes: 0, server_failure: false }
+        Self { message: message.into(), retry: Some(RetryDelay::Backoff), attempts: 0, received_bytes: 0, sent: false, server_failure: false }
     }
 
     fn provider_failure(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retry: Some(RetryDelay::ServerFailure), attempts: 0, received_bytes: 0, server_failure: true }
+        Self { message: message.into(), retry: Some(RetryDelay::ServerFailure), attempts: 0, received_bytes: 0, sent: false, server_failure: true }
     }
 
     fn upload(message: String) -> Self {
@@ -693,6 +694,10 @@ fn exchange(
             Err(failure) => failure,
         };
         if !provider {
+            return Err(failure);
+        }
+        if boolean(effect, "orchestrated") && (failure.sent || (failure.received_bytes == 0 && failure.retry.is_some())) {
+            failure.attempts = attempt;
             return Err(failure);
         }
         if server_failure_seen {
@@ -817,7 +822,12 @@ fn converse<S: Read + Write>(
     stream: &mut S, effect: &Json, heard: &mut dyn FnMut(ExchangeProgress<'_>),
     deadline: Instant, guard: WriteDeadline, provider: bool,
 ) -> std::result::Result<Vec<u8>, ExchangeFailure> {
-    write_request(stream, effect, deadline).map_err(ExchangeFailure::upload)?;
+    write_request(stream, effect, deadline).map_err(|error| {
+        let mut failure=ExchangeFailure::upload(error);
+        // A failed upload may have written a prefix; the host cannot safely replay it.
+        failure.sent=true;
+        failure
+    })?;
     if Instant::now() >= deadline {
         return Err(ExchangeFailure::transient(UPLOAD_STALL));
     }
@@ -835,6 +845,7 @@ fn converse<S: Read + Write>(
     };
     outcome.map_err(|mut failure| {
         failure.received_bytes = reader.received_bytes;
+        failure.sent = true;
         failure
     })
 }
@@ -879,6 +890,7 @@ fn read_provider_response(
                         }),
                         attempts: 0,
                         received_bytes: 0,
+                        sent: false,
                         server_failure: status >= 500,
                     });
                 }
@@ -3705,9 +3717,11 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
                     Err(error) => {
                         let mut callback = callback_inputs(&effect, state);
                         put(&mut callback, "error", Str(error.message));
+                        put(&mut callback, "sent", Bool(error.sent));
                         if error.received_bytes > 0 {
                             put(&mut callback, "received_bytes", Num(error.received_bytes.to_string()));
                         }
+                        if let Some(RetryDelay::After(delay))=error.retry {put(&mut callback,"retry_after_seconds",Num(delay.as_secs().to_string()));}
                         if error.attempts > 0 {
                             put(&mut callback, "provider_attempts", Num(error.attempts.to_string()));
                         }
@@ -3988,10 +4002,10 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
                                     results[index] = obj(vec![("ok", Bool(true)), ("data", s(&network::b64(&bytes)))]);
                                 }
                                 Ok(Err(error)) => {
-                                    results[index] = obj(vec![("ok", Bool(false)), ("error", s(&error.message))]);
+                                    let mut result=obj(vec![("ok", Bool(false)), ("error", s(&error.message)), ("sent",Bool(error.sent))]);if let Some(RetryDelay::After(delay))=error.retry{put(&mut result,"retry_after_seconds",Num(delay.as_secs().to_string()));}results[index]=result;
                                 }
                                 Err(_) => {
-                                    results[index] = obj(vec![("ok", Bool(false)), ("error", s("The request did not finish"))]);
+                                    results[index] = obj(vec![("ok", Bool(false)), ("error", s("The request did not finish")), ("sent",Bool(true))]);
                                 }
                             }
                         }

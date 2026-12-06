@@ -16,6 +16,11 @@ if not exist "%REA_CORE%" (
   echo REA core was not found at %REA_CORE%. Set REA_CORE to the REA clone's core\service.rs.
   exit /b 1
 )
+rem Frida Core is linked into each Windows desktop rea_native from the official static 17.30.0
+rem devkit (the one vendored build-time dependency). RLLM_REA_FRIDA=0, or a missing devkit, builds
+rem REA without it; its Frida tools then report capability_unavailable and the REA gateway
+rem offloads them to a configured REA MCP server.
+for %%I in ("%REA_CORE%") do set "frida_root=%%~dpIfrida_session\vendor\17.30.0"
 rustup target add i686-pc-windows-msvc
 if errorlevel 1 exit /b 1
 if not "%RLLM_DESKTOP_OUT%"=="" (
@@ -26,6 +31,7 @@ if not "%RLLM_DESKTOP_OUT%"=="" (
 set "windows=%project_dir%\platform\windows"
 set "vcvars=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat"
 set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16"
+call :frida windows-arm64 frida-core.lib "-C target-feature=+crt-static" "-l shell32 -l shlwapi -l psapi -l dnsapi"
 if not exist "%out%\x64" mkdir "%out%\x64"
 if not exist "%out%\package" mkdir "%out%\package"
 if not exist "%windows%\rllm.ico" (
@@ -47,24 +53,25 @@ rc /nologo /fo app.res app.rc
 set "rc_err=%errorlevel%"
 popd
 if not "%rc_err%"=="0" exit /b 1
-rustc %rust% --crate-name rea_native --crate-type rlib "%REA_CORE%" -o "%out%\librea_native.rlib"
+rustc %rust% %frida_rea% --crate-name rea_native --crate-type rlib "%REA_CORE%" -o "%out%\librea_native.rlib"
 if errorlevel 1 exit /b 1
-rustc %rust% --crate-name client --crate-type bin --extern rea_native="%out%\librea_native.rlib" -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" "%project_dir%\core\desktop.rs" -o "%out%\RLLM-Desktop.exe"
+rustc %rust% %frida_link% --crate-name client --crate-type bin --extern rea_native="%out%\librea_native.rlib" -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" "%project_dir%\core\desktop.rs" -o "%out%\RLLM-Desktop.exe"
 if errorlevel 1 exit /b 1
 call :require_icon "%out%\RLLM-Desktop.exe" || exit /b 1
 call :sign "%out%\RLLM-Desktop.exe" || exit /b 1
 rem REA_CORE has to cross this endlocal with the rest: every later target compiles it,
 rem and an empty value reaches rustc as an empty file argument.
-endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%"
+endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%" & set "frida_root=%frida_root%"
 
 setlocal
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 --target x86_64-pc-windows-msvc"
 call "%vcvars%" arm64_amd64 >nul
 if errorlevel 1 exit /b 1
-rustc %rust% --crate-name rea_native --crate-type rlib "%REA_CORE%" -o "%out%\x64\librea_native.rlib"
+call :frida windows-x86_64 frida-core.lib "-C target-feature=+crt-static" "-l shell32 -l shlwapi -l psapi -l dnsapi"
+rustc %rust% %frida_rea% --crate-name rea_native --crate-type rlib "%REA_CORE%" -o "%out%\x64\librea_native.rlib"
 if errorlevel 1 exit /b 1
-rustc %rust% --crate-name client --crate-type bin --extern rea_native="%out%\x64\librea_native.rlib" -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" "%project_dir%\core\desktop.rs" -o "%out%\x64\RLLM-Desktop.exe"
+rustc %rust% %frida_link% --crate-name client --crate-type bin --extern rea_native="%out%\x64\librea_native.rlib" -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" "%project_dir%\core\desktop.rs" -o "%out%\x64\RLLM-Desktop.exe"
 if errorlevel 1 exit /b 1
 call :require_icon "%out%\x64\RLLM-Desktop.exe" || exit /b 1
 call :sign "%out%\x64\RLLM-Desktop.exe" || exit /b 1
@@ -77,7 +84,7 @@ call :sign "%out%\RLLM-Setup.exe" || exit /b 1
 rustc %rust% --crate-name setup --crate-type bin -C link-arg="%out%\setup.res" "%windows%\setup.rs" -o "%out%\x64\RLLM-Setup-x64.exe"
 if errorlevel 1 exit /b 1
 call :sign "%out%\x64\RLLM-Setup-x64.exe" || exit /b 1
-endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%"
+endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%" & set "frida_root=%frida_root%"
 
 call :build_x86
 if errorlevel 1 exit /b 1
@@ -119,9 +126,10 @@ if errorlevel 1 goto :x86_failed
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 if not exist "%out%\x86" mkdir "%out%\x86"
 rem On 32-bit the pointer-sized window-long import is the long import.
-rustc %rust% --crate-name rea_native --crate-type rlib "%REA_CORE%" -o "%out%\x86\librea_native.rlib"
+call :frida windows-x86 frida-core.lib "-C target-feature=+crt-static" "-l shell32 -l shlwapi -l psapi -l dnsapi -C link-arg=/SAFESEH:NO"
+rustc %rust% %frida_rea% --crate-name rea_native --crate-type rlib "%REA_CORE%" -o "%out%\x86\librea_native.rlib"
 if errorlevel 1 goto :x86_failed
-rustc %rust% --crate-name client --crate-type bin --extern rea_native="%out%\x86\librea_native.rlib" -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" -C link-arg=/ALTERNATENAME:__imp__SetWindowLongPtrW@12=__imp__SetWindowLongW@12 "%project_dir%\core\desktop.rs" -o "%out%\x86\RLLM-Desktop.exe"
+rustc %rust% %frida_link% --crate-name client --crate-type bin --extern rea_native="%out%\x86\librea_native.rlib" -C link-arg="%out%\rllm.res" -C link-arg="%out%\app.res" -C link-arg=/ALTERNATENAME:__imp__SetWindowLongPtrW@12=__imp__SetWindowLongW@12 "%project_dir%\core\desktop.rs" -o "%out%\x86\RLLM-Desktop.exe"
 if errorlevel 1 goto :x86_failed
 call :require_icon "%out%\x86\RLLM-Desktop.exe"
 if errorlevel 1 goto :x86_failed
@@ -168,11 +176,29 @@ if not exist "%out%\linux\%~1" mkdir "%out%\linux\%~1"
 rem Bundled musl has no renameat2. The object performs the syscall and sets errno.
 rustc --edition 2021 --crate-name musl_renameat2 --crate-type lib --emit=obj -C opt-level=2 -C panic=abort -C debug-assertions=off --target %~2 "%windows%\musl_renameat2.rs" -o "%out%\linux\%~1\musl_renameat2.o"
 if errorlevel 1 exit /b 1
+rem Frida Core needs a dynamically linked libc on Linux (gum panics in static-libc hosts), so
+rem the static musl desktop leaves it out; REA Frida tools there offload to a REA MCP server.
 rustc --edition 2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 --target %~2 "%REA_CORE%" -o "%out%\linux\%~1\librea_native.rlib"
 if errorlevel 1 exit /b 1
 rustc --edition 2021 --crate-name client --crate-type bin --extern rea_native="%out%\linux\%~1\librea_native.rlib" --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 -C linker-flavor=ld.lld -C linker="%lld%" -C link-self-contained=yes -C link-arg="%out%\linux\%~1\musl_renameat2.o" --target %~2 "%project_dir%\core\desktop.rs" -o "%out%\linux\%~1\RLLM-Desktop"
 if errorlevel 1 exit /b 1
 echo %out%\linux\%~1\RLLM-Desktop
+exit /b 0
+
+:frida
+rem %1 devkit directory, %2 library file, %3 flags for rea_native and the client, %4 client-only link flags.
+set "frida_rea="
+set "frida_link="
+if "%RLLM_REA_FRIDA%"=="0" (
+  echo REA Frida Core was not linked for %~1 because RLLM_REA_FRIDA=0. REA Frida tools offload to a configured REA MCP server.
+  exit /b 0
+)
+if not exist "%frida_root%\%~1\%~2" (
+  echo REA Frida Core devkit %~1 is missing at %frida_root%\%~1. REA Frida tools offload to a configured REA MCP server.
+  exit /b 0
+)
+set "frida_rea=--cfg rea_frida -L "native=%frida_root%\%~1" %~3"
+set "frida_link=%~3 %~4"
 exit /b 0
 
 :require_icon
