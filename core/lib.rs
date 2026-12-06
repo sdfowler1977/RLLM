@@ -7,6 +7,8 @@ mod self_build;
 #[cfg(not(target_os = "android"))]
 mod rea_tool;
 #[cfg(not(target_os = "android"))]
+mod rea_route;
+#[cfg(not(target_os = "android"))]
 mod rea_investigation;
 mod rrsi;
 mod two_level;

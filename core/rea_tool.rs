@@ -81,8 +81,22 @@ fn perform(args: &Json) -> Result<String> {
         "list" => list_tools(),
         "schema" => schema(&text_of(args, "name")),
         "catalog" => cached_catalog(),
+        "route" => route(&text_of(args, "path")),
         _ => call_named(args),
     }
+}
+
+/// The route for one subject, read from the subject's own bytes. It names the
+/// operations that fit the family the bytes show, marks the ones that need a
+/// provider the caller supplies, and lists the traps that family hides. It
+/// replaces a scan of the whole catalog with the few operations that matter.
+fn route(path: &str) -> Result<String> {
+    if path.trim().is_empty() {
+        return Ok("A route needs the path of the subject. action route with path returns the family the subject's bytes show, the observations that decided it, the operations that fit that family and the traps that family hides.".into());
+    }
+    let path = path.trim();
+    let subject = crate::rea_route::route(path)?;
+    Ok(crate::rea_route::describe(&subject, path))
 }
 
 fn call_named(args: &Json) -> Result<String> {

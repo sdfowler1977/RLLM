@@ -30,6 +30,21 @@ pub(super) fn prepare(st: &mut Json, draft: &str) -> Result<Option<String>> {
 
 fn investigate(st: &mut Json, hint: &str, path: &str) -> Result<String> {
     let mut report = String::new();
+    // The subject is routed from its own bytes before any core operation runs,
+    // so the operations that follow are the ones that fit this subject.
+    let route = match crate::rea_route::route(path) {
+        Ok(subject) => Some(subject),
+        Err(error) => {
+            report.push_str(&format!("The subject was not routed from its bytes: {error}\n"));
+            None
+        }
+    };
+    if let Some(subject) = &route {
+        report.push_str(&format!("Subject family: {}.\n", subject.family));
+        for note in &subject.observed {
+            report.push_str(&format!("{note}\n"));
+        }
+    }
     let opened = call(hint, "open_binary", obj(vec![("path", s(path))]))?;
     if is_error(&opened) {
         return Ok(format!(
@@ -63,36 +78,58 @@ fn investigate(st: &mut Json, hint: &str, path: &str) -> Result<String> {
     }
     report.push_str(&format!("inspect_artifact retained evidence {evidence}.\n"));
 
-    if apk_path(path) {
-        match call(hint, "inspect_android_package", obj(vec![("path", s(path))])) {
-            Ok(value) if !is_error(&value) => {
-                report.push_str("inspect_android_package:\n");
-                report.push_str(&clip(&content_text(&value), 2000));
-                report.push('\n');
+    // The routed operations run in the order the route names. An operation
+    // that needs a provider the caller supplies reports its diagnostic and
+    // leaves the archive inventory as the view source.
+    match &route {
+        Some(subject) => {
+            for item in subject.steps.iter().filter(|item| item.automatic) {
+                if matches!(item.tool, "open_binary" | "inspect_artifact") {
+                    continue;
+                }
+                let Ok(arguments) = parse(&item.arguments) else { continue; };
+                report.push_str(&format!("{}:\n", item.tool));
+                match call(hint, item.tool, arguments) {
+                    Ok(value) if !is_error(&value) => {
+                        report.push_str(&clip(&content_text(&value), 2000));
+                        report.push('\n');
+                    }
+                    Ok(value) => {
+                        match item.provider {
+                            crate::rea_route::Provider::Caller => {
+                                report.push_str(&format!(
+                                    "{} was not applied to this subject. The route marks this operation as needing a provider the caller supplies, so what it would report is unknown. The diagnostic follows.\n",
+                                    item.tool
+                                ));
+                            }
+                            crate::rea_route::Provider::Process => {
+                                report.push_str(&format!(
+                                    "{} was not applied to this subject. The diagnostic follows.\n",
+                                    item.tool
+                                ));
+                            }
+                        }
+                        report.push_str(&clip(&content_text(&value), 500));
+                        report.push('\n');
+                    }
+                    Err(error) => {
+                        report.push_str(&format!("{} was not applied: {error}\n", item.tool));
+                    }
+                }
             }
-            Ok(value) => {
-                report.push_str("inspect_android_package was not applied. Archive inventory remains the view source.\n");
-                report.push_str(&clip(&content_text(&value), 500));
-                report.push('\n');
-            }
-            Err(error) => {
-                report.push_str(&format!("inspect_android_package was not applied: {error}\n"));
+            if !subject.traps.is_empty() {
+                report.push_str("Traps for this family:\n");
+                for trap in &subject.traps {
+                    report.push_str(&format!("- {trap}\n"));
+                }
             }
         }
-    }
-
-    match call(hint, "inspect_binary_layout", obj(vec![("path", s(path)), ("detail", s("summary"))])) {
-        Ok(value) if !is_error(&value) => {
-            report.push_str("inspect_binary_layout:\n");
-            report.push_str(&clip(&content_text(&value), 2000));
-            report.push('\n');
+        None => {
+            if apk_path(path) {
+                report.push_str(&android_report(hint, path));
+            }
+            report.push_str(&layout_report(hint, path));
         }
-        Ok(value) => {
-            report.push_str("inspect_binary_layout was not applied to this subject.\n");
-            report.push_str(&clip(&content_text(&value), 400));
-            report.push('\n');
-        }
-        Err(error) => report.push_str(&format!("inspect_binary_layout was not applied: {error}\n")),
     }
 
     let summary = project(hint, &evidence, obj(vec![("kind", s("summary"))]))?;
@@ -129,6 +166,46 @@ fn investigate(st: &mut Json, hint: &str, path: &str) -> Result<String> {
         "The REA session stays open on {path}. Later steps in this process read evidence {evidence} with inspect_analysis_view."
     ));
     Ok(report)
+}
+
+/// The package inspection of a subject whose bytes did not route.
+fn android_report(hint: &str, path: &str) -> String {
+    let mut report = String::new();
+    match call(hint, "inspect_android_package", obj(vec![("path", s(path))])) {
+        Ok(value) if !is_error(&value) => {
+            report.push_str("inspect_android_package:\n");
+            report.push_str(&clip(&content_text(&value), 2000));
+            report.push('\n');
+        }
+        Ok(value) => {
+            report.push_str("inspect_android_package was not applied. Archive inventory remains the view source.\n");
+            report.push_str(&clip(&content_text(&value), 500));
+            report.push('\n');
+        }
+        Err(error) => {
+            report.push_str(&format!("inspect_android_package was not applied: {error}\n"));
+        }
+    }
+    report
+}
+
+/// The layout inspection of a subject whose bytes did not route.
+fn layout_report(hint: &str, path: &str) -> String {
+    let mut report = String::new();
+    match call(hint, "inspect_binary_layout", obj(vec![("path", s(path)), ("detail", s("summary"))])) {
+        Ok(value) if !is_error(&value) => {
+            report.push_str("inspect_binary_layout:\n");
+            report.push_str(&clip(&content_text(&value), 2000));
+            report.push('\n');
+        }
+        Ok(value) => {
+            report.push_str("inspect_binary_layout was not applied to this subject.\n");
+            report.push_str(&clip(&content_text(&value), 400));
+            report.push('\n');
+        }
+        Err(error) => report.push_str(&format!("inspect_binary_layout was not applied: {error}\n")),
+    }
+    report
 }
 
 fn consume(st: &mut Json, hint: &str, path: &str, evidence: &str, draft: &str) -> Result<String> {

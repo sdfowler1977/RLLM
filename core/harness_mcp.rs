@@ -144,10 +144,11 @@ fn tool_definitions() -> Vec<Json> {
         ]),
         tool(
             "rea",
-            "Call the native REA core compiled into this process and return that core's own result. No external REA executable is required. action list returns every live tool. action schema with name returns one description and inputSchema. action catalog returns the raw tools/list result. A call is name plus arguments.",
+            "Call the native REA core compiled into this process and return that core's own result. No external REA executable is required. action route with path reads the subject's own bytes and returns the family they show, the observations that decided it, the core operations that fit that family and the traps that family hides; it is the shortest way to choose the right operations instead of reading the whole catalog. action list returns every live tool. action schema with name returns one description and inputSchema. action catalog returns the raw tools/list result. A call is name plus arguments.",
             &[],
             vec![
-                ("action", obj(vec![("type", s("string")), ("description", s("list, schema, catalog, or omit for a named call"))])),
+                ("action", obj(vec![("type", s("string")), ("description", s("route, list, schema, catalog, or omit for a named call"))])),
+                ("path", obj(vec![("type", s("string")), ("description", s("Absolute path of the subject to route from its own bytes"))])),
                 ("name", obj(vec![("type", s("string")), ("description", s("REA tool name"))])),
                 ("arguments", obj(vec![("type", s("object")), ("description", s("Arguments object the REA tool accepts"))])),
             ],
