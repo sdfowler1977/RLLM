@@ -3627,6 +3627,8 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
     for _ in 0..EFFECT_HOPS {
         let mut reply = if let Some(bytes) = provider_bytes.take() {
             application::provider_completion(state, root, std::mem::replace(&mut inputs, Null), &bytes)?
+        } else if let Some(with_key) = state_key_inputs(&action, &inputs)? {
+            core_event(state, root, &action, &with_key)?
         } else {
             core_event(state, root, &action, &inputs)?
         };
@@ -3815,6 +3817,19 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
                 Ok(Some(content)) => {
                     action = "conversation_review".into();
                     inputs = obj(vec![("content", s(&content))]);
+                }
+                Ok(None) => return Ok(reply.get("ui")?.clone()),
+                Err(error) => {
+                    action = "failure".into();
+                    inputs = obj(vec![("error", s(&error))]);
+                }
+            },
+            // One sealed connection document. The core opens it with the state
+            // key, checks every profile it carries and merges what is missing.
+            "connection_document" if picker() => match choose_file("Import connection configuration", Files::Backup).and_then(|chosen| chosen.map(|path| read_path_limited(Path::new(&path), host_byte_budget())).transpose()) {
+                Ok(Some(bytes)) => {
+                    action = "connection_import_result".into();
+                    inputs = obj(vec![("document", s(&network::b64(&bytes)))]);
                 }
                 Ok(None) => return Ok(reply.get("ui")?.clone()),
                 Err(error) => {
@@ -6856,6 +6871,24 @@ static EXPORT_STORE: std::sync::OnceLock<(PathBuf, [u8; 32])> = std::sync::OnceL
 
 fn export_store() -> Result<&'static (PathBuf, [u8; 32])> {
     EXPORT_STORE.get().ok_or_else(|| "The export store is not open".to_string())
+}
+
+/// The connection transfer seals and opens its document with the state key.
+/// The key is added here, in the platform that holds it; it never enters the
+/// state and never leaves this process.
+fn state_key_inputs(action: &str, inputs: &Json) -> Result<Option<Json>> {
+    if action != "connections_export" && action != "connection_import_result" {
+        return Ok(None);
+    }
+    let (_, key) = export_store()?;
+    // A request without an inputs object carries none, so the key needs an
+    // object of its own to travel in.
+    let mut inputs = match inputs {
+        Obj(_) => inputs.clone(),
+        _ => obj(vec![]),
+    };
+    put(&mut inputs, "connection_key", s(&network::b64(key)));
+    Ok(Some(inputs))
 }
 
 fn export_stage(effect: &Json, bytes: &[u8]) -> Result<()> {

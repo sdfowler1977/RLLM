@@ -21,7 +21,7 @@ pub(super) fn modal_for(st:&Json)->Json {
             put(&mut value,"title",s("Choose or add an LLM"));put(&mut value,"presentation",s("pills"));value
         },
         "connection_current"=>menu("Current connection",vec![button("Edit","profile_edit"),button("Authorization","oauth_settings"),button("Model list","connection_test"),button("Details","configuration")]),
-        "connection_tools"=>menu("Connection tools",vec![button("Export configuration","configuration_export"),button("Check AICore device status","aicore_check")]),
+        "connection_tools"=>{let mut buttons=vec![button("Export configuration","configuration_export"),button("Check AICore device status","aicore_check")];if !cfg!(target_os="android"){buttons.push(button("Export connections","connections_export"));buttons.push(button("Import connections","connections_import"));}menu("Connection tools",buttons)},
         "profile_new"=>menu("Add a new LLM",vec![button("Configure","connection_configure"),button("OAuth","connection_oauth"),button("Built-in","connection_builtin")]),
         "connection_oauth"=>menu("OAuth",OAUTH_PROVIDERS.iter().map(|p|button(p.label,p.event)).collect()),
         "connection_builtin"=>menu("Built-in",BUILT_INS.iter().map(|(label,event)|button(label,event)).collect()),

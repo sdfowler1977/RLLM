@@ -18,6 +18,21 @@ fn normalize_aicore_web_calls(proposal: Json) -> Result<Json> {
 }
 pub(super) const DOCUMENT_MEMORY: &str = "Insufficient memory to complete the provider document";
 
+/// The API formats a connection record may name. A record that names another
+/// format is kept and marked where it is imported, never rewritten into one
+/// of these and never dropped.
+pub const PROTOCOLS: [&str; 6] = ["chat", "local", "messages", "content", "speech", "aicore"];
+
+/// The profile record as it travels: every field the record holds, with
+/// nothing dropped, renamed or rewritten, in the shape this build keeps a
+/// connection in. The key, the custom auth header and prefix, the OAuth
+/// fields, the hosted identity and binding, the agent role, the stream count
+/// and the generation fields all travel as they are; only the fields the
+/// build itself fills are filled.
+pub fn export_record(p: &Json) -> Json {
+    fill_defaults(p)
+}
+
 pub(super) fn append_document_text(out: &mut String, text: &str) -> Result<()> {
     out.try_reserve(text.len()).map_err(|_| DOCUMENT_MEMORY)?;
     out.push_str(text);

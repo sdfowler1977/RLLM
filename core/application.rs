@@ -16,6 +16,7 @@ use super::workspace_command;
 #[path="media_input.rs"] mod media_input;
 #[path="media_upload.rs"] mod media_upload;
 #[path="connection_migration.rs"] pub(super) mod connection_migration;
+#[path="connection_transfer.rs"] pub(super) mod connection_transfer;
 #[path="approval_rules.rs"] mod approval_rules;
 #[path="permissions.rs"] mod permissions;
 #[path="answer_mode.rs"] mod answer_mode;
@@ -569,6 +570,22 @@ fn configuration_snapshot(st: &Json) -> Json {
         ("server_monitor",obj(vec![("url",s(&endpoint_summary(&text(get(st,"server_monitor"),"url"))))])),
         ("credentials_omitted",Bool(true)), ("url_queries_omitted",Bool(true)),
     ])
+}
+/// The state key the platform hands over for a connection document. It never
+/// enters the state and never leaves the process.
+fn connection_key(inputs: &Json) -> Result<[u8; 32]> {
+    let encoded = text(inputs, "connection_key");
+    if encoded.is_empty() {
+        return Err("This build has no state key for a connection document".into());
+    }
+    let bytes = crate::network::unbase64(&encoded)
+        .map_err(|_| "The state key could not be read".to_string())?;
+    if bytes.len() != 32 {
+        return Err("The state key is not 32 bytes".into());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Ok(key)
 }
 fn reserve_export(st: &mut Json, name: &str, mime: &str) -> Result<Json> {
     if get(st,"export_pending")!=&Null {
@@ -3315,6 +3332,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     if requested_action == "resume" {
         connection_migration::migrate_saved_state(&mut st);
     }
+    // A connection document that was checked while a task held the state is
+    // merged on the first idle moment, never in the middle of a turn.
+    connection_transfer::apply_pending(&mut st)?;
     let mut inputs_owned=get(v,"inputs").clone();
     let requested_action=field(v,"action")?;
     let mut parallel_redirect=Null;
@@ -3650,6 +3670,27 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 let current=chat(&st);
                 if current==Null {return Err("No conversation to export".into());}
                 effect=document_export(&mut st,obj(vec![("format",s("client.conversation")),("version",Num("1".into())),("conversation",current)]),"Conversation-Backup")?;
+            },
+            // The connections travel as one sealed document: the profiles with
+            // every field they hold, and the on-device availability this build
+            // reported. The state key the platform holds seals it.
+            "connections_export" => {
+                if cfg!(target_os="android") {return Err("Moving connections between builds is available in the desktop build; this device keeps its connections in its own sealed state.".into());}
+                let key=connection_key(inputs)?;
+                let document=connection_transfer::document(&st);
+                let sealed=connection_transfer::seal(&document,&key)?;
+                effect=document_export(&mut st,sealed,"Connection-Configuration")?;
+            },
+            "connections_import" => {
+                if cfg!(target_os="android") {return Err("Moving connections between builds is available in the desktop build; this device keeps its connections in its own sealed state.".into());}
+                if interaction::locked(&st) {return Err("Finish or cancel the current task before importing connections.".into());}
+                effect=obj(vec![("kind",s("connection_document"))]);
+            },
+            "connection_import_result" => {
+                let key=connection_key(inputs)?;
+                let bytes=crate::network::unbase64(&text(inputs,"document")).map_err(|_| "The connection document could not be read".to_string())?;
+                let document=connection_transfer::open(&bytes,&key)?;
+                connection_transfer::import(&mut st,&document)?;
             },
             "export_review" | "export_discard_review" => {
                 if get(&st,"export_pending")==&Null {return Err("No saved export is pending".into());}

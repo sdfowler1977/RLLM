@@ -209,8 +209,8 @@ fn bound_indices(st: &Json) -> std::collections::BTreeSet<usize> {
 /// the kind of a line back from that head, so the merge and its reader name
 /// the same kind the same way.
 const MERGE_APPENDED: &str = "appended ";
-const MERGE_DUPLICATE: &str = "duplicate incoming record ";
-const MERGE_COLLISION: &str = "collision: ";
+pub(super) const MERGE_DUPLICATE: &str = "duplicate incoming record ";
+pub(super) const MERGE_COLLISION: &str = "collision: ";
 
 /// Append records present in `incoming` and absent from `profiles`, matched by
 /// identity. Existing positions are untouched, so edit_index, request_index,
