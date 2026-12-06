@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":3001,"method":"tools/call","params":{"name":"read_bytes","arguments":{"address":"0x0","length":64}}}

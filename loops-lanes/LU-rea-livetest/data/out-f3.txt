@@ -1,0 +1,39 @@
+== f3-tcp-tv [tools/call] HTTP=200 bytes=410
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"operation_failed\",\"category\":\"operation_failed\",\"message\":\"port must be a number\",\"retryable\":false,\"remediation\":{\"action\":\"port must be a number\"},\"details\":{\"operation\":\"device_tcp_exchange\"}}}"}],"isError":true},"jsonrpc":"2.0","id":4001}
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-udp-ssdp [tools/call] HTTP=200 bytes=410
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"operation_failed\",\"category\":\"operation_failed\",\"message\":\"port must be a number\",\"retryable\":false,\"remediation\":{\"action\":\"port must be a number\"},\"details\":{\"operation\":\"device_udp_exchange\"}}}"}],"isError":true},"jsonrpc":"2.0","id":4002}
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-http-tv [tools/call] HTTP=200 bytes=887
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool device_http_request do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for device_http_request; if using MCP and the catalog may be stale, call tools/list. Correct the listed ...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-discover-local-8s [tools/call] HTTP=200 bytes=618
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"discovery\":\"mDNS IPv4/IPv6 + SSDP multicast (M-SEARCH + NOTIFY)\",\"wait_ms\":8000,\"interfaces\":[\"192.168.5.235\",\"100.76.22.36\",\"172.17.0.1\",\"192.168.6.37\"],\"response_limit\":512,\"responses\":[],\"response_count\":0}"}],"structuredContent":{"discovery":"mDNS IPv4/IPv6 + SSDP multi...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-discover-usb [tools/call] HTTP=200 bytes=9320
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"devices\":[{\"name\":\"ASM107x\",\"manufacturer\":\"Asmedia\",\"hardware_id\":\"USB\\\\VID_174c&PID_2074\",\"vid\":\"174c\",\"pid\":\"2074\",\"serial\":\"\",\"instance_path\":\"/sys/bus/usb/devices/3-1\",\"devpath\":\"1\",\"serial_ports\":[]},{\"name\":\"USB Optical Mouse\",\"manufacturer\":\"P...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-serial [tools/call] HTTP=200 bytes=481
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"operation_failed\",\"category\":\"operation_failed\",\"message\":\"serial exchange failed: Permission denied (os error 13)\",\"retryable\":false,\"remediation\":{\"action\":\"serial exchange failed: Permission denied (os error 13)\"},\"details\":{\"operation\":\"device_seria...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-adb-devices [tools/call] HTTP=200 bytes=600
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"devices\":[],\"server\":{\"present\":false,\"address\":null,\"role\":\"in-process-direct-transport\"},\"started_server\":false,\"external_server_used\":false,\"unreachable\":[],\"coverage\":\"direct-adbd\",\"reason\":null}"}],"structuredContent":{"devices":[],"server":{"present":false,"address"...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-adb-client [tools/call] HTTP=200 bytes=1028
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"engine\":\"built-in-device-protocol\",\"implementation\":\"in-process\",\"external_binary\":null,\"external_binary_requested\":null,\"external_binary_used\":false,\"protocol\":16777217,\"install_path\":\"analysis-data/device-bridge\",\"key_present\":false,\"contacted_devices\":false,\"started_s...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-browser-targets [tools/call] HTTP=200 bytes=795
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"provider_unavailable\",\"category\":\"unavailable\",\"message\":\"list_browser_targets could not reach the selected loopback debugging endpoint. Verify that the target process is running with debugging enabled and that the endpoint's port matches it, then retry.\",\"retryabl...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-electron-targets [tools/call] HTTP=200 bytes=502
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"operation_failed\",\"category\":\"operation_failed\",\"message\":\"CDP endpoint must be an explicit-port HTTP URL on 127.0.0.1 or ::1\",\"retryable\":false,\"remediation\":{\"action\":\"CDP endpoint must be an explicit-port HTTP URL on 127.0.0.1 or ::1\"},\"details\":{\"oper...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-bad-missing-port [tools/call] HTTP=200 bytes=900
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool device_tcp_exchange do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for device_tcp_exchange; if using MCP and the catalog may be stale, call tools/list. Correct the listed ...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-bad-host [tools/call] HTTP=200 bytes=410
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"operation_failed\",\"category\":\"operation_failed\",\"message\":\"port must be a number\",\"retryable\":false,\"remediation\":{\"action\":\"port must be a number\"},\"details\":{\"operation\":\"device_tcp_exchange\"}}}"}],"isError":true},"jsonrpc":"2.0","id":1012}
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f3-bad-serial [tools/call] HTTP=200 bytes=912
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool device_serial_exchange do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for device_serial_exchange; if using MCP and the catalog may be stale, call tools/list. Correct the l...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb

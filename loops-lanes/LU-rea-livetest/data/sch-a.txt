@@ -1,0 +1,25 @@
+﻿### read_bytes
+title: Read Bytes
+desc: Read analyzed bytes from one provider-normalized virtual address. Ghidra reads initialized memory, which can include loader fixups; these bytes can differ from the original file. The hexadecimal payload reports the exact returned length; incomplete reads remain explicit and unsupported provider APIs return typed capability unavailability.
+schema: {"type":"object","properties":{"address":{"type":"string","minLength":1},"length":{"type":"integer","minimum":1,"maximum":9007199254740991},"document":{"type":"string"}},"required":["address"],"additionalProperties":false}
+annotations: {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
+
+### search_bytes
+title: Search Bytes
+desc: Find masked byte signatures in initialized analyzed memory. Hex byte pairs and ?? wildcards are supported; an optional equal-length hex mask selects bits. Bounds are inclusive. Without bounds, unloaded blocks and loaded overlays are skipped and listed separately; select an overlay address space with start or end to search it. Matches are ordered by provider address and may span adjacent eligible initialized blocks; gaps and excluded blocks end a contiguous range. A matchâs segment and file offset describe its starting address. Coverage describes this page; reuse the same query with next_cursor to continue. Uninitialized blocks are listed separately. Ghidra only; Hopper is unavailable.
+schema: {"type":"object","properties":{"pattern":{"type":"string"},"mask":{"type":"string"},"document":{"type":"string"},"start":{"type":"string","minLength":1},"end":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":1000},"cursor":{"type":"string","minLength":1}},"required":["pattern"],"additionalProperties":false}
+annotations: {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
+
+### open_binary
+title: Open Binary
+desc: Open a validated local artifact or analysis database and bind its analysis provider. Switching target/provider can discard ephemeral Ghidra edits even if the later open fails; retained investigation Evidence does not restore them. Reopening the same target/profile retains the engine and edits. provider_id selects a provider or deterministic auto routing, with no failure fallback. Omitted format uses headers; format dos-com admits 1..65280 headerless bytes, while raw-binary requires architecture and entry_point and maps file offset 0 there. Optional snapshots must match target, provider and analysis profile; close/reopen before importing into a mutated engine. For Ghidra cross-process edits, set a private absolute REA_GHIDRA_CHECKPOINT_DIR at startup (stock ELF/PE/Mach-O on Linux/macOS); normal opens/closes restore/save metadata. Failed opens report selection_at_failure and target/provider at completion; use binary_session for current state. close_binary releases engine resources; reset_investigation clears retained records.
+schema: {"type":"object","properties":{"path":{"type":"string","minLength":1,"pattern":"^[^\\x00]*$"},"format":{"type":"string","enum":["dos-com","raw-binary","gamecube-dol","esp-flash-image"]},"architecture":{"type":"string","enum":["6502","x86","x86_64","arm","arm64","m68k"]},"entry_point":{"type":"string","pattern":"^0x[0-9A-Fa-f]{1,16}$"},"flash_offset":{"type":"string","pattern":"^0x[0-9A-Fa-f]{1,8}$"},"partition_table_offset":{"type":"string","pattern":"^0x[0-9A-Fa-f]{1,8}$"},"provider_id":{"anyOf":[{"type":"string","enum":["auto"]},{"type":"string","minLength":1,"pattern":"^[a-z][\\-0-9a-z]*$"}],"type":"string"},"snapshot_path":{"type":"string","minLength":1,"pattern":"^[^\\x00]*$"}},"required":["path"],"additionalProperties":false}
+annotations: {"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}
+
+### binary_overview
+title: Binary Overview
+desc: Summarize the bound document, complete provider-inventory procedure/string row counts, and segments when supported. Counts do not establish discovery of every function/string and are not comparable across providers. Omitted segments mean unavailable coverage. image_base is returned only when observed segments agree. Use search_procedures, list_procedures or analyze_function directly when the procedure is already known.
+schema: {"type":"object","properties":{},"additionalProperties":false}
+annotations: {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}
+
+

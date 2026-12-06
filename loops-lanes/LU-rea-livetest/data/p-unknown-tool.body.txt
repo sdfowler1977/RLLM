@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1010,"error":{"code":-32602,"message":"The requested MCP tool is not advertised by this REA server. Call tools/list, select an advertised tool, and retry; do not repeat the unknown tool name."}}

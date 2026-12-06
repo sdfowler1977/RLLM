@@ -1,0 +1,7 @@
+[
+ {"name":"tv-a146","method":"tools/call","params":{"name":"device_http_request","arguments":{"host":"192.168.5.146","port":8001,"method":"GET","path":"/api/v2/"}}},
+ {"name":"tv-a147","method":"tools/call","params":{"name":"device_http_request","arguments":{"host":"192.168.5.147","port":8001,"method":"GET","path":"/api/v2/"}}},
+ {"name":"tv-a155","method":"tools/call","params":{"name":"device_http_request","arguments":{"host":"192.168.5.155","port":8001,"method":"GET","path":"/api/v2/"}}},
+ {"name":"tv-ssdp-udp","method":"tools/call","params":{"name":"device_udp_exchange","arguments":{"host":"239.255.255.250","port":1900,"payload":"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nST: urn:schemas-upnp-org:device:MediaServer:1\r\nMX: 2\r\n\r\n","timeout_ms":4000}}},
+ {"name":"tv-a146-8002","method":"tools/call","params":{"name":"device_http_request","arguments":{"host":"192.168.5.146","port":8002,"scheme":"https","tls":true,"method":"GET","path":"/api/v2/"}}}
+]

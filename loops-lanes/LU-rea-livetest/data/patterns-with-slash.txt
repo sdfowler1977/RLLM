@@ -1,0 +1,7 @@
+﻿trace_dylib_resolution	^(?:[^\\x00.\\x2f\\\\][^\\x00\\x2f\\\\]*|\\.[^\\x00.\\x2f\\\\][^\\x00\\x2f\\\\]*|\\.\\.[^\\x00\\x2f\\\\]+)(?:/(?:[^\\x00.\\x2f\\\\][^\\x00\\x2f\\\\]*|\\.[^\\x00.\\x2f\\\\][^\\x00\\x2f\\\\]*|\\.\\.[^\\x00\\x2f\\\\]+))*$
+pull_adb_file	^/[^\\x00]*$
+push_adb_file	^/[^\\x00]*$
+list_adb_directory	^/[^\\x00]*$
+start_adb_activity	^[\\-.0-9A-Z_a-z]+/[$\\-.0-9A-Z_a-z]+$
+device_http_request	^/
+

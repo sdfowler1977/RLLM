@@ -1,0 +1,317 @@
+VERDICT: Not Ready
+
+REA 6.10.1 live-MCP test lane.
+Brief:  C:\Users\Public\RLLM\loops-lanes\LU-rea-livetest\brief.md
+Server: http://192.168.5.235:18757/mcp (streamable HTTP, MCP protocol 2025-11-25).
+Auth:   bearer token in token.txt (9 bytes, contains an embedded '='; not reproduced here).
+Catalog: 269 tools (data\tools.json). initialize issues an Mcp-Session-Id; a bogus 64-hex
+         session id and a missing session header are both accepted (HTTP 200). A request with
+         no Authorization header gets HTTP 401 body "token".
+
+WHY NOT READY
+The brief's target BOB requires exercising every REA family that can act on a live network host
+against the TV IP. REA does have a network-facing family (device_http_request,
+device_tcp_exchange, device_udp_exchange, device_serial_exchange, discover_local_devices,
+discover_usb_devices), but the three exchange tools are 100% unusable: two independent server
+defects (D1 port handling, D2 pattern anchoring) form a catch-22 in which no input passes both
+schema validation and runtime. Discovery cannot see the named TV across subnets (environmental,
+not a code defect). The completions capability is advertised but unimplemented (D3). The lead
+tool inspect_elf_notes reports GNU note type 5 without decoding it (D4). And RLLM's own desktop
+client cannot authenticate to REA as deployed (RLLM-D1), so no REA tool call ever succeeded
+through RLLM. The binary-inspection families (navigation, ELF, Android/pcap/guidance,
+managed/runtime, recon, uploaded-bytes) are otherwise healthy and truthful, with well-shaped
+typed errors on bad input.
+
+FAMILY COVERAGE TABLE
+Format: family | tools called (real + bad) | result. All raw responses are under
+C:\Users\Public\RLLM\loops-lanes\LU-rea-livetest\data\ .
+
+Protocol / lifecycle (initialize, tools/list, prompts/list, prompts/get, ping, resources/list,
+  resources/templates/list, logging/setLevel, roots/list, completion/complete, unknown method,
+  unknown tool, session handling, auth) | 14 requests | PASS except D3. Unknown method -> -32601;
+  unknown tool -> -32602; 401 without token; bogus/missing session accepted. resources/list,
+  resources/templates/list, logging/setLevel, roots/list -> -32601, which is spec-consistent
+  because REA advertises no resources/logging/roots capability (only completions/prompts/tools).
+  Evidence: data\manifest-01.json, data\01-init.body.txt, data\p-completion-get.body.txt,
+  data\p-*.{body,code,hdr}.txt.
+
+F1 navigation / document queries (list_procedures, list_names, list_strings, list_bookmarks,
+  list_architectures, list_documents, search_strings, search_bytes, search_procedures, xrefs,
+  goto_address, read_bytes, address_to_file_offset, next_address, get_call_graph,
+  inspect_address_context, current_procedure) | 17 real + 4 bad = 21 | PASS — truthful; typed
+  errors on bad input. Evidence: data\manifest-f1.json, data\out-f1.txt.
+
+F2 ELF / native inspection (inspect_elfhdr [req-elfhdr], inspect_elf_notes,
+  inspect_elf_dependencies, inspect_elf_debug_link, inspect_elf_unwind_ranges,
+  inspect_native_exports, inspect_binary_hardening, inspect_byte_entropy, inspect_macho,
+  inspect_pe_imports, inspect_with_objdump) | 12 real + 3 bad = 15 | PASS except D4 (elf notes
+  type 5 undecoded). Minor truthfulness note: inspect_binary_hardening reports "ELF type 3" as a
+  raw number rather than ET_DYN. Evidence: data\manifest-f2.json, data\out-f2.txt,
+  data\p-f2-elf-notes.body.txt, data\p-f2-elf-notes-libc.body.txt.
+
+F3 network / device (device_tcp_exchange, device_udp_exchange, device_http_request,
+  discover_local_devices, discover_usb_devices, device_serial_exchange, list_adb_devices,
+  inspect_adb_client, list_browser_targets, list_electron_targets) | 13 (f3) + 5 (tv) + 4 (y) +
+  1 (net) = 23 | FAIL — D1+D2 make tcp/udp/http 100% unusable (catch-22 proven); discovery 0
+  responses (TV on a different subnet); serial "Permission denied (os error 13)" truthful; adb
+  zero devices truthful; USB real bodhi devices truthful; CDP/electron loopback-only truthful.
+  Evidence: data\manifest-f3.json, data\out-f3.txt, data\manifest-tv.json, data\manifest-y.json,
+  data\manifest-net.json, data\p-y*.body.txt.
+
+F4 Android / pcap / guidance / settings / artifact (inspect_jeb_client, inspect_apktool_client,
+  inspect_pcap_client, inspect_signature, inspect_analysis_settings, inspect_artifact,
+  get_evidence_bundle, search_guidance, read_guidance_section, guided_workflows,
+  list_cutter_sessions, list_jeb_units, decode_interface_builder, inspect_with_objdump
+  section_headers) | 14 real + 4 bad = 18 | PASS — truthful; typed errors on bad input.
+  Evidence: data\manifest-f4.json, data\out-f4.txt.
+
+F5 managed / runtime / compare / trace (audit_release_exposure, inspect_api_contract,
+  inspect_python_pyc, inspect_go_binary, inspect_rust_binary, inspect_managed_artifact,
+  inspect_dwarf_units, inspect_sqlite_database, inspect_windows_shortcut, inspect_plist,
+  capture_process_scenario, start_gdb_session, gdb_session_status, list_frida_devices,
+  start_frida_session, execute_rizin_command, rizin_debug_session_status, gdb_console,
+  compare_artifacts, compare_application_versions, trace_feature, trace_call_path,
+  list_unknowns, find_changed_behavior) | 25 | PASS — truthful; typed errors and
+  provider_unavailable where the provider is absent. Evidence: data\manifest-f5.json,
+  data\out-f5.txt.
+
+Recon / session workflow (open_binary, binary_session, binary_overview, current_document,
+  list_segments, list_procedures, current_address) | 7 | PASS — truthful. Evidence:
+  data\manifest-recon.json.
+
+Uploaded bytes (compare_web_screenshots — the only tool in the 269-tool catalog that accepts
+  inline bytes, PNG via data_base64) | 2 | PASS — an invalid-PNG probe returned truthful "png
+  chunk crc mismatch" (proves REA really decodes the uploaded base64); a valid 4x4 red/blue PNG
+  pair returned a truthful diff (status "different", compared_pixels 16, changed_pixels 16,
+  maximum_channel_delta 255, mean_absolute_channel_delta 127.5 — arithmetically verified).
+  Evidence: data\p-shot.body.txt, data\p-shot2.body.txt, data\byteschk*.ps1, data\mkshot*.ps1.
+
+RLLM desktop MCP client (brief Do 3) | 2 stdio runs (real token, control token) | RLLM-D1 — see
+  below. Evidence: data\rundrive.ps1, data\rllm-stdin.jsonl, data\rllm-run.out.txt,
+  data\rllm-stdin-ctl.jsonl, data\rllm-run-ctl.out.txt, data\RLLM-Desktop.exe (17,007,320 bytes).
+
+Target BOB (Samsung TV)
+TV discovered at 192.168.4.44 via laptop-side SSDP M-SEARCH (SERVER: Samsung-Linux/4.1,
+UPnP/1.0, Samsung_UPnP_SDK/1.0; LOCATION http://192.168.4.44:9197/dmr and
+http://192.168.4.44:7678/nservice/). Samsung is confirmed by the SSDP banner. MAC OUI and the
+/api/v2/ device JSON could NOT be obtained through REA: every REA device tool aimed at the TV
+fails via D1/D2, and bodhi's interfaces (192.168.5.235, 192.168.6.37, 100.76.22.36, 172.17.0.1)
+are on different subnets from the TV, so REA discover_local_devices returns response_count 0
+(multicast does not route across subnets — environmental, not a code defect). REA does have a
+network-facing family; it is simply unusable against a live host. Evidence: data\ssdp-4.txt,
+data\ssdp.ps1 (laptop-side), data\p-n1-discover-local-devices.body.txt,
+data\p-f3-discover-local-8s.body.txt, data\lan-sweep-5.txt, data\lan-sweep-6.txt.
+
+DEFECTS (file + line, evidence, severity, four fix options each)
+
+D1 — REA device-family port read rejects schema-valid integers.  Severity: HIGH.
+Source: REA core\owner_device.rs:642 (http_request) and :663 (endpoint, used by tcp_exchange
+:668 and udp_exchange :675) read "port" via text(). text() (owner_device.rs:141-143) unwraps
+Json::text() (core\service.rs:308-314), which returns Ok only for Json::Str and Err for
+Json::Num. The advertised schemas declare port "type":"integer", so a schema-valid integer
+arrives as Json::Num, text() yields "", and "".parse::<u16>() fails with "port must be a
+number". A string port instead fails schema validation ("expected number, received string").
+The correct helper number_arg (owner_device.rs:144-146, accepts Json::Num | Json::Str) already
+exists in the same file and is used for timeout_ms (:664) and wait_ms (:153).
+Evidence: data\req-y1.json + data\p-y1-http-slash.body.txt (integer port 18757, path "/" ->
+"port must be a number"); data\req-y3.json + data\p-y3-tcp.body.txt (device_tcp_exchange, same);
+data\req-y4.json + data\p-y4-udp-strport.body.txt (string port -> schema "expected number,
+received string"); data\out-f3.txt (f3-tcp-tv, f3-udp-ssdp, f3-bad-host).
+Fix options (no gates, caps, consent prompts, or reward edits):
+ 1. Use the existing number_arg helper for "port" at owner_device.rs:642 and :663, then range-
+    check to 1..=65535 per the advertised schema. number_arg already accepts Json::Num|Json::Str
+    and is the established pattern in this file (timeout_ms, wait_ms).
+ 2. Make Json::text() (service.rs:308) render Json::Num (and Json::Bool) as their string form so
+    every text() call site on integer-typed schema fields works; no call-site changes.
+ 3. Coerce at the schema-validation boundary: in REA's argument collection/validation
+    (mcp_server.rs collect_string ~:975 and the typed-argument path), coerce Num<->Str when the
+    declared type is integer/number and the value is unambiguously numeric — a central fix that
+    benefits every tool, not just the device family.
+ 4. Keep text() but give the device tools a dedicated typed port parser accepting both JSON
+    shapes, and on failure return the standard invalid_input error with details.issues[] naming
+    "port" (the shape every other validation failure uses) instead of the bare operation_failed
+    "port must be a number" string.
+
+D2 — REA validates JSON Schema "pattern" as a whole-string match, diverging from JSON Schema
+2020-12 search semantics.  Severity: HIGH for device_http_request, MEDIUM catalog-wide.
+Source: REA core\mcp_server.rs:2606-2610 pattern_matches — eval_pattern(...).map(|end| end ==
+Some(text.len())) requires the match to consume the entire string. The engine honors ^ and $
+anchors (Pattern::Start mcp_server.rs:2659/2777, Pattern::End :2660), so "^/" means "starts with
+/" under search semantics, but under whole-string matching only the literal "/" passes. Only
+device_http_request.path uses a start-anchored-only pattern "^/"; every other pattern in the
+269-tool catalog is ^...$ (for those, fullmatch == search). pattern_message at :699-715 renders
+"Invalid string: must match pattern /{source}/u"; collect_string at :975 pushes the issue.
+JSON Schema 2020-12 core specification §6.3.2 (pattern): a match anywhere in the string
+succeeds; the pattern is not implicitly anchored.
+Evidence: data\req-y2.json + data\p-y2-http-mcp.body.txt (path "/mcp" -> invalid_format "must
+match pattern /^//u"); data\manifest-f3.json f3-http-tv (path "/dmr" -> same); data\p-y1 (path
+"/" passes D2, then hits D1).
+Fix options:
+ 1. Spec-faithful search semantics: change pattern_matches so a match succeeds if the engine
+    finds one (honoring the author's ^/$ anchors, which the engine already implements) — try
+    start positions and return true on any match, per JSON Schema 2020-12 §6.3.2.
+ 2. Authoring fix, no validator change: rewrite device_http_request.path's pattern from "^/" to
+    "^/.*" (or "^/.+" if a non-empty suffix is required) so it expresses "starts with /" under
+    REA's whole-string semantics; the other 268 tools' ^...$ patterns are unaffected.
+ 3. Replace the hand-rolled parse_pattern/eval_pattern (mcp_server.rs:2623, :2769) with a mature
+    regex crate's is_match() (search semantics), eliminating the whole class of divergence
+    between the hand-rolled matcher and standard regex semantics, not just anchoring.
+ 4. Accept-if-either: keep whole-string as the primary check but also accept when search
+    semantics match, so both "^/" (search) and "^...$" (fullmatch) authors are satisfied;
+    annotate the accepted mode in the result.
+
+D3 — REA advertises the completions capability but implements no completion/complete handler.
+Severity: LOW (truthfulness / protocol consistency).
+Source: REA core\mcp_server.rs:289 ("completions", empty_object()) in the initialize response
+capabilities; the method-dispatch match (arms: initialize, server/discover, ping, tools/list,
+prompts/list, prompts/get, tools/call) has no completion/complete arm and falls through to the
+catch-all  _ => rpc_error(self.id.clone(), -32601, "Method not found")  at mcp_server.rs:318. No
+completion handler exists anywhere in the REA tree. Note also that the server/discover result
+(mcp_server.rs:2594) advertises only tools+prompts, so initialize and server/discover disagree
+about completions. MCP spec 2025-11-25: a server advertising the completions capability must
+handle completion/complete.
+Evidence: data\01-init.body.txt (capabilities.completions{}); data\manifest-01.json
+"completion-get" (method completion/complete) + data\p-completion-get.body.txt (-32601 Method
+not found).
+Fix options:
+ 1. Implement completion/complete: add a dispatch arm (before the :318 catch-all) returning a
+    well-formed completion result per MCP spec 2025-11-25 (completion object with
+    values/hasMore), sourcing suggestions from the prompt catalog's argument names for ref/prompt.
+ 2. Remove the advertisement: drop ("completions", empty_object()) at mcp_server.rs:289 so the
+    initialize capabilities match what the dispatch actually serves.
+ 3. Catalog-backed completions: implement completion/complete for ref/tool and ref/prompt
+    against the existing catalog() (the server already builds the tool list from catalog() for
+    tools/list), so suggestions come for free.
+ 4. Minimal acknowledgment: add a completion/complete arm returning an empty but valid
+    completion ({values: [], hasMore: false}) — clients that require the method get a
+    well-formed response; no suggestion logic needed.
+
+D4 — inspect_elf_notes reports GNU note type 5 (NT_GNU_PROPERTY_TYPE_0) without decoding it.
+Severity: MEDIUM (truthful but unhelpful; the lead tool under test).
+Source: REA core\elf_note.rs:4 (module doc "The note was not decoded.") and :10-12 (pub fn
+elf_note(name, kind, size) formats name/type/size and never branches on kind, so NT_GNU_BUILD_ID
+(3) and NT_GNU_PROPERTY_TYPE_0 (5) get identical treatment). Per the ELF gABI / System V ABI
+(ELF supplement) and the GNU property note convention, the type-5 descriptor is a sequence of
+16-byte property entries (pr_type u32, pr_datasz u32, pr_data); binutils readelf -n decodes
+GNU_PROPERTY_X86_FEATURE_1_AND (0xc0000002: IBT/SHSTK) and GNU_PROPERTY_AARCH64_FEATURE_1_AND
+(0xc0000000: BT0/BT1).
+Evidence: data\p-f2-elf-notes.body.txt (/usr/bin/ls, sha256 53a9c055..., "ELF note name GNU type
+5 description 32 bytes. The note was not decoded."); data\p-f2-elf-notes-libc.body.txt
+(libc.so.6, sha256 8db37cf3..., same). Scope: a grep of saved lane outputs shows this phrase
+only from inspect_elf_notes; a grep of the REA source shows the same inventory-only "not
+decoded" pattern in sibling modules (elf_section.rs:5/21, elf_programs.rs:3/9,
+elf_entry_size.rs:3/9, elf_section_span.rs:3/8, dyld_info.rs:2/6), so the gap is systemic to the
+inventory-only reporting layer, not unique to notes.
+Fix options:
+ 1. Full gABI decoding: in elf_note (or its caller), branch on kind; for type 5 parse the
+    descriptor as 16-byte property entries and decode known pr_types (X86 FEATURE_1_AND IBT/
+    SHSTK bits; AArch64 FEATURE_1_AND BT0/BT1 bits) into human-readable feature names, falling
+    back to hex for unknown pr_types. (Sources: ELF gABI / System V ABI ELF supplement;
+    X86-PSABI-Document; binutils bfd/elf-properties.c and readelf -n.)
+ 2. Structured passthrough: report the note as structured key-value data (name, type, descriptor
+    hex, byte offset, containing section) in structuredContent instead of a prose sentence, so
+    downstream consumers can decode without REA knowing every note type.
+ 3. binutils-parity rendering: emit the note in readelf -n's format (readelf renders GNU
+    properties with decoded feature flags), so users can diff REA against the reference decoder.
+ 4. Coverage-honest actionable report: keep not decoding but add the descriptor hex + source
+    section (.note.gnu.property) + byte range + an explicit reason, so the "not decoded" claim
+    is bounded and verifiable without a decoder.
+
+RLLM-D1 — RLLM's bearer-token charset gate rejects REA's issued token, so RLLM cannot use REA
+as deployed.  Severity: HIGH (RLLM<->REA interop; client defect per the brief).
+Source: RLLM core\network.rs:177 bearer_token — trims trailing '=' then requires every remaining
+byte to be ASCII alphanumeric or in "-._~+/"; an embedded '=' fails. mcp_bearer_token
+(network.rs:215-237) gates on it at :237 (returning Err "Invalid MCP bearer token format."), and
+is called from core\harness.rs:676 in the mcp_client_save / mcp_client_save_discover handlers.
+RLLM's own doc comment (network.rs:210-214) says the normaliser returns "the bare RFC 6750
+b64token"; RFC 6750 §2.1 (March 2013) b64token permits '=' only as trailing padding, so REA's
+issued token (embedded '=') is strictly not an RFC 6750 b64token. RLLM is faithful to RFC 6750;
+the deployed REA token violates it. RFC 7230 §7 ttoken (June 2014) — the grammar the
+Authorization header actually uses — permits '=' (0x3D is within %x3C-5B).
+Evidence (two-experiment control): data\rllm-stdin.jsonl + data\rllm-run.out.txt — real token
+from token.txt; RLLM refuses at save with visible_status "Invalid MCP bearer token format."; the
+subsequent list returns "Configure the MCP endpoint first". Control: data\rllm-stdin-ctl.jsonl +
+data\rllm-run-ctl.out.txt — control token saved, RLLM connected over HTTP to REA, and REA's 401
+surfaced as "MCP HTTP 401: the endpoint rejected the bearer token RLLM sent." => RLLM's
+remote-HTTP MCP machinery works end-to-end; the defect is precisely the token charset gate.
+Because REA only accepts the '='-containing token, the intersection of the two accepted token
+sets is empty: RLLM can never authenticate to this REA server as deployed, and no REA tool call
+ever succeeded through RLLM.
+Fix options:
+ 1. Extend the allowlist: add '=' at any position in bearer_token (network.rs:177) — minimal
+    diff; keeps the RFC 6750-style charset but permits the embedded '=' that REA issues.
+ 2. Re-normative basis: validate against RFC 7230 §7 ttoken (the HTTP-token grammar the
+    Authorization header actually uses: 1*( %x21 / %x23-25 / %x27-3A / %x3C-5B / %x5D-7E ),
+    which includes '=' and other common token characters) instead of RFC 6750 b64token.
+ 3. Remove the client-side charset gate: accept any non-empty, control-free token (the <=8192
+    and control-character checks mcp_bearer_token already performs) and let the server's 401
+    arbitrate — the control experiment proves this full round-trip works.
+ 4. Best-effort normalisation only: keep the prefix/quote stripping (Authorization: / Bearer /
+    quoted forms) but treat the field as "whatever the server issued" — on a strict-charset
+    failure pass the trimmed token through unchanged to credential_header (network.rs:172, which
+    already enforces length/control sanity) instead of rejecting at save time.
+
+WHAT COULD NOT BE TESTED, AND WHY
+- Live TV HTTP/API confirmation (MAC OUI, /api/v2/ device JSON): blocked by D1+D2 (every REA
+  device tool aimed at the TV fails) and by subnet separation (bodhi cannot multicast-discover
+  the TV; TCP reachability from bodhi to 192.168.4.44 is unproven because D1 blocks all
+  connection attempts before a socket is opened). Samsung identity was confirmed only via the
+  laptop-side SSDP banner.
+- Catalog families not individually exercised beyond catalog + schema review (no bodhi artifact
+  of that type was available): Web/JavaScript bundle (analyze_web_bundle, observe_web_*,
+  trace_web_*, recover_javascript_sources, compare_bundles, export_web_scripts,
+  inspect_playwright_trace), WASM (inspect_wasm_artifact, compare_wasm_interfaces), Swift/ObjC
+  (analyze_swift_types, demangle_swift, get_objc_classes/protocols, inspect_asset_catalog),
+  Dart/Flutter (inspect_dart_aot, identify_flutter_build), IL2CPP (inspect_il2cpp_metadata),
+  Erlang (inspect_erlang_beam), V8 (inspect_v8_code_cache), EVM (inspect_evm_interface), kernel
+  (inspect_kernel_module, inspect_kernel_build_config), firmware/UEFI (extract_firmware,
+  extract_uefi_firmware, inspect_uefi_firmware, inspect_uefi_nvram, inspect_firmware_regions),
+  archives (extract_artifact, inspect_keyed_archive, inspect_nupkg), devicetree
+  (inspect_devicetree), NTFS journal (inspect_ntfs_journal), GPU (inspect_gpu_code_objects),
+  Apple IPS (inspect_apple_ips), Electron fuses/pages (inspect_electron_fuses,
+  inspect_electron_page), build computer (start/close_build_computer, check_build_task,
+  measure_build_task, mark_build_checkpoint, record_build_consent, start/stop_build_capture,
+  export_build_environment), Android package graph and ADB operations beyond list/inspect
+  (install/pull/push/start/stop/uninstall, list_adb_*, read_adb_*, capture_adb_screen,
+  collect_adb_bugreport, resolve_adb_packages, project_android_application_graph), Harmony
+  (project_harmony_application_graph), managed reconstruction (import_managed_reconstruction,
+  build_reconstruction_obligation_ledger, evaluate_reconstruction_coverage, verify_reconstruction,
+  verify_unknown_resolution, record/update_unknown), web capture (capture_web_screenshot,
+  inspect_web_*, compare_web_captures), signal recording (decode_signal_recording,
+  inspect_signal_decoders, inspect_recorded_crash), native UI (capture_native_ui_scenario,
+  observe_native_ui, trace_native_ui_action, trace_native_values), electron/browser scenario
+  capture (capture_electron_scenario, capture_browser_scenario), model artifact
+  (inspect_model_artifact), desktop application (inspect_desktop_application), PE deep-dive
+  (inspect_pe_certificates, inspect_pe_load_config, inspect_pe_resources), native dispatch/
+  instruction (inspect_native_dispatch_metadata, inspect_native_api, inspect_native_data_type,
+  inspect_native_initializers, inspect_native_instruction, inspect_native_load_image,
+  observe_native_calls, resolve_native_call_targets, trace_dylib_resolution), JS runtime
+  observation (list_javascript_runtime_targets, observe_javascript_runtime,
+  reconcile_javascript_runtime, trace_javascript_semantics, compare_javascript_export_shapes,
+  compare_source_to_bundle), and the frida/gdb/rizin/jeb/cutter lifecycle close/resume paths.
+  These were reviewed at the catalog + schema level; where a sibling tool shared a provider, the
+  provider/client-status path was exercised (inspect_jeb_client, inspect_apktool_client,
+  inspect_pcap_client, inspect_adb_client, list_frida_devices, start_gdb_session,
+  execute_rizin_command) and returned truthful capability_unavailable / provider_unavailable /
+  operation_failed results.
+- CDP beyond error paths: list_browser_targets / list_electron_targets return
+  provider_unavailable / "CDP endpoint must be an explicit-port HTTP URL on 127.0.0.1 or ::1"
+  (loopback-only by design); no live CDP target was available on bodhi.
+- ADB file transfer and app lifecycle: list_adb_devices truthfully reports zero devices; no
+  Android device was attached, so install/pull/push/start/stop/uninstall were not exercised.
+- Uploaded bytes beyond compare_web_screenshots: the byteschk scan (data\byteschk*.ps1) found no
+  other tool in the 269-tool catalog carrying inline contentEncoding/base64 bytes;
+  import_evidence_bundle and import_managed_reconstruction take structured JSON, not file bytes.
+
+ABSOLUTE PATHS
+- Brief:  C:\Users\Public\RLLM\loops-lanes\LU-rea-livetest\brief.md
+- Rules:  C:\Users\Public\RLLM\loops-lanes\LU-rea-livetest\r-rules.md (SHA256
+          bb1ff535fae453e8cb8d06e844b026d6b105e2391debd0abfe9c36caaedbb584, verified)
+- Progress log: C:\Users\Public\RLLM\loops-lanes\LU-rea-livetest\progress.txt
+- Token (not reproduced): C:\Users\Public\RLLM\loops-lanes\LU-rea-livetest\token.txt
+- Raw evidence: C:\Users\Public\RLLM\loops-lanes\LU-rea-livetest\data\ (tools.json = 269-tool
+          catalog; manifest-*.json + out-f*.txt + p-*.{body,code,hdr}.txt = per-call records;
+          rllm-*.jsonl / rllm-*.out.txt = RLLM client runs; RLLM-Desktop.exe = copied client)
+- REA source (read-only): C:\Users\sdfow\AppData\Local\Cursor\AgentStores\cursor_agent_stores\
+          u406651632\files\cursor-rea\core\{owner_device.rs, mcp_server.rs, service.rs, elf_note.rs}
+- RLLM source (read-only): C:\Users\Public\RLLM\core\{network.rs, harness.rs, application.rs, desktop.rs}

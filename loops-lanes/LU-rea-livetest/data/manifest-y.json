@@ -1,0 +1,6 @@
+[
+ {"name":"y1-http-slash","method":"tools/call","reqfile":"req-y1.json"},
+ {"name":"y2-http-mcp","method":"tools/call","reqfile":"req-y2.json"},
+ {"name":"y3-tcp","method":"tools/call","reqfile":"req-y3.json"},
+ {"name":"y4-udp-strport","method":"tools/call","reqfile":"req-y4.json"}
+]

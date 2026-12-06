@@ -1,0 +1,269 @@
+﻿act_on_build_computer	Act On Build Computer
+address_name	Address Name
+address_to_file_offset	Address To File Offset
+analyze_function	Analyze Function
+analyze_javascript_application	Analyze Javascript Application
+analyze_swift_types	Analyze Swift Types
+analyze_web_bundle	Analyze Web Bundle
+annotate_native_function	Annotate Native Function
+audit_release_exposure	Audit Release Exposure
+batch_decompile	Batch Decompile
+binary_overview	Binary Overview
+binary_session	Binary Session
+build_call_path	Build Call Path
+build_reconstruction_obligation_ledger	Build Reconstruction Obligation Ledger
+capture_adb_screen	Capture Adb Screen
+capture_browser_scenario	Capture Browser Scenario
+capture_electron_scenario	Capture Electron Scenario
+capture_native_ui_scenario	Capture Native Ui Scenario
+capture_process_scenario	Capture Process Scenario
+capture_web_screenshot	Capture Web Screenshot
+check_build_task	Check Build Task
+close_binary	Close Binary
+close_build_computer	Close Build Computer
+close_frida_session	Close Frida Session
+close_gdb_session	Close Gdb Session
+close_rizin_debug_session	Close Rizin Debug Session
+collect_adb_bugreport	Collect Adb Bugreport
+comment	Comment
+compare_application_versions	Compare Application Versions
+compare_artifacts	Compare Artifacts
+compare_bundles	Compare Bundles
+compare_functions	Compare Functions
+compare_javascript_export_shapes	Compare Javascript Export Shapes
+compare_managed_members	Compare Managed Members
+compare_process_captures	Compare Process Captures
+compare_source_to_bundle	Compare Source To Bundle
+compare_static_and_observed_endpoints	Compare Static And Observed Endpoints
+compare_wasm_interfaces	Compare Wasm Interfaces
+compare_web_captures	Compare Web Captures
+compare_web_screenshots	Compare Web Screenshots
+correlate_static_and_runtime	Correlate Static And Runtime
+current_address	Current Address
+current_document	Current Document
+current_procedure	Current Procedure
+cutter_command	Cutter Command
+decode_android_resources	Decode Android Resources
+decode_interface_builder	Decode Interface Builder
+decode_signal_recording	Decode Signal Recording
+decompile_all	Decompile All
+decompile_jeb_item	Decompile Jeb Item
+demangle_swift	Demangle Swift
+device_http_request	Device HTTP Request
+device_serial_exchange	Device Serial Exchange
+device_tcp_exchange	Device TCP Exchange
+device_udp_exchange	Device UDP Exchange
+discover_local_devices	Discover Local Devices
+discover_usb_devices	Discover USB Devices
+discover_webmcp_tools	Discover Webmcp Tools
+evaluate_reconstruction_coverage	Evaluate Reconstruction Coverage
+execute_rizin_command	Execute Rizin Command
+export_build_environment	Export Build Environment
+export_environment_bundle	Export Environment Bundle
+export_evidence_bundle	Export Evidence Bundle
+export_web_scripts	Export Web Scripts
+extract_artifact	Extract Artifact
+extract_firmware	Extract Firmware
+extract_uefi_firmware	Extract Uefi Firmware
+find_changed_behavior	Find Changed Behavior
+find_xrefs_to_name	Find Xrefs To Name
+frida_session_status	Frida Session Status
+gdb_console	Gdb Console
+gdb_session_status	Gdb Session Status
+get_call_graph	Get Call Graph
+get_evidence_bundle	Get Evidence Bundle
+get_navigation_context	Get Navigation Context
+get_objc_classes	Get Objc Classes
+get_objc_protocols	Get Objc Protocols
+goto_address	Goto Address
+guided_workflows	Guided Workflows
+identify_flutter_build	Identify Flutter Build
+import_evidence_bundle	Import Evidence Bundle
+import_managed_reconstruction	Import Managed Reconstruction
+inline_comment	Inline Comment
+inspect_adb_client	Inspect Adb Client
+inspect_adb_device	Inspect Adb Device
+inspect_adb_display	Inspect Adb Display
+inspect_adb_package	Inspect Adb Package
+inspect_adb_window	Inspect Adb Window
+inspect_address_context	Inspect Address Context
+inspect_analysis_settings	Inspect Analysis Settings
+inspect_analysis_view	Inspect Analysis View
+inspect_android_class	Inspect Android Class
+inspect_android_jni_bindings	Inspect Android Jni Bindings
+inspect_android_method	Inspect Android Method
+inspect_android_package	Inspect Android Package
+inspect_api_contract	Inspect Api Contract
+inspect_apk_signature	Inspect Apk Signature
+inspect_apktool_client	Inspect Apktool Client
+inspect_apple_ips	Inspect Apple Ips
+inspect_artifact	Inspect Artifact
+inspect_asset_catalog	Inspect Asset Catalog
+inspect_binary_hardening	Inspect Binary Hardening
+inspect_binary_layout	Inspect Binary Layout
+inspect_byte_entropy	Inspect Byte Entropy
+inspect_dart_aot	Inspect Dart Aot
+inspect_desktop_application	Inspect Desktop Application
+inspect_devicetree	Inspect Devicetree
+inspect_dwarf_units	Inspect Dwarf Units
+inspect_electron_fuses	Inspect Electron Fuses
+inspect_electron_page	Inspect Electron Page
+inspect_elf_debug_link	Inspect Elf Debug Link
+inspect_elf_dependencies	Inspect Elf Dependencies
+inspect_elf_notes	Inspect Elf Notes
+inspect_elf_unwind_ranges	Inspect Elf Unwind Ranges
+inspect_erlang_beam	Inspect Erlang Beam
+inspect_evm_interface	Inspect Evm Interface
+inspect_firmware_regions	Inspect Firmware Regions
+inspect_go_binary	Inspect Go Binary
+inspect_gpu_code_objects	Inspect Gpu Code Objects
+inspect_il2cpp_metadata	Inspect Il2cpp Metadata
+inspect_jeb_client	Inspect Jeb Client
+inspect_kernel_build_config	Inspect Kernel Build Config
+inspect_kernel_module	Inspect Kernel Module
+inspect_keyed_archive	Inspect Keyed Archive
+inspect_macho	Inspect Macho
+inspect_managed_artifact	Inspect Managed Artifact
+inspect_managed_members	Inspect Managed Members
+inspect_managed_native_boundaries	Inspect Managed Native Boundaries
+inspect_maven_gradle_metadata	Inspect Maven Gradle Metadata
+inspect_model_artifact	Inspect Model Artifact
+inspect_native_api	Inspect Native Api
+inspect_native_data_type	Inspect Native Data Type
+inspect_native_dispatch_metadata	Inspect Native Dispatch Metadata
+inspect_native_exports	Inspect Native Exports
+inspect_native_initializers	Inspect Native Initializers
+inspect_native_instruction	Inspect Native Instruction
+inspect_native_load_image	Inspect Native Load Image
+inspect_ntfs_journal	Inspect Ntfs Journal
+inspect_nuget_nupkg	Inspect Nuget Nupkg
+inspect_packet_capture	Inspect Packet Capture
+inspect_packet_fields	Inspect Packet Fields
+inspect_pcap_capture	Inspect Pcap Capture
+inspect_pcap_client	Inspect Pcap Client
+inspect_pe_certificates	Inspect Pe Certificates
+inspect_pe_imports	Inspect Pe Imports
+inspect_pe_load_config	Inspect Pe Load Config
+inspect_pe_resources	Inspect Pe Resources
+inspect_playwright_trace	Inspect Playwright Trace
+inspect_plist	Inspect Plist
+inspect_python_pyc	Inspect Python Pyc
+inspect_recorded_crash	Inspect Recorded Crash
+inspect_rust_binary	Inspect Rust Binary
+inspect_signal_decoders	Inspect Signal Decoders
+inspect_signature	Inspect Signature
+inspect_sqlite_database	Inspect Sqlite Database
+inspect_uefi_firmware	Inspect Uefi Firmware
+inspect_uefi_nvram	Inspect Uefi Nvram
+inspect_v8_code_cache	Inspect V8 Code Cache
+inspect_wasm_artifact	Inspect Wasm Artifact
+inspect_web_event_listeners	Inspect Web Event Listeners
+inspect_web_network_capture	Inspect Web Network Capture
+inspect_web_page	Inspect Web Page
+inspect_windows_shortcut	Inspect Windows Shortcut
+inspect_with_objdump	Inspect With Objdump
+install_adb_package	Install Adb Package
+instrument_with_frida	Instrument With Frida
+list_adb_devices	List Adb Devices
+list_adb_directory	List Adb Directory
+list_adb_features	List Adb Features
+list_adb_packages	List Adb Packages
+list_adb_processes	List Adb Processes
+list_adb_services	List Adb Services
+list_architectures	List Architectures
+list_bookmarks	List Bookmarks
+list_browser_targets	List Browser Targets
+list_cutter_sessions	List Cutter Sessions
+list_documents	List Documents
+list_electron_targets	List Electron Targets
+list_frida_devices	List Frida Devices
+list_frida_processes	List Frida Processes
+list_javascript_runtime_targets	List Javascript Runtime Targets
+list_jeb_units	List Jeb Units
+list_names	List Names
+list_procedures	List Procedures
+list_segments	List Segments
+list_strings	List Strings
+list_unknowns	List Unknowns
+load_frida_script	Load Frida Script
+mark_build_checkpoint	Mark Build Checkpoint
+match_native_functions	Match Native Functions
+measure_build_task	Measure Build Task
+next_address	Next Address
+observe_javascript_runtime	Observe Javascript Runtime
+observe_native_calls	Observe Native Calls
+observe_native_ui	Observe Native Ui
+observe_web_execution	Observe Web Execution
+observe_web_session	Observe Web Session
+open_binary	Open Binary
+open_bundle_resources	Open Bundle Resources
+open_jeb_project	Open Jeb Project
+prev_address	Prev Address
+procedure_address	Procedure Address
+procedure_assembly	Procedure Assembly
+procedure_callees	Procedure Callees
+procedure_callers	Procedure Callers
+procedure_info	Procedure Info
+procedure_pseudo_code	Procedure Pseudo Code
+procedure_references	Procedure References
+project_android_application_graph	Project Android Application Graph
+project_apple_application_graph	Project Apple Application Graph
+project_harmony_application_graph	Project Harmony Application Graph
+project_managed_application_graph	Project Managed Application Graph
+pull_adb_file	Pull Adb File
+pull_adb_package	Pull Adb Package
+push_adb_file	Push Adb File
+read_adb_logcat	Read Adb Logcat
+read_adb_setting	Read Adb Setting
+read_bytes	Read Bytes
+read_function_instructions	Read Function Instructions
+read_guidance_section	Read Guidance Section
+reconcile_javascript_runtime	Reconcile Javascript Runtime
+record_build_consent	Record Build Consent
+record_unknown	Record Unknown
+recover_javascript_sources	Recover Javascript Sources
+reset_investigation	Reset Investigation
+resolve_adb_packages	Resolve Adb Packages
+resolve_containing_procedure	Resolve Containing Procedure
+resolve_native_call_targets	Resolve Native Call Targets
+resume_frida_session	Resume Frida Session
+rizin_debug_command	Rizin Debug Command
+rizin_debug_session_status	Rizin Debug Session Status
+search_android_classes	Search Android Classes
+search_bytes	Search Bytes
+search_guidance	Search Guidance
+search_procedures	Search Procedures
+search_strings	Search Strings
+set_address_name	Set Address Name
+set_addresses_names	Set Addresses Names
+set_bookmark	Set Bookmark
+set_comment	Set Comment
+set_inline_comment	Set Inline Comment
+start_adb_activity	Start Adb Activity
+start_adb_app	Start Adb App
+start_build_capture	Start Build Capture
+start_build_computer	Start Build Computer
+start_frida_session	Start Frida Session
+start_gdb_session	Start Gdb Session
+start_rizin_debug_session	Start Rizin Debug Session
+stop_adb_app	Stop Adb App
+stop_build_capture	Stop Build Capture
+trace_android_references	Trace Android References
+trace_application_feature	Trace Application Feature
+trace_call_path	Trace Call Path
+trace_dylib_resolution	Trace Dylib Resolution
+trace_feature	Trace Feature
+trace_javascript_semantics	Trace Javascript Semantics
+trace_native_ui_action	Trace Native Ui Action
+trace_native_values	Trace Native Values
+trace_web_module_imports	Trace Web Module Imports
+trace_web_source_location	Trace Web Source Location
+uninstall_adb_package	Uninstall Adb Package
+unload_frida_script	Unload Frida Script
+unset_bookmark	Unset Bookmark
+update_analysis_settings	Update Analysis Settings
+update_unknown	Update Unknown
+verify_managed_native_boundaries	Verify Managed Native Boundaries
+verify_reconstruction	Verify Reconstruction
+verify_unknown_resolution	Verify Unknown Resolution
+xrefs	Xrefs

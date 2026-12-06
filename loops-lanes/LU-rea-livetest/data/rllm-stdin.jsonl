@@ -1,0 +1,4 @@
+{"action":"mcp_client_connections","inputs":{}}
+{"action":"mcp_client_new","inputs":{}}
+{"action":"mcp_client_save_discover","inputs":{"endpoint":"http://192.168.5.235:18757/mcp","key":"R=3t4rt3D","name":"rea-livetest","access":"true","agent_access":"true"}}
+{"action":"mcp_client_list","inputs":{}}

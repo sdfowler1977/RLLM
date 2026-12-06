@@ -1,0 +1,15 @@
+== tv-a146 [tools/call] HTTP=200 bytes=887
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool device_http_request do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for device_http_request; if using MCP and the catalog may be stale, call tools/list. Correct the listed ...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== tv-a147 [tools/call] HTTP=200 bytes=887
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool device_http_request do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for device_http_request; if using MCP and the catalog may be stale, call tools/list. Correct the listed ...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== tv-a155 [tools/call] HTTP=200 bytes=887
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool device_http_request do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for device_http_request; if using MCP and the catalog may be stale, call tools/list. Correct the listed ...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== tv-ssdp-udp [tools/call] HTTP=200 bytes=410
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"operation_failed\",\"category\":\"operation_failed\",\"message\":\"port must be a number\",\"retryable\":false,\"remediation\":{\"action\":\"port must be a number\"},\"details\":{\"operation\":\"device_udp_exchange\"}}}"}],"isError":true},"jsonrpc":"2.0","id":1004}
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== tv-a146-8002 [tools/call] HTTP=200 bytes=887
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool device_http_request do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for device_http_request; if using MCP and the catalog may be stale, call tools/list. Correct the listed ...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb

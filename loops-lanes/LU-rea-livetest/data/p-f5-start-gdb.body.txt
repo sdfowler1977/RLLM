@@ -1,0 +1,1 @@
+{"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"session_id\":\"03b1a2e1-37a8-49b4-a31b-42a13c9fcd60\",\"mi_version\":\"mi3\"}"}],"structuredContent":{"session_id":"03b1a2e1-37a8-49b4-a31b-42a13c9fcd60","mi_version":"mi3"}},"jsonrpc":"2.0","id":1012}

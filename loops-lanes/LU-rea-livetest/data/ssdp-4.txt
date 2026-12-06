@@ -1,0 +1,20 @@
+Cannot find an overload for "SetSocketOption" and the argument count: "2".
+At C:\Users\Public\RLLM\loops-lanes\LU-rea-livetest\ssdp.ps1:8 char:1
++ $s.SetSocketOption([System.Net.Sockets.SocketOptionName]::DontFragmen ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [], MethodException
+    + FullyQualifiedErrorId : MethodCountCouldNotFindBest
+ 
+Exception setting "ExclusiveAddressUse": "The socket must not be bound or connected."
+At C:\Users\Public\RLLM\loops-lanes\LU-rea-livetest\ssdp.ps1:9 char:1
++ $s.ExclusiveAddressUse = $false
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [], SetValueInvocationException
+    + FullyQualifiedErrorId : ExceptionWhenSetting
+ 
+FROM 192.168.5.155:54980 :: LOCATION: http://192.168.5.155:8080/upnpd/d61e978c73.xml | SERVER: Linux/5.10.60-qnap, UPnP/1.0, Portable SDK for UPnP devices/1.6.22
+FROM 192.168.4.1:1900 :: LOCATION: http://192.168.4.1:1900/igd.xml | SERVER: eeroOS/latest UPnP/1.0 eero/latest
+FROM 192.168.4.44:34596 :: LOCATION: http://192.168.4.44:9197/dmr | SERVER: Samsung-Linux/4.1, UPnP/1.0, Samsung_UPnP_SDK/1.0
+FROM 192.168.4.44:42091 :: LOCATION: http://192.168.4.44:7678/nservice/ | SERVER: Samsung-Linux/4.1, UPnP/1.0, Samsung_UPnP_SDK/1.0
+FROM 192.168.4.34:33847 :: LOCATION: http://192.168.4.34:8008/ssdp/device-desc.xml | SERVER: Linux/4.1.16-mrvl, UPnP/1.0, Portable SDK for UPnP devices/1.6.18
+responses=27 unique=5

@@ -1,0 +1,15 @@
+[
+ {"name":"f3-tcp-tv","method":"tools/call","reqfile":"req-tcp-tv.json"},
+ {"name":"f3-udp-ssdp","method":"tools/call","reqfile":"req-ssdp-rea.json"},
+ {"name":"f3-http-tv","method":"tools/call","params":{"name":"device_http_request","arguments":{"host":"192.168.4.44","port":9197,"method":"GET","path":"/dmr"}}},
+ {"name":"f3-discover-local-8s","method":"tools/call","params":{"name":"discover_local_devices","arguments":{"wait_ms":8000}}},
+ {"name":"f3-discover-usb","method":"tools/call","params":{"name":"discover_usb_devices","arguments":{}}},
+ {"name":"f3-serial","method":"tools/call","params":{"name":"device_serial_exchange","arguments":{"port":"/dev/ttyS0"}}},
+ {"name":"f3-adb-devices","method":"tools/call","params":{"name":"list_adb_devices","arguments":{}}},
+ {"name":"f3-adb-client","method":"tools/call","params":{"name":"inspect_adb_client","arguments":{}}},
+ {"name":"f3-browser-targets","method":"tools/call","params":{"name":"list_browser_targets","arguments":{"cdp_endpoint":"http://127.0.0.1:9222"}}},
+ {"name":"f3-electron-targets","method":"tools/call","params":{"name":"list_electron_targets","arguments":{"cdp_endpoint":"http://192.168.4.44:9197"}}},
+ {"name":"f3-bad-missing-port","method":"tools/call","params":{"name":"device_tcp_exchange","arguments":{"host":"192.168.4.44"}}},
+ {"name":"f3-bad-host","method":"tools/call","params":{"name":"device_tcp_exchange","arguments":{"host":"no.such.host.invalid","port":80}}},
+ {"name":"f3-bad-serial","method":"tools/call","params":{"name":"device_serial_exchange","arguments":{}}}
+]

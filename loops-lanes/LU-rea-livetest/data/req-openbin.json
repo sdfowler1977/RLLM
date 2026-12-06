@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":2002,"method":"tools/call","params":{"name":"open_binary","arguments":{"path":"/bin/ls"}}}

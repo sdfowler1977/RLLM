@@ -1,0 +1,75 @@
+== f5-audit-exposure [tools/call] HTTP=200 bytes=1577760
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"result\":{\"target\":{\"selected_path\":\"/home/shawn\",\"kind\":\"directory\",\"format\":\"directory\",\"sha256\":null},\"checks\":[{\"id\":\"javascript.source_map_sources\",\"status\":\"unknown\",\"severity\":null,\"confidence\":\"inferred\",\"observation\":{\"counts\":{\"embedded\":0,\"witho...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-api-contract [tools/call] HTTP=200 bytes=730
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"operation\":\"inspect_api_contract\",\"report\":\"API contract refused: document is not UTF-8. The API was not called.\",\"source_length\":142312,\"source_sha256\":\"53a9c0557a948069d56f964cf21c7c0854bb2677d9985080369ed1e172161625\",\"examined_bytes\":142312,\"coverage\":\"complete\"}"}],"struc...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-python-pyc [tools/call] HTTP=200 bytes=1075
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"Analysis input is invalid. Check the arguments and try again.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for inspect_python_pyc; if using MCP and the catalog m...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-go-binary [tools/call] HTTP=200 bytes=5256
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"evidence_id\":\"ev_99e0b056f0671d6d748d435938751ae943a5a5386dea88d707d50c0e50dec231\",\"evidence_format\":2,\"subject\":{\"identity\":{\"kind\":\"file\",\"sha256\":\"53a9c0557a948069d56f964cf21c7c0854bb2677d9985080369ed1e172161625\",\"selection\":null,\"format\":\"elf\",\"architecture\":\"x86_6...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-rust-binary [tools/call] HTTP=200 bytes=725
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"operation\":\"inspect_rust_binary\",\"report\":\"The dependency list was not present.\\nThe binary was not executed.\",\"source_length\":142312,\"source_sha256\":\"53a9c0557a948069d56f964cf21c7c0854bb2677d9985080369ed1e172161625\",\"examined_bytes\":142312,\"coverage\":\"complete\"}"}],"structu...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-managed-artifact [tools/call] HTTP=200 bytes=401
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"operation_failed\",\"category\":\"operation_failed\",\"message\":\"not a PE image\",\"retryable\":false,\"remediation\":{\"action\":\"not a PE image\"},\"details\":{\"operation\":\"inspect_managed_artifact\"}}}"}],"isError":true},"jsonrpc":"2.0","id":1006}
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-dwarf-units [tools/call] HTTP=200 bytes=1054
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"operation\":\"inspect_dwarf_units\",\"report\":\"No .debug_info section was in this file. This does not establish that a separate debug file is absent.\\nmax_file_bytes 4194304. examined 142312 of 142312. SHA-256 53a9c0557a948069d56f964cf21c7c0854bb2677d9985080369ed1e172161625.\\n\",\"source_le...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-sqlite [tools/call] HTTP=200 bytes=412
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"operation_failed\",\"category\":\"operation_failed\",\"message\":\"Not a database file.\",\"retryable\":false,\"remediation\":{\"action\":\"Not a database file.\"},\"details\":{\"operation\":\"inspect_sqlite_database\"}}}"}],"isError":true},"jsonrpc":"2.0","id":1008}
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-shortcut [tools/call] HTTP=200 bytes=1056
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"Analysis input is invalid. Check the arguments and try again.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for inspect_windows_shortcut; if using MCP and the cat...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-plist-bad [tools/call] HTTP=200 bytes=468
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"operation_failed\",\"category\":\"operation_failed\",\"message\":\"/no/such/file: No such file or directory (os error 2)\",\"retryable\":false,\"remediation\":{\"action\":\"/no/such/file: No such file or directory (os error 2)\"},\"details\":{\"operation\":\"inspect_plist\"}...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-capture-process [tools/call] HTTP=200 bytes=29984
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"kind\":\"rea.process-scenario\",\"run_id\":\"run-cc54257d227eee18\",\"executable\":\"/bin/true\",\"arguments\":[],\"working_directory\":\"/home/shawn\",\"terminal\":{\"columns\":80,\"rows\":24,\"scrollback\":1000},\"pty\":true,\"pid\":339957,\"output\":{\"text\":\"\",\"bytes\":0,\"truncated\":f...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-start-gdb [tools/call] HTTP=200 bytes=326
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"session_id\":\"03b1a2e1-37a8-49b4-a31b-42a13c9fcd60\",\"mi_version\":\"mi3\"}"}],"structuredContent":{"session_id":"03b1a2e1-37a8-49b4-a31b-42a13c9fcd60","mi_version":"mi3"}},"jsonrpc":"2.0","id":1012}
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-gdb-status-bad [tools/call] HTTP=200 bytes=860
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool gdb_session_status do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for gdb_session_status; if using MCP and the catalog may be stale, call tools/list. Correct the listed fi...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-frida-devices [tools/call] HTTP=200 bytes=698
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"capability_unavailable\",\"category\":\"unsupported_provider\",\"message\":\"This analysis is unavailable for the current target. Choose another analysis or target.\",\"retryable\":false,\"remediation\":{\"action\":\"This analysis is unavailable for the current target. Choos...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-frida-start [tools/call] HTTP=200 bytes=919
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool start_frida_session do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for start_frida_session; if using MCP and the catalog may be stale, call tools/list. Correct the listed ...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-rizin-cmd [tools/call] HTTP=200 bytes=3516
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"evidence_format\":2,\"subject\":{\"identity\":{\"kind\":\"file\",\"sha256\":\"53a9c0557a948069d56f964cf21c7c0854bb2677d9985080369ed1e172161625\",\"format\":\"elf\",\"architecture\":\"x86-64\",\"selection\":null},\"name\":\"ls\",\"local_path\":\"/usr/bin/ls\"},\"provider\":{\"id\":\"rizin\",\"na...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-rizin-status-bad [tools/call] HTTP=200 bytes=892
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool rizin_debug_session_status do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for rizin_debug_session_status; if using MCP and the catalog may be stale, call tools/list. Corre...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-gdb-console-bad [tools/call] HTTP=200 bytes=832
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool gdb_console do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for gdb_console; if using MCP and the catalog may be stale, call tools/list. Correct the listed fields, then ret...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-compare-artifacts [tools/call] HTTP=200 bytes=871
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"Analysis input is invalid. Check the arguments and try again.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for compare_artifacts; if using MCP and the catalog ma...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-versions [tools/call] HTTP=200 bytes=1068
+   {"result":{"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"The arguments for MCP tool compare_application_versions do not match its advertised input schema.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for compare_application_versions; if using MCP and the catalog may be stale, call tools/list. C...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-trace-feature [tools/call] HTTP=200 bytes=7362
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"evidence_id\":\"ev_3ee82dbd4affcebd190e32118fadde0bf5f7ccb681e7c72440098191a8b9e9e1\",\"evidence_format\":2,\"subject\":{\"identity\":{\"kind\":\"file\",\"sha256\":\"53a9c0557a948069d56f964cf21c7c0854bb2677d9985080369ed1e172161625\",\"format\":\"elf\",\"architecture\":\"x86_64\",\"selection\":n...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-trace-call-path [tools/call] HTTP=200 bytes=8144
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"evidence_id\":\"ev_8ba2ab0f7e9c5fa2d594e0c78f686b0dcb1d2bf56a0d5fa80c6572cea3836a92\",\"evidence_format\":2,\"subject\":{\"identity\":{\"kind\":\"file\",\"sha256\":\"53a9c0557a948069d56f964cf21c7c0854bb2677d9985080369ed1e172161625\",\"format\":\"elf\",\"architecture\":\"x86_64\",\"selection\":n...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-list-unknowns [tools/call] HTTP=200 bytes=12124
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"result\":{\"items\":[{\"unknown_id\":\"unk_22be913d3be18ecdb11c1f9784a3c6d7a00514a421c98207b8e315c3109cba46\",\"revision\":1,\"previous_revision_digest\":null,\"scope_digest\":null,\"question\":\"Was filesystem behavior fully observed during capture?\",\"status\":\"open\",\"severity\":\"medium\...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-find-changed [tools/call] HTTP=200 bytes=494
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"operation_failed\",\"category\":\"operation_failed\",\"message\":\"comparisons must contain at least one comparison Evidence item\",\"retryable\":false,\"remediation\":{\"action\":\"comparisons must contain at least one comparison Evidence item\"},\"details\":{\"operation\":...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+== f5-compare-bad [tools/call] HTTP=200 bytes=871
+   {"result":{"_meta":{"provenance":{"untrusted_content":true,"source":"analysis_target"}},"content":[{"type":"text","text":"{\"error\":{\"code\":\"invalid_request\",\"category\":\"invalid_input\",\"message\":\"Analysis input is invalid. Check the arguments and try again.\",\"retryable\":false,\"remediation\":{\"action\":\"Read the declared input schema or CLI usage for compare_artifacts; if using MCP and the catalog ma...
+   HDR: Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb

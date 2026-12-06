@@ -1,0 +1,80 @@
+LU-rea-livetest progress
+START 2026-12-05 ~15:00 local
+r-rules.md SHA256 verified: bb1ff535fae453e8cb8d06e844b026d6b105e2391debd0abfe9c36caaedbb584 (matches brief)
+
+DONE
+- Read brief.md and r-rules.md in full.
+- bodhi MCP reachable: http://192.168.5.235:18757/mcp initialize -> 200, serverInfo rea 6.10.1,
+  protocol 2025-11-25, Mcp-Session-Id issued. capabilities = completions{}, prompts{listChanged},
+  tools{listChanged}. NO resources, NO logging, NO roots capability advertised.
+- data\call.ps1 = single-request HTTP driver; data\batch.ps1 = manifest batch driver
+  (now also supports {"reqfile":"x.json"} entries for hand-written JSON).
+- Step 1 protocol tests all recorded under data\p-*.{body,code,hdr}.txt:
+  * tools/list -> 269 tools (data\tools.json).
+  * prompts/list OK, prompts/get unknown -> -32602, ping OK, notifications/initialized -> 202.
+  * resources/list, resources/templates/list, logging/setLevel, roots/list, completion/complete
+    -> -32601 Method not found.
+  * unknown method -> -32601; unknown tool -> -32602 (custom message).
+  * no Authorization header -> HTTP 401 body "token".
+  * bogus 64-hex Mcp-Session-Id accepted (200); no session header accepted (200).
+- Tool inventory grouped into families; data\tools.names.txt, tools.titles.txt, tools.slim.json.
+- TV TARGET FOUND: Samsung TV is 192.168.4.44.
+  Independent laptop SSDP M-SEARCH (data\ssdp-4.txt, ssdp.ps1) returns
+  "SERVER: Samsung-Linux/4.1, UPnP/1.0, Samsung_UPnP_SDK/1.0" with
+  LOCATION http://192.168.4.44:9197/dmr and http://192.168.4.44:7678/nservice/.
+  bodhi interfaces (per REA) are 192.168.5.235, 100.76.22.36, 172.17.0.1, 192.168.6.37 - the TV
+  is on a different subnet from bodhi; TCP sweep of 192.168.5.0/24 and 192.168.6.0/24 on 8001
+  found nothing (data\lan-sweep-5.txt, lan-sweep-6.txt).
+- REA discover_local_devices(wait_ms 4000) -> response_count 0 over 4 interfaces
+  (data\p-n1-discover-local-devices.body.txt).
+
+DEFECTS CONFIRMED (full SOTA write-up with 4 fix options each in final.txt)
+D1 HIGH  owner_device.rs:642 (http_request) and :663 (endpoint -> tcp_exchange :668,
+   udp_exchange :675) read "port" with text() (owner_device.rs:141-143), which unwraps
+   Json::text() (service.rs:308-314: Ok only for Json::Str, Err for Json::Num). Schemas declare
+   port "type":"integer", so a schema-valid integer arrives as Json::Num -> text()="" ->
+   "port must be a number". A string port fails schema ("expected number, received string").
+   Catch-22 proven (req-y1/y3 integer port fails runtime; req-y4 string port fails schema).
+   number_arg (owner_device.rs:144-146, accepts Num|Str) already exists and is used for
+   timeout_ms :664 and wait_ms :153. device_http_request/tcp/udp are 100% unusable.
+D2 HIGH  mcp_server.rs:2606-2610 pattern_matches requires the regex match to consume the whole
+   string (end == Some(text.len())). Engine honors ^/$ (Pattern::Start :2659/2777, End :2660).
+   device_http_request.path pattern "^/" then only matches the literal "/"; "/mcp","/dmr" fail
+   (req-y2, f3-http-tv). JSON Schema 2020-12 §6.3.2 says pattern is not implicitly anchored.
+   Only this one pattern is start-anchored-only; all other 268 patterns are ^...$ (fullmatch==
+   search), so catalog-wide impact is MEDIUM, but device_http_request is HIGH.
+D3 LOW   mcp_server.rs:289 advertises ("completions", empty_object()) in initialize; dispatch
+   (arms initialize/server-discover/ping/tools-list/prompts-list/prompts-get/tools-call) has no
+   completion/complete arm; catch-all _ => -32601 "Method not found" at mcp_server.rs:318.
+   completion/complete -> -32601 (manifest-01 "completion-get", p-completion-get.body.txt).
+   server/discover result (:2594) advertises only tools+prompts, so the two also disagree.
+D4 MEDIUM elf_note.rs:4 + :10-12: pub fn elf_note(name,kind,size) never branches on kind, so
+   NT_GNU_PROPERTY_TYPE_0 (5) is reported "type 5 ... The note was not decoded." on /usr/bin/ls
+   (sha 53a9c055) and libc.so.6 (sha 8db37cf3). Same inventory-only "not decoded" pattern in
+   sibling modules (elf_section.rs, elf_programs.rs, elf_entry_size.rs, elf_section_span.rs,
+   dyld_info.rs) -> systemic to the inventory-only layer.
+RLLM-D1 HIGH (client defect) network.rs:177 bearer_token trims trailing '=' then requires
+   [A-Za-z0-9-._~+/]; embedded '=' in REA's issued token fails. mcp_bearer_token :215-237 gates
+   at :237; called from harness.rs:676 (mcp_client_save/save_discover). Two-experiment control:
+   real token -> "Invalid MCP bearer token format." at save (rllm-run.out.txt); control token ->
+   saves, connects over HTTP, REA 401 surfaces (rllm-run-ctl.out.txt). RLLM's remote-HTTP MCP
+   machinery works; the charset gate is the defect. REA only accepts the '='-containing token,
+   so the accepted-token intersection is empty: RLLM can never auth to REA as deployed.
+
+SESSION 2 RESULTS (2026-12-05)
+- Family coverage complete: f1 (17 real+4 bad), f2 (12+3), f3/net (23), f4 (14+4), f5 (25),
+  recon (7), protocol (14), uploaded-bytes (2), RLLM client (2 runs). All raw output in data\.
+- f1/f2/f4/f5/recon PASS (truthful; well-shaped typed errors on bad input). f3/net FAIL (D1+D2).
+- Target BOB: TV=192.168.4.44 confirmed Samsung via laptop SSDP banner (Samsung-Linux/4.1).
+  REA discover_local_devices returns 0 (TV on different subnet from bodhi; multicast does not
+  route). MAC OUI + /api/v2/ JSON NOT obtainable through REA (D1/D2 block every device tool).
+- Uploaded bytes: only compare_web_screenshots accepts inline bytes (PNG data_base64). Tested:
+  invalid PNG -> truthful "png chunk crc mismatch"; valid 4x4 red/blue -> truthful diff
+  (mean_absolute_channel_delta 127.5 verified). data\p-shot*.body.txt, byteschk*.ps1.
+- inspect_elf_notes lead CONFIRMED on two binaries (D4).
+- RLLM desktop exe copied to data\RLLM-Desktop.exe (17,007,320 bytes). Do(3) done via stdio
+  driver data\rundrive.ps1. RLLM-D1 found and control-isolated.
+
+DELIVERABLES
+- final.txt written at C:\Users\Public\RLLM\loops-lanes\LU-rea-livetest\final.txt
+- VERDICT: Not Ready

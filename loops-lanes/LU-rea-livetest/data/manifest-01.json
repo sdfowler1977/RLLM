@@ -1,0 +1,16 @@
+[
+ {"name":"res-list","method":"resources/list","params":{}},
+ {"name":"res-tmpl-list","method":"resources/templates/list","params":{}},
+ {"name":"prompts-list","method":"prompts/list","params":{}},
+ {"name":"ping","method":"ping","params":{}},
+ {"name":"unknown-method","method":"rea/does_not_exist","params":{}},
+ {"name":"noauth","method":"ping","params":{},"noauth":true},
+ {"name":"badsess","method":"ping","params":{},"session":"deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"},
+ {"name":"nosess","method":"ping","params":{},"session":""},
+ {"name":"badparams-type","method":"tools/call","params":{"name":"read_bytes","arguments":"not-an-object"}},
+ {"name":"unknown-tool","method":"tools/call","params":{"name":"no_such_tool_xyz","arguments":{}}},
+ {"name":"completion-get","method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"x"},"argument":{"name":"a","value":"b"}}},
+ {"name":"logging-set","method":"logging/setLevel","params":{"level":"debug"}},
+ {"name":"roots-list","method":"roots/list","params":{}},
+ {"name":"prompt-get","method":"prompts/get","params":{"name":"nope"}}
+]

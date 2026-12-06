@@ -1,0 +1,20 @@
+[
+ {"name":"f4-jeb-client","method":"tools/call","params":{"name":"inspect_jeb_client","arguments":{}}},
+ {"name":"f4-apktool-client","method":"tools/call","params":{"name":"inspect_apktool_client","arguments":{}}},
+ {"name":"f4-pcap-client","method":"tools/call","params":{"name":"inspect_pcap_client","arguments":{}}},
+ {"name":"f4-signature","method":"tools/call","params":{"name":"inspect_signature","arguments":{}}},
+ {"name":"f4-analysis-settings","method":"tools/call","params":{"name":"inspect_analysis_settings","arguments":{}}},
+ {"name":"f4-artifact","method":"tools/call","params":{"name":"inspect_artifact","arguments":{}}},
+ {"name":"f4-evidence-bundle","method":"tools/call","params":{"name":"get_evidence_bundle","arguments":{"limit":3}}},
+ {"name":"f4-search-guidance","method":"tools/call","params":{"name":"search_guidance","arguments":{"query":"elf"}}},
+ {"name":"f4-read-guidance","method":"tools/call","params":{"name":"read_guidance_section","arguments":{"locator":"elf"}}},
+ {"name":"f4-guided-workflows","method":"tools/call","params":{"name":"guided_workflows","arguments":{"action":"list"}}},
+ {"name":"f4-cutter-sessions","method":"tools/call","params":{"name":"list_cutter_sessions","arguments":{}}},
+ {"name":"f4-jeb-units","method":"tools/call","params":{"name":"list_jeb_units","arguments":{}}},
+ {"name":"f4-ib-builder","method":"tools/call","params":{"name":"decode_interface_builder","arguments":{}}},
+ {"name":"f4-objdump-sections","method":"tools/call","params":{"name":"inspect_with_objdump","arguments":{"operation":"section_headers","path":"/usr/bin/ls","detail":"summary"}}},
+ {"name":"f4-bad-guidance","method":"tools/call","params":{"name":"search_guidance","arguments":{}}},
+ {"name":"f4-bad-workflow","method":"tools/call","params":{"name":"guided_workflows","arguments":{"action":"no_such_workflow"}}},
+ {"name":"f4-hardening-nopath","method":"tools/call","params":{"name":"inspect_binary_hardening","arguments":{}}},
+ {"name":"f4-entropy-nopath","method":"tools/call","params":{"name":"inspect_byte_entropy","arguments":{}}}
+]

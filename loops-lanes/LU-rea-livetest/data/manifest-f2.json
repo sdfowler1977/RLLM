@@ -1,0 +1,17 @@
+[
+ {"name":"f2-elfhdr","method":"tools/call","reqfile":"req-elfhdr.json"},
+ {"name":"f2-elf-notes","method":"tools/call","params":{"name":"inspect_elf_notes","arguments":{"path":"/usr/bin/ls"}}},
+ {"name":"f2-elf-deps","method":"tools/call","params":{"name":"inspect_elf_dependencies","arguments":{"path":"/usr/bin/ls"}}},
+ {"name":"f2-elf-debuglink","method":"tools/call","params":{"name":"inspect_elf_debug_link","arguments":{"path":"/usr/bin/ls"}}},
+ {"name":"f2-elf-unwind","method":"tools/call","params":{"name":"inspect_elf_unwind_ranges","arguments":{"path":"/usr/bin/ls"}}},
+ {"name":"f2-elf-notes-libc","method":"tools/call","params":{"name":"inspect_elf_notes","arguments":{"path":"/usr/lib/x86_64-linux-gnu/libc.so.6"}}},
+ {"name":"f2-native-exports","method":"tools/call","params":{"name":"inspect_native_exports","arguments":{"path":"/usr/bin/ls"}}},
+ {"name":"f2-hardening","method":"tools/call","params":{"name":"inspect_binary_hardening","arguments":{"path":"/usr/bin/ls"}}},
+ {"name":"f2-byte-entropy","method":"tools/call","params":{"name":"inspect_byte_entropy","arguments":{"path":"/usr/bin/ls"}}},
+ {"name":"f2-macho","method":"tools/call","params":{"name":"inspect_macho","arguments":{}}},
+ {"name":"f2-pe-imports-on-elf","method":"tools/call","params":{"name":"inspect_pe_imports","arguments":{"path":"/usr/bin/ls"}}},
+ {"name":"f2-objdump","method":"tools/call","params":{"name":"inspect_with_objdump","arguments":{"operation":"sections","path":"/usr/bin/ls"}}},
+ {"name":"f2-bad-path","method":"tools/call","params":{"name":"inspect_elf_notes","arguments":{"path":"/no/such/file"}}},
+ {"name":"f2-bad-type","method":"tools/call","params":{"name":"inspect_elf_notes","arguments":{"path":42}}},
+ {"name":"f2-missing-path","method":"tools/call","params":{"name":"inspect_elf_notes","arguments":{}}}
+]

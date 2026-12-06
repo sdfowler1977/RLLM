@@ -1,0 +1,12 @@
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-cache
+Access-Control-Allow-Origin: http://127.0.0.1
+Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID
+Access-Control-Expose-Headers: Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method
+Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS
+Mcp-Session-Id: 6e742cf2d80f6d54f4d5fe0f3ade5706fed827f78cfe5a137baaaad4a2978abb
+MCP-Protocol-Version: 2025-11-25
+Content-Length: 1762
+Connection: close
+

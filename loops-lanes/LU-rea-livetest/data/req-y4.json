@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":2104,"method":"tools/call","params":{"name":"device_udp_exchange","arguments":{"host":"239.255.255.250","port":"1900","timeout_ms":4000}}}

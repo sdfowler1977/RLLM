@@ -1,0 +1,37 @@
+﻿inspect_native_data_type	address	{"type":"string","minLength":1}
+inspect_native_instruction	address	{"type":"string","minLength":1}
+resolve_native_call_targets	address	{"type":"string","minLength":1}
+address_name	address	{"type":"string","minLength":1}
+comment	address	{"type":"string","minLength":1}
+goto_address	address	{"type":"string","minLength":1}
+inline_comment	address	{"type":"string","minLength":1}
+list_names	address	{"type":"string","minLength":1}
+list_strings	address	{"type":"string","minLength":1}
+next_address	address	{"type":"string","minLength":1}
+prev_address	address	{"type":"string","minLength":1}
+read_bytes	address	{"type":"string","minLength":1}
+address_to_file_offset	address	{"type":"string","minLength":1}
+resolve_containing_procedure	address	{"type":"string","minLength":1}
+set_address_name	address	{"type":"string","minLength":1}
+set_bookmark	address	{"type":"string","minLength":1}
+set_comment	address	{"type":"string","minLength":1}
+set_inline_comment	address	{"type":"string","minLength":1}
+unset_bookmark	address	{"type":"string","minLength":1}
+xrefs	address	{"type":"string","minLength":1}
+get_call_graph	address	{"type":"string"}
+list_browser_targets	cdp_endpoint	{"type":"string","minLength":1}
+inspect_web_page	cdp_endpoint	{"type":"string","minLength":1}
+analyze_web_bundle	cdp_endpoint	{"type":"string","description":"Literal loopback CDP endpoint: http://127.0.0.1:PORT, or ws://127.0.0.1:PORT/devtools/browser/ID."}
+observe_web_session	cdp_endpoint	{"type":"string","minLength":1}
+discover_webmcp_tools	cdp_endpoint	{"type":"string","minLength":1}
+capture_web_screenshot	cdp_endpoint	{"type":"string","minLength":1}
+observe_web_execution	cdp_endpoint	{"type":"string","minLength":1}
+inspect_web_event_listeners	cdp_endpoint	{"type":"string","minLength":1}
+list_electron_targets	cdp_endpoint	{"type":"string","minLength":1}
+inspect_electron_page	cdp_endpoint	{"type":"string","minLength":1}
+record_build_consent	url	{"type":"string"}
+inspect_address_context	address	{"type":"string","minLength":1}
+device_http_request	host	{"type":"string","minLength":1}
+device_tcp_exchange	host	{"type":"string","minLength":1}
+device_udp_exchange	host	{"type":"string","minLength":1}
+

@@ -1,0 +1,5 @@
+﻿HTTP 200
+Content-Type: application/json
+Mcp-Session-Id: 535d5ba3ecb5b81e035c1ff656c9e2aa86bca34ddb51b6d1ae37bfbedfba280f
+
+{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}

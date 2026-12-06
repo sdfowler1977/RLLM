@@ -1,0 +1,4 @@
+[
+ {"name":"x-udp","method":"tools/call","reqfile":"req-udp.json"},
+ {"name":"x-openbin","method":"tools/call","reqfile":"req-openbin.json"}
+]

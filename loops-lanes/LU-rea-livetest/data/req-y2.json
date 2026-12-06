@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":2102,"method":"tools/call","params":{"name":"device_http_request","arguments":{"host":"127.0.0.1","port":18757,"method":"GET","path":"/mcp"}}}

@@ -1,0 +1,9 @@
+[
+ {"name":"r1-openbin","method":"tools/call","params":{"name":"open_binary","arguments":{"path":"/usr/bin/ls"}}},
+ {"name":"r2-binary-session","method":"tools/call","params":{"name":"binary_session","arguments":{}}},
+ {"name":"r3-binary-overview","method":"tools/call","params":{"name":"binary_overview","arguments":{}}},
+ {"name":"r4-current-document","method":"tools/call","params":{"name":"current_document","arguments":{}}},
+ {"name":"r5-list-segments","method":"tools/call","params":{"name":"list_segments","arguments":{}}},
+ {"name":"r6-list-procedures","method":"tools/call","params":{"name":"list_procedures","arguments":{"detail":false}}},
+ {"name":"r7-current-address","method":"tools/call","params":{"name":"current_address","arguments":{}}}
+]

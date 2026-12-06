@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":4001,"method":"tools/call","params":{"name":"device_tcp_exchange","arguments":{"host":"192.168.4.44","port":9197,"payload":"GET /dmr HTTP/1.1\r\nHost: 192.168.4.44\r\nConnection: close\r\n\r\n","timeout_ms":5000}}}

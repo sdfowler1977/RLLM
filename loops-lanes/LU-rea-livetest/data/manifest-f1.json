@@ -1,0 +1,23 @@
+[
+ {"name":"f1-list-procedures","method":"tools/call","params":{"name":"list_procedures","arguments":{}}},
+ {"name":"f1-list-names","method":"tools/call","params":{"name":"list_names","arguments":{}}},
+ {"name":"f1-list-strings","method":"tools/call","params":{"name":"list_strings","arguments":{}}},
+ {"name":"f1-list-bookmarks","method":"tools/call","params":{"name":"list_bookmarks","arguments":{}}},
+ {"name":"f1-list-architectures","method":"tools/call","params":{"name":"list_architectures","arguments":{}}},
+ {"name":"f1-list-documents","method":"tools/call","params":{"name":"list_documents","arguments":{}}},
+ {"name":"f1-search-strings","method":"tools/call","params":{"name":"search_strings","arguments":{"pattern":"GLIBC"}}},
+ {"name":"f1-search-bytes","method":"tools/call","params":{"name":"search_bytes","arguments":{"pattern":"45 4c 46"}}},
+ {"name":"f1-search-procedures","method":"tools/call","params":{"name":"search_procedures","arguments":{"pattern":"main"}}},
+ {"name":"f1-xrefs","method":"tools/call","params":{"name":"xrefs","arguments":{}}},
+ {"name":"f1-goto-address","method":"tools/call","params":{"name":"goto_address","arguments":{"address":"0x6d30"}}},
+ {"name":"f1-read-bytes","method":"tools/call","params":{"name":"read_bytes","arguments":{"address":"0x0","length":16}}},
+ {"name":"f1-addr2off","method":"tools/call","params":{"name":"address_to_file_offset","arguments":{"address":"0x1000"}}},
+ {"name":"f1-next-address","method":"tools/call","params":{"name":"next_address","arguments":{}}},
+ {"name":"f1-call-graph","method":"tools/call","params":{"name":"get_call_graph","arguments":{"address":"0x6d30"}}},
+ {"name":"f1-address-context","method":"tools/call","params":{"name":"inspect_address_context","arguments":{"address":"0x6d30"}}},
+ {"name":"f1-current-procedure","method":"tools/call","params":{"name":"current_procedure","arguments":{}}},
+ {"name":"f1-bad-type","method":"tools/call","params":{"name":"read_bytes","arguments":{"address":12345}}},
+ {"name":"f1-bad-address","method":"tools/call","params":{"name":"goto_address","arguments":{"address":"not-an-address"}}},
+ {"name":"f1-bad-document","method":"tools/call","params":{"name":"list_names","arguments":{"document":"no_such_doc"}}},
+ {"name":"f1-missing-arg","method":"tools/call","params":{"name":"search_strings","arguments":{}}}
+]

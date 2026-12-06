@@ -1,0 +1,3 @@
+[
+ {"name":"n1-discover-local-devices","method":"tools/call","params":{"name":"discover_local_devices","arguments":{"wait_ms":4000}}}
+]
