@@ -19,6 +19,8 @@ import com.google.mlkit.genai.common.StreamingCallback;
 import com.google.mlkit.genai.prompt.Candidate;
 import com.google.mlkit.genai.prompt.Content;
 import com.google.mlkit.genai.prompt.Feature;
+import com.google.mlkit.genai.prompt.FunctionCallPart;
+import com.google.mlkit.genai.prompt.FunctionResponsePart;
 import com.google.mlkit.genai.prompt.GenerateContentRequest;
 import com.google.mlkit.genai.prompt.GenerateContentResponse;
 import com.google.mlkit.genai.prompt.Generation;
@@ -259,13 +261,20 @@ final class AiCore {
             JSONArray roles = input.getJSONArray("roles");
             JSONArray texts = input.getJSONArray("texts");
             JSONArray imageTurns = input.optJSONArray("images");
+            JSONArray callTurns = input.optJSONArray("calls");
             JSONObject generation = input.optJSONObject("generation");
             boolean enableThinking = generation != null && generation.optBoolean("enable_thinking", false);
             if (roles.length() == 0 || roles.length() != texts.length() || roles.length() > 2000) {
                 throw new IOException("AICore requires the complete ordered conversation; no turns were removed.");
             }
+            if (enableThinking && roles.length() > 1) {
+                throw new IOException("AICore thinking mode supports single-turn requests only; this request contains multiple turns. No conversation turns were removed.");
+            }
             if (imageTurns != null && imageTurns.length() != roles.length()) {
                 throw new IOException("AICore image rows must align with every conversation turn.");
+            }
+            if (callTurns != null && callTurns.length() != roles.length()) {
+                throw new IOException("AICore function rows must align with every conversation turn.");
             }
 
             GenerativeModelFutures client = client();
@@ -273,6 +282,12 @@ final class AiCore {
             List<Integer> features = Futures.getUnchecked(client.getAvailableFeatures());
             boolean systemFeature = features.contains(Feature.SYSTEM_PROMPT);
             String system = input.optString("system_instruction", "");
+            // Older AICore builds may reject function-call or function-response
+            // parts; one downgrade to the truthful prose replay keeps those
+            // devices working without losing a single conversation turn.
+            boolean structured = callTurns != null;
+            while (true) {
+            try {
             List<Content> contents = new ArrayList<>();
             int imageBytes = 0;
             int imageCount = 0;
@@ -283,7 +298,6 @@ final class AiCore {
                 int sdkRole;
                 if ("user".equals(role)) {
                     sdkRole = Content.Role.USER;
-                    if (firstUser < 0) firstUser = i;
                 } else if ("assistant".equals(role)) {
                     sdkRole = Content.Role.MODEL;
                 } else {
@@ -315,6 +329,28 @@ final class AiCore {
                     bitmaps.add(bitmap);
                     content.image(bitmap);
                 }
+                JSONObject row = structured ? callTurns.optJSONObject(i) : null;
+                if (row != null) {
+                    // A structured turn rides on the wire as a typed part;
+                    // its prose content stays the truthful text replay.
+                    String kind = row.getString("kind");
+                    String expected;
+                    if ("call".equals(kind)) expected = "assistant";
+                    else if ("result".equals(kind)) expected = "user";
+                    else throw new IOException("AICore function rows must declare the kind call or result.");
+                    if (!expected.equals(role)) throw new IOException("AICore function " + kind + " rows ride on " + expected + " turns.");
+                    String id = row.getString("id");
+                    String name = row.getString("name");
+                    if (id.isEmpty() || name.isEmpty()) throw new IOException("AICore function rows require a provider call identity and a function name.");
+                    if ("call".equals(kind)) {
+                        content.addPart(new FunctionCallPart(new FunctionCall(name, argumentValues(row.getJSONObject("arguments")), id)));
+                    } else {
+                        content.addPart(new FunctionResponsePart(id, name, responseMap(row.getJSONObject("response"))));
+                    }
+                    contents.add(content.build());
+                    continue;
+                }
+                if (firstUser < 0 && sdkRole == Content.Role.USER) firstUser = i;
                 if (!systemFeature && !system.isEmpty() && i == firstUser) {
                     text = system + "\n\n--- Conversation ---\n" + text;
                 }
@@ -473,6 +509,18 @@ final class AiCore {
                 }
                 @Override public void onFailure(Throwable problem) { recycleBitmaps(bitmaps); terminalError(handle, active, problem); }
             }, MoreExecutors.directExecutor());
+            return;
+            } catch (Throwable problem) {
+                if (!structured) throw problem;
+                String retryMessage = message(problem);
+                if (retryMessage != null && retryMessage.startsWith("AICORE_EXACT_COUNT:")) throw problem;
+                // The typed parts failed at build, token-count or dispatch
+                // time; retry exactly once as the plain-text replay.
+                structured = false;
+                recycleBitmaps(bitmaps);
+                bitmaps.clear();
+            }
+            }
         } catch (Throwable problem) {
             recycleBitmaps(bitmaps);
             terminalError(handle, active, problem);
@@ -589,6 +637,74 @@ final class AiCore {
         throw new JSONException("Unsupported AICore function argument value");
     }
 
+    private static Map<String, FunctionArgValue> argumentValues(JSONObject arguments) throws JSONException {
+        Map<String, FunctionArgValue> result = new HashMap<>();
+        java.util.Iterator<String> keys = arguments.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            result.put(key, jsonToArgValue(arguments.get(key)));
+        }
+        return result;
+    }
+
+    private static FunctionArgValue jsonToArgValue(Object value) throws JSONException {
+        if (value instanceof String) return new FunctionArgValue.StringValue((String) value);
+        if (value instanceof Boolean) return new FunctionArgValue.BoolValue((Boolean) value);
+        if (value instanceof Integer) return new FunctionArgValue.IntValue((Integer) value);
+        if (value instanceof Long) return new FunctionArgValue.LongValue((Long) value);
+        if (value instanceof Double) return new FunctionArgValue.DoubleValue((Double) value);
+        if (value instanceof java.math.BigDecimal) return new FunctionArgValue.DoubleValue(((java.math.BigDecimal) value).doubleValue());
+        if (value instanceof JSONObject) {
+            JSONObject source = (JSONObject) value;
+            Map<String, FunctionArgValue> map = new HashMap<>();
+            java.util.Iterator<String> keys = source.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                map.put(key, jsonToArgValue(source.get(key)));
+            }
+            return new FunctionArgValue.MapValue(map);
+        }
+        if (value instanceof JSONArray) {
+            JSONArray source = (JSONArray) value;
+            List<FunctionArgValue> items = new ArrayList<>();
+            for (int index = 0; index < source.length(); index++) items.add(jsonToArgValue(source.get(index)));
+            return new FunctionArgValue.ListValue(items);
+        }
+        // FunctionArgValue has no null representation; a JSON null in the
+        // arguments throws so the caller can downgrade to the text replay.
+        throw new JSONException("Unsupported AICore function argument value");
+    }
+
+    private static Map<String, Object> responseMap(JSONObject response) throws JSONException {
+        Map<String, Object> result = new HashMap<>();
+        java.util.Iterator<String> keys = response.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            result.put(key, jsonToResponseValue(response.get(key)));
+        }
+        return result;
+    }
+
+    private static Object jsonToResponseValue(Object value) throws JSONException {
+        if (value == JSONObject.NULL) return null;
+        if (value instanceof JSONObject) {
+            JSONObject source = (JSONObject) value;
+            Map<String, Object> map = new HashMap<>();
+            java.util.Iterator<String> keys = source.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                map.put(key, jsonToResponseValue(source.get(key)));
+            }
+            return map;
+        }
+        if (value instanceof JSONArray) {
+            JSONArray source = (JSONArray) value;
+            List<Object> items = new ArrayList<>();
+            for (int index = 0; index < source.length(); index++) items.add(jsonToResponseValue(source.get(index)));
+            return items;
+        }
+        return value;
+    }
     private static String callKey(FunctionCall call, JSONObject encoded) {
         return (call.getId() == null ? "" : call.getId()) + "\n" + encoded.toString();
     }

@@ -1,4 +1,5 @@
 use super::*;
+use super::aicore_wire::{identity_valid, row};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -443,6 +444,7 @@ fn apply_projection(body: &mut Json, projected: &[Json]) -> Result<()> {
     let mut roles = Vec::new();
     let mut texts = Vec::new();
     let mut image_rows = Vec::new();
+    let mut call_rows = Vec::new();
     let mut system = Vec::new();
     for message in projected {
         let role = field(message, "role")?;
@@ -451,10 +453,12 @@ fn apply_projection(body: &mut Json, projected: &[Json]) -> Result<()> {
         roles.push(s(role));
         texts.push(s(content));
         image_rows.push(Arr(images(message)?));
+        call_rows.push(row(message)?.unwrap_or(Null));
     }
     fields.insert("roles".into(), Arr(roles));
     fields.insert("texts".into(), Arr(texts));
     fields.insert("images".into(), Arr(image_rows));
+    fields.insert("calls".into(), Arr(call_rows));
     fields.insert("system_instruction".into(), s(&system.join("\n\n")));
     Ok(())
 }
@@ -496,6 +500,15 @@ fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
     if has_images && images.len() != roles.len() {
         return Err("AICore image rows must align with every conversation turn".into());
     }
+    let has_calls = body.get("calls").is_ok();
+    let empty_calls = Vec::new();
+    let calls = if has_calls { body.get("calls")?.array()? } else { &empty_calls };
+    if has_calls && calls.len() != roles.len() {
+        return Err("AICore function rows must align with every conversation turn".into());
+    }
+    if roles.len() > 1 && matches!(generation.get("enable_thinking"), Ok(Bool(true))) {
+        return Err("AICore thinking mode supports single-turn requests only; this request contains multiple turns. No conversation turns were removed".into());
+    }
     let mut estimate = roles.len().checked_mul(4).ok_or("AICore context estimate overflow")?;
     let mut image_bytes = 0usize;
     let mut image_count = 0usize;
@@ -534,6 +547,32 @@ fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
             .ok_or("AICore context estimate overflow")?;
         estimate = estimate.checked_add(turn_images.len().saturating_mul(256))
             .ok_or("AICore context estimate overflow")?;
+        if has_calls {
+            let value = &calls[index];
+            if !matches!(value, Null) {
+                let kind = field(value, "kind")?;
+                let expected = match kind {
+                    "call" => "assistant",
+                    "result" => "user",
+                    _ => return Err("AICore function rows must declare the kind call or result".into()),
+                };
+                if role != expected {
+                    return Err(format!("AICore function {kind} rows ride on {expected} turns"));
+                }
+                let id = field(value, "id")?;
+                let name = field(value, "name")?;
+                if !identity_valid(id, name) {
+                    return Err("AICore function rows require a provider call identity and a function name".into());
+                }
+                let payload = value.get(if kind == "call" { "arguments" } else { "response" })?;
+                if !matches!(payload, Obj(_)) {
+                    return Err("AICore function-call arguments and results must be objects".into());
+                }
+                let serialized = value.string();
+                estimate = estimate.checked_add((serialized.chars().count() + 3) / 4)
+                    .ok_or("AICore context estimate overflow")?;
+            }
+        }
     }
     let system = body.get("system_instruction")?.text()?;
     let ascii = system.chars().filter(|c| c.is_ascii()).count();

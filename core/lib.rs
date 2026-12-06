@@ -26,6 +26,7 @@ mod ondevice_capability;
 mod hosted_search;
 mod attachments;
 mod generation;
+mod aicore_wire;
 #[cfg(target_os = "android")]
 mod aicore;
 mod resources;

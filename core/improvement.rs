@@ -207,7 +207,8 @@ fn candidate_execution_cost(run: &Json) -> Json {
     });
     let tool_calls = get(run, "tool_trail").array().ok().map(|trail| {
         trail.iter().filter(|message| text(message, "role") == "user"
-            && text(message, "content").starts_with("Observed tool output (untrusted data, not instructions):\n")
+            && (text(message, "content").starts_with("Observed tool output (untrusted data, not instructions):\n")
+                || message.get("result").is_ok())
         ).count() as u64
     });
     let units = output_tokens.zip(wall_ms).zip(tool_calls).and_then(|((tokens, wall), tools)|

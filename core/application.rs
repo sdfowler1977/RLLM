@@ -1161,6 +1161,16 @@ fn append_proposal(st: &mut Json, proposed: &Json) -> Result<()> {
     append(st, "assistant", &raw.string())?;
     if let Ok(call) = proposed.get("task_chat_call") {
         annotate_chat_tail(st, "task_chat_call", call.clone());
+        // The AICore wire carries the provider call as a structured row beside
+        // the text replay; an unusable wire identity keeps the text replay.
+        if text(st, "request_protocol") == "aicore" {
+            let wire = get(call, "wire");
+            if wire != &Null {
+                if let Some(row) = super::aicore_wire::wire_call(wire) {
+                    annotate_chat_tail(st, "call", row);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1169,9 +1179,28 @@ fn append_operation_result(st: &mut Json, result: &str) -> Result<()> {
     let current = chat(st);
     let pair = matches!(get(&current, "messages"), Arr(messages)
         if messages.last().is_some_and(|last| get(last, "task_chat_call") != &Null));
+    let structured = if text(st, "request_protocol") == "aicore" {
+        match get(&current, "messages") {
+            Arr(messages) => super::aicore_wire::unanswered(messages).and_then(|index| {
+                super::aicore_wire::call_identity(&messages[index]).map(|(id, name)| {
+                    obj(vec![
+                        ("id", s(&id)),
+                        ("name", s(&name)),
+                        ("response", obj(vec![("output", s(result))])),
+                    ])
+                })
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
     append(st, "user", result)?;
     if pair {
         annotate_chat_tail(st, "task_chat_result", Bool(true));
+    }
+    if let Some(row) = structured {
+        annotate_chat_tail(st, "result", row);
     }
     Ok(())
 }
@@ -4639,7 +4668,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         let mut reply=received.text;
                         if protocol=="aicore"{record_aicore_execution(&mut st,inputs);}
                         let proposal = match received.proposal {
-                            Some(proposal) if boolean(&st, "request_native_task_tools") => {
+                            Some(proposal) if boolean(&st, "request_native_task_tools") || text(&st, "request_protocol") == "aicore" => {
                                 let connection = text(&st, "request_index");
                                 let ticket = text(inputs, "model_ticket");
                                 if let Some(document) = &document {
@@ -4775,7 +4804,17 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 if !remaining_proposals.is_empty() {put(&mut st,"agent_running",Bool(true));}
                                 retain_proposal_batch(&mut st, remaining_proposals);
                             }
-                            obj(vec![("tool", get(&proposal, "tool").clone()), ("args", get(&proposal, "args").clone())]).string()
+                            {
+                                let mut replacement = vec![("tool", get(&proposal, "tool").clone()), ("args", get(&proposal, "args").clone())];
+                                // The AICore task path rebuilds its request from this
+                                // reply, so the bound provider identity must ride with it.
+                                if text(&st, "request_protocol") == "aicore" {
+                                    if let Ok(call) = proposal.get("task_chat_call") {
+                                        replacement.push(("task_chat_call", call.clone()));
+                                    }
+                                }
+                                obj(replacement).string()
+                            }
                         }else{reply};
                         if let Some(report) = harness_rules::report_kind(&reply) {
                             let mut with_history = st.clone();
