@@ -17,7 +17,7 @@ fn investigation_preferences(st:&Json)->Json {
 fn choice(key:&str,label:&str,value:&str,options:Vec<Json>)->Json{let mut f=field_ui(key,label,value,"choice");put(&mut f,"options",Arr(options));f}
 fn option(label:&str,value:&str)->Json{obj(vec![("label",s(label)),("value",s(value))])}
 fn connections(st:&Json,inherit:bool)->Vec<Json>{connections_for(st,inherit,None)}
-fn connections_for(st:&Json,inherit:bool,role:Option<&str>)->Vec<Json>{let mut list=vec![];if inherit{list.push(option("Inherit chat connection","primary"));}for(i,p)in array(st,"profiles").iter().enumerate(){if text(p,"protocol")=="aicore"&&(!cfg!(target_os="android")||text(st,"aicore_status")!="AVAILABLE"){continue;}if role.is_some_and(|r|!super::provider::allows(p,r)){continue;}list.push(option(&format!("{} · {}",text(p,"name"),text(p,"model")),&i.to_string()));}list}
+fn connections_for(st:&Json,inherit:bool,role:Option<&str>)->Vec<Json>{let mut list=vec![];if inherit{list.push(option("Inherit chat connection","primary"));}for(i,p)in array(st,"profiles").iter().enumerate(){if text(p,"protocol")=="aicore"&&!super::ondevice_capability::runnable(super::ondevice_capability::AICORE){continue;}if role.is_some_and(|r|!super::provider::allows(p,r)){continue;}list.push(option(&format!("{} · {}",text(p,"name"),text(p,"model")),&i.to_string()));}list}
 /// A saved agent profile names one connection. "primary" and a blank value are unbound.
 pub(super) fn agent_connection(agent:&Json)->Option<usize>{let model=text(agent,"model");if model.is_empty()||model=="primary"{None}else{model.parse().ok()}}
 /// The chat's explicit connection, otherwise the selected profile's own LLM.
@@ -505,9 +505,10 @@ pub(super) fn route(st: &Json, role: &str) -> Result<usize> {
     Ok(index)
 }
 pub(super) fn connection_form(st:&Json)->Json{
- let e=get(st,"edit");let ondevice=cfg!(target_os="android")&&text(e,"protocol")=="aicore";let aicore_available=cfg!(target_os="android")&&text(st,"aicore_status")=="AVAILABLE";
- let mut formats=vec![option("Chat completions","chat"),option("Local chat","local"),option("Messages","messages"),option("Content","content")];if aicore_available{formats.push(option("AICore (On-Device)","aicore"));}
- let mut fields=if ondevice{vec![field_ui("name","Connection name (optional)",&text(e,"name"),"text"),field_ui("model","Model name","Gemini Nano","readonly"),choice("protocol","API type",&text(e,"protocol"),formats)]}else{vec![field_ui("name","Connection name (optional)",&text(e,"name"),"text"),field_ui("endpoint","API URL — http:// or https://",&text(e,"endpoint"),"uri"),field_ui("model","Model name",&text(e,"model"),"text"),field_ui("key","API key (optional)",&text(e,"key"),"secret"),choice("protocol","API type",&text(e,"protocol"),formats)]};
+ let e=get(st,"edit");let ondevice=text(e,"protocol")=="aicore";let aicore_available=super::ondevice_capability::runnable(super::ondevice_capability::AICORE);
+ let mut formats=vec![option("Chat completions","chat"),option("Local chat","local"),option("Messages","messages"),option("Content","content")];if ondevice||aicore_available{formats.push(option("AICore (On-Device)","aicore"));}
+ let model=super::ondevice_capability::model(super::ondevice_capability::AICORE);
+ let mut fields=if ondevice{vec![field_ui("name","Connection name (optional)",&text(e,"name"),"text"),field_ui("model","Model name",&model,"readonly"),choice("protocol","API type",&text(e,"protocol"),formats)]}else{vec![field_ui("name","Connection name (optional)",&text(e,"name"),"text"),field_ui("endpoint","API URL — http:// or https://",&text(e,"endpoint"),"uri"),field_ui("model","Model name",&text(e,"model"),"text"),field_ui("key","API key (optional)",&text(e,"key"),"secret"),choice("protocol","API type",&text(e,"protocol"),formats)]};
  if !ondevice{
   fields.push(choice("agent_role","Use this model as",super::provider::agent_role(e),vec![option("Primary agent or sub-agent","both"),option("Primary agent only","primary"),option("Sub-agent only","subagent")]));
   fields.push(field_ui("streams","Maximum streams at once (1–64)",&super::provider::streams(e).to_string(),"number"));

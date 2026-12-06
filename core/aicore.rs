@@ -2,18 +2,13 @@ use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 pub const MAX_CALLBACK_UTF16_UNITS: usize = 128 * 1024;
 const MAX_HANDLES: usize = 16;
-const MAX_REQUEST_BYTES: usize = 256 * 1024;
-// Raw image bytes use a 128 KiB budget. Base64 is about 171 KiB, leaving room
-// for text and tools under the existing 256 KiB serialized request ceiling.
-const MAX_IMAGE_BYTES: usize = 128 * 1024;
-const MAX_IMAGES: usize = 10;
 const MAX_QUEUE_PER_HANDLE: usize = 512 * 1024;
 const MAX_QUEUE_TOTAL: usize = 2 * 1024 * 1024;
 const ERROR_RESERVE: usize = MAX_HANDLES * 64;
-const MAX_CONTEXT_ESTIMATE: usize = 3000;
 const CHUNK: i32 = 0;
 const COMPLETE: i32 = 1;
 const ERROR: i32 = 2;
@@ -24,6 +19,11 @@ const DOWNLOAD_DONE: i32 = 6;
 const WARMUP_DONE: i32 = 7;
 const THOUGHT: i32 = 8;
 
+/// The bounds of this provider, read from its measured capability record.
+fn limits() -> ondevice_capability::Limits {
+    ondevice_capability::limits(ondevice_capability::AICORE)
+}
+
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static CALLBACKS: OnceLock<Mutex<Callbacks>> = OnceLock::new();
 const QUEUE_LIMIT_ERROR: &str = "AICore callback queue exceeded its bounded memory limit";
@@ -33,8 +33,8 @@ pub fn images(message: &Json) -> Result<Vec<Json>> {
         Ok(value) => value.array()?,
         Err(_) => return Ok(Vec::new()),
     };
-    if list.len() > MAX_IMAGES {
-        return Err("AICore accepts at most ten images in one replay".into());
+    if list.len() > limits().max_images {
+        return Err(format!("AICore accepts at most {} images in one replay", limits().max_images).into());
     }
     if !list.is_empty() && field(message, "role")? != "user" {
         return Err("AICore images may only be attached to user turns".into());
@@ -49,16 +49,16 @@ pub fn encoded_bytes(messages: &[Json]) -> Result<usize> {
     for message in messages {
         for image in images(message)? {
             image_count = image_count.checked_add(1).ok_or("AICore image count overflow")?;
-            if image_count > MAX_IMAGES {
-                return Err("AICore accepts at most ten images in one replay".into());
+            if image_count > limits().max_images {
+                return Err(format!("AICore accepts at most {} images in one replay", limits().max_images).into());
             }
             let bytes = match image.get("bytes")? {
                 Num(value) => value.parse::<usize>().map_err(|_| "Invalid AICore image byte count")?,
                 _ => return Err("Invalid AICore image byte count".into()),
             };
             image_bytes = image_bytes.checked_add(bytes).ok_or("AICore image byte count overflow")?;
-            if image_bytes > MAX_IMAGE_BYTES {
-                return Err("AICore images exceed the 128 KiB raw image budget; reduce image size or remove images".into());
+            if image_bytes > limits().max_image_bytes {
+                return Err(format!("AICore images exceed the {} KiB raw image budget; reduce image size or remove images", limits().max_image_bytes / 1024).into());
             }
             encoded_bytes = encoded_bytes.checked_add(field(&image, "data")?.len()).ok_or("AICore encoded image size overflow")?;
         }
@@ -76,6 +76,7 @@ struct Entry {
     queue: VecDeque<Callback>,
     bytes: usize,
     done: bool,
+    started: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -96,7 +97,7 @@ fn allocate() -> Result<i64> {
     if state.entries.len() >= MAX_HANDLES {
         return Err("Too many active AICore requests; finish or cancel the current operation first".into());
     }
-    state.entries.insert(handle as i64, Entry::default());
+    state.entries.insert(handle as i64, Entry { started: Some(Instant::now()), ..Entry::default() });
     Ok(handle as i64)
 }
 
@@ -202,12 +203,12 @@ fn preflight(body: &Json) -> Result<()> {
                 _ => return Err("Invalid AICore image byte count".into()),
             };
             image_count = image_count.checked_add(1).ok_or("AICore image count overflow")?;
-            if image_count > MAX_IMAGES {
-                return Err("AICore accepts at most ten images in one replay".into());
+            if image_count > limits().max_images {
+                return Err(format!("AICore accepts at most {} images in one replay", limits().max_images).into());
             }
             image_bytes = image_bytes.checked_add(bytes).ok_or("AICore image byte count overflow")?;
-            if image_bytes > MAX_IMAGE_BYTES {
-                return Err("AICore images exceed the 128 KiB raw image budget; reduce image size or remove images".into());
+            if image_bytes > limits().max_image_bytes {
+                return Err(format!("AICore images exceed the {} KiB raw image budget; reduce image size or remove images", limits().max_image_bytes / 1024).into());
             }
         }
         let content = content.text()?;
@@ -229,8 +230,9 @@ fn preflight(body: &Json) -> Result<()> {
         estimate = estimate.checked_add((serialized.chars().count() + 3) / 4)
             .ok_or("AICore context estimate overflow")?;
     }
-    if estimate > MAX_CONTEXT_ESTIMATE {
-        return Err(format!("Replayed AICore context is estimated at {estimate} tokens, above RLLM's 3000-token input budget. No turns were trimmed; compact the conversation explicitly."));
+    let budget = limits().context_budget_tokens;
+    if estimate > budget {
+        return Err(format!("Replayed AICore context is estimated at {estimate} tokens, above RLLM's {budget}-token input budget. No turns were trimmed; compact the conversation explicitly."));
     }
     if let Ok(output) = generation.get("max_output_tokens") {
         let output = output.text()?.parse::<usize>().map_err(|_| "Invalid AICore output-token limit")?;
@@ -255,8 +257,9 @@ fn preflight(body: &Json) -> Result<()> {
             return Err("AICore enable_thinking must be a boolean".into());
         }
     }
-    if body.string().len() > MAX_REQUEST_BYTES {
-        return Err("AICore replay request exceeds 256 KiB; no conversation turns were removed".into());
+    let request_ceiling = limits().max_request_bytes;
+    if body.string().len() > request_ceiling {
+        return Err(format!("AICore replay request exceeds {} KiB; no conversation turns were removed.", request_ceiling / 1024));
     }
     Ok(())
 }
@@ -325,8 +328,13 @@ pub fn operation(v: &Json) -> Result<Json> {
                 return Ok(obj(vec![("event", s("pending"))]));
             };
             entry.bytes = entry.bytes.saturating_sub(callback.text.len());
+            let elapsed = if terminal(callback.kind) { entry.started.map(|started| started.elapsed().as_millis() as u64).unwrap_or(0) } else { 0 };
             state.bytes = state.bytes.saturating_sub(callback.text.len());
-            let result = obj(vec![("event", s(event_name(callback.kind).unwrap_or("error"))), ("text", s(&callback.text))]);
+            let mut fields = vec![("event", s(event_name(callback.kind).unwrap_or("error"))), ("text", s(&callback.text))];
+            if terminal(callback.kind) {
+                fields.push(("elapsed_ms", Num(elapsed.to_string())));
+            }
+            let result = obj(fields);
             if terminal(callback.kind) {
                 state.entries.remove(&handle);
             }

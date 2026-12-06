@@ -5,6 +5,7 @@
 
 extern char *client_process(const unsigned char *, size_t);
 extern void client_free(char *);
+extern char *client_ondevice_capability(void);
 #ifdef __ANDROID__
 extern void client_aicore_on_token(int64_t, const uint16_t *, size_t, int32_t);
 static JavaVM *client_vm;
@@ -143,4 +144,15 @@ JNIEXPORT jbyteArray JNICALL Java_com_local_client_Core_process(JNIEnv *env, jcl
     if(output) (*env)->SetByteArrayRegion(env,output,0,(jsize)size,(jbyte*)result);
     client_free(result);
     return output;
+}
+
+/* The measured on-device capability record. The Java layer reads the shared
+   limits from it instead of repeating them. */
+JNIEXPORT jstring JNICALL Java_com_local_client_Core_onDeviceCapability(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    char *raw=client_ondevice_capability();
+    if (!raw) return NULL;
+    jstring result=(*env)->NewStringUTF(env,raw);
+    client_free(raw);
+    return result;
 }

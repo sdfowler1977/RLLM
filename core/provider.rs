@@ -199,7 +199,7 @@ pub fn reply(protocol:&str,source:&str)->Result<Reply>{
 }
 
 pub(super) fn stream_reply(protocol: &str, body: &mut Json) -> Result<Reply> {
- if protocol=="aicore"&&!cfg!(target_os="android"){return Err(AICORE_UNAVAILABLE.into());}
+ if protocol=="aicore"&&!cfg!(target_os="android"){return Err(super::ondevice_capability::refusal(super::ondevice_capability::AICORE).into());}
  if let Ok(error)=body.get("error"){if error!=&Null{
      let mut message=String::from("Server error: ");
      write_stream_value(&mut message,error)?;
@@ -395,10 +395,7 @@ fn normalize_speech(p: &Json) -> Result<Json> {
 pub fn normalized(p: &Json) -> Result<Json> {
     let protocol = text(p, "protocol");
     if protocol == "aicore" {
-        #[cfg(target_os = "android")]
-        { return normalize_aicore(p); }
-        #[cfg(not(target_os = "android"))]
-        { return Err(AICORE_UNAVAILABLE.into()); }
+        return normalize_aicore(p);
     }
     if protocol == "speech" { return normalize_speech(p); }
     if !["chat", "local", "messages", "content"].contains(&protocol) {
@@ -468,14 +465,15 @@ pub fn normalized(p: &Json) -> Result<Json> {
     application::generation::validate(&out)?;
     Ok(out)
 }
-#[cfg(target_os = "android")]
 fn normalize_aicore(p: &Json) -> Result<Json> {
     if text(p,"key").len()>8192||text(p,"name").len()>128{return Err("Profile field exceeds its size limit".into());}
+    let model=super::ondevice_capability::model(super::ondevice_capability::AICORE);
+    if model.is_empty(){return Err("The device has not reported a model identity for this on-device provider.".into());}
     let mut out=p.clone();
     if let Obj(fields)=&mut out {
         fields.0.retain(|(key,_)| !key.starts_with("oauth_") && !matches!(key.as_str(),"endpoint"|"key"|"auth_header"|"auth_prefix"|"plain"|"hosted_search"|"hosted_search_enabled"|"hosted_identity"|"hosted_binding"|"streams"|"model"|"name"));
         fields.insert("protocol".into(),s("aicore"));
-        fields.insert("model".into(),s("Gemini Nano"));
+        fields.insert("model".into(),s(&model));
         let name=text(p,"name").trim();
         fields.insert("name".into(),s(if name.is_empty(){"AICore (On-Device)"}else{name}));
         fields.insert("hosted_search".into(),s("off"));
@@ -511,7 +509,7 @@ pub fn authorization(p: &Json) -> Result<Option<(String, String)>> {
         #[cfg(target_os = "android")]
         { return Ok(None); }
         #[cfg(not(target_os = "android"))]
-        { return Err(AICORE_UNAVAILABLE.into()); }
+        { return Err(super::ondevice_capability::refusal(super::ondevice_capability::AICORE).into()); }
     }
     if p.get("oauth_enabled")==Ok(&Bool(true)){return application::oauth::authorization(p);}
     let key = text(p, "key");
@@ -537,7 +535,7 @@ pub fn probe(p: &Json) -> Result<Json> {
         #[cfg(target_os = "android")]
         { return super::aicore::status_effect("connection_test"); }
         #[cfg(not(target_os = "android"))]
-        { return Err(AICORE_UNAVAILABLE.into()); }
+        { return Err(super::ondevice_capability::refusal(super::ondevice_capability::AICORE).into()); }
     }
     let endpoint=text(p,"endpoint");
     let (suffix,replacement)=match text(p,"protocol") {

@@ -65,6 +65,8 @@ The app includes four provider formats, incremental replies, user agent/skill se
 
 On supported Android devices, RLLM can use Gemini Nano through Android AICore. Before selecting **AICore (On-Device)**, enable **Developer mode**, enable **AICore** in Android settings, and download the **AICore model**. RLLM checks device availability before offering the connection; availability varies by device and model state.
 
+Every on-device provider publishes one measured capability record: availability, the model identity the device serves, the context and output limits, the supported input modalities, function-calling support with its declaration and schema limits, the accelerator that ran, and a receipt that keeps advertised capability apart from measured execution. A provider that cannot run refuses only the operation that needs it. The connection is still saved, the chat model and every other connection keep working, and the request itself is refused until the device reports that provider available.
+
 Use **Config → Network services → MCP connections** to save and switch servers. Discovery, calls and streams use the active connection. Use **Web access → Always allow built-in web search** to allow built-in searches without per-query prompts. Tap a compact web result or tool request in conversation to see its details. The plus menu opens with **New conversation**.
 
 The separately supplied signed APK matches this source; its SHA-256 is recorded in PUBLICATION-MANIFEST.json. Build instructions are in [docs/BUILD.md](docs/BUILD.md), command behavior in [docs/COMMANDS.md](docs/COMMANDS.md), and recorded validation in [verification/RESULTS.json](verification/RESULTS.json).
