@@ -34,6 +34,7 @@ output/verification/device_authorization
 output/verification/carry_flow
 output/verification/response_fields
 output/verification/storage_etags
+output/verification/parallel_mode
 ```
 
 These owner-run groups exercise controlled provider/HTTP envelopes, actual shared-core routing and file workers, host sockets, retained records, native UI descriptions and guarded export/readback. Original assembled ELF/PE fixtures are compared with LLVM metadata and disassembly. Model visibility and delegation groups cover every provider format, exact/default selection, review identity, owned callback outcomes and parent-return retention. Provider-evidence groups cover automatic metadata receipts and refinement consumption.
@@ -49,6 +50,8 @@ Network-feedback checks follow current WebDAV HTTP, transport and parser failure
 The `http_framing` twin exercises real persistent loopback sockets through the shared response-framing API, including actual primary/child returns and WebDAV-to-model continuation. It covers coded response preservation, length/chunk/trailer boundaries, observed EOF, ownership and scoped resource/parser failures. The existing pure HTTP snapshot-framing cases run alongside network decoding cases.
 
 The `platform_resolution` twin compiles and executes the production Java resolver/deadline binding using CLIENT_JDK. Controlled DNS lookup outcomes exercise occupied-slot admission, deadline expiry, lifecycle closure and recovery; hostname resolution then connects to real loopback sockets. Android call-site compilation uses SDK35.
+
+The `parallel_mode` twin drives the shipped desktop executable through its own JSON operation envelope and starts a loopback HTTP peer for the two model connections, the search destination and the page destination. It covers the parallel-agent mode of an agent profile: both drafts dispatched in one turn and in flight together, agreeing drafts merged without web research, a material difference researched on the web with the primary asked to name the difference and explain the pick, an unreachable second model that still delivers a reply marked unverified, a profile without the mode that keeps the ordinary single-model reply, and the agreement decision for a table of draft pairs.
 
 Optional services: run the native twins `output/verification/media`, `output/verification/services`,
 `output/verification/voice`, `output/verification/media_stream` and `output/verification/jobs`.

@@ -37,7 +37,7 @@ const GROUPS: &[&str] = &[
     "media_stream", "media_upload", "voice_interruption", "voice_background", "voice_session",
     "capture_lifecycle", "scene", "apk_alignment", "release_numbering", "audio_route", "state_sealing",
     "desktop_runtime", "turn_background", "permission_modes", "self_rebuild", "rrsi_loop",
-    "turn_runtime",
+    "turn_runtime", "parallel_mode",
 ];
 
 // Scripts under verification/ that are not runner groups. A file outside these
