@@ -416,8 +416,8 @@ impl Vault {
     /// Rename the refused vault file to a stamped sibling of itself. Renaming
     /// keeps the evidence exact and leaves the vault path empty, so a start that
     /// saves nothing still begins from a fresh vault instead of refusing the
-    /// same bytes again. A second refusal inside the same stamp takes the next
-    /// free suffix, so no refused copy is ever overwritten.
+    /// same bytes again. A second refusal inside the same stamp carries a
+    /// nanosecond timestamp suffix, so no refused copy is ever overwritten.
     fn set_refused_aside(&self) -> Result<PathBuf> {
         let stem = self
             .path
@@ -426,10 +426,12 @@ impl Vault {
             .unwrap_or_else(|| "state".into());
         let name = format!("{stem}.refused.{}", application::stamp());
         let mut kept = self.path.with_file_name(&name);
-        let mut suffix = 0;
-        while kept.exists() {
-            suffix += 1;
-            kept = self.path.with_file_name(format!("{name}.{suffix}"));
+        if kept.exists() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or(0);
+            kept = self.path.with_file_name(format!("{name}.{nanos}"));
         }
         std::fs::rename(&self.path, &kept).map_err(|error| format!("Saved state: {error}"))?;
         Ok(kept)
