@@ -6807,7 +6807,7 @@ fn civil_date(days:i64)->(i64,i64,i64){
     }
     (year,month,day)
 }
-fn stamp() -> String {
+pub(super) fn stamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

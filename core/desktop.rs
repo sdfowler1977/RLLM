@@ -360,7 +360,10 @@ struct Vault {
 
 impl Vault {
     /// A missing file is a fresh vault. A sealed file that fails authentication
-    /// is reported rather than replaced, so corruption is never silent.
+    /// is refused rather than trusted: its bytes are kept beside the vault under
+    /// a stamped name, the refusal is surfaced, and the start continues with a
+    /// fresh vault. The tag check itself is never weakened, so truly altered
+    /// bytes are refused the same way, and nothing is discarded silently.
     fn load(&self) -> Result<Option<Json>> {
         match path_kind(&self.path).map_err(|error| format!("Saved state: {error}"))? {
             PathKind::Missing => return Ok(None),
@@ -379,13 +382,50 @@ impl Vault {
                 format!("Saved state: {error}")
             }
         })?;
-        let plain = state_crypto::open(&sealed, &self.key)?;
+        let plain = match state_crypto::open(&sealed, &self.key) {
+            Ok(plain) => plain,
+            Err(error) => return self.refuse_sealed_state(&error).map(Some),
+        };
         let text = String::from_utf8(plain).map_err(|_| "Saved state is not UTF-8".to_string())?;
         // One parse. The saved vault is the largest synchronous read on the click path.
         match parse(&text)? {
             Obj(fields) => Ok(Some(Obj(fields))),
             _ => Err("Saved state is not an object".into()),
         }
+    }
+
+    /// Refuse a sealed file that failed authentication: its bytes are renamed
+    /// beside the vault under a stamped name, so the evidence stays exact and
+    /// the vault path stands empty for a fresh vault. The refusal is surfaced as
+    /// a startup line and as a state notice; a refused seal is never trusted as
+    /// state.
+    fn refuse_sealed_state(&self, reason: &str) -> Result<Json> {
+        let kept = self.set_refused_aside()?;
+        let notice = format!(
+            "{reason} Its refused bytes are preserved beside the vault as {}; a fresh vault was started.",
+            kept.display()
+        );
+        eprintln!("{notice}");
+        let mut state = obj(vec![]);
+        put(&mut state, "notice", s(&notice));
+        put(&mut state, "state_refused", s(&kept.to_string_lossy()));
+        put(&mut state, "notice_error", Bool(true));
+        Ok(state)
+    }
+
+    /// Rename the refused vault file to a stamped sibling of itself. Renaming
+    /// keeps the evidence exact and leaves the vault path empty, so a start that
+    /// saves nothing still begins from a fresh vault instead of refusing the
+    /// same bytes again.
+    fn set_refused_aside(&self) -> Result<PathBuf> {
+        let stem = self
+            .path
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "state".into());
+        let kept = self.path.with_file_name(format!("{stem}.refused.{}", application::stamp()));
+        std::fs::rename(&self.path, &kept).map_err(|error| format!("Saved state: {error}"))?;
+        Ok(kept)
     }
 
     fn save(&self, state: &Json) -> Result<()> {
@@ -7623,7 +7663,14 @@ fn self_test(vault: &Vault, root: &str) -> Result<()> {
     let mut tampered = bytes.clone();
     tampered[13] ^= 1;
     std::fs::write(&vault.path, &tampered).map_err(|error| error.to_string())?;
-    said("a one-byte change is refused instead of silently discarded", vault.load().is_err())?;
+    let refused = vault.load()?;
+    let refused_path = refused.as_ref().map_or(String::new(), |state| text(state, "state_refused"));
+    said(
+        "a one-byte change is refused and kept beside the vault instead of silently discarded",
+        refused.as_ref().is_some_and(|state| boolean(state, "notice_error"))
+            && std::fs::read(&refused_path).map_or(false, |held| held == tampered)
+            && !vault.path.exists(),
+    )?;
     std::fs::write(&vault.path, &bytes).map_err(|error| error.to_string())?;
 
     let (_, ui) = startup(vault, root)?;
@@ -7636,7 +7683,13 @@ fn self_test(vault: &Vault, root: &str) -> Result<()> {
     let mut foreign_key = vault.key;
     foreign_key[0] ^= 1;
     let foreign = Vault { path: vault.path.clone(), key: foreign_key };
-    said("a restart against a foreign key fails instead of starting cold", startup(&foreign, root).is_err())?;
+    let (foreign_state, _) = startup(&foreign, root)?;
+    let foreign_path = text(&foreign_state, "state_refused");
+    said(
+        "a restart against a foreign key refuses the sealed state and keeps its bytes",
+        text(&foreign_state, "notice").contains("refused bytes are preserved")
+            && std::fs::read(&foreign_path).map_or(false, |held| held == bytes),
+    )?;
 
     let mut tool_state = state.clone();
     let ui = advance(&mut tool_state, root, "investigation", obj(vec![("draft", s("Inspect the harness."))]))?;
