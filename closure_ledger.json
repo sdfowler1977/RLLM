@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-06T16:00:00-05:00",
+  "updated_at": "2026-12-07T03:19:00-05:00",
   "timezone": "America/New_York",
   "main": "10bff0ebb39793b7e1bea7515614a93c094d4391",
   "note": "Build-file form of closure_ledger.json for RLLM. An entry is removed only after its code is merged into main and pushed. An audit pass alone does not close an item. Any audit that finds a missing file or tool is added here. Closed entries below keep their resolving SHAs from the 2026-12-06 push (f7e7157..10bff0e).",
@@ -110,10 +110,10 @@
       "kind": "product",
       "state": "not-built",
       "sent_to": "",
-      "working_on": "",
-      "branch": "",
-      "sha": "",
-      "evidence": "Open defect: RLLM-Desktop failed with 'Sealed state failed authentication'. Not resolved by the 2026-12-06 Windows rebuild at 10bff0e (signed CN=RLLM, SHA1 3d4327b60a80d1d330cfbb99c19fc0e8645d0b0a). Stays open until the sealed-state path is identified, a fix is merged into main and pushed, and a rebuilt desktop binary is shown to authenticate sealed state."
+      "working_on": "sealed-state",
+      "branch": "LR-rllm_sealed-state-1",
+      "sha": "4abb3d015bef496741f8932d4e1e6bf83867ac59",
+      "evidence": "Open defect: RLLM-Desktop failed with 'Sealed state failed authentication'. Not resolved by the 2026-12-06 Windows rebuild at 10bff0e (signed CN=RLLM, SHA1 3d4327b60a80d1d330cfbb99c19fc0e8645d0b0a). Stays open until the sealed-state path is identified, a fix is merged into main and pushed, and a rebuilt desktop binary is shown to authenticate sealed state. 2026-12-07: identified and fixed on branch LR-rllm_sealed-state-1 at 4abb3d015bef496741f8932d4e1e6bf83867ac59. The sealed path is Vault::load (core/desktop.rs) over state_crypto::open (core/state_crypto.rs): the shipped builds' in-place saves could truncate state.bin, and a state file that can no longer authenticate ended every start with nothing re-sealing or setting the file aside. The fix refuses a failed seal, keeps the refused bytes beside the vault as state.refused.<stamp>, surfaces the event as a startup line and a state notice, and starts a fresh vault; the GCM check is untouched, so truly altered bytes are still refused. Reproduction and post-fix proof are in the lane's scratch/proof/ (results.txt, results-fixed.txt). Stays open until merged into main and pushed."
     }
   ]
 }
