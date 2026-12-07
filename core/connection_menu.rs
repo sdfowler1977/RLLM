@@ -56,13 +56,15 @@ pub(super) fn resume_probe(st:&mut Json)->Json {
 pub(super) fn receive_models(st:&mut Json,index:usize,_default:bool,body:&str)->Result<()> {
     let mut list=array(st,"profiles");let p=list.get_mut(index).ok_or("Connection not found")?;
     let current=text(p,"model").to_string();
-    let synthetic=current=="grok-4.7" && !array(p,"model_choices").iter().any(|id|id.text().ok()==Some(current.as_str()));
     let ids=crate::provider::model_ids(p,body)?;
-    let replace=crate::provider::model_sentinel(&current) || crate::provider::mini_model(&current) || synthetic || !ids.contains(&current);
+    // A placeholder, the fast tier and the offline fallback give way to the
+    // default, and so does a model the server no longer offers.
+    let replace=crate::provider::model_sentinel(&current) || crate::provider::mini_model(&current)
+        || crate::provider::offline_fallback(&current) || !ids.contains(&current);
     put(p,"model_choices",Arr(ids.iter().map(|id|s(id)).collect()));
     if replace {
-        if let Some(model)=crate::provider::live_default(p).map(str::to_string){put(p,"model",s(&model));}
-        else if current=="grok-4.7" && !ids.contains(&current){put(p,"model",s("grok-build"));}
+        let model=crate::provider::default_model(p).to_string();
+        put(p,"model",s(&model));
     }
     crate::provider::migrate_xai(p);
     put(st,"model_list_default",Null);put(st,"profiles",Arr(list));

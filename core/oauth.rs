@@ -169,7 +169,7 @@ fn token_request(st:&mut Json,ticket:&str,cfg:&Json,fields:Vec<(&str,String)>)->
 }
 fn grok_oauth()->Json{obj(vec![("authorization_endpoint",s("https://auth.x.ai/oauth2/authorize")),("device_endpoint",s("https://auth.x.ai/oauth2/device/code")),("token_endpoint",s("https://auth.x.ai/oauth2/token")),("client_id",s(GROK_CLIENT)),("scope",s("openid profile email offline_access api:access")),("issuer",s("https://auth.x.ai")),("provider",s("xai")),("redirect_mode",s("loopback"))])}
 fn finish_profile(p:&Json)->Result<Json>{let mut p=crate::provider::normalized(p)?;if text(&p,"hosted_identity").is_empty(){put(&mut p,"hosted_identity",crate::hosted_search::identity()?);}let binding=crate::hosted_search::binding(&p);put(&mut p,"hosted_binding",binding);Ok(p)}
-fn ensure_grok(st:&mut Json)->Result<usize>{
+pub(crate) fn ensure_grok(st:&mut Json)->Result<usize>{
  if interaction::locked(st){return Err("Finish or cancel the current operation before changing authorization".into());}
  let mut list=array(st,"profiles");
  let found=list.iter().position(is_grok);
@@ -182,7 +182,7 @@ fn ensure_grok(st:&mut Json)->Result<usize>{
   list[index]=finish_profile(&p)?;index
  }else{
   if list.len()>=32{return Err("Maximum 32 connections".into());}
-  list.push(finish_profile(&obj(vec![("name",s("Grok")),("protocol",s("chat")),("endpoint",s("https://cli-chat-proxy.grok.com/v1/chat/completions")),("model",s("grok-build")),("oauth",grok_oauth())]))?);
+  list.push(finish_profile(&obj(vec![("name",s("Grok")),("protocol",s("chat")),("endpoint",s("https://cli-chat-proxy.grok.com/v1/chat/completions")),("model",s(crate::provider::OFFLINE_FALLBACK)),("oauth",grok_oauth())]))?);
   list.len()-1
  };
  put(st,"profiles",Arr(list));select_primary(st,index)?;select_target(st,Target::Model(index));put(st,"form_inputs",Null);put(st,"capability_mode",s("assisted"));Ok(index)
