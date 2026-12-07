@@ -1553,8 +1553,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         .get(index)
         .cloned()
         .ok_or("Server profile unavailable")?;
-    let model=if boolean(st,"served_model_retry") && !super::provider::unlisted_fallback(&p,&text(&p,"model")) { text(&p,"model") }
-        else { super::provider::safe_model(&p,&text(&p,"model")).to_string() };
+    let model=super::provider::request_model(&p,&text(&p,"model"),boolean(st,"served_model_retry"));
     super::provider::migrate_xai(&mut p);
     put(&mut p,"model",s(&model));
     super::hosted_search::validate(&p)?;

@@ -456,7 +456,9 @@ fn model_version(id:&str)->Option<Vec<u64>> {
 /// The model a connection keeps and offers when the server names no usable
 /// model. It is the offline fallback: saved, offered and sent.
 pub(crate) const OFFLINE_FALLBACK:&str = "grok-4.7";
-/// A model id the server rejects. It is only ever compared and removed.
+/// A model id the server rejects. As a model it is only ever compared and
+/// removed. The one place it travels is the authorization request, which sends
+/// it as the client `referrer`, a field that names the client and not a model.
 pub(crate) const REJECTED_MODEL:&str = "grok-build";
 pub(crate) fn mini_model(id:&str)->bool { id.as_bytes().windows(4).any(|part|part.eq_ignore_ascii_case(b"mini")) }
 /// The rejected id, matched so it can be removed and never written to a request.
@@ -507,6 +509,15 @@ pub(crate) fn safe_model<'a>(p:&'a Json,id:&'a str)->&'a str {
     if mini_model(id) { return live_default(p).unwrap_or(id); }
     if unlisted_fallback(p,id) { return default_model(p); }
     id
+}
+/// The model id a request carries. After a 404 the server names the model it
+/// serves, so that id is sent as it is, because it is the id the server serves.
+/// Every other id resolves through `safe_model`, so a placeholder, the
+/// rejected id, the fast tier and an offline fallback the server does not list
+/// never reach the wire.
+pub(crate) fn request_model(p:&Json,id:&str,served_retry:bool)->String {
+    if served_retry && !model_sentinel(id) && !unlisted_fallback(p,id) { return id.to_string(); }
+    safe_model(p,id).to_string()
 }
 /// The models a server offers, without the rejected id or the fast tier.
 fn usable_models(ids:Vec<String>)->Vec<String> {
