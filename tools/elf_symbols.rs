@@ -290,6 +290,61 @@ fn exports_at_any_level(options: &Options, nm: &Path, needed: &[String]) -> Resu
     Ok(exports)
 }
 
+/// The refusals a library earns: every undefined symbol the platform does not
+/// provide, and the count of the symbols it does provide.
+fn evaluate(
+    library: &str,
+    abi: &str,
+    api: u32,
+    undefined: &[(char, Symbol)],
+    permitted: &Exports,
+    permitted_at_any_level: &Exports,
+) -> (Vec<String>, usize, usize) {
+    let mut refusals: Vec<String> = Vec::new();
+    let mut strong = 0usize;
+    let mut weak = 0usize;
+    for (kind, symbol) in undefined {
+        let is_weak = matches!(kind, 'w' | 'v');
+        if symbol.is_foreign_version() {
+            refusals.push(format!(
+                "{library} for ABI {abi} requires the symbol {} at a {FOREIGN_VERSION} version, which is outside the platform's own symbol version namespace",
+                symbol.text()
+            ));
+            continue;
+        }
+        if is_weak {
+            weak += 1;
+            if !permitted_at_any_level.contains_key(&symbol.base) {
+                refusals.push(format!(
+                    "{library} for ABI {abi} probes weakly for the symbol {}, which the platform C library does not provide at any API level",
+                    symbol.text()
+                ));
+            }
+            continue;
+        }
+        strong += 1;
+        match permitted.get(&symbol.base) {
+            None => {
+                refusals.push(format!(
+                    "{library} for ABI {abi} requires the symbol {}, which the platform C library does not provide at API level {api}",
+                    symbol.text()
+                ));
+            }
+            Some(exported) => {
+                if let Some(version) = &symbol.version {
+                    if !exported.contains(version) && !exported.contains(UNVERSIONED) {
+                        refusals.push(format!(
+                            "{library} for ABI {abi} requires the symbol {} at version {version}, which the platform C library does not provide at API level {api}",
+                            symbol.text()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    (refusals, strong, weak)
+}
+
 fn check(options: &Options) -> Result<String, String> {
     let tools = options
         .tools
@@ -298,12 +353,13 @@ fn check(options: &Options) -> Result<String, String> {
     let readelf = tools.join("llvm-readelf");
     let nm = tools.join("llvm-nm");
     let library = options.library.display().to_string();
+    let mut refusals: Vec<String> = Vec::new();
 
     let dynamic = tool_output(&readelf, &["-d", &library])?;
     let needed = parse_needed(&dynamic);
     for entry in &needed {
         if !options.allowed.iter().any(|allowed| allowed == entry) {
-            return Err(format!(
+            refusals.push(format!(
                 "{library} for ABI {} depends on {entry}, which is not one of the permitted platform libraries ({})",
                 options.abi,
                 options.allowed.join(", ")
@@ -313,7 +369,7 @@ fn check(options: &Options) -> Result<String, String> {
 
     let versions = tool_output(&readelf, &["-V", &library])?;
     if versions.contains(FOREIGN_VERSION) {
-        return Err(format!(
+        refusals.push(format!(
             "{library} for ABI {} carries a {FOREIGN_VERSION} symbol version, which is outside the platform's own symbol version namespace",
             options.abi
         ));
@@ -324,58 +380,23 @@ fn check(options: &Options) -> Result<String, String> {
 
     let permitted = exports_at_level(options, &nm, &needed)?;
     let mut permitted_at_any_level: Option<Exports> = None;
-    let mut strong = 0usize;
-    let mut weak = 0usize;
-    for (kind, symbol) in &undefined {
-        let is_weak = matches!(kind, 'w' | 'v');
-        if symbol.is_foreign_version() {
-            return Err(format!(
-                "{library} for ABI {} requires the symbol {} at a {FOREIGN_VERSION} version, which is outside the platform's own symbol version namespace",
-                options.abi,
-                symbol.text()
-            ));
-        }
-        if is_weak {
-            weak += 1;
-            if permitted_at_any_level.is_none() {
-                permitted_at_any_level = Some(exports_at_any_level(options, &nm, &needed)?);
-            }
-            let known = permitted_at_any_level
-                .as_ref()
-                .map(|exports| exports.contains_key(&symbol.base))
-                .unwrap_or(false);
-            if !known {
-                return Err(format!(
-                    "{library} for ABI {} probes weakly for the symbol {}, which the platform C library does not provide at any API level",
-                    options.abi,
-                    symbol.text()
-                ));
-            }
-            continue;
-        }
-        strong += 1;
-        match permitted.get(&symbol.base) {
-            None => {
-                return Err(format!(
-                    "{library} for ABI {} requires the symbol {}, which the platform C library does not provide at API level {}",
-                    options.abi,
-                    symbol.text(),
-                    options.api
-                ));
-            }
-            Some(exported) => {
-                if let Some(version) = &symbol.version {
-                    if !exported.contains(version) && !exported.contains(UNVERSIONED) {
-                        return Err(format!(
-                            "{library} for ABI {} requires the symbol {} at version {version}, which the platform C library does not provide at API level {}",
-                            options.abi,
-                            symbol.text(),
-                            options.api
-                        ));
-                    }
-                }
-            }
-        }
+    if undefined.iter().any(|(kind, _)| matches!(kind, 'w' | 'v')) {
+        permitted_at_any_level = Some(exports_at_any_level(options, &nm, &needed)?);
+    }
+    let empty = Exports::new();
+    let any_level = permitted_at_any_level.as_ref().unwrap_or(&empty);
+    let (symbol_refusals, strong, weak) = evaluate(
+        &library,
+        &options.abi,
+        options.api,
+        &undefined,
+        &permitted,
+        any_level,
+    );
+    refusals.extend(symbol_refusals);
+
+    if !refusals.is_empty() {
+        return Err(refusals.join("\n"));
     }
 
     Ok(format!(
@@ -494,5 +515,89 @@ mod tests {
     fn an_unversioned_export_is_read_as_unversioned() {
         let exports = parse_exports("0000000000017908 T dlopen\n");
         assert!(exports.get("dlopen").unwrap().contains(UNVERSIONED));
+    }
+
+    fn exports_of(entries: &[(&str, &str)]) -> Exports {
+        let mut exports: Exports = BTreeMap::new();
+        for (name, version) in entries {
+            exports
+                .entry(name.to_string())
+                .or_default()
+                .insert(version.to_string());
+        }
+        exports
+    }
+
+    #[test]
+    fn a_symbol_the_platform_provides_is_not_refused() {
+        let permitted = exports_of(&[("__errno", "LIBC"), ("gettid", "LIBC")]);
+        let undefined = vec![
+            ('U', Symbol::parse("__errno@LIBC")),
+            ('U', Symbol::parse("gettid@LIBC")),
+        ];
+        let (refusals, strong, weak) =
+            evaluate("libclient.so", "arm64-v8a", 26, &undefined, &permitted, &Exports::new());
+        assert!(refusals.is_empty());
+        assert_eq!(strong, 2);
+        assert_eq!(weak, 0);
+    }
+
+    #[test]
+    fn a_symbol_the_platform_does_not_provide_is_refused_by_name() {
+        let permitted = exports_of(&[("__errno", "LIBC")]);
+        let undefined = vec![('U', Symbol::parse("__errno_location"))];
+        let (refusals, strong, _) =
+            evaluate("libclient.so", "arm64-v8a", 26, &undefined, &permitted, &Exports::new());
+        assert_eq!(refusals.len(), 1);
+        assert!(refusals[0].contains("__errno_location"));
+        assert!(refusals[0].contains("arm64-v8a"));
+        assert!(refusals[0].contains("libclient.so"));
+        assert_eq!(strong, 1);
+    }
+
+    #[test]
+    fn a_symbol_at_a_version_the_platform_does_not_provide_is_refused() {
+        let permitted = exports_of(&[("__errno", "LIBC")]);
+        let undefined = vec![('U', Symbol::parse("__errno@LIBC_2.2.5"))];
+        let (refusals, _, _) =
+            evaluate("libclient.so", "arm64-v8a", 26, &undefined, &permitted, &Exports::new());
+        assert_eq!(refusals.len(), 1);
+        assert!(refusals[0].contains("LIBC_2.2.5"));
+    }
+
+    #[test]
+    fn a_weak_probe_for_a_symbol_a_later_release_adds_is_allowed() {
+        let permitted = exports_of(&[]);
+        let any_level = exports_of(&[("getrandom", "LIBC_P")]);
+        let undefined = vec![('w', Symbol::parse("getrandom"))];
+        let (refusals, strong, weak) =
+            evaluate("libclient.so", "arm64-v8a", 26, &undefined, &permitted, &any_level);
+        assert!(refusals.is_empty());
+        assert_eq!(strong, 0);
+        assert_eq!(weak, 1);
+    }
+
+    #[test]
+    fn a_weak_probe_for_a_symbol_no_release_provides_is_refused() {
+        let permitted = exports_of(&[]);
+        let any_level = exports_of(&[("getrandom", "LIBC_P")]);
+        let undefined = vec![('w', Symbol::parse("__errno_location"))];
+        let (refusals, _, weak) =
+            evaluate("libclient.so", "arm64-v8a", 26, &undefined, &permitted, &any_level);
+        assert_eq!(refusals.len(), 1);
+        assert!(refusals[0].contains("__errno_location"));
+        assert_eq!(weak, 1);
+    }
+
+    #[test]
+    fn every_refusal_is_reported_and_not_only_the_first() {
+        let permitted = exports_of(&[("__errno", "LIBC")]);
+        let undefined = vec![
+            ('U', Symbol::parse("__errno_location")),
+            ('U', Symbol::parse("__pthread_unwind")),
+        ];
+        let (refusals, _, _) =
+            evaluate("libclient.so", "arm64-v8a", 26, &undefined, &permitted, &Exports::new());
+        assert_eq!(refusals.len(), 2);
     }
 }
