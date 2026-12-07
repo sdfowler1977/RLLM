@@ -402,7 +402,7 @@ impl Vault {
     fn refuse_sealed_state(&self, reason: &str) -> Result<Json> {
         let kept = self.set_refused_aside()?;
         let notice = format!(
-            "{reason} Its refused bytes are preserved beside the vault as {}; a fresh vault was started.",
+            "{reason}. Its refused bytes are preserved beside the vault as {}; a fresh vault was started.",
             kept.display()
         );
         eprintln!("{notice}");
