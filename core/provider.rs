@@ -483,6 +483,21 @@ pub(crate) fn unlisted_fallback(p:&Json,id:&str)->bool {
     offline_fallback(id) && !p.get("model_choices").ok().and_then(|v|v.array().ok())
         .is_some_and(|ids|ids.iter().any(|v|v.text().ok()==Some(id)))
 }
+/// Apply the model list a server named to a saved connection. The saved model
+/// stays when the server still offers it; a placeholder, the fast tier and the
+/// offline fallback give way to the default.
+pub(crate) fn apply_models(p:&mut Json,body:&str)->Result<()> {
+    let current=text(p,"model").to_string();
+    let ids=model_ids(p,body)?;
+    if let Obj(fields)=p { fields.insert("model_choices".into(),Arr(ids.iter().map(|id|s(id)).collect())); }
+    let offered=!model_sentinel(&current) && !mini_model(&current) && !offline_fallback(&current)
+        && ids.iter().any(|id|id==&current);
+    if !offered {
+        let model=default_model(p).to_string();
+        if let Obj(fields)=p { fields.insert("model".into(),s(&model)); }
+    }
+    Ok(())
+}
 /// The model id a request carries. A placeholder, the rejected id and the fast
 /// tier never reach the wire, and an offline fallback the server does not list
 /// gives way to the default.
