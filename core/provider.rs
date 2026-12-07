@@ -500,9 +500,9 @@ pub(crate) fn apply_models(p:&mut Json,body:&str)->Result<()> {
     }
     Ok(())
 }
-/// The model id a request carries. A placeholder, the rejected id and the fast
-/// tier never reach the wire, and an offline fallback the server does not list
-/// gives way to the default.
+/// The model a saved id resolves to on the wire. A placeholder, the rejected
+/// id and the fast tier never reach the wire, and an offline fallback the
+/// server does not list gives way to the default.
 pub(crate) fn safe_model<'a>(p:&'a Json,id:&'a str)->&'a str {
     if !is_xai(p) { return id; }
     if model_sentinel(id) { return default_model(p); }
