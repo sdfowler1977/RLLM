@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Builds each native verification twin (verification/<name>.rs) into
-# <project_root>/output/verification/<name>. verification/twin/mod.rs is the
+# <output>/<name>, where <output> is the second argument or
+# <project_root>/output/verification. verification/twin/mod.rs is the
 # shared module those twins import; it is not a group binary.
 # No Cargo and no Python.
 set -euo pipefail
 project_dir=$(cd "${1:?project root}" && pwd)
 : "${CLIENT_RUST:?Set CLIENT_RUST to the Rust toolchain directory}"
-output="$project_dir/output/verification"
+output=${2:-"$project_dir/output/verification"}
 mkdir -p "$output"
 shopt -s nullglob
 # A binary with no remaining twin source would still be preferred by the runner.

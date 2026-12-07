@@ -29,7 +29,11 @@ case "$CLIENT_VARIANT" in main|lab) ;; *) printf '%s\n' 'Only the existing main 
 # never hold two different floors, and a floor that cannot be derived is a
 # refusal rather than a default.
 publication_record="$project_dir/PUBLICATION-MANIFEST.json"
-release_tool="$project_dir/output/tools/apk"
+# Every product of a run lives under one output root, so a run can leave the
+# tree itself free of build output. The root is named by one variable, so the
+# route and the tools it builds cannot write to two different places.
+output_root=${CLIENT_OUTPUT_ROOT:-$project_dir/output}
+release_tool="$output_root/tools/apk"
 # The manifest the tree ships is the source of every variant substitution.
 source_manifest="$project_dir/AndroidManifest.xml"
 variant=${CLIENT_VARIANT}
@@ -59,11 +63,12 @@ esac
 # (tools/alignment.rs is in source_fingerprint).
 source_fingerprint() {
  find "$project_dir/core" "$project_dir/platform" "$project_dir/res" "$project_dir/notices" \
-      "$project_dir/AndroidManifest.xml" "$project_dir/package.sh" "$project_dir/tools/alignment.rs" -type f -print0 |
+      "$project_dir/AndroidManifest.xml" "$project_dir/package.sh" "$project_dir/tools/alignment.rs" \
+      "$project_dir/tools/elf_symbols.rs" -type f -print0 |
   LC_ALL=C sort -z | xargs -0 sha256sum
 }
 build_source=$(source_fingerprint)
-bash "$project_dir/tools/build-tools.sh" "$project_dir/output/tools"
+bash "$project_dir/tools/build-tools.sh" "$output_root/tools"
 read_baseline() {
  # The floor is read from the product tool, never from a second reader of the
  # record: the tool resolves the record's own top-level members and joins them
@@ -185,18 +190,21 @@ fi
 export JAVA_HOME="$CLIENT_JDK"
 export PATH="$CLIENT_JDK/bin:$PATH"
 export LD_LIBRARY_PATH="$CLIENT_TOOLS/lib64:$CLIENT_RUST/lib:$CLIENT_JDK/lib:$CLIENT_JDK/lib/server:${LD_LIBRARY_PATH:-}"
-out="$project_dir/output/$(date -u +%Y-%m-%d__%H-%M-%SZ)"
+out="$output_root/$(date -u +%Y-%m-%d__%H-%M-%SZ)"
 # A build directory is named by its publication stamp, so one stamp names one
 # build: refuse to reuse a directory instead of overwriting the artifacts of
 # the build that already owns it.
-mkdir -p "$project_dir/output"
+mkdir -p "$output_root"
 if ! mkdir "$out"; then
  printf 'Output directory %s already exists; a publication stamp names one build.\n' "$out" >&2
  exit 2
 fi
 mkdir -p "$out/classes" "$out/dex" "$out/stage/lib/arm64-v8a" "$out/stage/lib/x86_64" "$out/gen"
 mkdir -p "$out/tmp"
-export TMPDIR="$out/tmp"
+# The temporary directory of a run can be pointed elsewhere, so the scratch
+# files of a run can live outside the tree.
+export TMPDIR="${CLIENT_TMPDIR:-$out/tmp}"
+mkdir -p "$TMPDIR"
 manifest="$source_manifest"
 artifact="RLLM"
 resource_package=()
@@ -235,12 +243,26 @@ if [[ "${CLIENT_UNSIGNED:-0}" != 1 ]]; then
   exit 2
  fi
 fi
-ndk_bin="$CLIENT_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+ndk_prebuilt="$CLIENT_NDK/toolchains/llvm/prebuilt/linux-x86_64"
+ndk_bin="$ndk_prebuilt/bin"
+ndk_sysroot="$ndk_prebuilt/sysroot"
+# The API level the library is linked for is one number, so the link and the
+# check that reads the linked library cannot disagree about it.
+api_level=26
 for item in 'aarch64-linux-android arm64-v8a' 'x86_64-linux-android x86_64'; do
  read -r target abi <<< "$item"
  "$CLIENT_RUST/bin/rustc" --edition=2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "$project_dir=RLLM" --target "$target" -C opt-level=z -C codegen-units=1 -C panic=abort "$REA_CORE" -o "$out/librea-$abi.rlib"
  "$CLIENT_RUST/bin/rustc" --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "$project_dir=RLLM" --target "$target" -C opt-level=z -C codegen-units=1 -C panic=abort --extern rea_native="$out/librea-$abi.rlib" "$project_dir/core/lib.rs" -o "$out/lib-$abi.a"
- "$ndk_bin/${target}26-clang" -shared -fPIC -Oz "$project_dir/platform/jni/bridge.c" "$out/lib-$abi.a" -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 -Wl,-z,relro,-z,now -ldl -lm -llog -o "$out/stage/lib/$abi/libclient.so"
+ # The linker refuses a reference the platform C library does not provide, so
+ # a library that names a symbol of another C library never reaches the stage.
+ "$ndk_bin/${target}${api_level}-clang" -shared -fPIC -Oz "$project_dir/platform/jni/bridge.c" "$out/lib-$abi.a" -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,-z,relro,-z,now -ldl -lm -llog -o "$out/stage/lib/$abi/libclient.so"
+ # The link sees only the libraries named on its own command line. This reads
+ # the linked library and refuses what the link could not see: a dependency
+ # entry outside the platform's own set, a symbol no platform release
+ # provides, a symbol version from outside the platform's own namespace. The
+ # permitted symbols are read from the NDK sysroot stubs of this ABI and API
+ # level, so no symbol name is written out by hand.
+ "$output_root/tools/elf_symbols" --library "$out/stage/lib/$abi/libclient.so" --abi "$abi" --api "$api_level" --sysroot "$ndk_sysroot" --target "$target" --allowed libc.so --allowed libm.so --allowed libdl.so --allowed liblog.so
  "$ndk_bin/llvm-strip" --strip-unneeded "$out/stage/lib/$abi/libclient.so"
 done
 "$CLIENT_TOOLS/aapt2" compile --dir "$project_dir/res" -o "$out/resources.zip"
@@ -295,7 +317,7 @@ done
 # window opened above and closed by the check below, so the binary that aligns
 # this APK is built from the same tools/alignment.rs bytes that
 # build-inputs.sha256 records.
-"$project_dir/output/tools/alignment" --tool "$CLIENT_TOOLS/zipalign" "$out/package.apk" "$out/aligned.apk"
+"$output_root/tools/alignment" --tool "$CLIENT_TOOLS/zipalign" "$out/package.apk" "$out/aligned.apk"
 if [[ "$build_source" != "$(source_fingerprint)" ]]; then
  printf '%s\n' 'Build inputs changed during compilation; restart from the current source before signing or delivering this APK.' >&2
  exit 2
