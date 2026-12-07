@@ -169,7 +169,7 @@ fn token_request(st:&mut Json,ticket:&str,cfg:&Json,fields:Vec<(&str,String)>)->
 }
 fn grok_oauth()->Json{obj(vec![("authorization_endpoint",s("https://auth.x.ai/oauth2/authorize")),("device_endpoint",s("https://auth.x.ai/oauth2/device/code")),("token_endpoint",s("https://auth.x.ai/oauth2/token")),("client_id",s(GROK_CLIENT)),("scope",s("openid profile email offline_access api:access")),("issuer",s("https://auth.x.ai")),("provider",s("xai")),("redirect_mode",s("loopback"))])}
 fn finish_profile(p:&Json)->Result<Json>{let mut p=crate::provider::normalized(p)?;if text(&p,"hosted_identity").is_empty(){put(&mut p,"hosted_identity",crate::hosted_search::identity()?);}let binding=crate::hosted_search::binding(&p);put(&mut p,"hosted_binding",binding);Ok(p)}
-fn ensure_grok(st:&mut Json)->Result<usize>{
+pub(crate) fn ensure_grok(st:&mut Json)->Result<usize>{
  if interaction::locked(st){return Err("Finish or cancel the current operation before changing authorization".into());}
  let mut list=array(st,"profiles");
  let found=list.iter().position(is_grok);
@@ -182,7 +182,7 @@ fn ensure_grok(st:&mut Json)->Result<usize>{
   list[index]=finish_profile(&p)?;index
  }else{
   if list.len()>=32{return Err("Maximum 32 connections".into());}
-  list.push(finish_profile(&obj(vec![("name",s("Grok")),("protocol",s("chat")),("endpoint",s("https://cli-chat-proxy.grok.com/v1/chat/completions")),("model",s("grok-build")),("oauth",grok_oauth())]))?);
+  list.push(finish_profile(&obj(vec![("name",s("Grok")),("protocol",s("chat")),("endpoint",s("https://cli-chat-proxy.grok.com/v1/chat/completions")),("model",s(crate::provider::OFFLINE_FALLBACK)),("oauth",grok_oauth())]))?);
   list.len()-1
  };
  put(st,"profiles",Arr(list));select_primary(st,index)?;select_target(st,Target::Model(index));put(st,"form_inputs",Null);put(st,"capability_mode",s("assisted"));Ok(index)
@@ -252,7 +252,7 @@ pub(super) fn event(st:&mut Json,a:&str,input:&Json)->Result<Json>{
    let mut pending=obj(vec![("phase",s("browser")),("ticket",s(&ticket)),("target",s(index.kind())),("index",index.pending_index()),("binding",s(&flow_binding(st,index,&p))),("csrf",s(&csrf)),("verifier",s(&verifier)),("redirect",s(&redirect)),("created",Num(epoch()?.to_string()))]);
    if port>0{put(&mut pending,"port",Num(port.to_string()));}
    put(st,"oauth_pending",pending);
-   let mut url=text(cfg,"authorization_endpoint");let separator=if url.contains('?'){"&"}else{"?"};url.push_str(separator);let mut fields=vec![("response_type","code".into()),("client_id",text(cfg,"client_id")),("redirect_uri",redirect),("scope",text(cfg,"scope")),("state",csrf),("code_challenge",challenge(&verifier)?),("code_challenge_method","S256".into())];if text(cfg,"provider")=="xai"{fields.push(("nonce",secret()?));fields.push(("referrer","grok-build".into()));}url.push_str(&fields.into_iter().map(|(k,v)|format!("{k}={}",network::encoded(&v))).collect::<Vec<_>>().join("&"));put(st,"oauth_expected",obj(vec![("ticket",s(&ticket)),("phase",s("browser"))]));put(st,"dialog",s("oauth_wait"));return Ok(obj(vec![("kind",s("oauth_browser")),("url",s(&url))]));
+   let mut url=text(cfg,"authorization_endpoint");let separator=if url.contains('?'){"&"}else{"?"};url.push_str(separator);let mut fields=vec![("response_type","code".into()),("client_id",text(cfg,"client_id")),("redirect_uri",redirect),("scope",text(cfg,"scope")),("state",csrf),("code_challenge",challenge(&verifier)?),("code_challenge_method","S256".into())];if text(cfg,"provider")=="xai"{fields.push(("nonce",secret()?));fields.push(("referrer",crate::provider::REJECTED_MODEL.into()));}url.push_str(&fields.into_iter().map(|(k,v)|format!("{k}={}",network::encoded(&v))).collect::<Vec<_>>().join("&"));put(st,"oauth_expected",obj(vec![("ticket",s(&ticket)),("phase",s("browser"))]));put(st,"dialog",s("oauth_wait"));return Ok(obj(vec![("kind",s("oauth_browser")),("url",s(&url))]));
   },_=>return Err("Unknown authorization action".into())
  }Ok(Null)
 }

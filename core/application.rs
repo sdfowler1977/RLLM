@@ -1229,8 +1229,10 @@ fn adopt_loaded_model(st: &mut Json, error: &str) -> Result<Option<Json>> {
     let mut profiles = array(st, "profiles");
     let Some(profile) = profiles.get_mut(index) else { return Ok(None); };
     let served=if super::provider::is_xai(profile) && !array(profile,"model_choices").iter().any(|id|id.text().ok()==Some(served.as_str())) {
-        if array(profile,"model_choices").is_empty() || super::provider::unlisted_fallback(profile,&text(profile,"model")) { "grok-build".to_string() }
-        else { return Ok(None); }
+        // The server names the model it serves, so the retry uses that id. A
+        // placeholder, the fast tier and the rejected id never become one.
+        if super::provider::model_sentinel(&served) { return Ok(None); }
+        served
     } else { served };
     if text(profile, "model") == served { return Ok(None); }
     put(profile, "model", s(&served));
@@ -1551,8 +1553,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         .get(index)
         .cloned()
         .ok_or("Server profile unavailable")?;
-    let model=if boolean(st,"served_model_retry") && !super::provider::unlisted_fallback(&p,&text(&p,"model")) { text(&p,"model") }
-        else { super::provider::safe_model(&p,&text(&p,"model")).to_string() };
+    let model=super::provider::request_model(&p,&text(&p,"model"),boolean(st,"served_model_retry"));
     super::provider::migrate_xai(&mut p);
     put(&mut p,"model",s(&model));
     super::hosted_search::validate(&p)?;

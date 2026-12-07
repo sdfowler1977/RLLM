@@ -453,8 +453,19 @@ fn model_version(id:&str)->Option<Vec<u64>> {
         part.parse().ok()
     }).collect()
 }
+/// The model a connection keeps and offers when the server names no usable
+/// model. It is the offline fallback: saved, offered and sent.
+pub(crate) const OFFLINE_FALLBACK:&str = "grok-4.7";
+/// A model id the server rejects. As a model it is only ever compared and
+/// removed. The one place it travels is the authorization request, which sends
+/// it as the client `referrer`, a field that names the client and not a model.
+pub(crate) const REJECTED_MODEL:&str = "grok-build";
 pub(crate) fn mini_model(id:&str)->bool { id.as_bytes().windows(4).any(|part|part.eq_ignore_ascii_case(b"mini")) }
-pub(crate) fn model_sentinel(id:&str)->bool { id.is_empty() || id.eq_ignore_ascii_case("grok-build") || fast_model(id) }
+/// The rejected id, matched so it can be removed and never written to a request.
+pub(crate) fn rejected_model(id:&str)->bool { id.trim().eq_ignore_ascii_case(REJECTED_MODEL) }
+/// The offline fallback, matched so it can be recognized in a saved connection.
+pub(crate) fn offline_fallback(id:&str)->bool { id.trim().eq_ignore_ascii_case(OFFLINE_FALLBACK) }
+pub(crate) fn model_sentinel(id:&str)->bool { id.is_empty() || rejected_model(id) || fast_model(id) }
 pub(crate) fn live_default(p:&Json)->Option<&str> {
     let ids=p.get("model_choices").ok()?.array().ok()?;
     newest_model(ids.iter().filter_map(|v|v.text().ok()))
@@ -463,33 +474,71 @@ pub(crate) fn newest_model<'a>(ids:impl Iterator<Item=&'a str>)->Option<&'a str>
     ids.filter(|id|!fast_model(id) && !mini_model(id) && model_version(id).is_some())
         .max_by(|a,b|model_version(a).cmp(&model_version(b)).then_with(||a.cmp(b)))
 }
+/// The model a connection uses by default: the newest live model the server
+/// named, or the offline fallback when it named none.
 pub(crate) fn default_model(p:&Json)->&str {
-    let stored=text(p,"model");
-    if unlisted_fallback(p,stored) { "grok-build" } else { live_default(p).unwrap_or(stored) }
+    live_default(p).unwrap_or(OFFLINE_FALLBACK)
 }
+/// The saved model is the offline fallback and the server does not offer it.
 pub(crate) fn unlisted_fallback(p:&Json,id:&str)->bool {
     let id=id.trim();
-    id.eq_ignore_ascii_case("grok-4.7") && !p.get("model_choices").ok().and_then(|v|v.array().ok())
+    offline_fallback(id) && !p.get("model_choices").ok().and_then(|v|v.array().ok())
         .is_some_and(|ids|ids.iter().any(|v|v.text().ok()==Some(id)))
 }
-pub(crate) fn safe_model<'a>(p:&'a Json,id:&'a str)->&'a str {
-    if is_xai(p) && unlisted_fallback(p,id) { "grok-build" }
-    else if is_xai(p) && (model_sentinel(id) || mini_model(id)) {
-        live_default(p).unwrap_or(id)
-    } else { id }
+/// Apply the model list a server named to a saved connection. The saved model
+/// stays when the server still offers it; a placeholder, the fast tier and the
+/// offline fallback give way to the default.
+pub(crate) fn apply_models(p:&mut Json,body:&str)->Result<()> {
+    let current=text(p,"model").to_string();
+    let ids=model_ids(p,body)?;
+    if let Obj(fields)=p { fields.insert("model_choices".into(),Arr(ids.iter().map(|id|s(id)).collect())); }
+    let offered=!model_sentinel(&current) && !mini_model(&current) && !offline_fallback(&current)
+        && ids.iter().any(|id|id==&current);
+    if !offered {
+        let model=default_model(p).to_string();
+        if let Obj(fields)=p { fields.insert("model".into(),s(&model)); }
+    }
+    Ok(())
 }
+/// The model a saved id resolves to on the wire. A placeholder, the rejected
+/// id and the fast tier never reach the wire, and an offline fallback the
+/// server does not list gives way to the default.
+pub(crate) fn safe_model<'a>(p:&'a Json,id:&'a str)->&'a str {
+    if !is_xai(p) { return id; }
+    if model_sentinel(id) { return default_model(p); }
+    if mini_model(id) { return live_default(p).unwrap_or(id); }
+    if unlisted_fallback(p,id) { return default_model(p); }
+    id
+}
+/// The model id a request carries. After a 404 the server names the model it
+/// serves, so that id is sent as it is, because it is the id the server serves.
+/// Every other id resolves through `safe_model`, so a placeholder, the
+/// rejected id, the fast tier and an offline fallback the server does not list
+/// never reach the wire.
+pub(crate) fn request_model(p:&Json,id:&str,served_retry:bool)->String {
+    if served_retry && !model_sentinel(id) && !unlisted_fallback(p,id) { return id.to_string(); }
+    safe_model(p,id).to_string()
+}
+/// The models a server offers, without the rejected id or the fast tier.
+fn usable_models(ids:Vec<String>)->Vec<String> {
+    ids.into_iter().filter(|id|!id.is_empty() && !rejected_model(id) && !fast_model(id)).collect()
+}
+/// The models a connection offers: every live model the server named, plus the
+/// offline fallback so it stays selectable whatever the server lists.
 pub(crate) fn model_choices(p:&Json,ids:Vec<String>)->Vec<String> {
     if !is_xai(p) { return ids; }
-    ids.into_iter().filter(|id|!id.is_empty() && !id.eq_ignore_ascii_case("grok-build") && !fast_model(id)).collect()
+    let mut choices=usable_models(ids);
+    if !choices.iter().any(|id|offline_fallback(id)) { choices.push(OFFLINE_FALLBACK.to_string()); }
+    choices
 }
 pub(crate) fn migrate_xai(p:&mut Json) {
     if !is_xai(p) { return; }
     let current=text(p,"model");
-    let model=if model_sentinel(current) || mini_model(current) {
-        live_default(p).map(str::to_string)
-    } else { None };
+    let model=if model_sentinel(current) { Some(default_model(p).to_string()) }
+        else if mini_model(current) { live_default(p).map(str::to_string) }
+        else { None };
     let choices=p.get("model_choices").ok().and_then(|v|v.array().ok()).map(|ids|
-        model_choices(p,ids.iter().filter_map(|id|id.text().ok().map(str::to_string)).collect()));
+        usable_models(ids.iter().filter_map(|id|id.text().ok().map(str::to_string)).collect()));
     let endpoint=api_host(&text(p,"endpoint"));
     if let Obj(fields)=p {
         if !endpoint.is_empty() { fields.insert("endpoint".into(),s(&endpoint)); }
@@ -508,7 +557,7 @@ pub fn normalized(p: &Json) -> Result<Json> {
         return Err("Choose an API format".into());
     }
     let model = text(p, "model").trim();
-    let model = if is_xai(p) && unlisted_fallback(p,model) { "grok-build" } else { model };
+    let model = if is_xai(p) && unlisted_fallback(p,model) { OFFLINE_FALLBACK } else { model };
     if (model.is_empty() && !is_xai(p)) || model.len() > 256 {
         return Err("Enter a model name of at most 256 bytes".into());
     }
@@ -731,7 +780,8 @@ pub(crate) fn model_ids(p:&Json,body:&str)->Result<Vec<String>>{
     let response=parse(body)?;
     let (key,field)=if text(p,"protocol")=="local" {("models","name")}else{("data","id")};
     let list=response.get(key)?.array()?;
-    Ok(model_choices(p,list.iter().filter_map(|item|{let id=text(item,field);(!id.is_empty()).then(||id.to_string())}).collect()))
+    let ids=list.iter().filter_map(|item|{let id=text(item,field);(!id.is_empty()).then(||id.to_string())}).collect();
+    Ok(if is_xai(p) { usable_models(ids) } else { ids })
 }
 pub fn probe_result(p:&Json,body:&str)->Result<String> {
     let response=parse(body)?;
