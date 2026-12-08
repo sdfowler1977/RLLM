@@ -1505,7 +1505,7 @@ public final class Activity extends android.app.Activity {
     /** A selector pill. The chosen one is filled with the accent and carries the surface ink. */
     private android.graphics.drawable.Drawable choicePillFace(boolean selected){int ripple=((selected?surface:accent)&0x00ffffff)|0x33000000;return new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(ripple),framed(selected?accent:card,20),null);}
     /** Width of one line of text in the body face, used to size a pill to its label. */
-    private float measureText(String text,int size){android.graphics.Paint paint=new android.graphics.Paint();paint.setTypeface(proseFont);paint.setTextSize(size*textScale);return paint.measureText(text);}
+    private float measureText(String text,int size){android.graphics.Paint paint=new android.graphics.Paint();paint.setTypeface(proseFont);paint.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,size*textScale,getResources().getDisplayMetrics()));return paint.measureText(text);}
     /** Room a selector has before its pills wrap to the next row. */
     private int choiceRoom(){int screen=getResources().getDisplayMetrics().widthPixels;return Math.max(dp(200),screen-dp(120));}
     /** A form selector drawn as pill buttons, one per option. The chosen option is the filled pill. */
@@ -1529,10 +1529,10 @@ public final class Activity extends android.app.Activity {
             removeAllViews();pills.clear();
             LinearLayout line=null;int used=0;
             for(int i=0;i<values.size();i++){
-                int wide=Math.min(room,Math.max(dp(56),(int)Math.ceil(measureText(labels.get(i),14)+dp(28))));
+                int wide=Math.min(room,Math.max(dp(56),(int)Math.ceil(measureText(labels.get(i),14)+dp(36))));
                 if(line==null||used+wide>room){line=row();used=0;addView(line,new LinearLayout.LayoutParams(-1,-2));}
                 Button pill=pill(labels.get(i),values.get(i));
-                line.addView(pill,new LinearLayout.LayoutParams(wide,dp(40)));
+                line.addView(pill,new LinearLayout.LayoutParams(wide,LinearLayout.LayoutParams.WRAP_CONTENT));
                 used+=wide+dp(8);
             }
             apply();
@@ -1548,7 +1548,7 @@ public final class Activity extends android.app.Activity {
             Button pill=new Button(Activity.this);
             pill.setFilterTouchesWhenObscured(true);
             pill.setText(label);pill.setAllCaps(false);pill.setTypeface(proseFont);pill.setTextSize(14*textScale);
-            pill.setGravity(Gravity.CENTER);pill.setSingleLine(true);pill.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            pill.setGravity(Gravity.CENTER);pill.setSingleLine(false);pill.setMaxLines(3);pill.setEllipsize(null);pill.setStateListAnimator(null);
             pill.setMinWidth(0);pill.setMinimumWidth(0);pill.setMinHeight(dp(40));pill.setMinimumHeight(dp(40));
             pill.setPadding(dp(14),0,dp(14),0);
             pill.setContentDescription(label);pill.setTooltipText(label);

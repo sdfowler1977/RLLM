@@ -40,7 +40,14 @@ pub(super) fn migrate_models(st:&mut Json){
 fn agent_options(st:&Json,inherit:bool)->Vec<Json>{let mut options=Vec::new();if inherit{options.push(option("Use default main agent",""));}for(i,agent)in array(st,"agents").iter().enumerate(){options.push(option(&text(agent,"name"),&i.to_string()));}options}
 /// Compatibility projection for configuration identities, independent of runtime health.
 pub(super) fn agent_connection(agent:&Json)->Option<usize>{agent_models(agent).first().and_then(|model|model.text().ok()).and_then(|model|model.parse().ok())}
-pub(super) fn agent_role_connection(st:&Json,agent:&Json,role:&str)->Option<usize>{let profiles=array(st,"profiles");agent_models(agent).iter().filter_map(|model|model.text().ok().and_then(|raw|if raw=="primary"{chat_connection(st)}else{raw.parse().ok()})).find(|&index|profiles.get(index).is_some_and(|p|super::provider::allows(p,role)))}
+/// The connection this chat uses answers this chat. A saved role decides what
+/// the app offers a connection for: the chat, delegated work, the pools and the
+/// agents. It does not decide what the user may pick, so the connection this
+/// chat uses answers the chat whatever role it carries.
+pub(super) fn answers_chat(st:&Json,index:usize)->bool{
+ array(st,"profiles").get(index).is_some_and(|p|super::provider::allows(p,"primary"))||chat_connection(st)==Some(index)
+}
+pub(super) fn agent_role_connection(st:&Json,agent:&Json,role:&str)->Option<usize>{let profiles=array(st,"profiles");agent_models(agent).iter().filter_map(|model|model.text().ok().and_then(|raw|if raw=="primary"{chat_connection(st)}else{raw.parse().ok()})).find(|&index|profiles.get(index).is_some_and(|p|if role=="primary"{answers_chat(st,index)}else{super::provider::allows(p,role)}))}
 pub(super) fn ensure_general(st:&mut Json){
  let mut agents=array(st,"agents");
  let general=if let Some(index)=agents.iter().position(|agent|text(agent,"builtin_id")=="general"){
@@ -626,7 +633,7 @@ pub(super) fn modal_for(st:&Json)->Json{
  let e=get(st,"edit");match text(st,"dialog").as_str(){
  "inquiry_list"|"inquiry_view"|"inquiry_new"|"inquiry_plan"|"inquiry_note"|"inquiry_check"|"inquiry_export"|"inquiry_assessment"|"inquiry_delete"=>inquiry::dialog(st),
  "hosted_pause"=>modal("Hosted search paused",vec![field_ui("pause","Provider response","The provider paused this turn. Continue sends the captured conversation plus its exact response blocks to the same connection. No original device tool is replayed. Cancel retains the received history.","readonly")],vec![button("Continue hosted search","hosted_continue"),button("Stop","cancel")]),
- "routing"=>modal("Models and routing",vec![choice("primary","Primary chat model",&route(st,"primary").unwrap_or(number(st,"selected")).to_string(),connections_for(st,false,Some("primary"))),choice("subagent","Default task and child model",&route_value(st,"subagent"),connections_for(st,true,Some("subagent"))),choice("compaction","Default compaction model",&route_value(st,"compaction"),connections(st,true))],vec![button("Save routing","routing_save"),button("Add connection","profile_new")]),
+ "routing"=>modal("Models and routing",vec![choice("primary","Primary chat model",&route(st,"primary").unwrap_or(number(st,"selected")).to_string(),connections_for(st,false,None)),choice("subagent","Default task and child model",&route_value(st,"subagent"),connections_for(st,true,Some("subagent"))),choice("compaction","Default compaction model",&route_value(st,"compaction"),connections(st,true))],vec![button("Save routing","routing_save"),button("Add connection","profile_new")]),
  "default_main_agent"=>{let mut buttons=vec![];for(i,agent)in array(st,"agents").iter().enumerate(){buttons.push(button(&format!("{}{}",if i==number(st,"default_agent"){"Default · "}else{""},text(agent,"name")),&format!("default_agent:{i}")));}menu("Default main agent",buttons)},
  "agent_models"=>models_editor(st),
  "agents"=>{let mut buttons=vec![button("Add agent profile","agent_new")];for(i,agent)in array(st,"agents").iter().enumerate(){let llm=match agent_connection(agent).and_then(|index|array(st,"profiles").get(index).cloned()){Some(profile)=>interaction::connection_label(&profile),None=>"unassigned".into()};buttons.push(button(&format!("{} · {llm}",text(agent,"name")),&format!("agent_edit:{i}")));}menu("Agent profiles",buttons)},

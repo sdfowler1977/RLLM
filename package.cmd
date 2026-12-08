@@ -47,6 +47,24 @@ if not defined base_package (
   echo The package identity cannot be read from AndroidManifest.xml
   goto :refused
 )
+rem The SDK floors the built APK carries are read from the tree's own manifest
+rem through the product tool, so the route that links the APK and the gate that
+rem reads the built APK cannot hold two different floors. An APK that declares
+rem no target SDK is read by the platform as the oldest level it knows.
+set "min_sdk="
+set "target_sdk="
+for /f "tokens=1 2" %%a in ('call "%tools%\manifest.exe" --sdk "%project_dir%\AndroidManifest.xml"') do (
+  set "min_sdk=%%a"
+  set "target_sdk=%%b"
+)
+if not defined min_sdk (
+  echo The SDK levels cannot be read from AndroidManifest.xml
+  goto :refused
+)
+if not defined target_sdk (
+  echo The SDK levels cannot be read from AndroidManifest.xml
+  goto :refused
+)
 if /i "%CLIENT_VARIANT%"=="lab" (
   set "expected_certificate=ba3d016eb002221f6305378f9efe9b7dd9531a525bad8044cedd2cf63a3dbbd5"
 ) else (
@@ -160,7 +178,7 @@ copy /y "%project_dir%\notices\rust-stdlib.txt" "%out%\pack-assets\" >nul
 if exist "%out%\aicore-stage\assets" xcopy /e /i /y "%out%\aicore-stage\assets\*" "%out%\pack-assets\" >nul
 set "debug_mode="
 if /i "%CLIENT_DEBUG%"=="1" set "debug_mode=--debug-mode"
-"%CLIENT_TOOLS%\aapt2.exe" link -o "%out%\resources.apk" -I "%CLIENT_ANDROID%\android.jar" --manifest "%manifest%" --min-sdk-version 26 --target-sdk-version 35 %debug_mode% %resource_package% -A "%out%\pack-assets" --java "%out%\gen" !resource_inputs!
+"%CLIENT_TOOLS%\aapt2.exe" link -o "%out%\resources.apk" -I "%CLIENT_ANDROID%\android.jar" --manifest "%manifest%" --min-sdk-version %min_sdk% --target-sdk-version %target_sdk% %debug_mode% %resource_package% -A "%out%\pack-assets" --java "%out%\gen" !resource_inputs!
 if errorlevel 1 goto :failed
 rem javac argument files treat a backslash as an escape, so the list uses forward slashes.
 (for /f "delims=" %%f in ('dir /s /b /a-d "%project_dir%\platform\*.java" "%out%\gen\*.java"') do (
@@ -233,6 +251,19 @@ popd
 if not "%added%"=="0" goto :failed
 "%tools%\alignment.exe" --tool "%CLIENT_TOOLS%\zipalign.exe" "%out%\package.apk" "%out%\aligned.apk"
 if errorlevel 1 goto :failed
+rem The built APK is read back before it is published: an APK that declares no
+rem target SDK is read by the platform as the oldest level it knows, so the
+rem build stops here rather than publishing an app the platform refuses.
+"%CLIENT_TOOLS%\aapt2.exe" dump badging "%out%\aligned.apk" > "%out%\badging.txt"
+if errorlevel 1 goto :failed
+findstr /c:"targetSdkVersion:'%target_sdk%'" "%out%\badging.txt" >nul || (
+  echo The built APK does not declare targetSdkVersion %target_sdk%.
+  goto :refused
+)
+findstr /c:"minSdkVersion:'%min_sdk%'" "%out%\badging.txt" >nul || (
+  echo The built APK does not declare minSdkVersion %min_sdk%.
+  goto :refused
+)
 
 call :fingerprint "%out%\build-inputs.sha256"
 fc "%out%\build-inputs.sha256" "%BEFORE%" >nul

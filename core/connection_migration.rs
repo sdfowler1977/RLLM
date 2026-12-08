@@ -40,7 +40,9 @@ fn binding(v:&mut Json,old:&str,prior:&Json,current:&Json){
 }
 fn hosted_mode(v:&mut Json){
  crate::provider::migrate_xai(v);
- if text(v,"protocol")=="aicore"&&text(v,"agent_role").is_empty(){put(v,"agent_role",s("subagent"));}
+ // A record that names no role of its own keeps no role here: the role rule
+ // in core/provider.rs answers for it, and it answers the same way for every
+ // protocol.
  const STORED:[(&str,&str);4]=[
   ("minimax_messages_v1",crate::hosted_search::MODE),
   ("messages_search_v1",crate::hosted_search::MODE),
