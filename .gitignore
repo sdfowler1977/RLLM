@@ -1,6 +1,5 @@
 output/
 private/
-gui/targets/linux/projection/target/
 *.p12
 *.jks
 *.keystore

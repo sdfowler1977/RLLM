@@ -158,17 +158,6 @@
       "branch": "linux-tls-and-host-command",
       "sha": "",
       "evidence": "Added on branch linux-tls-and-host-command: launcher/ holds main.rs, a byte-identical vendored core/tls_client.rs gated by a diff in build.sh, the trimmed state_crypto.rs, probe.rs, rllm.desktop and the hicolor icon set; build.sh builds ~/.local/bin/RLLM and installs the desktop integration."
-    },
-    {
-      "id": "linux_launch_opened_terminal_not_gui",
-      "item": "the Linux desktop launch opened the stdio harness inside gnome-terminal instead of the product's own window, and the Linux Dazzle target had never been generated from the RLLM project document",
-      "kind": "build",
-      "state": "open",
-      "sent_to": "",
-      "working_on": "",
-      "branch": "linux-tls-and-host-command",
-      "sha": "",
-      "evidence": "Fixed on branch linux-tls-and-host-command: the Dazzle target engine regenerated gui/targets/linux from the project document (28/28 identity and accessibility preserved, readback verified), launcher launch() spawns the installed RLLM-Gui detached with null stdio in its own process group and exits, build.sh builds the projection with cargo and installs ~/.local/lib/RLLM/RLLM-Gui, and 'RLLM console' keeps the explicit stdio harness mode. Verified from a non-tty session on DISPLAY=:0: launcher exits 0, the RLLM-Gui process runs and mutter frames a 1280x720 window named RLLM with no terminal involved."
     }
   ]
 }

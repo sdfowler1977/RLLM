@@ -1,6 +1,5 @@
 #!/bin/sh
-# Build the RLLM host command and the standalone GUI, install desktop
-# integration (icon, desktop entry) and the launcher command.
+# Build the RLLM host command and install its desktop integration.
 #
 # The launcher vendors core/tls_client.rs byte for byte (state_crypto.rs is a
 # trimmed vendored copy: the vault JSON glue and network key loading belong to
@@ -19,15 +18,6 @@ fi
 rustc_bin=${RUSTC:-rustc}
 command -v "$rustc_bin" >/dev/null 2>&1 || rustc_bin="$HOME/.cargo/bin/rustc"
 "$rustc_bin" --edition=2021 -O "$here/main.rs" -o "$HOME/.local/bin/RLLM"
-
-# The standalone GUI is the Dazzle Linux projection carried in this repo;
-# build it with cargo so the installed RLLM window matches the product source.
-gui_projection="$here/../gui/targets/linux/projection"
-cargo_bin=${CARGO:-cargo}
-command -v "$cargo_bin" >/dev/null 2>&1 || cargo_bin="$HOME/.cargo/bin/cargo"
-"$cargo_bin" build --release --manifest-path "$gui_projection/Cargo.toml"
-mkdir -p "$HOME/.local/lib/RLLM"
-install -m 0755 "$gui_projection/target/release/application" "$HOME/.local/lib/RLLM/RLLM-Gui"
 
 for size in 16 24 32 48 64 128 256 512; do
     dir="$HOME/.local/share/icons/hicolor/${size}x${size}/apps"
