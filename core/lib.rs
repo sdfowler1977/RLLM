@@ -1251,7 +1251,7 @@ pub unsafe extern "C" fn client_free(ptr: *mut c_char) {
 /// shared limits from that record instead of repeating them.
 #[no_mangle]
 pub unsafe extern "C" fn client_ondevice_capability() -> *mut c_char {
-    let result = std::panic::catch_unwind(|| ondevice_capability::limits_text())
+    let result = std::panic::catch_unwind(|| ondevice_capability::records_value().string())
         .unwrap_or_else(|_| "{}".to_string());
     match CString::new(result) {
         Ok(value) => value.into_raw(),

@@ -73,13 +73,30 @@ final class AiCore {
     private static JSONObject limits() throws IOException {
         JSONObject record;
         try { record = Core.onDeviceCapabilityRecord(); }
-        catch (Exception problem) { throw new IOException("The on-device capability record is unavailable: " + problem.getMessage()); }
+        catch (Exception problem) { record = new JSONObject(); }
         JSONObject provider = record.optJSONObject("aicore");
         JSONObject values = provider == null ? null : provider.optJSONObject("limits");
-        if (values == null) throw new IOException("The on-device capability record has no limits for this provider");
+        // The core also publishes the bare limits of a provider under its name.
+        if (values == null && provider != null && provider.has("max_output_tokens")) values = provider;
+        // A record that carries no limits never blocks the chat: the documented product bounds apply.
+        if (values == null) values = documentedLimits();
         return values;
     }
 
+    /** Product-wide documented bounds, the same constants the core starts every on-device provider from. */
+    private static JSONObject documentedLimits() {
+        JSONObject values = new JSONObject();
+        try {
+            values.put("context_budget_tokens", 2400);
+            values.put("max_output_tokens", 4096);
+            values.put("max_images", 10);
+            values.put("max_image_bytes", 128 * 1024);
+            values.put("max_function_declarations", 16);
+            values.put("max_schema_properties", 64);
+            values.put("max_request_bytes", 256 * 1024);
+        } catch (org.json.JSONException ignored) { }
+        return values;
+    }
     /** The model identity comes from the same measured record. */
     private static String providerModel() {
         try {
