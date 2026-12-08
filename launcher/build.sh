@@ -17,6 +17,7 @@ fi
 
 rustc_bin=${RUSTC:-rustc}
 command -v "$rustc_bin" >/dev/null 2>&1 || rustc_bin="$HOME/.cargo/bin/rustc"
+mkdir -p "$HOME/.local/bin"
 "$rustc_bin" --edition=2021 -O "$here/main.rs" -o "$HOME/.local/bin/RLLM"
 
 for size in 16 24 32 48 64 128 256 512; do

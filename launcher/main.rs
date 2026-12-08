@@ -1,4 +1,4 @@
-// RLLM host command. Launches the installed harness, reports the installed
+// RLLM host command. Opens the product's own window, reports the installed
 // build, and updates it from the GitHub release feed. TLS, trust anchors and
 // crypto come from the product's own tls_client/state_crypto modules; no
 // external program carries product work.
@@ -17,14 +17,6 @@ mod state_crypto;
 mod tls_client;
 
 type Result<T> = std::result::Result<T, String>;
-
-extern "C" {
-    fn isatty(fd: i32) -> i32;
-}
-
-fn on_tty(fd: i32) -> bool {
-    unsafe { isatty(fd) != 0 }
-}
 
 fn fail(message: String) -> ! {
     eprintln!("RLLM: {message}");
@@ -440,24 +432,11 @@ fn launch(arguments: &[String]) -> ! {
     if !harness.is_file() {
         fail(format!("not installed at {} — run: RLLM update", harness.display()));
     }
-    let interactive = on_tty(0) || on_tty(1);
-    if interactive || !arguments.is_empty() {
-        // A terminal session or a piping caller owns the stdio: become the harness.
-        let error = Command::new(&harness).args(arguments).exec();
-        fail(error.to_string());
-    }
-    // Desktop launch: give the harness a terminal session and leave it alone.
-    let opened = Command::new("gnome-terminal")
-        .arg("--")
-        .arg(&harness)
-        .spawn();
-    match opened {
-        Ok(_) => std::process::exit(0),
-        Err(spawn_error) => {
-            let exec_error = Command::new(&harness).args(arguments).exec();
-            fail(format!("terminal launch failed ({spawn_error}); direct launch failed: {exec_error}"));
-        }
-    }
+    // The installed product carries its own window: become it with exactly the
+    // caller's flags, none on a bare launch. No terminal, shell, or projection
+    // wraps the product, and the caller keeps its stdio.
+    let error = Command::new(&harness).args(arguments).exec();
+    fail(error.to_string());
 }
 
 fn main() {
