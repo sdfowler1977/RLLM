@@ -184,11 +184,13 @@ fn profile(st: &Json) -> Result<Json> {
         .cloned()
         .ok_or("Add a server profile first".into())
 }
-// Explicit chat choices take precedence over an agent's default model.
+// Explicit chat choices take precedence over an agent's default model. The
+// saved role of a connection decides what the app offers it for, not what the
+// user may pick: the connection this chat uses answers the chat whatever role
+// it carries.
 fn select_primary(st: &mut Json, index: usize) -> Result<()> {
-    let Some(profile) = array(st, "profiles").get(index).cloned() else { return Err("Connection not found".into()) };
-    if !super::provider::allows(&profile, "primary") {
-        return Err(format!("{} is set to sub-agent only, so it cannot be the chat model", interaction::connection_label(&profile)));
+    if array(st, "profiles").get(index).is_none() {
+        return Err("Connection not found".into());
     }
     put(st, "selected", Num(index.to_string()));
     let mut current = chat(st);
@@ -248,7 +250,11 @@ fn remove_profile(st: &mut Json, deleted: usize) -> Result<()> {
     profiles.remove(deleted);
     let replacement = (deleted.min(profiles.len())..profiles.len())
         .find(|&index| super::provider::allows(&profiles[index], "primary"))
-        .or_else(|| (0..deleted.min(profiles.len())).rev().find(|&index| super::provider::allows(&profiles[index], "primary")));
+        .or_else(|| (0..deleted.min(profiles.len())).rev().find(|&index| super::provider::allows(&profiles[index], "primary")))
+        // A connection that is left keeps naming the chat even when its saved
+        // role marks it for delegated work only.
+        .or_else(|| (deleted.min(profiles.len())..profiles.len()).next())
+        .or_else(|| (0..deleted.min(profiles.len())).rev().next());
     put(st, "profiles", Arr(profiles));
     if matches!(get(st, "chats"), Arr(_)) {
         let mut chats = array(st, "chats");
@@ -359,7 +365,8 @@ fn model_picker(st: &Json) -> Json {
     let selected = harness::route(st, "primary").ok();
     let mut buttons = vec![button("Add a new LLM", "profile_new")];
     for (i, p) in array(st, "profiles").iter().enumerate() {
-        if !super::provider::allows(p, "primary") { continue; }
+        // Every saved connection is listed: the role a record carries decides
+        // what the app offers it for, not what the user may pick.
         let streams=super::provider::streams(p);
         buttons.push(button(&format!("{}{} · {} · {streams} stream{}", if selected == Some(i) {"Current: "} else {""}, harness::connection_status_label(st,p), super::provider::role_label(p), if streams==1{""}else{"s"}), &format!("chat_model:{i}")));
     }
@@ -3366,7 +3373,6 @@ pub(super) fn gateway_policy_messages(policy:&Json,messages:Vec<Json>)->Vec<Json
 pub(super) fn save_connection(st:&mut Json)->Result<()> {
 
  put(st,"hosted_request",Null);put(st,"hosted_received",Null);put(st,"request_hosted_search",Bool(false));put(st,"request_hosted_mode",Bool(false));
- if text(get(st,"edit"),"protocol")=="aicore"&&!cfg!(target_os="android"){return Err(super::provider::AICORE_UNAVAILABLE.into());}
 
  generation::validate(get(st,"edit"))?;
  let mut p = super::provider::normalized(get(st, "edit"))?;
@@ -3386,16 +3392,27 @@ pub(super) fn save_connection(st:&mut Json)->Result<()> {
      list.push(p);
      list.len() - 1
  };
- let primary_allowed = super::provider::allows(&list[selected], "primary");
+ let role_allowed = super::provider::allows(&list[selected], "primary");
+ let label = interaction::connection_label(&list[selected]);
+ // A saved role decides what the app offers a connection for. It does not
+ // decide what the user may pick, so a record the user saves answers the chat
+ // when no other connection can, and a helper-only record the user picks in
+ // the picker answers the chat from then on.
+ let offered_as_chat = role_allowed || harness::chat_connection(st).is_none();
  put(st, "profiles", Arr(list));
  put(st, "dialog", Null);
- if primary_allowed {
+ let notice = if offered_as_chat {
      select_primary(st, selected)?;
      put(st,"capability_mode",s("assisted"));
-     put(st, "notice", s("Connection saved and selected for this chat. Your conversation is preserved."));
+     if role_allowed {
+         "Connection saved and selected for this chat. Your conversation is preserved.".to_string()
+     } else {
+         format!("{label} is set to Sub-agent only and is offered for delegated work. It answers this chat because it is the only saved connection.")
+     }
  } else {
-     put(st, "notice", s("Sub-agent connection saved. It is used only when another model delegates to it, never as the chat model."));
- }
+     format!("{label} is set to Sub-agent only and is offered for delegated work. It stays out of the chat; pick it in the connection list to answer the chat with it.")
+ };
+ put(st, "notice", s(&notice));
 
  Ok(())
 }
@@ -4279,7 +4296,15 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             "generation"|"profile_generation"=>{let e=generation::migrated(get(&st,"edit"));put(&mut st,"edit",e);put(&mut st,"dialog",s("generation"));},
             "profile_generation_reset"=>{let mut e=get(&st,"edit").clone();for key in ["thinking","reasoning","output_tokens","output_field","output_parameter","context_tokens","thinking_tokens","context_bytes","compaction_bytes","local_context_tokens"]{put(&mut e,key,s(""));}put(&mut st,"edit",e);},
             "generation_apply"=>{generation::validate(get(&st,"edit"))?;put(&mut st,"dialog",s("profile"));},
-            "profile_save" => save_connection(&mut st)?,
+            "profile_save" => {
+                // The environment rule: an on-device connection is refused where
+                // the on-device provider cannot run. It lives at the app's save
+                // action, so the core's save step itself stays free of the
+                // device it runs on and the core-level check can drive the same
+                // step on any build.
+                if text(get(&st,"edit"),"protocol")=="aicore"&&!cfg!(target_os="android"){return Err(super::provider::AICORE_UNAVAILABLE.into());}
+                save_connection(&mut st)?;
+            }
             "formats" => put(&mut st,"dialog",s("formats")),
             "drive_edit" => put(&mut st, "dialog", s("drive")),
             "drive_save" => {
@@ -5575,7 +5600,6 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         return Err("Unknown format".into());
                     }
                     let mut e = get(&st, "edit").clone();
-                    if format=="aicore"&&text(get(&callback_original,"edit"),"protocol")!="aicore"{put(&mut e,"agent_role",s("subagent"));}
                     put(&mut e, "protocol", s(format));
                     put(&mut st, "edit", e);
                     put(&mut st, "dialog", s("profile"));
