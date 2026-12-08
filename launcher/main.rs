@@ -1,7 +1,7 @@
-// RLLM host command. Launches the installed harness, reports the installed
-// build, and updates it from the GitHub release feed. TLS, trust anchors and
-// crypto come from the product's own tls_client/state_crypto modules; no
-// external program carries product work.
+// RLLM host command. Opens the product's standalone GUI window, reports the
+// installed build, and updates the harness from the GitHub release feed.
+// TLS, trust anchors and crypto come from the product's own tls_client/
+// state_crypto modules; no external program carries product work.
 
 use std::env;
 use std::fs;
@@ -10,7 +10,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 mod state_crypto;
@@ -38,6 +38,10 @@ fn app_dir() -> PathBuf {
 
 fn harness_path() -> PathBuf {
     app_dir().join("RLLM-Desktop")
+}
+
+fn gui_path() -> PathBuf {
+    app_dir().join("RLLM-Gui")
 }
 
 fn stamp_path() -> PathBuf {
@@ -436,27 +440,34 @@ fn update() -> i32 {
 }
 
 fn launch(arguments: &[String]) -> ! {
-    let harness = harness_path();
-    if !harness.is_file() {
-        fail(format!("not installed at {} — run: RLLM update", harness.display()));
-    }
-    let interactive = on_tty(0) || on_tty(1);
-    if interactive || !arguments.is_empty() {
-        // A terminal session or a piping caller owns the stdio: become the harness.
+    if !arguments.is_empty() {
+        // A piping caller owns the stdio: become the harness with its flags.
+        let harness = harness_path();
+        if !harness.is_file() {
+            fail(format!("not installed at {} — run: RLLM update", harness.display()));
+        }
         let error = Command::new(&harness).args(arguments).exec();
         fail(error.to_string());
     }
-    // Desktop launch: give the harness a terminal session and leave it alone.
-    let opened = Command::new("gnome-terminal")
-        .arg("--")
-        .arg(&harness)
-        .spawn();
-    match opened {
+    // Standalone launch: the product window owns the screen. No terminal and
+    // no shell carry it; the GUI is detached so the caller's session never
+    // holds or owns the window.
+    let gui = gui_path();
+    if !gui.is_file() {
+        fail(format!(
+            "GUI is not installed at {} — rebuild from the repo with launcher/build.sh",
+            gui.display()
+        ));
+    }
+    match Command::new(&gui)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+    {
         Ok(_) => std::process::exit(0),
-        Err(spawn_error) => {
-            let exec_error = Command::new(&harness).args(arguments).exec();
-            fail(format!("terminal launch failed ({spawn_error}); direct launch failed: {exec_error}"));
-        }
+        Err(spawn_error) => fail(format!("GUI launch failed: {spawn_error}")),
     }
 }
 
@@ -468,6 +479,15 @@ fn main() {
             std::process::exit(outcome);
         }
         Some("version") => version(),
+        Some("console") => {
+            // Explicit shell mode: the stdio harness on the current terminal.
+            let harness = harness_path();
+            if !harness.is_file() {
+                fail(format!("not installed at {} — run: RLLM update", harness.display()));
+            }
+            let error = Command::new(&harness).exec();
+            fail(error.to_string());
+        }
         _ => launch(&arguments),
     }
 }

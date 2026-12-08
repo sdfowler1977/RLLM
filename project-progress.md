@@ -1839,3 +1839,20 @@ asset, verifies the published sha256 and rewrites the stamp. P-384 scalar
 multiplication is pure `Nat` arithmetic and costs about six seconds per
 handshake that must verify a secp384r1 link; a Montgomery form is the known
 future speedup and is not claimed here.
+
+The Linux desktop launch was a terminal: the host command gave the stdio
+harness a gnome-terminal session, but RLLM is a standalone application and
+its window must not live inside a shell. The product's Linux window is the
+Dazzle Linux target of this repository's own GUI project, and that target
+had never been generated: `gui/targets/linux` still carried an empty
+projection while the project document carried the RLLM surface. The Dazzle
+target engine now regenerates `gui/targets/linux` from the project document
+(28 of 28 controls preserve identity and accessibility, and the write is
+readback verified), `launcher/build.sh` builds that projection with cargo and
+installs it as `~/.local/lib/RLLM/RLLM-Gui`, and the host command's default
+launch spawns the installed window detached with null stdio in its own
+process group and exits immediately; no terminal is involved. `RLLM console`
+keeps the explicit stdio harness mode for piping callers, `RLLM update` and
+`RLLM version` are unchanged, and a launch from a non-tty session was
+verified end to end: the launcher exits 0, the GUI process runs, and mutter
+frames a 1280x720 window named RLLM.

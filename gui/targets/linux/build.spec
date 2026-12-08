@@ -1,5 +1,5 @@
 target=linux
-application_id=app.panel
+application_id=app.rllm
 cpu_workers=8
 cpu_admitted=1
 gpu_executed=0
