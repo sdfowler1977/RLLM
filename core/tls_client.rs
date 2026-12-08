@@ -722,14 +722,16 @@ fn host_for_server_name(host: &str) -> Option<&str> {
     Some(host)
 }
 
-fn client_hello(host: &str, random: &[u8; 32], session: &[u8; 32], x_public: &[u8; 32], p_public: &[u8], cookie: &[u8], only_group: Option<u16>) -> Result<Vec<u8>, String> {
+// Public so the host command's probe tool can render the same ClientHello.
+pub fn client_hello(host: &str, random: &[u8; 32], session: &[u8; 32], x_public: &[u8; 32], p_public: &[u8], cookie: &[u8], only_group: Option<u16>) -> Result<Vec<u8>, String> {
     let mut extensions = Vec::new();
     if let Some(name) = host_for_server_name(host) {
         ext(&mut extensions, 0, name.as_bytes())?;
     }
     let versions = [4u8, (TLS13_VERSION >> 8) as u8, (TLS13_VERSION & 0xff) as u8, (TLS12_VERSION >> 8) as u8, (TLS12_VERSION & 0xff) as u8];
     ext(&mut extensions, 43, &versions)?;
-    let groups = [4u8, 0x00, 0x1d, 0x00, 0x17];
+    // NamedGroupList is opaque<2..2^16-1>: the length prefix is uint16.
+    let groups = [0u8, 4u8, 0x00, 0x1d, 0x00, 0x17];
     ext(&mut extensions, 10, &groups)?;
     let mut sigs = Vec::new();
     for algo in [0x0403u16, 0x0804, 0x0805, 0x0401, 0x0501, 0x0601] {
@@ -2584,6 +2586,157 @@ fn p256_slope(a: &Point, b: &Point, slope: &Nat, p: &Nat) -> Result<Point, Strin
     Ok(Point { x, y, inf: false })
 }
 
+// secp384r1, the curve the public trust anchors for the release feed use.
+const P384_P: [u8; 48] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xff,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+];
+
+const P384_B: [u8; 48] = [
+    0xb3, 0x31, 0x2f, 0xa7, 0xe2, 0x3e, 0xe7, 0xe4, 0x98, 0x8e, 0x05, 0x6b,
+    0xe3, 0xf8, 0x2d, 0x19, 0x18, 0x1d, 0x9c, 0x6e, 0xfe, 0x81, 0x41, 0x12,
+    0x03, 0x14, 0x08, 0x8f, 0x50, 0x13, 0x87, 0x5a, 0xc6, 0x56, 0x39, 0x8d,
+    0x8a, 0x2e, 0xd1, 0x9d, 0x2a, 0x85, 0xc8, 0xed, 0xd3, 0xec, 0x2a, 0xef,
+];
+
+const P384_N: [u8; 48] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xc7, 0x63, 0x4d, 0x81, 0xf4, 0x37, 0x2d, 0xdf, 0x58, 0x1a, 0x0d, 0xb2,
+    0x48, 0xb0, 0xa7, 0x7a, 0xec, 0xec, 0x19, 0x6a, 0xcc, 0xc5, 0x29, 0x73,
+];
+
+const P384_GX: [u8; 48] = [
+    0xaa, 0x87, 0xca, 0x22, 0xbe, 0x8b, 0x05, 0x37, 0x8e, 0xb1, 0xc7, 0x1e,
+    0xf3, 0x20, 0xad, 0x74, 0x6e, 0x1d, 0x3b, 0x62, 0x8b, 0xa7, 0x9b, 0x98,
+    0x59, 0xf7, 0x41, 0xe0, 0x82, 0x54, 0x2a, 0x38, 0x55, 0x02, 0xf2, 0x5d,
+    0xbf, 0x55, 0x29, 0x6c, 0x3a, 0x54, 0x5e, 0x38, 0x72, 0x76, 0x0a, 0xb7,
+];
+
+const P384_GY: [u8; 48] = [
+    0x36, 0x17, 0xde, 0x4a, 0x96, 0x26, 0x2c, 0x6f, 0x5d, 0x9e, 0x98, 0xbf,
+    0x92, 0x92, 0xdc, 0x29, 0xf8, 0xf4, 0x1d, 0xbd, 0x28, 0x9a, 0x14, 0x7c,
+    0xe9, 0xda, 0x31, 0x13, 0xb5, 0xf0, 0xb8, 0xc0, 0x0a, 0x60, 0xb1, 0xce,
+    0x1d, 0x7e, 0x81, 0x9d, 0x7a, 0x43, 0x1d, 0x7c, 0x90, 0xea, 0x0e, 0x5f,
+];
+
+fn p384_g() -> Point {
+    Point { x: Nat::from_be(&P384_GX), y: Nat::from_be(&P384_GY), inf: false }
+}
+
+fn p384_decode(bytes: &[u8]) -> Result<Point, String> {
+    if bytes.len() == 97 && bytes[0] == 4 {
+        let x = Nat::from_be(&bytes[1..49]);
+        let y = Nat::from_be(&bytes[49..97]);
+        let point = Point { x, y, inf: false };
+        if !p384_on_curve(&point) {
+            return Err("Certificate point is not on the curve".into());
+        }
+        return Ok(point);
+    }
+    Err("Certificate point is not an uncompressed point".into())
+}
+
+fn p384_on_curve(point: &Point) -> bool {
+    if point.inf { return false; }
+    let p = Nat::from_be(&P384_P);
+    let y2 = point.y.mod_mul(&point.y, &p);
+    let x2 = point.x.mod_mul(&point.x, &p);
+    let x3 = x2.mod_mul(&point.x, &p);
+    let three_x = point.x.mod_mul(&Nat::from_be(&[3]), &p);
+    let mut right = x3.add(&p).sub(&three_x);
+    if right.cmp(&p) != std::cmp::Ordering::Less { right = right.sub(&p); }
+    let b = Nat::from_be(&P384_B);
+    let mut right = right.add(&b);
+    if right.cmp(&p) != std::cmp::Ordering::Less { right = right.sub(&p); }
+    y2.cmp(&right) == std::cmp::Ordering::Equal
+}
+
+fn p384_add(a: &Point, b: &Point) -> Result<Point, String> {
+    if a.inf { return Ok(b.clone()); }
+    if b.inf { return Ok(a.clone()); }
+    let p = Nat::from_be(&P384_P);
+    if a.x.cmp(&b.x) == std::cmp::Ordering::Equal {
+        let sum = a.y.add(&b.y);
+        let sum = if sum.cmp(&p) != std::cmp::Ordering::Less { sum.sub(&p) } else { sum };
+        if sum.is_zero() {
+            return Ok(Point { x: Nat::zero(), y: Nat::zero(), inf: true });
+        }
+        let three_x2 = a.x.mod_mul(&a.x, &p).mod_mul(&Nat::from_be(&[3]), &p);
+        let mut num = three_x2.add(&p).sub(&Nat::from_be(&[3]));
+        if num.cmp(&p) != std::cmp::Ordering::Less { num = num.sub(&p); }
+        let den = a.y.mod_mul(&Nat::from_be(&[2]), &p);
+        let slope = num.mod_mul(&den.mod_inv(&p)?, &p);
+        return p384_slope(a, b, &slope, &p);
+    }
+    let mut num = b.y.add(&p).sub(&a.y);
+    if num.cmp(&p) != std::cmp::Ordering::Less { num = num.sub(&p); }
+    let mut den = b.x.add(&p).sub(&a.x);
+    if den.cmp(&p) != std::cmp::Ordering::Less { den = den.sub(&p); }
+    let slope = num.mod_mul(&den.mod_inv(&p)?, &p);
+    p384_slope(a, b, &slope, &p)
+}
+
+fn p384_slope(a: &Point, b: &Point, slope: &Nat, p: &Nat) -> Result<Point, String> {
+    let mut x = slope.mod_mul(slope, p).add(p).add(p).sub(&a.x).sub(&b.x);
+    while x.cmp(p) != std::cmp::Ordering::Less { x = x.sub(p); }
+    let mut y = a.x.add(p).sub(&x);
+    if y.cmp(p) != std::cmp::Ordering::Less { y = y.sub(p); }
+    y = slope.mod_mul(&y, p).add(p).sub(&a.y);
+    if y.cmp(p) != std::cmp::Ordering::Less { y = y.sub(p); }
+    Ok(Point { x, y, inf: false })
+}
+
+fn p384_mul(scalar: &[u8], point: &Point) -> Result<Point, String> {
+    if point.inf {
+        return Ok(point.clone());
+    }
+    let mut result = Point { x: Nat::zero(), y: Nat::zero(), inf: true };
+    for byte in scalar {
+        for bit in (0..8).rev() {
+            result = p384_add(&result, &result)?;
+            if (byte >> bit) & 1 != 0 {
+                result = p384_add(&result, point)?;
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn verify_ecdsa_p384(point: &Point, hash: &[u8], signature: &[u8]) -> Result<(), String> {
+    let (r, s) = if signature.len() == 96 {
+        (Nat::from_be(&signature[..48]), Nat::from_be(&signature[48..]))
+    } else {
+        let mut der = Der::new(signature);
+        let seq = der.sequence_bytes()?;
+        let mut body = Der::new(seq);
+        (Nat::from_be(&body.integer()?), Nat::from_be(&body.integer()?))
+    };
+    let order = Nat::from_be(&P384_N);
+    if r.is_zero() || s.is_zero() || r.cmp(&order) != std::cmp::Ordering::Less || s.cmp(&order) != std::cmp::Ordering::Less {
+        return Err("Certificate signature is not valid".into());
+    }
+    // ECDSA hashes are left-aligned onto the order's width when they are shorter.
+    let mut e = Nat::from_be(&hash[..hash.len().min(48)]);
+    if hash.len() < 48 {
+        let mut scale = vec![0u8; 49 - hash.len()];
+        scale[0] = 1;
+        e = e.mul(&Nat::from_be(&scale));
+    }
+    let w = s.mod_inv(&order)?;
+    let u1 = e.mod_mul(&w, &order);
+    let u2 = r.mod_mul(&w, &order);
+    let p1 = p384_mul(&u1.to_be(48), &p384_g())?;
+    let p2 = p384_mul(&u2.to_be(48), point)?;
+    let point = p384_add(&p1, &p2)?;
+    if point.inf || point.x.divmod(&order).1.cmp(&r) != std::cmp::Ordering::Equal {
+        return Err("Certificate signature is not valid".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct Nat {
     limb: Vec<u32>,
@@ -2814,6 +2967,7 @@ struct NameConstraints {
 enum PublicKey {
     Rsa { n: Nat, e: Nat },
     P256 { point: Point },
+    P384 { point: Point },
 }
 
 impl std::fmt::Debug for PublicKey {
@@ -3336,10 +3490,13 @@ fn public_key(spki: &[u8]) -> Result<PublicKey, String> {
     }
     if oid == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01] {
         let curve = alg_der.oid()?;
-        if curve != [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07] {
-            return Err("Certificate uses an unsupported curve".into());
+        if curve == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07] {
+            return Ok(PublicKey::P256 { point: p256_decode(&bits)? });
         }
-        return Ok(PublicKey::P256 { point: p256_decode(&bits)? });
+        if curve == [0x2b, 0x81, 0x04, 0x00, 0x22] {
+            return Ok(PublicKey::P384 { point: p384_decode(&bits)? });
+        }
+        return Err("Certificate uses an unsupported curve".into());
     }
     Err("Certificate uses an unsupported public key".into())
 }
@@ -3728,6 +3885,7 @@ fn same_public_key(left: &Certificate, right: &Certificate) -> bool {
     match (&left.public, &right.public) {
         (PublicKey::Rsa { n: ln, e: le }, PublicKey::Rsa { n: rn, e: re }) => ln.cmp(rn) == std::cmp::Ordering::Equal && le.cmp(re) == std::cmp::Ordering::Equal,
         (PublicKey::P256 { point: left }, PublicKey::P256 { point: right }) => left.x.cmp(&right.x) == std::cmp::Ordering::Equal && left.y.cmp(&right.y) == std::cmp::Ordering::Equal && left.inf == right.inf,
+        (PublicKey::P384 { point: left }, PublicKey::P384 { point: right }) => left.x.cmp(&right.x) == std::cmp::Ordering::Equal && left.y.cmp(&right.y) == std::cmp::Ordering::Equal && left.inf == right.inf,
         _ => false,
     }
 }
@@ -3915,6 +4073,7 @@ fn verify_signed(issuer: &Certificate, subject: &Certificate) -> Result<(), Stri
         (PublicKey::Rsa { n, e }, SigAlg::RsaSha256 | SigAlg::RsaSha384 | SigAlg::RsaSha512) => verify_pkcs1(n, e, subject.signature_alg, &hash, &subject.signature),
         (PublicKey::Rsa { n, e }, SigAlg::Pss(params)) => verify_pss(n, e, params, &subject.tbs, &subject.signature),
         (PublicKey::P256 { point }, SigAlg::EcdsaSha256 | SigAlg::EcdsaSha384) => verify_ecdsa(point, &hash, &subject.signature),
+        (PublicKey::P384 { point }, SigAlg::EcdsaSha256 | SigAlg::EcdsaSha384) => verify_ecdsa_p384(point, &hash, &subject.signature),
         _ => Err("Certificate signature does not match the issuer key".into()),
     }
 }

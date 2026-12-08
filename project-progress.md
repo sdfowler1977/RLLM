@@ -1813,3 +1813,29 @@ Commit census: subject and body only, 0 anchored attribution trailers, 0
 nothing pushed; `git status --porcelain` was 35 paths before this leg and **31** after
 it — the seven install paths left the census and one collapsed `?? bloat/` line split
 into four because `bloat/retired-python-legs/` is now tracked.
+
+The Linux host command now builds from this repository. `launcher/` holds the
+host command source: `main.rs` dispatches launch, `version` and `update`;
+`tls_client.rs` is a byte-identical vendored copy of `core/tls_client.rs`, and
+`build.sh` diffs the two before compiling so a core change cannot drift past
+the tool; `state_crypto.rs` is the trimmed vendored sealing module of which
+the host command consumes only `random_bytes`; `probe.rs` renders the
+ClientHello and drives a live handshake for diagnosis; `rllm.desktop` and the
+hicolor icon set are installed by `build.sh` into `~/.local/share`.
+
+Two product defects on the Linux TLS path were found by making `RLLM update`
+run against the live feed and are fixed here. The ClientHello encoded
+NamedGroupList with a uint8 length prefix where RFC 8446 requires uint16, so
+strict servers answered fatal decode_error (50) on the first record and no
+product HTTPS call on Linux could complete; with the prefix corrected, strict
+servers accept the hello. Chain verification accepted only P-256 keys while
+the release feed chain anchors at a secp384r1 root, so the verifier now
+carries secp384r1 arithmetic; the constants were checked against the curve
+equation and the live chain verifies end to end. The host command's JSON
+parser also skipped commas between object entries and is fixed with the
+change. `RLLM update` was exercised over both paths: an up-to-date stamp
+reports so in about six seconds, and a stale stamp downloads the release
+asset, verifies the published sha256 and rewrites the stamp. P-384 scalar
+multiplication is pure `Nat` arithmetic and costs about six seconds per
+handshake that must verify a secp384r1 link; a Montgomery form is the known
+future speedup and is not claimed here.
