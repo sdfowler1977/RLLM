@@ -1,7 +1,8 @@
 //! Renders the variant manifest exactly as package.sh's render_manifest does, for
 //! build hosts without sed. `manifest --package FILE` prints the package identity
 //! the tree ships; `manifest --render VARIANT CODE FILE OUT` writes the manifest a
-//! build of that variant carries.
+//! build of that variant carries; `manifest --sdk FILE` prints the minimum and
+//! target SDK levels the tree's own manifest declares.
 use std::process::ExitCode;
 
 fn base_package(source: &str) -> Option<String> {
@@ -9,6 +10,19 @@ fn base_package(source: &str) -> Option<String> {
     let rest = &line[line.find(" package=\"")? + " package=\"".len()..];
     let name = &rest[..rest.find('"')?];
     (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The SDK floors the tree's own manifest declares.
+fn sdk_levels(source: &str) -> Option<(String, String)> {
+    let line = source.lines().find(|line| line.trim_start().starts_with("<uses-sdk "))?;
+    let attribute = |name: &str| -> Option<String> {
+        let opening = format!("{name}=\"");
+        let at = line.find(&opening)?;
+        let start = at + opening.len();
+        let length = line[start..].find('"')?;
+        Some(line[start..start + length].to_string())
+    };
+    Some((attribute("android:minSdkVersion")?, attribute("android:targetSdkVersion")?))
 }
 
 /// `sed s/from/to/` on one line: the first occurrence only.
@@ -72,6 +86,12 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", base_package(&source).ok_or("The package identity cannot be read from the manifest")?);
             Ok(())
         }
+        [flag, file] if flag == "--sdk" => {
+            let source = std::fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?;
+            let (min, target) = sdk_levels(&source).ok_or("The SDK levels cannot be read from the manifest")?;
+            println!("{min} {target}");
+            Ok(())
+        }
         [flag, variant, code, file, out] if flag == "--render" => {
             let code: u64 = code.parse().map_err(|_| "Version code must be 1..2100000000")?;
             if code == 0 || code > 2_100_000_000 {
@@ -105,5 +125,17 @@ fn main() -> ExitCode {
             eprintln!("{message}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sdk_levels_are_read_from_the_manifest() {
+        let source = "<manifest package=\"com.local.client\">\n  <uses-sdk android:minSdkVersion=\"26\" android:targetSdkVersion=\"35\" />\n</manifest>\n";
+        assert_eq!(sdk_levels(source), Some(("26".to_string(), "35".to_string())));
+        assert_eq!(sdk_levels("<manifest package=\"com.local.client\"/>\n"), None);
     }
 }

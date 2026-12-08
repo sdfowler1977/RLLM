@@ -16,7 +16,7 @@ output=${1:-"$project_dir/output/tools"}
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
 printf 'tools compiler: %s\n' "$("$CLIENT_RUST/bin/rustc" --version)"
-for tool in alignment readback checkpoint signature apk toolchain gate package harness elf_symbols; do
+for tool in alignment readback checkpoint signature apk toolchain gate package harness elf_symbols manifest; do
   LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
     "$CLIENT_RUST/bin/rustc" --edition=2021 --crate-name "$tool" \
     --remap-path-prefix "$project_dir=RLLM" -C opt-level=2 -C codegen-units=1 \
