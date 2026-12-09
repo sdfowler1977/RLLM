@@ -4885,6 +4885,15 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             match result {
                                 Ok(reply) => reply,
                                 Err(error) => {
+                                    if error == super::provider::EMPTY_REPLY && answer_mode::plays_polytopia(&st)
+                                        && answer_mode::take_phone_reply_recovery(&mut st)
+                                    {
+                                        harness::finish_attempt(&mut st, inputs, "interrupted");
+                                        put(&mut st, "stream_text", Null);
+                                        append_operation_result(&mut st, "The model returned an empty reply. No action ran. Continue from the latest confirmed phone result. If connected but still at the game's launch step, call device_phone open_app, then request screen.")?;
+                                        effect = request_operation_feedback(&mut st, number(&callback_original, "request_index"))?;
+                                        return Ok(());
+                                    }
                                     if text(inputs,"purpose")=="model" {
                                         if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}
                                     }
@@ -5168,7 +5177,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         {
                             put(&mut st, "stream_text", Null);
                             append(&mut st, "assistant", &reply)?;
-                            append(&mut st, "user", "Continue playing from the latest confirmed board state. Call the next phone tool now. Only stop after the actual match outcome or a concrete blocker.")?;
+                            append_operation_result(&mut st, "Continue playing from the latest confirmed board state. Call the next phone tool now. Only stop after the actual match outcome or a concrete blocker.")?;
                             let index = number(&st, "request_index");
                             effect = request_operation_feedback(&mut st, index)?;
                             put(&mut st, "notice", s("Continuing the phone game."));

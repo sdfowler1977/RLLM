@@ -157,11 +157,22 @@ pub(super) fn plays_polytopia(st:&Json)->bool{
 }
 pub(super) fn take_phone_reply_recovery(st: &mut Json) -> bool {
     let turn = bound_turn(st);
-    if !boolean(turn, "phone_app") || boolean(turn, "phone_reply_retried") {
+    if !boolean(turn, "phone_app") {
         return false;
     }
     let mut turn = turn.clone();
-    put(&mut turn, "phone_reply_retried", Bool(true));
+    if boolean(&turn, "polytopia") {
+        let step = number(st, "steps");
+        if get(&turn, "phone_recovery_step") != &Null && number(&turn, "phone_recovery_step") == step {
+            return false;
+        }
+        put(&mut turn, "phone_recovery_step", Num(step.to_string()));
+    } else {
+        if boolean(&turn, "phone_reply_retried") {
+            return false;
+        }
+        put(&mut turn, "phone_reply_retried", Bool(true));
+    }
     put(st, "answer_turn", turn);
     true
 }
@@ -281,6 +292,10 @@ pub(super) fn project_lightweight(st:&Json,messages:&mut Vec<Json>){
  }
 }
 pub(super) fn permits(st:&Json,tool:&str,args:&Json)->bool{
+ if plays_polytopia(st) {
+  return matches!(tool, "device_shell_connect" | "device_shell_status" | "device_shell_close"
+      | "device_phone" | "web_search" | "web_read" | "skill_library");
+ }
  match current(st){
   Mode::Direct=>false,
   Mode::Lookup=>tool=="web_search"||(tool=="web_read"&&get(args,"capture")==&Null&&page_program::enabled(args)==Ok(false)),
@@ -317,6 +332,15 @@ mod phone_request_tests {
         assert!(permits(&state, "device_phone", &Null));
         assert!(take_phone_reply_recovery(&mut state));
         assert!(!take_phone_reply_recovery(&mut state));
+        capture(&mut state, "Play Polytopia on this phone and finish the match", &Null, false);
+        assert!(plays_polytopia(&state));
+        assert!(permits(&state, "device_phone", &Null));
+        assert!(permits(&state, "web_read", &Null));
+        assert!(!permits(&state, "device_shell_command", &Null));
+        assert!(take_phone_reply_recovery(&mut state));
+        assert!(!take_phone_reply_recovery(&mut state));
+        put(&mut state, "steps", Num("1".into()));
+        assert!(take_phone_reply_recovery(&mut state));
         capture(&mut state, "Quick lookup of the current price", &Null, false);
         assert!(!uses_phone_app(&state));
         assert!(!permits(&state, "device_phone", &Null));
