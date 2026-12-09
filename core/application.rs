@@ -3007,15 +3007,18 @@ fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
     Some((name, fields))
 }
 
-fn closed_game_gesture(st: &Json, reply: &str) -> Option<Json> {
-    if !answer_mode::plays_phone_game(st) || !harness::can_request_operations(st) {
+fn closed_phone_call(st: &Json, reply: &str) -> Option<Json> {
+    if !answer_mode::uses_phone_app(st) || !harness::can_request_operations(st) {
         return None;
     }
     let (name, args) = function_tag_proposal(task_visible_reply(reply))?;
     let args = Obj(args);
-    if name != "device_phone" || !matches!(text(&args, "action").as_str(), "tap" | "swipe" | "screen")
-        || get(&args, "session") != get(get(st, "answer_turn"), "phone_app_session")
-    {
+    let action = text(&args, "action");
+    if name != "device_phone" || text(&args, "session").is_empty()
+        || get(&args, "session") != get(get(st, "answer_turn"), "phone_app_session") {
+        return None;
+    }
+    if !matches!(action.as_str(), "tap" | "swipe" | "screen" | "ui_tree" | "foreground" | "recent_app" | "apps" | "info") {
         return None;
     }
     let proposal = super::provider_calls::canonical(name, &args).ok()?;
@@ -3039,8 +3042,15 @@ fn complete_phone_gesture_has_an_explicit_end() {
     let mut turn = get(&state, "answer_turn").clone();
     put(&mut turn, "phone_app_session", s("abc123"));
     put(&mut state, "answer_turn", turn);
-    assert_eq!(closed_game_gesture(&state, call), Some(proposal));
-    assert!(closed_game_gesture(&state, &call.replace("abc123", "other_phone")).is_none());
+    assert_eq!(closed_phone_call(&state, call), Some(proposal));
+    assert!(closed_phone_call(&state, &call.replace("abc123", "other_phone")).is_none());
+    answer_mode::capture(&mut state, "Open my Calendar on this phone", &Null, false);
+    let mut turn = get(&state, "answer_turn").clone();
+    put(&mut turn, "phone_app_session", s("abc123"));
+    put(&mut state, "answer_turn", turn);
+    let screen = "<tool_call>\n<function=device_phone>\n<parameter=session>abc123</parameter>\n<parameter=action>screen</parameter>\n<parameter=package>com.samsung.android.calendar</parameter>\n</function>\n</tool_call>";
+    assert!(closed_phone_call(&state, screen).is_some());
+    assert!(closed_phone_call(&state, screen.strip_suffix("</tool_call>").unwrap()).is_none());
 }
 
 fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
@@ -5054,7 +5064,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         let raw = if original_text.is_empty() { &reply } else { &original_text };
                         let visible = reasoning_text::project(raw, false);
                         let phone_proposal = if proposal.is_none() && received.interrupted {
-                            closed_game_gesture(&st, &reply)
+                            closed_phone_call(&st, &reply)
                         } else if proposal.is_none() && answer_mode::uses_phone_app(&st)
                             && !visible.pending
                         {
