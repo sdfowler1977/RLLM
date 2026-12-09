@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use super::workspace_command;
 #[path="harness.rs"] pub(super) mod harness;
+#[path="skill_library.rs"] mod skill_library;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -5457,6 +5458,15 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if text(&pending,"tool")=="reconstruct"{reconstruction::approve(&st,&pending,boolean(&st,"agent_pending"))?;}
                 if text(&pending,"tool")=="self_build"{self_build::approve(&pending)?;harness_rules::check(&st,"write",&self_build::write_args(get(&pending,"args")),boolean(&st,"agent_pending"))?;}
                 let active_tool=text(&pending,"tool");
+                if active_tool == skill_library::TOOL {
+                    let mut next = st.clone();
+                    let output = skill_library::execute(&mut next, get(&pending, "args"));
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
                 inquiry::prepare(&mut st,&pending);
                 inquiry::approve_export(&mut st,&mut pending,boolean(&approval_dispatch_base,"agent_pending"))?;
                 if active_tool=="delegate"{let started=if delegation::batch(&pending){delegation::start_parallel(&mut st,&pending)}else{delegation::start(&mut st,&pending)};effect=match started{Ok(effect)=>effect,Err(error)=>{if !delegation::review_owner_current(&st,&pending){delegation::review_changed(&mut st,&error);return Err(error);}delegation::blocked(&mut st,&error,None)?}};return Ok(());}
@@ -6155,6 +6165,7 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")=="hypotheses"{return claim_records::validate_tool(get(v,"args"));}
     if text(v,"tool")=="observations"{return observation_records::validate(get(v,"args"));}
     if text(v,"tool")=="delegate"{return delegation::validate(v);}
+    if text(v,"tool")==skill_library::TOOL{return skill_library::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {

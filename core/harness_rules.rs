@@ -54,6 +54,7 @@ fn requested_binding(st:&Json)->(String,String){
 }
 fn role(st:&Json)->String{let (r,s)=requested_binding(st);role_binding_label(&r,&s)}
 pub(super) fn readonly(t:&str,a:&Json)->bool{
+ if t==skill_library::TOOL {return skill_library::read_only(a);}
  if t=="device_phone" {return matches!(text(a,"action").as_str(),"info"|"foreground"|"apps"|"ui_tree");}
  ["list","read","search","inspect","compare","web_search","phone_list","phone_read","phone_stat","phone_search","drive_list","drive_read","script_check","observation","observations","import","device_shell_status","device_shell_list","device_shell_stat","device_shell_read"].contains(&t)||t=="hypotheses"||t=="experiments"||(t=="web_read"&&get(a,"capture")==&Null)
 }
@@ -94,7 +95,7 @@ pub(super) fn permits_hosted_search(st:&Json,endpoint:&str)->bool{
  })
 }
 pub(super) fn standing(st:&Json,p:&Json)->bool{let(d,_)=decision(st,&text(p,"tool"),get(p,"args"));d=="allow"&&!review_required(st,p)}
-pub(super) fn review_required(st:&Json,p:&Json)->bool{let(d,_)=decision(st,&text(p,"tool"),get(p,"args"));d=="ask"||d=="deny"||(text(p,"tool")=="web_search"&&search::review_rule(st,p).is_some())||(text(p,"tool")=="service"&&services::network_review(st,p))||(["inspect","compare"].contains(&text(p,"tool").as_str())&&text(get(p,"args"),"content")=="complete_digest"&&["path","other"].iter().take(if text(p,"tool")=="compare"{2}else{1}).any(|k|{let d=decision(st,"read",&obj(vec![("path",get(get(p,"args"),k).clone())])).0;d=="ask"||d=="deny"}))||(text(p,"tool")=="reconstruct"&&reconstruction::review_target(st,p)!=Null)||(text(p,"tool")=="experiments"&&get(p,"experiment_operation")!=&Null&&review_required(st,get(p,"experiment_operation")))||permissions::requires_review(st,p)}
+pub(super) fn review_required(st:&Json,p:&Json)->bool{if skill_library::requires_review(p){return true;}let(d,_)=decision(st,&text(p,"tool"),get(p,"args"));d=="ask"||d=="deny"||(text(p,"tool")=="web_search"&&search::review_rule(st,p).is_some())||(text(p,"tool")=="service"&&services::network_review(st,p))||(["inspect","compare"].contains(&text(p,"tool").as_str())&&text(get(p,"args"),"content")=="complete_digest"&&["path","other"].iter().take(if text(p,"tool")=="compare"{2}else{1}).any(|k|{let d=decision(st,"read",&obj(vec![("path",get(get(p,"args"),k).clone())])).0;d=="ask"||d=="deny"}))||(text(p,"tool")=="reconstruct"&&reconstruction::review_target(st,p)!=Null)||(text(p,"tool")=="experiments"&&get(p,"experiment_operation")!=&Null&&review_required(st,get(p,"experiment_operation")))||permissions::requires_review(st,p)}
 pub(super) fn binding(st:&Json)->Json{s(&digest(&obj(vec![("policy",policy(st)),("project",get(st,"harness_project").clone())])))}
 // A worker may legitimately change AGENTS.md; callback ownership binds the user policy, not the resulting observed project bytes.
 pub(super) fn policy_binding(st:&Json)->Json{s(&digest(&policy(st)))}

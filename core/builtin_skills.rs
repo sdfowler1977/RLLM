@@ -32,11 +32,15 @@ pub(super) const GROUPS: &[(&str, &str, &[Skill])] = &[
         },
         Skill {
             id: "create-skill", name: "Author an RLLM skill",
-            instructions: "Give the skill a clear name and describe when it should be used. Write the smallest sequence that produces a useful result using tools RLLM actually exposes. Cover important error cases and completion evidence. Save it as a custom Skill in RLLM and attach it to the intended agent profile.",
+            instructions: "After proving a repeatable procedure for recurring work, a difficult fix, or a highly specialized task, look for an existing skill. Use skill_library to propose a new custom skill when the workflow is distinct. Record the trigger, required inputs, steps, important failure cases and the evidence that proves completion. Leave out credentials and details tied to one run. For an existing skill, describe the improvement for the owner to review instead of duplicating it.",
         },
         Skill {
             id: "create-subagent", name: "Configure an RLLM subagent",
             instructions: "Define one bounded assignment and its expected result. Configure an agent profile with a connection that permits delegated work and only the tools it needs. Make it callable from the intended parent profile and test that it returns evidence without changing unrelated state.",
+        },
+        Skill {
+            id: "dispatch-subagents", name: "Dispatch subagents",
+            instructions: "Check the current callable-agent catalog and select a permitted child by its exact index. Give it a bounded assignment, required inputs, work scope and evidence to return. For independent assignments, send a delegate tasks list and keep edits separate. Put dependencies after the work they need. Give expected_interface when a contract matters. Review returned evidence, resolve conflicts and report actual outcomes. If a child discovers a reusable workflow, bring it back to the parent to propose as a skill.",
         },
         Skill {
             id: "migrate-to-skills", name: "Migrate workflow instructions into skills",

@@ -55,6 +55,14 @@ fn choices(tool:&str)->Vec<(&'static str,&'static str)>{let mut v=vec![("Identic
 fn selected(st:&Json,p:&Json)->String{let chosen=if text(st,"form_dialog")=="approval"{text(get(st,"form_inputs"),"approval_scope")}else{String::new()};if chosen.is_empty(){default_scope(&text(p,"tool")).into()}else{chosen}}
 fn operation_preview(p:&Json)->String{let mut out=p.string();if matches!(text(p,"tool").as_str(),"inspect"|"compare")||text(p,"tool")=="experiments"&&get(p,"experiment_operation")!=&Null{out.push_str("\nFor each selected folder (two for comparison): recursively list up to 500 entries/eight levels and sample up to 4096 header bytes per regular file within current memory/time limits. No source writes or symlink traversal. Successful report text and source/task provenance may be retained in encrypted app state; retention capacity does not replace the current result. Agent list/read permissions and child-specific harness rules still apply; omitted observations are reported. Results from model-origin work return to the selected model.");}out}
 pub(super) fn approval(st:&Json)->Json{
+ if skill_library::requires_review(get(st,"pending")) {
+    let args = get(get(st,"pending"),"args");
+    return modal("Save a reusable skill", vec![
+        field_ui("name", "Skill", &text(args,"name"), "readonly"),
+        field_ui("when", "When to use it", &text(args,"when"), "readonly"),
+        field_ui("instructions", "Workflow", &text(args,"instructions"), "readonly"),
+    ], vec![button("Save skill","approve"), button("Reject","reject")]);
+ }
  if boolean(get(st,"pending"),"format_review"){
   let mut pending=get(st,"pending").clone();if let Obj(fields)=&mut pending{for key in ["web_owner","claim_author","experiment_author","experiment_definition","reconstruction_source","format_review"]{fields.remove(key);}}
   return modal("Review recovered request",vec![field_ui("operation","Operation and arguments",&operation_preview(&pending),"readonly"),field_ui("origin","Response format","This single request was retained inside the model's commentary. Check the operation, arguments and destination. It has not been submitted and requires your one-time approval; saved automatic approvals do not apply.","readonly")],vec![button("Approve once","approve"),button("Reject","reject")]);
