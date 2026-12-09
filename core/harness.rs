@@ -2790,7 +2790,8 @@ pub(super) fn mcp_client_http_error(st:&Json,raw:&[u8],error:&str)->String{
 /// The credential is read through the same normaliser the request boundary
 /// uses, so a blank or unusable credential is reported as no credential.
 pub(super) fn mcp_client_credential_sent(st:&Json)->bool{
- mcp_context_credential_sent(get(st,"mcp_client_connection"))||mcp_context_credential_sent(get(st,"mcp"))
+ let connection=get(st,"mcp_client_connection");
+ mcp_context_credential_sent(if connection==&Null{get(st,"mcp")}else{connection})
 }
 /// Whether a bearer token went out with an MCP request made for a context.
 ///
