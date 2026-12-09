@@ -53,7 +53,7 @@ rem reads the built APK cannot hold two different floors. An APK that declares
 rem no target SDK is read by the platform as the oldest level it knows.
 set "min_sdk="
 set "target_sdk="
-for /f "tokens=1 2" %%a in ('call "%tools%\manifest.exe" --sdk "%project_dir%\AndroidManifest.xml"') do (
+for /f "tokens=1,2" %%a in ('call "%tools%\manifest.exe" --sdk "%project_dir%\AndroidManifest.xml"') do (
   set "min_sdk=%%a"
   set "target_sdk=%%b"
 )
