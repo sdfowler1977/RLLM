@@ -4473,7 +4473,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if text(inputs, "purpose") == "model" && boolean(inputs, "sent")
                     && get(&st, "pending") == &Null
                 {
-                    if let Some(proposal) = closed_game_gesture(&st, &text(&st, "stream_text")) {
+                    if let Some(proposal) = closed_phone_call(&st, &text(&st, "stream_text")) {
                         harness::finish_attempt(&mut st, inputs, "success");
                         put(&mut st, "stream_text", Null);
                         put(&mut st, "model_expected", Null);
