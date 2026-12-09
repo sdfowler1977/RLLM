@@ -3007,23 +3007,51 @@ fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
     Some((name, fields))
 }
 
-fn closed_phone_call(st: &Json, reply: &str) -> Option<Json> {
+fn phone_tagged_call(st: &Json, reply: &str, interrupted: bool) -> Option<Json> {
     if !answer_mode::uses_phone_app(st) || !harness::can_request_operations(st) {
         return None;
     }
-    let (name, args) = function_tag_proposal(task_visible_reply(reply))?;
-    let args = Obj(args);
-    let action = text(&args, "action");
-    if name != "device_phone" || text(&args, "session").is_empty()
-        || get(&args, "session") != get(get(st, "answer_turn"), "phone_app_session") {
-        return None;
+    let mut remaining = task_visible_reply(reply).trim();
+    let mut next = None;
+    let mut observation = None;
+    while !remaining.is_empty() {
+        let end = remaining.find("</tool_call>")? + "</tool_call>".len();
+        let (name, fields) = function_tag_proposal(&remaining[..end])?;
+        remaining = remaining[end..].trim_start();
+        let args = match fields.get("args") {
+            Some(args @ Obj(_)) if fields.len() == 1 || fields.len() == 2
+                && fields.get("tool").and_then(|value| value.text().ok()) == Some(name) => args.clone(),
+            Some(_) => return None,
+            None => Obj(fields),
+        };
+        let action = text(&args, "action");
+        let observing = name == "device_phone"
+            && matches!(action.as_str(), "screen" | "ui_tree" | "foreground" | "recent_app" | "apps" | "info");
+        let scoped = !text(&args, "session").is_empty()
+            && get(&args, "session") == get(get(st, "answer_turn"), "phone_app_session");
+        let allowed = if interrupted {
+            (name == "device_phone" && scoped && (observing || matches!(action.as_str(), "tap" | "swipe")))
+                || name == "skill_library" && skill_library::read_only(&args)
+        } else {
+            matches!(name, "device_phone" | "device_shell_connect" | "device_shell_status"
+                | "device_shell_close" | "web_read" | "web_search" | "skill_library")
+        };
+        if !allowed { continue; }
+        let proposal = super::provider_calls::canonical(name, &args).ok()?;
+        validate_tool(&proposal).ok()?;
+        if observation.is_none() && observing && scoped {
+            observation = Some(proposal.clone());
+        }
+        if next.is_none() {
+            next = Some(proposal);
+        }
     }
-    if !matches!(action.as_str(), "tap" | "swipe" | "screen" | "ui_tree" | "foreground" | "recent_app" | "apps" | "info") {
-        return None;
+    // A provider may repeat a lookup alongside the new screen request. Return
+    // the current reading first and let the next model turn plan from it.
+    if text(next.as_ref().unwrap_or(&Null), "tool") == "skill_library" {
+        return observation.or(next);
     }
-    let proposal = super::provider_calls::canonical(name, &args).ok()?;
-    validate_tool(&proposal).ok()?;
-    Some(proposal)
+    next
 }
 
 #[cfg(test)]
@@ -3042,15 +3070,19 @@ fn complete_phone_gesture_has_an_explicit_end() {
     let mut turn = get(&state, "answer_turn").clone();
     put(&mut turn, "phone_app_session", s("abc123"));
     put(&mut state, "answer_turn", turn);
-    assert_eq!(closed_phone_call(&state, call), Some(proposal));
-    assert!(closed_phone_call(&state, &call.replace("abc123", "other_phone")).is_none());
+    assert_eq!(phone_tagged_call(&state, call, true), Some(proposal));
+    assert!(phone_tagged_call(&state, &call.replace("abc123", "other_phone"), true).is_none());
     answer_mode::capture(&mut state, "Open my Calendar on this phone", &Null, false);
     let mut turn = get(&state, "answer_turn").clone();
     put(&mut turn, "phone_app_session", s("abc123"));
     put(&mut state, "answer_turn", turn);
     let screen = "<tool_call>\n<function=device_phone>\n<parameter=session>abc123</parameter>\n<parameter=action>screen</parameter>\n<parameter=package>com.samsung.android.calendar</parameter>\n</function>\n</tool_call>";
-    assert!(closed_phone_call(&state, screen).is_some());
-    assert!(closed_phone_call(&state, screen.strip_suffix("</tool_call>").unwrap()).is_none());
+    assert!(phone_tagged_call(&state, screen, true).is_some());
+    assert!(phone_tagged_call(&state, screen.strip_suffix("</tool_call>").unwrap(), true).is_none());
+    let repeated = r#"<tool_call><function=skill_library><parameter=args>{"action":"search","query":"Calendar"}</parameter></function></tool_call>"#;
+    let wrapped = r#"<tool_call><function=device_phone><parameter=args>{"action":"screen","session":"abc123"}</parameter><parameter=tool>device_phone</parameter></function></tool_call>"#;
+    let recovered = phone_tagged_call(&state, &format!("{repeated}{wrapped}"), true).unwrap();
+    assert_eq!(text(&recovered, "tool"), "device_phone");
 }
 
 fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
@@ -4473,7 +4505,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if text(inputs, "purpose") == "model" && boolean(inputs, "sent")
                     && get(&st, "pending") == &Null
                 {
-                    if let Some(proposal) = closed_phone_call(&st, &text(&st, "stream_text")) {
+                    if let Some(proposal) = phone_tagged_call(&st, &text(&st, "stream_text"), true) {
                         harness::finish_attempt(&mut st, inputs, "success");
                         put(&mut st, "stream_text", Null);
                         put(&mut st, "model_expected", Null);
@@ -5063,20 +5095,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         };
                         let raw = if original_text.is_empty() { &reply } else { &original_text };
                         let visible = reasoning_text::project(raw, false);
-                        let phone_proposal = if proposal.is_none() && received.interrupted {
-                            closed_phone_call(&st, &reply)
-                        } else if proposal.is_none() && answer_mode::uses_phone_app(&st)
-                            && !visible.pending
-                        {
-                            function_tag_proposal(visible.text).and_then(|(name, args)| {
-                                let args = Obj(args);
-                                if !matches!(name, "device_phone" | "device_shell_connect" | "device_shell_status"
-                                    | "device_shell_close" | "web_read" | "web_search" | "skill_library")
-                                {
-                                    return None;
-                                }
-                                super::provider_calls::canonical(name, &args).ok()
-                            })
+                        let phone_proposal = if proposal.is_none() && !visible.pending {
+                            phone_tagged_call(&st, &reply, received.interrupted)
                         } else { None };
                         let phone_call_recovered = phone_proposal.is_some();
                         let interrupted = received.interrupted && !phone_call_recovered;
