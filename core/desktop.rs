@@ -4392,15 +4392,21 @@ fn picker() -> bool {
     #[cfg(windows)]
     return window::showing();
     #[cfg(target_os = "linux")]
-    return std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok();
+    {
+        #[cfg(not(target_env = "musl"))]
+        if window::showing() {
+            return true;
+        }
+        return std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok();
+    }
     #[cfg(not(any(windows, target_os = "linux")))]
     return std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok();
 }
 
 /// What a file dialog offers. The window has its own copy of this list.
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
 use window::Files;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "linux", not(target_env = "musl")))))]
 #[allow(dead_code)]
 enum Files {
     Attachment,
@@ -4412,6 +4418,10 @@ enum Files {
 fn choose_folder(title: &str) -> Result<Option<String>> {
     #[cfg(windows)]
     return window::choose_folder(title);
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if window::showing() {
+        return window::choose_folder(title);
+    }
     #[cfg(target_os = "macos")]
     if let Ok(choice) = macos_open_panel(title) {
         return Ok(choice);
@@ -6899,6 +6909,10 @@ fn file_uri_path(uri: &str) -> Result<String> {
 fn choose_file(title: &str, files: Files) -> Result<Option<String>> {
     #[cfg(windows)]
     return window::choose(title, files);
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if window::showing() {
+        return window::choose(title, files);
+    }
     #[cfg(not(windows))]
     {
         let _ = files;
@@ -6915,6 +6929,10 @@ fn choose_zip() -> Result<Option<String>> {
 fn save_file(title: &str, name: &str) -> Result<Option<String>> {
     #[cfg(windows)]
     return window::save(title, name);
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if window::showing() {
+        return window::save(title, name);
+    }
     #[cfg(not(windows))]
     choose_or_prompt(title, true, name, true, None)
 }
@@ -7451,11 +7469,11 @@ fn parse_stdio_request(line: &str) -> Result<Json> {
 
 fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let _gateway_on_exit = GatewayOnExit;
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
     if has_flag(args, "--scene-report") {
         return window::write_scene_report();
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
     if let Some(path) = option_path(args, "--write-icon")? {
         return std::fs::write(&path, window::icon_file()?).map_err(|error| format!("{}: {error}", path.display()));
     }
@@ -7466,8 +7484,9 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let directory = data_directory();
     let state_path = option_path(args, "--state")?.unwrap_or_else(|| directory.join("state.bin"));
     let key_path = option_path(args, "--key")?.unwrap_or_else(|| directory.join("key"));
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
     if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") && !has_flag(args, "--check") {
+        #[cfg(windows)]
         hide_console();
         return window::open(root, move |root| {
             let vault = desktop_vault(state_path, &key_path)?;
@@ -8265,6 +8284,9 @@ fn lock_device_file(file: &std::fs::File) -> Result<()> {
 }
 
 #[cfg(windows)]
+mod window;
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+#[path = "linux_window.rs"]
 mod window;
 #[cfg(windows)]
 mod secure;

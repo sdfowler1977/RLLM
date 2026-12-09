@@ -61,18 +61,18 @@ On a Windows ARM64 host, `desktop.cmd` compiles `core/desktop.rs` with the host 
 
 ## Linux desktop
 
-`desktop.sh` on a Linux host compiles `core/desktop.rs` for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. `desktop.cmd` on a Windows host cross-compiles the same file to static musl executables with the toolchain's `rust-lld` and the self-contained musl runtimes (`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`), which does not need WSL or a glibc sysroot. That musl libc does not export `renameat2`. `desktop.cmd` compiles `platform/windows/musl_renameat2.rs` for the same target and links the object. The object issues the system call (x86_64 number 316, aarch64 number 276) and, on failure, writes the kernel error to errno and returns -1. `core/desktop.rs` calls `renameat2` with flag 1 (`RENAME_NOREPLACE`) and then reads errno.
+Run `desktop.sh` on a Linux build host with the pinned Rust toolchain and the REA checkout. Set `CLIENT_RUST` to the toolchain and `REA_CORE` to REA's `core/service.rs` if it is stored outside `~/REA`. The script builds the native X11 desktop executable for x86-64 and ARM64. The build needs the X11 link libraries for both architectures and an ARM64 GNU linker on an x86-64 host. Set `RLLM_AARCH64_LINKER` to pick the cross-linker and `RLLM_LINUX_LINK_LIBS` to a directory with optional `x86_64` and `aarch64` library search directories for the corresponding sysroots.
 
-Every route also compiles `REA_CORE` — the REA clone's `core/service.rs`, set by the `REA_CORE` environment variable — as the `rea_native` rlib and links it into the executable. The REA Linux transport drives a session through the C entry points of the system TLS library and asks the linker for the `ssl` and `crypto` names. The product answers those entry points itself: `core/tls_library.rs` serves them on top of `core/tls_client.rs`, verifies the peer certificate chain and peer name, and works on its own duplicate of the caller's socket. Each Linux route therefore writes an empty `libssl.a` and `libcrypto.a` beside its output and puts that directory on the library search path, so the name lookup is answered and no outside TLS library is linked. `headless.sh` and `tools/build-units.sh` build and pass the same `rea_native` rlib for the same reason: `core/lib.rs` declares `mod rea_tool`, which calls `rea_native::exchange`. Both routes write:
+The Linux route writes these files under `output/desktop` or `RLLM_DESKTOP_OUT`:
 
 ```text
-output/desktop/linux/x86_64/RLLM-Desktop
-output/desktop/linux/aarch64/RLLM-Desktop
+linux/x86_64/RLLM-Desktop
+linux/aarch64/RLLM-Desktop
 ```
 
-When `RLLM_DESKTOP_OUT` is set, `desktop.cmd` writes those Linux binaries under that directory instead, at `linux\x86_64\RLLM-Desktop` and `linux\aarch64\RLLM-Desktop`. The Windows-host binaries are statically linked musl executables. The Linux-host binaries are glibc executables from `desktop.sh`. A host build also copies its native binary to `output/desktop/RLLM-Desktop` when `desktop.sh` is the route.
+The GUI runs in an X11 session or under Xwayland. Launch with no arguments to open the window. Use `--stdio`, `--jsonl`, or `--mcp --root /existing/workspace` for the headless interfaces. `--check` uses a scratch vault. The Windows-host `desktop.cmd` cross-compiled musl outputs retain their headless interfaces and do not link X11. Its `platform/windows/musl_renameat2.rs` supplies the rename system call for those builds.
 
-The Linux executable carries the same core as the Windows and Android ones: the agent loop, the providers and connections, the MCP server, the agent tasks and the REA gateway. Launching the Linux binary with no arguments opens the desktop window on Linux. `--stdio` keeps the line protocol, `--jsonl` runs the JSON line session, `--check` runs the self-test against a scratch vault, and `--mcp --root /existing/workspace` serves the headless session.
+`sh launcher/build.sh` builds and installs the Linux launcher, desktop entry, and icon set for the current user. The launcher selects the newest published release with a Linux download for the current architecture, verifies its SHA-256 digest, and replaces the executable after verifying the download.
 
 ## Android package from a Windows host
 

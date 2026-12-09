@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 project_dir=$(cd "$(dirname "$0")" && pwd)
-# REA lives only on bodhi at /home/shawn/REA. Never default to the deleted cursor-rea path.
 if [[ -z "${REA_CORE:-}" ]]; then
-  if [[ -f /home/shawn/REA/core/service.rs ]]; then
-    REA_CORE=/home/shawn/REA/core/service.rs
+  if [[ -f "$HOME/REA/core/service.rs" ]]; then
+    REA_CORE="$HOME/REA/core/service.rs"
   else
-    printf '%s\n' "Set REA_CORE to REA's core/service.rs (bodhi: /home/shawn/REA/core/service.rs)." >&2
+    printf '%s\n' "Set REA_CORE to REA's core/service.rs." >&2
     exit 1
   fi
 fi
@@ -16,7 +15,9 @@ if [[ ! -f "$REA_CORE" ]]; then
 fi
 : "${CLIENT_RUST:?Set CLIENT_RUST to the Rust toolchain directory}"
 export PATH="${HOME}/.cargo/bin:${CLIENT_RUST}/bin:${PATH:-}"
-mkdir -p "$project_dir/output/desktop/linux/x86_64" "$project_dir/output/desktop/linux/aarch64"
+output=${RLLM_DESKTOP_OUT:-"$project_dir/output/desktop"}
+link_root=${RLLM_LINUX_LINK_LIBS:-"$HOME/RLLM-linux-linklibs"}
+mkdir -p "$output/linux/x86_64" "$output/linux/aarch64"
 rustc_bin="$CLIENT_RUST/bin/rustc"
 host=$("$rustc_bin" -vV | awk '/^host: / { print $2 }')
 if command -v rustup >/dev/null 2>&1; then
@@ -25,17 +26,15 @@ fi
 build_target() {
   local arch=$1
   local target=$2
-  local dest="$project_dir/output/desktop/linux/$arch/RLLM-Desktop"
-  # The bodhi host ships the runtime ssl/crypto libraries without their
-  # development symlinks; a fixed link directory supplies the -l names when
-  # present. Targets without that directory link from the system paths.
+  local dest="$output/linux/$arch/RLLM-Desktop"
+  # A target-specific link directory can supply X11 and any sysroot libraries.
   local linklibs=()
-  if [[ -d "/home/shawn/RLLM-linux-linklibs/$arch" ]]; then
-    linklibs=(-C "link-arg=-L/home/shawn/RLLM-linux-linklibs/$arch")
+  if [[ -d "$link_root/$arch" ]]; then
+    linklibs=(-L "native=$link_root/$arch")
   fi
   # Stable rejects linker-features on aarch64-unknown-linux-gnu, so that target
   # keeps the toolchain default. Other targets still opt out of the self-contained linker.
-  local rea_rlib="$project_dir/output/desktop/linux/$arch/librea_native.rlib"
+  local rea_rlib="$output/linux/$arch/librea_native.rlib"
   # Frida Core links in-process from the official static glibc devkit when it is vendored
   # (linux-x86_64 or linux-arm64 beside the musl devkits). Without it REA Frida tools
   # report capability_unavailable and the REA gateway offloads them to a REA MCP server.
@@ -60,7 +59,7 @@ build_target() {
       --extern rea_native="$rea_rlib" \
       "${frida_link[@]}" "${linklibs[@]}" \
       --remap-path-prefix "$project_dir=RLLM" -C opt-level=2 -C codegen-units=1 \
-      -C linker=aarch64-linux-gnu-gcc --target "$target" \
+      -C "linker=${RLLM_AARCH64_LINKER:-aarch64-linux-gnu-gcc}" --target "$target" \
       "$project_dir/core/desktop.rs" -o "$dest"
   else
     LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
@@ -73,8 +72,8 @@ build_target() {
   fi
   printf '%s\n' "$dest"
   if [[ "$host" == "$target" ]]; then
-    cp "$dest" "$project_dir/output/desktop/RLLM-Desktop"
-    printf '%s\n' "$project_dir/output/desktop/RLLM-Desktop"
+    cp "$dest" "$output/RLLM-Desktop"
+    printf '%s\n' "$output/RLLM-Desktop"
   fi
 }
 build_target x86_64 x86_64-unknown-linux-gnu
