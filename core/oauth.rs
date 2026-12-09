@@ -214,8 +214,8 @@ fn spawn_loopback(ticket:&str,port:Option<u16>)->Result<u16>{
   while n<buf.len(){match stream.read(&mut buf[n..]){Ok(0)=>break,Ok(k)=>{n+=k;if buf[..n].windows(4).any(|w|w==b"\r\n\r\n"){break;}},Err(_)=>break,}}
   let head=String::from_utf8_lossy(&buf[..n]);let request=head.lines().next().unwrap_or("");let target=request.split_whitespace().nth(1).unwrap_or("");
   if request.starts_with("GET ")&&target.starts_with("/callback?")&&target.len()<=4096&&!target.contains('#'){if let Ok(mut map)=loopback_returns().lock(){map.insert(ticket.clone(),format!("http://127.0.0.1:{port}{target}"));}}
-  let body="<!DOCTYPE html><html><body><p>Return to RLLM. This window can be closed.</p></body></html>";
-  let resp=format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+  let body="Return to RLLM. This window can be closed.";
+  let resp=format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
   let _=stream.write_all(resp.as_bytes());
   if let Ok(mut map)=listeners().lock(){map.remove(&ticket);}
  }).map_err(|e|format!("Loopback sign-in could not start: {e}"))?;
