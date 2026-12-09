@@ -196,18 +196,11 @@ pub(super) fn take_phone_reply_recovery(st: &mut Json) -> bool {
         return false;
     }
     let mut turn = turn.clone();
-    if boolean(&turn, "play_game") {
-        let step = number(st, "steps");
-        if get(&turn, "phone_recovery_step") != &Null && number(&turn, "phone_recovery_step") == step {
-            return false;
-        }
-        put(&mut turn, "phone_recovery_step", Num(step.to_string()));
-    } else {
-        if boolean(&turn, "phone_reply_retried") {
-            return false;
-        }
-        put(&mut turn, "phone_reply_retried", Bool(true));
+    let step = number(st, "steps");
+    if get(&turn, "phone_recovery_step") != &Null && number(&turn, "phone_recovery_step") == step {
+        return false;
     }
+    put(&mut turn, "phone_recovery_step", Num(step.to_string()));
     put(st, "answer_turn", turn);
     true
 }
@@ -381,6 +374,9 @@ mod phone_request_tests {
         assert!(permits(&state, "device_phone", &Null));
         assert!(take_phone_reply_recovery(&mut state));
         assert!(!take_phone_reply_recovery(&mut state));
+        put(&mut state, "steps", Num("1".into()));
+        assert!(take_phone_reply_recovery(&mut state));
+        put(&mut state, "steps", Num("0".into()));
         capture(&mut state, "Play Polytopia on this phone and finish the match", &Null, false);
         assert!(plays_polytopia(&state));
         assert!(permits(&state, "device_phone", &Null));

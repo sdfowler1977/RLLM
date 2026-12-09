@@ -3037,8 +3037,9 @@ fn phone_tagged_call(st: &Json, reply: &str, interrupted: bool) -> Option<Json> 
         let (name, fields) = function_tag_proposal(&remaining[..end])?;
         remaining = remaining[end..].trim_start();
         let args = match fields.get("args") {
-            Some(args @ Obj(_)) if fields.len() == 1 || fields.len() == 2
-                && fields.get("tool").and_then(|value| value.text().ok()) == Some(name) => args.clone(),
+            Some(args @ Obj(_)) if fields.keys().all(|key| key == "args"
+                || matches!(key.as_str(), "tool" | "tool_name" | "name")
+                    && fields.get(key).and_then(|value| value.text().ok()) == Some(name)) => args.clone(),
             Some(_) => return None,
             None => Obj(fields),
         };
@@ -3111,6 +3112,7 @@ fn complete_phone_gesture_has_an_explicit_end() {
     let wrapped = r#"<tool_call><function=device_phone><parameter=args>{"action":"screen","session":"abc123"}</parameter><parameter=tool>device_phone</parameter></function></tool_call>"#;
     let recovered = phone_tagged_call(&state, &format!("{repeated}{wrapped}"), true).unwrap();
     assert_eq!(text(&recovered, "tool"), "device_phone");
+    assert!(phone_tagged_call(&state, &wrapped.replace("parameter=tool>", "parameter=tool_name>"), true).is_some());
     let bare_args = "<args={\"action\":\"tap\",\"session\":\"abc123\",\"x\":540,\"y\":1200}\n</args>";
     assert!(phone_tagged_call(&state, bare_args, false).is_some());
     assert!(phone_tagged_call(&state, bare_args.strip_suffix("</args>").unwrap(), false).is_none());
