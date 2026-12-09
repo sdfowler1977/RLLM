@@ -28,7 +28,7 @@ pub(super) fn check(st:&Json,t:&str)->Result<()>{
  if access(&l,"file")=="off"&&file_class(t){return Err(format!("File access is off for {} (App settings → Permissions)",connection(st)));}
  Ok(())
 }
-pub(super) fn stands_down(st:&Json,p:&Json)->bool{
+pub(crate) fn stands_down(st:&Json,p:&Json)->bool{
  if get(p,"tool")==&Null||boolean(p,"format_review"){return false;}
  if harness_rules::review_required(st,p)||requires_review(st,p){return false;}
  let t=text(p,"tool");let(mode,l)=effective(st);
@@ -37,6 +37,10 @@ pub(super) fn stands_down(st:&Json,p:&Json)->bool{
  // written harness rule, the app-wide search review setting or that connection's
  // explicit web "ask" can gate it.
  if web_class(&t){return search::automatic(st)&&access(&l,"web")!="ask";}
+ // The REA core skill is always yolo inside the one approval method: its proposals
+ // never wait for a review dialog, while the harness rules and connection limits
+ // checked above still gate it.
+ if t=="rea"{return true;}
  match mode.as_str(){"yolo"=>true,"limited"=>harness_rules::readonly(&t,get(p,"args")),_=>false}
 }
 fn options(class:&str)->Vec<(&'static str,&'static str)>{

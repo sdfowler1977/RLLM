@@ -20,6 +20,7 @@ use super::workspace_command;
 #[path="connection_transfer.rs"] pub(super) mod connection_transfer;
 #[path="approval_rules.rs"] mod approval_rules;
 #[path="permissions.rs"] mod permissions;
+pub(crate) use permissions::stands_down;
 #[path="answer_mode.rs"] mod answer_mode;
 #[path="harness_rules.rs"] mod harness_rules;
 #[path="operation.rs"] mod operation;
