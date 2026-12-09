@@ -1859,6 +1859,9 @@ public final class Activity extends android.app.Activity {
         if(!userTyping()||currentRoot==null||lastRenderedUi==null||deviceBrowser!=null)return false;
         if(ui.optString("page").equals("diagnostics"))return false;
         if(builtViewportWidth>0&&Math.abs(viewportWidth-builtViewportWidth)>dp(48))return false;
+        // The existing composer button captures its action when its view is built.
+        if(ui.optBoolean("busy")!=lastRenderedUi.optBoolean("busy")
+                ||ui.optBoolean("capture_active")!=lastRenderedUi.optBoolean("capture_active"))return false;
         boolean showing=dialog!=null&&dialog.isShowing();JSONObject modal=ui.optJSONObject("modal");
         if(showing!=(modal!=null))return false;
         if(!ui.optString("page").equals(lastRenderedUi.optString("page")))return false;
