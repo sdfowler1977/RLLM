@@ -145,7 +145,8 @@ fn recoverable_reply(st:&Json)->Result<String>{
 fn candidate(st:&Json,automatic:bool)->Result<Json>{
     let reply=recoverable_reply(st)?;
     let (ranges,single)=scan(&reply,false);
-    let p=single.ok_or("The reply does not contain exactly one unquoted, unfenced request; ask for a format correction")?;
+    let mut p=single.ok_or("The reply does not contain exactly one unquoted, unfenced request; ask for a format correction")?;
+    harness::own_model_device_identity(st, &mut p);
     if automatic&&!ranges.first().is_some_and(|span|web_request_prose(&reply,span.start,text(&p,"tool")=="web_read")){return Err("The wrapped request needs a clear action or a format correction".into());}
     harness::allowed_tool(st,&p)?;validate_tool(&p)?;Ok(p)
 }

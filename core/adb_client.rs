@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub const PAIRING_REQUIRED: &str = "Android Wireless debugging responded. This RLLM installation needs one-time pairing. On the target phone, open Settings → Developer options → Wireless debugging → Pair device with pairing code.";
+
 pub const TOOLS: &[&str] = &[
     "device_shell_connect",
     "device_shell_pair",
@@ -314,9 +316,10 @@ pub fn call(tool: &str, arguments: &str) -> Result<String, String> {
     let args = parse_object(arguments)?;
     match tool {
         "device_shell_connect" => {
+            let (host, port) = debug_endpoint(&args, "_adb-tls-connect._tcp.local")?;
             let options = ConnectOptions {
-                host: required_str(&args, "host")?,
-                port: required_u16(&args, "port")?,
+                host,
+                port,
                 data_dir: required_str(&args, "data_dir")?,
                 seal: required_seal(&args)?,
                 opt_in_root: optional_bool(&args, "opt_in_root")?,
@@ -334,10 +337,12 @@ pub fn call(tool: &str, arguments: &str) -> Result<String, String> {
             Ok(format!("{{\"session\":\"{}\",\"status\":{}}}", esc(&id), status_json(&status)))
         }
         "device_shell_pair" => {
+            let code = required_str(&args, "code")?;
+            let (host, port) = debug_endpoint(&args, "_adb-tls-pairing._tcp.local")?;
             let options = PairOptions {
-                host: required_str(&args, "host")?,
-                port: required_u16(&args, "port")?,
-                code: required_str(&args, "code")?,
+                host,
+                port,
+                code,
                 data_dir: required_str(&args, "data_dir")?,
                 seal: required_seal(&args)?,
                 timeout_ms: optional_u64(&args, "timeout_ms", 10_000)?,
@@ -546,7 +551,7 @@ pub fn connect(options: &ConnectOptions) -> Result<Session, String> {
     let (io, mut incoming, secure, link) = if first.cmd == A_STLS {
         match &stored_pin {
             Some(pin) if !pin.is_empty() => {}
-            _ => return Err("the device has not been paired, so the secure connection cannot be authenticated".into()),
+            _ => return Err(PAIRING_REQUIRED.into()),
         };
         let arg = if first.arg0 == 1 || first.arg0 == 0x0100_0000 { first.arg0 } else { 0x0100_0000 };
         write_socket(&mut stream, &frame_bytes(A_STLS, arg, 0, &[])?, deadline)?;
@@ -555,8 +560,8 @@ pub fn connect(options: &ConnectOptions) -> Result<Session, String> {
         // Pairing and transport use different device certificates. The client
         // presents its key and accepts the transport certificate.
         let mut pipe = secure_call(&clock, deadline, || adb_tls::client_handshake(local, &key, None))?;
-        let banner = frame_bytes(A_CNXN, PROTOCOL, MAX_PAYLOAD as u32, HOST_BANNER)?;
-        secure_call(&clock, deadline, || write_pipe(&mut pipe, &banner))?;
+        // The daemon sends its connect reply once TLS authenticates the
+        // original greeting. A second greeting starts another TLS exchange.
         let next = secure_call(&clock, deadline, || read_pipe_frame(&mut pipe))?;
         (Io::Secure(pipe), next, true, Some(shuttle))
     } else if paired {
@@ -675,6 +680,86 @@ pub fn pair(options: &PairOptions) -> Result<(), String> {
     drop(pipe);
     drop(shuttle);
     Ok(())
+}
+
+fn debug_endpoint(args: &HashMap<String, Json>, service: &str) -> Result<(String, u16), String> {
+    let host = match args.get("host") {
+        None if cfg!(target_os = "android") => "127.0.0.1".to_owned(),
+        _ => required_str(args, "host")?,
+    };
+    let port = if cfg!(target_os = "android") && matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+        && !args.contains_key("port")
+    {
+        local_debug_port(service)?
+    } else {
+        required_u16(args, "port")?
+    };
+    Ok((host, port))
+}
+
+fn local_debug_port(service: &str) -> Result<u16, String> {
+    const MDNS: &str = "224.0.0.251:5353";
+    let route = UdpSocket::bind("0.0.0.0:0").map_err(|err| err.to_string())?;
+    route.connect(MDNS).map_err(|err| format!("Connect this phone to Wi-Fi for wireless debugging ({err})"))?;
+    let local = route.local_addr().map_err(|err| err.to_string())?.ip();
+    let socket = UdpSocket::bind((local, 0)).map_err(|err| err.to_string())?;
+    let id = 1 + (u16::from_be_bytes(adb_tls::random_bytes(2)?.try_into().unwrap()) % 65534);
+    let mut query = dns_query(id, service)?;
+    let class = query.len() - 2;
+    query[class] |= 0x80; // Request a response to this socket.
+    socket.send_to(&query, MDNS).map_err(|err| err.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut packet = [0; 4096];
+    for _ in 0..MAX_PACKETS {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() { break; }
+        socket.set_read_timeout(Some(wait)).map_err(|err| err.to_string())?;
+        match socket.recv_from(&mut packet) {
+            Ok((count, source)) if source.ip() == local && source.port() == 5353 => {
+                if let Some(port) = discovery_service_port(&packet[..count], id, service) {
+                    return Ok(port);
+                }
+            }
+            Ok(_) => {}
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Err(if service.starts_with("_adb-tls-pairing") {
+        "Open Pair device with pairing code on this phone and try again."
+    } else {
+        "This phone did not advertise Wireless debugging. Verify that Android Wireless debugging is on and Wi-Fi is connected."
+    }.into())
+}
+
+fn discovery_service_port(packet: &[u8], id: u16, service: &str) -> Option<u16> {
+    let header = packet.get(..12)?;
+    let word = |offset| u16::from_be_bytes([header[offset], header[offset + 1]]);
+    // Android can answer a unicast mDNS query with transaction ID zero.
+    if (word(0) != 0 && word(0) != id) || word(2) & 0x800f != 0x8000 { return None; }
+    let mut cursor = 12;
+    for _ in 0..word(4) {
+        cursor = skip_name(packet, cursor)?.checked_add(4)?;
+    }
+    for _ in 0..usize::from(word(6)) + usize::from(word(8)) + usize::from(word(10)) {
+        let owner = cursor;
+        cursor = skip_name(packet, cursor)?;
+        let record = packet.get(cursor..cursor + 10)?;
+        let kind = u16::from_be_bytes([record[0], record[1]]);
+        let size = usize::from(u16::from_be_bytes([record[8], record[9]]));
+        cursor += 10;
+        let body = packet.get(cursor..cursor + size)?;
+        if kind == 33 && body.len() >= 6 {
+            let name = read_name(packet, owner)?;
+            let labels = name.trim_end_matches('.').split_once('.');
+            let port = u16::from_be_bytes([body[4], body[5]]);
+            if port != 0 && labels.is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(service)) {
+                return Some(port);
+            }
+        }
+        cursor += size;
+    }
+    None
 }
 
 pub fn discover(timeout_ms: u64) -> Result<Vec<ServiceAddress>, String> {
@@ -1507,12 +1592,18 @@ impl Session {
             return Err("the service name is too large".into());
         }
         self.write_frame(A_OPEN, local, 0, &dest)?;
-        let frame = self.read_frame()?;
-        match frame.cmd {
-            A_OKAY if frame.arg1 == local => Ok((local, frame.arg0)),
-            A_CLSE => Err("the device service refused the request".into()),
-            _ => Err("unexpected device service message".into()),
+        for _ in 0..MAX_STREAM_FRAMES {
+            let frame = self.read_frame()?;
+            match frame.cmd {
+                A_OKAY if frame.arg1 == local => return Ok((local, frame.arg0)),
+                A_CLSE if frame.arg1 == local || (frame.arg1 == 0 && frame.arg0 == local) =>
+                    return Err("the device service refused the request".into()),
+                // adbd may acknowledge an already closed stream after its final data.
+                A_CLSE if frame.arg1 != 0 => continue,
+                _ => return Err("unexpected device service message".into()),
+            }
         }
+        Err("the device service sent too many messages".into())
     }
 
     fn write_payload(&mut self, local: u32, remote: u32, data: &[u8], early: &mut Vec<u8>) -> Result<(), String> {
