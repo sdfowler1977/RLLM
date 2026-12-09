@@ -151,7 +151,10 @@ fn profile_entries(st:&Json)->Vec<Json>{if boolean(st,"consult_plain"){vec![s("p
 pub(super) fn connection_unavailable(st:&Json,index:usize,role:&str)->Option<String>{
  let profiles=array(st,"profiles");let Some(p)=profiles.get(index)else{return Some(format!("Connection {index} no longer exists"));};
  let label=harness::connection_status_label(st,p);
- if matches!(role,"primary"|"subagent")&&!super::provider::allows(p,role){return Some(format!("{label} is set to {}",if role=="primary"{"sub-agent only"}else{"primary agent only"}));}
+ if matches!(role,"primary"|"subagent")&&!super::provider::allows(p,role){
+  // The connection this chat uses answers this chat whatever role it carries.
+  if !(role=="primary"&&harness::answers_chat(st,index)){return Some(format!("{label} is set to {}",if role=="primary"{"sub-agent only"}else{"primary agent only"}));}
+ }
  if text(p,"protocol")=="aicore"&&!crate::ondevice_capability::runnable(crate::ondevice_capability::AICORE){return Some(format!("{label} is unavailable for this turn"));}
  None
 }

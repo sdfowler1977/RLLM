@@ -64,7 +64,7 @@ esac
 source_fingerprint() {
  find "$project_dir/core" "$project_dir/platform" "$project_dir/res" "$project_dir/notices" \
       "$project_dir/AndroidManifest.xml" "$project_dir/package.sh" "$project_dir/tools/alignment.rs" \
-      "$project_dir/tools/elf_symbols.rs" -type f -print0 |
+      "$project_dir/tools/elf_symbols.rs" "$project_dir/tools/manifest.rs" -type f -print0 |
   LC_ALL=C sort -z | xargs -0 sha256sum
 }
 build_source=$(source_fingerprint)
@@ -86,6 +86,25 @@ if ! baseline=$(read_baseline); then
 fi
 if [[ ! "$baseline" =~ ^[0-9]+$ ]]; then
  printf 'The release floor cannot be derived: %s\n' "$baseline" >&2
+ exit 2
+fi
+# The SDK floors the built APK carries are read from the tree's own manifest
+# through the product tool, so the route that links the APK and the gate that
+# reads the built APK cannot hold two different floors. An APK that declares no
+# target SDK is read by the platform as the oldest level it knows, and the
+# user is told the app was built for an older version of Android.
+manifest_tool="$output_root/tools/manifest"
+if [[ ! -x "$manifest_tool" ]]; then
+ printf 'The manifest tool %s is absent; build it with: bash tools/build-tools.sh output/tools\n' "$manifest_tool" >&2
+ exit 2
+fi
+if ! sdk_levels=$("$manifest_tool" --sdk "$source_manifest"); then
+ printf 'The SDK levels cannot be read from %s: %s\n' "$source_manifest" "$sdk_levels" >&2
+ exit 2
+fi
+read -r min_sdk target_sdk <<< "$sdk_levels"
+if [[ ! "$min_sdk" =~ ^[0-9]+$ || ! "$target_sdk" =~ ^[0-9]+$ ]]; then
+ printf 'The SDK levels cannot be read from %s: %s\n' "$source_manifest" "$sdk_levels" >&2
  exit 2
 fi
 # The floor is a single number, read once, before anything is built.
@@ -276,7 +295,7 @@ done
 mkdir -p "$out/pack-assets"
 cp "$project_dir/notices/monitor-MIT.txt" "$project_dir/notices/rust-stdlib.txt" "$out/pack-assets/"
 if [[ -d "$out/aicore-stage/assets" ]]; then cp -R "$out/aicore-stage/assets/." "$out/pack-assets/"; fi
-"$CLIENT_TOOLS/aapt2" link -o "$out/resources.apk" -I "$CLIENT_ANDROID/android.jar" --manifest "$manifest" "${resource_package[@]}" -A "$out/pack-assets" --java "$out/gen" "${resource_inputs[@]}"
+"$CLIENT_TOOLS/aapt2" link -o "$out/resources.apk" -I "$CLIENT_ANDROID/android.jar" --manifest "$manifest" --min-sdk-version "$min_sdk" --target-sdk-version "$target_sdk" "${resource_package[@]}" -A "$out/pack-assets" --java "$out/gen" "${resource_inputs[@]}"
 find "$project_dir/platform" "$out/gen" -name '*.java' -print > "$out/sources.txt"
 "$CLIENT_JDK/bin/javac" --release 8 -cp "$CLIENT_ANDROID/android.jar:$out/aicore-stage/jars/*" -d "$out/classes" @"$out/sources.txt"
 "$CLIENT_JDK/bin/jar" cf "$out/classes.jar" -C "$out/classes" .
@@ -318,6 +337,18 @@ done
 # this APK is built from the same tools/alignment.rs bytes that
 # build-inputs.sha256 records.
 "$output_root/tools/alignment" --tool "$CLIENT_TOOLS/zipalign" "$out/package.apk" "$out/aligned.apk"
+# The built APK is read back before it is published: an APK that declares no
+# target SDK is read by the platform as the oldest level it knows, so the
+# build stops here rather than publishing an app the platform refuses.
+"$CLIENT_TOOLS/aapt2" dump badging "$out/aligned.apk" > "$out/badging.txt"
+if ! grep -Fq "targetSdkVersion:'$target_sdk'" "$out/badging.txt"; then
+ printf 'The built APK does not declare targetSdkVersion %s: %s\n' "$target_sdk" "$(grep -E "^(minSdkVersion|targetSdkVersion)" "$out/badging.txt" | tr '\n' ' ')" >&2
+ exit 1
+fi
+if ! grep -Fq "minSdkVersion:'$min_sdk'" "$out/badging.txt"; then
+ printf 'The built APK does not declare sdkVersion %s: %s\n' "$min_sdk" "$(grep -E "^(minSdkVersion|targetSdkVersion)" "$out/badging.txt" | tr '\n' ' ')" >&2
+ exit 1
+fi
 if [[ "$build_source" != "$(source_fingerprint)" ]]; then
  printf '%s\n' 'Build inputs changed during compilation; restart from the current source before signing or delivering this APK.' >&2
  exit 2

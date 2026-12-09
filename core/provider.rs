@@ -311,9 +311,12 @@ fn text<'a>(p: &'a Json, k: &str) -> &'a str {
 }
 pub const AGENT_ROLES: [&str; 3] = ["both", "primary", "subagent"];
 pub const MAX_STREAMS: usize = 64;
-/// On-device helpers default to sub-agent work; explicit roles always win.
+/// A record that names no role of its own acts as both. The on-device record
+/// is no exception: the role a saved on-device connection carried by default
+/// kept it out of the chat model picker, and the chip never named it. The role
+/// the user picks in the form always wins.
 pub fn agent_role(p: &Json) -> &str {
-    match text(p, "agent_role") { r @ ("both" | "primary" | "subagent") => r, _ if text(p,"protocol")=="aicore" => "subagent", _ => "both" }
+    match text(p, "agent_role") { r @ ("both" | "primary" | "subagent") => r, _ => "both" }
 }
 pub fn allows(p: &Json, role: &str) -> bool {
     let allowed = agent_role(p);
@@ -833,4 +836,115 @@ pub fn apply_attachments(body:&mut Json,source:&[Json],protocol:&str)->Result<()
     }
     if next.string().len()>4*1024*1024{return Err("Request including images exceeds 4 MiB".into());}
     *body=next;Ok(())
+}
+#[cfg(any(test, rllm_module_tests))]
+mod checks {
+    use super::*;
+
+    /// The text of one field of a value.
+    fn field_text(value:&Json,key:&str)->String{
+        value.get(key).ok().and_then(|found|found.text().ok()).unwrap_or("").to_string()
+    }
+    /// The event and the label of every button of the open modal.
+    fn modal_buttons(ui:&Json)->Vec<(String,String)>{
+        ui.get("modal").ok().and_then(|modal|modal.get("buttons").ok()).and_then(|buttons|buttons.array().ok())
+            .map(|rows|rows.iter().map(|button|(field_text(button,"event"),field_text(button,"label"))).collect())
+            .unwrap_or_default()
+    }
+    /// The value the form shows for one field of the open modal.
+    fn field_value(ui:&Json,key:&str)->String{
+        ui.get("modal").ok().and_then(|modal|modal.get("fields").ok()).and_then(|fields|fields.array().ok())
+            .map(|fields|fields.iter().find(|field|field_text(field,"key")==key).map(|field|field_text(field,"value")).unwrap_or_default())
+            .unwrap_or_default()
+    }
+    /// Run one action against a state and return the new state and the display.
+    fn act(state:&Json,action:&str)->Result<(Json,Json)>{
+        let request=obj(vec![("state",state.clone()),("action",s(action)),("inputs",obj(vec![]))]);
+        let reply=super::super::application::event(&request)?;
+        Ok((reply.get("state").ok().cloned().unwrap_or(Null),reply.get("ui").ok().cloned().unwrap_or(Null)))
+    }
+    /// Set one field of an object.
+    fn put_field(target:&mut Json,key:&str,value:Json){
+        if let Json::Obj(map)=target{map.insert(key.to_string(),value);}
+    }
+    /// The capture step of the app followed by the store step.
+    fn save(opened:&Json,role:&str)->Result<Json>{
+        let mut state=opened.clone();
+        let mut edit=opened.get("edit").ok().cloned().unwrap_or(Null);
+        put_field(&mut edit,"agent_role",s(role));
+        put_field(&mut state,"edit",edit);
+        super::super::application::save_connection(&mut state)?;
+        Ok(state)
+    }
+    /// Does the picker list the on-device connection?
+    fn picker_lists_on_device(ui:&Json)->bool{
+        modal_buttons(ui).iter().any(|(event,label)|event.starts_with("chat_model:")&&label.contains("AICore"))
+    }
+    /// Does the chip name the on-device connection?
+    fn chip_names_on_device(ui:&Json)->bool{
+        field_text(ui,"connection_label").contains("AICore")
+    }
+    /// The on-device provider is marked available so the chip can be observed on
+    /// a build that has no on-device runtime.
+    fn mark_provider_available(){
+        super::super::ondevice_capability::update(super::super::ondevice_capability::AICORE,|record|{
+            record.availability=super::super::ondevice_capability::Availability::Available;
+            record.checked=true;
+        });
+    }
+    #[cfg_attr(not(rllm_module_tests), test)]
+    fn a_saved_on_device_connection_answers_the_chat(){
+        mark_provider_available();
+        let (opened,form)=act(&Null,"builtin:aicore").expect("the built-in form opens");
+        let offered=field_value(&form,"agent_role");
+        assert_eq!(offered,"both","the Use this model as pill offers the role that answers the chat");
+        let saved=save(&opened,&offered).expect("the on-device connection is saved");
+        let stored=saved.get("profiles").ok().and_then(|profiles|profiles.array().ok()).and_then(|profiles|profiles.first().cloned()).unwrap_or(Null);
+        assert_eq!(field_text(&stored,"agent_role"),"both","the saved record keeps the role the form offered");
+        let (listed,picker)=act(&saved,"chat_models").expect("the picker opens");
+        assert!(picker_lists_on_device(&picker),"the picker lists the saved on-device connection");
+        let (selected,selected_ui)=act(&listed,"chat_model:0").expect("the connection is selected");
+        assert!(chip_names_on_device(&selected_ui),"the chip names the saved on-device connection");
+        let reloaded=parse(&selected.string()).expect("the saved state reloads");
+        let (_,reloaded_ui)=act(&reloaded,"chat_models").expect("the picker opens after the reload");
+        assert!(picker_lists_on_device(&reloaded_ui),"the reloaded picker still lists the on-device connection");
+        assert!(chip_names_on_device(&reloaded_ui),"the reloaded chip still names the on-device connection");
+    }
+    #[cfg_attr(not(rllm_module_tests), test)]
+    fn a_saved_helper_only_connection_answers_the_chat_once_the_user_picks_it(){
+        mark_provider_available();
+        let (opened,_)=act(&Null,"builtin:aicore").expect("the built-in form opens");
+        let saved=save(&opened,"subagent").expect("the on-device connection is saved");
+        let stored=saved.get("profiles").ok().and_then(|profiles|profiles.array().ok()).and_then(|profiles|profiles.first().cloned()).unwrap_or(Null);
+        assert_eq!(field_text(&stored,"agent_role"),"subagent","the saved record keeps the role the user chose");
+        let (listed,picker)=act(&saved,"chat_models").expect("the picker opens");
+        assert!(picker_lists_on_device(&picker),"the picker lists the connection the user set for delegated work");
+        let (selected,selected_ui)=act(&listed,"chat_model:0").expect("the connection is selected");
+        assert!(chip_names_on_device(&selected_ui),"the chip names the connection once the user picks it");
+        let reloaded=parse(&selected.string()).expect("the saved state reloads");
+        let (_,reloaded_ui)=act(&reloaded,"chat_models").expect("the picker opens after the reload");
+        assert!(chip_names_on_device(&reloaded_ui),"the reloaded chip still names the connection");
+    }
+    #[cfg_attr(not(rllm_module_tests), test)]
+    fn an_old_helper_only_record_is_listed_and_answers_the_chat(){
+        mark_provider_available();
+        let (opened,_)=act(&Null,"builtin:aicore").expect("the built-in form opens");
+        let mut old=save(&opened,"both").expect("the on-device connection is saved");
+        // An earlier build wrote the role "subagent" into the record when the
+        // user chose it in the form. The record is loaded from the state as it
+        // is.
+        let mut profiles=old.get("profiles").ok().and_then(|profiles|profiles.array().ok()).cloned().unwrap_or_default();
+        if let Some(first)=profiles.first_mut(){put_field(first,"agent_role",s("subagent"));}
+        put_field(&mut old,"profiles",Json::Arr(profiles));
+        let loaded=parse(&old.string()).expect("the old state loads");
+        let stored=loaded.get("profiles").ok().and_then(|profiles|profiles.array().ok()).and_then(|profiles|profiles.first().cloned()).unwrap_or(Null);
+        assert_eq!(field_text(&stored,"agent_role"),"subagent","the old record keeps the role it was saved with");
+        let (listed,picker)=act(&loaded,"chat_models").expect("the picker opens");
+        assert!(picker_lists_on_device(&picker),"the picker lists the old record");
+        let (selected,selected_ui)=act(&listed,"chat_model:0").expect("the connection is selected");
+        assert!(chip_names_on_device(&selected_ui),"the chip names the old record");
+        let reloaded=parse(&selected.string()).expect("the saved state reloads");
+        let (_,reloaded_ui)=act(&reloaded,"chat_models").expect("the picker opens after the reload");
+        assert!(chip_names_on_device(&reloaded_ui),"the reloaded chip still names the old record");
+    }
 }

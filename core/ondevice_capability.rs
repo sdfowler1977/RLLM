@@ -379,3 +379,19 @@ pub fn limits_value_all() -> Json {
 pub fn limits_text() -> String {
     limits_value_all().string()
 }
+
+/// Quality check of the record the JNI export publishes for the Java layer: every
+/// on-device provider row carries a nested `limits` object with every key the
+/// Java layer reads, so a saved on-device connection is never refused with
+/// "no limits for this provider".
+pub fn published_record_limits_check() -> std::result::Result<(), String> {
+    let published = records_value();
+    for provider in [AICORE, LITERT] {
+        let row = published.get(provider).map_err(|_| format!("the published record has no {provider} row"))?;
+        let limits = row.get("limits").map_err(|_| format!("the {provider} row has no limits object"))?;
+        for key in ["context_budget_tokens", "max_output_tokens", "max_images", "max_image_bytes", "max_function_declarations", "max_schema_properties", "max_request_bytes"] {
+            limits.get(key).map_err(|_| format!("the {provider} limits have no {key}"))?;
+        }
+    }
+    Ok(())
+}
