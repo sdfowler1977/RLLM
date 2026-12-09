@@ -621,7 +621,11 @@ fn dialog(pen: &mut Pen, view: &View, scene: &mut Scene) {
     let (w, h) = (view.width, view.height);
     pen.fill([0, 0, w, h], 0, with_alpha(pal.surface, if pal.dark { 0xA6 } else { 0x80 }));
     pen.hit([0, 0, w, h], "close", 0, false);
-    let buttons: Vec<Json> = rows(modal, "buttons").into_iter().filter(|button| !(view.profile_form && text(button, "event") == "profile_save")).collect();
+    let mut buttons = rows(modal, "buttons");
+    let save = if view.profile_form { "profile_save" }
+        else if buttons.iter().any(|button| text(button, "event") == "agent_save") { "agent_save" }
+        else { "" };
+    if !save.is_empty() { buttons.retain(|button| text(button, "event") != save); }
     let fields = rows(modal, "fields");
     let entry = fields.iter().any(|field| !matches!(text(field, "kind").as_str(), "readonly"));
     let list = text(modal, "presentation") == "list";
@@ -660,11 +664,11 @@ fn dialog(pen: &mut Pen, view: &View, scene: &mut Scene) {
     }
     let (high, base) = (pen.d(40), top + tall - pen.d(52));
     let mut right = left + wide - pad;
-    if view.profile_form {
+    if !save.is_empty() {
         let size = pen.d(104);
-        pen.button([right - size, base, size, high], "Save", "profile_save", Style::Primary, true);
+        pen.button([right - size, base, size, high], "Save", save, Style::Primary, true);
         right -= size + pen.d(8);
-        scene.primary = "profile_save".into();
+        scene.primary = save.into();
     }
     let close = caption(&text(modal, "close_label"), "Close");
     let size = pen.fit(BUTTON, &close, pen.d(36), pen.d(96), inner / 2);

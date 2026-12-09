@@ -235,6 +235,83 @@ fn shift_slot(owner: &mut Json, key: &str, deleted: usize, len: usize, replaceme
         put(owner, key, next);
     }
 }
+
+fn shift_agent_children(agent: &mut Json, deleted: usize, len: usize) {
+    let shift = |rows: Vec<Json>| rows.into_iter().filter_map(|value| match slot_shift(&value, deleted, len) {
+        SlotShift::Clear => None,
+        SlotShift::Move(index) => Some(Num(index.to_string())),
+        SlotShift::Keep => Some(value),
+    }).collect();
+    if let Arr(rows) = get(agent, "subagents") {
+        let rows = shift(rows.clone());
+        put(agent, "subagents", Arr(rows));
+    }
+    let mut parallel = get(agent, "parallel_agents").clone();
+    if let Arr(rows) = get(&parallel, "profiles") {
+        let rows = shift(rows.clone());
+        put(&mut parallel, "profiles", Arr(rows));
+        put(agent, "parallel_agents", parallel);
+    }
+    harness::clear_agent_form_members(agent);
+}
+
+fn remove_agent(st: &mut Json, deleted: usize) -> Result<()> {
+    if interaction::locked(st) { return Err("Finish or cancel the current task or tool review first".into()); }
+    let mut agents = array(st, "agents");
+    let len = agents.len();
+    let profile = agents.get(deleted).ok_or("Agent profile not found")?;
+    if text(profile, "builtin_id") == "general" {
+        return Err("General is the fallback profile for conversations".into());
+    }
+    let label = text(profile, "name");
+    agents.remove(deleted);
+    let general = agents.iter().position(|profile| text(profile, "builtin_id") == "general")
+        .ok_or("General is unavailable")?;
+    for agent in &mut agents { shift_agent_children(agent, deleted, len); }
+    let mut next = st.clone();
+    put(&mut next, "agents", Arr(agents));
+    shift_slot(&mut next, "default_agent", deleted, len, Some(general), Null);
+    let fallback = number(&next, "default_agent");
+    shift_slot(&mut next, "agent_selected", deleted, len, Some(fallback), Null);
+    for key in ["chats", "trash"] {
+        if let Arr(rows) = get(&next, key) {
+            let mut rows = rows.clone();
+            for chat in &mut rows { shift_slot(chat, "agent_profile", deleted, len, Some(fallback), Null); }
+            put(&mut next, key, Arr(rows));
+        }
+    }
+    let mut profiles = array(&next, "profiles");
+    for profile in &mut profiles { shift_slot(profile, "preferred_agent", deleted, len, None, s("")); }
+    put(&mut next, "profiles", Arr(profiles));
+    for key in ["refinement_pending", "refinement_legacy"] {
+        let mut record = get(&next, key).clone();
+        let mut agent = get(&record, "agent").clone();
+        if agent != Null {
+            shift_agent_children(&mut agent, deleted, len);
+            put(&mut record, "agent", agent);
+            put(&mut next, key, record);
+        }
+    }
+    let mut policy = get(&next, "harness_policy").clone();
+    if let Arr(pools) = get(&policy, "pools") {
+        let mut pools = pools.clone();
+        for pool in &mut pools {
+            if matches!(slot_shift(get(pool, "agent_profile"), deleted, len), SlotShift::Clear) {
+                put(pool, "enabled", Bool(false));
+                put(pool, "archived", Bool(true));
+            }
+            shift_slot(pool, "agent_profile", deleted, len, None, Null);
+        }
+        put(&mut policy, "pools", Arr(pools));
+        put(&mut next, "harness_policy", policy);
+    }
+    put(&mut next, "edit", Null);
+    put(&mut next, "item_index", Null);
+    put(&mut next, "dialog", s("agents"));
+    put(&mut next, "notice", s(&format!("Deleted {label}")));
+    *st = next;
+    Ok(())
+}
 fn remove_profile(st: &mut Json, deleted: usize) -> Result<()> {
     if interaction::locked(st) {
         return Err("Finish or cancel the current task or tool review first".into());
@@ -935,6 +1012,8 @@ fn capture(st: &mut Json, inputs: &Json) {
         }
         if let Obj(fields) = inputs {
             for (k, v) in fields {
+                if dialog=="agent_editor" && !["name","instructions","investigation_preferences","tools","role","sub_role","specialty","parallel","parallel_model","parallel_grounding","parallel_agents_max_lanes"].contains(&k.as_str()) && !k.starts_with("child_") && !k.starts_with("skill_") {continue;}
+                if dialog=="agent_models" && !k.starts_with("profile_model_") {continue;}
                 if dialog=="phone_update_editor" && !["path","content"].contains(&k.as_str()) {continue;}
                 if dialog=="investigation_records" && k!="query" {continue;}
                 if dialog=="reconstruction_editor" && !["record","snapshot","node","mode","output"].contains(&k.as_str()){continue;}
