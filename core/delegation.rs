@@ -40,7 +40,7 @@ fn prospective(st:&Json,p:&Json,agent:Json)->Result<(Json,usize)>{
  let fallback=harness::agent_role_connection(st,&agent,"subagent").ok_or("This agent profile has no LLM that allows sub-agent work")?;
  let Some(child)=array(st,"profiles").get(fallback).cloned() else{return Err("Subagent connection not found".into());};
  if !super::provider::allows(&child,"subagent"){return Err(format!("{} is set to primary agent only and cannot take delegated work",interaction::connection_label(&child)));}
- stack.push(obj(vec![("run",get(st,"task_run").clone()),("connection",get(st,"request_index").clone()),("inquiry_id",get(p,"delegate_question").clone()),("harness_role",s(&harness_rules::execution_role(st)))]));
+ stack.push(obj(vec![("parent_suspended",Bool(true)),("run",get(st,"task_run").clone()),("connection",get(st,"request_index").clone()),("inquiry_id",get(p,"delegate_question").clone()),("harness_role",s(&harness_rules::execution_role(st)))]));
  let mut next=st.clone();put(&mut next,"delegation_stack",Arr(stack));put(&mut next,"task_run",obj(vec![("mode",s("delegate")),("phase",s("delegate")),("task",s(&text(get(p,"args"),"task"))),("expected_interface",get(get(p,"args"),"expected_interface").clone()),("verification_failures",Num("0".into())),("agent",agent),("chat",get(st,"active").clone()),("connection",Num(fallback.to_string()))]));
   let connection=match super::model_route_for_request(&next,fallback){Ok(connection)=>connection,Err(error)if harness_rules::is_all_busy(&error)=>fallback,Err(error)=>return Err(error)};Ok((next,connection))
 }

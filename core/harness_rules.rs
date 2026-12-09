@@ -137,8 +137,10 @@ fn hierarchy_rank(pool:&Json,wanted_role:&str,wanted_sub:&str)->Option<usize>{
 }
 fn seat_used(st:&Json,connection:usize)->usize{
  let stack=array(st,"delegation_stack");let seats=array(st,"harness_route_seats");
- let running=stack.iter().filter(|frame|number(frame,"connection")==connection).count();
- let reserved=seats.iter().filter(|seat|number(seat,"connection")==connection&&!stack.iter().any(|frame|get(frame,"harness_seat_id")==get(seat,"id"))).count();
+ // A parent waiting for its delegated result has no concurrent model request.
+ // Routing also puts live parallel reservations on this stack, so count those.
+ let running=stack.iter().filter(|frame|!boolean(frame,"parent_suspended")&&number(frame,"connection")==connection).count();
+ let reserved=seats.iter().filter(|seat|number(seat,"connection")==connection&&!stack.iter().any(|frame|!boolean(frame,"parent_suspended")&&get(frame,"harness_seat_id")==get(seat,"id"))).count();
  running+reserved
 }
 fn epoch_seconds()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0)}

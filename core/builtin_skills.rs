@@ -40,7 +40,7 @@ pub(super) const GROUPS: &[(&str, &str, &[Skill])] = &[
         },
         Skill {
             id: "dispatch-subagents", name: "Dispatch subagents",
-            instructions: "Check the current callable-agent catalog and select a permitted child by its exact index. Give it a bounded assignment, required inputs, work scope and evidence to return. For independent assignments, send a delegate tasks list and keep edits separate. Put dependencies after the work they need. Give expected_interface when a contract matters. Review returned evidence, resolve conflicts and report actual outcomes. If a child discovers a reusable workflow, bring it back to the parent to propose as a skill.",
+            instructions: "Check the current callable-agent catalog and select a permitted child by its exact index. Give it a bounded assignment, required inputs, work scope and evidence to return. For independent assignments, use a delegate tasks list when the selected connections have enough streams and keep edits separate. With a single shared stream, delegate one assignment at a time. Put dependencies after the work they need. Give expected_interface when a contract matters. Review returned evidence, resolve conflicts and report actual outcomes. If a child discovers a reusable workflow, bring it back to the parent to propose as a skill.",
         },
         Skill {
             id: "migrate-to-skills", name: "Migrate workflow instructions into skills",
