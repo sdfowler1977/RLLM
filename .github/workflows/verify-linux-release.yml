@@ -1,0 +1,130 @@
+name: Verify Linux release binaries
+on: push
+permissions:
+  contents: write
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: RLLM__Linux-Desktop__2026-12-09__17-37-15Z
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Download and verify release assets
+        run: |
+          set -eu
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "*linux-$ARCH"
+          if [ "$ARCH" = x86_64 ]; then
+            printf '%s\n' 'e45836e95d497db70a359ab8520edd70fccb3e7492a37810da15c0f38677c9d6  RLLM-Desktop-linux-x86_64' 'c1fa96dcc8cb525035c9df195d7cb0f8955ae75ee87b873bb3f9d26cbd7d017c  RLLM-Launcher-linux-x86_64' | sha256sum -c
+          else
+            printf '%s\n' 'd2c0baedb5880b3855905c39071e811f3c42849224f87fb8acbdea0cd640fa11  RLLM-Desktop-linux-aarch64' 'b29488be0535a041ca42c74089de827b95b8b5bfbb3641607aa487d131f79c1e  RLLM-Launcher-linux-aarch64' | sha256sum -c
+          fi
+          test "$(uname -m)" = "$ARCH"
+          chmod +x "RLLM-Desktop-linux-$ARCH" "RLLM-Launcher-linux-$ARCH"
+      - name: Run desktop and profile checks
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-6 libxtst6 libssl3t64 xvfb x11-utils
+          app="$PWD/RLLM-Desktop-linux-$ARCH"
+          ldd "$app" | tee linked-libraries.txt
+          if grep -q 'not found' linked-libraries.txt; then exit 1; fi
+          scar=$(mktemp -d)
+          export XDG_DATA_HOME="$scar"
+          "$app" --check --root "$scar" --state "$scar/state" --key "$scar/key" | tee checks.txt
+          grep -E 'desktop self-test: [0-9]+ checks passed' checks.txt
+          python3 - "$app" <<'PYTHON'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+          
+          
+          def event(action, **inputs):
+              return json.dumps({'action': action, 'inputs': inputs})
+          
+          
+          def buttons(ui):
+              return {button['label']: button['event'] for button in ui['modal']['buttons']}
+          
+          
+          def fields(ui):
+              return {field['key']: field['value'] for field in ui['modal']['fields']}
+          
+          
+          def action_for(ui, name):
+              return next(action for label, action in buttons(ui).items() if label.rsplit(' ', 2)[0] == name)
+          
+          
+          with tempfile.TemporaryDirectory(prefix='rllm-agent-profile-management-') as scratch:
+              folder = Path(scratch)
+              base = [*sys.argv[1:], '--stdio', '--root', scratch, '--state', str(folder / 'state.bin'), '--key', str(folder / 'key')]
+          
+              def run(*events):
+                  result = subprocess.run(base, input='\n'.join(events) + '\n', encoding='utf-8', check=True,
+                                          capture_output=True, cwd=scratch, timeout=60, env={**os.environ, 'XDG_DATA_HOME': scratch})
+                  rows = [json.loads(row) for row in result.stdout.splitlines()]
+                  assert len(rows) == len(events) + 1, (len(rows), result.stderr)
+                  return rows[1:]
+          
+              initial = run(event('agents'))[-1]
+              general = action_for(initial, 'General')
+              researcher = action_for(initial, 'Researcher')
+              original_ui = action_for(initial, 'UI Specialist')
+              overview, edit, saved = run(event(researcher), event(researcher.replace('manage', 'edit')),
+                                          event('agent_save', name='Research Desk', instructions='Examine primary evidence.'))
+              assert set(buttons(overview)) == {'Edit profile', 'LLMs for this profile', 'Delete profile', 'Back to profiles'}
+              assert fields(edit)['name'] == 'Researcher'
+              assert action_for(saved, 'Research Desk') == researcher
+          
+              settings, models, returned = run(event(researcher), event('agent_models'), event('agent_models_done'))
+              assert fields(models)['profile_model_0'] == 'primary'
+              assert fields(returned)['instructions'] == 'Examine primary evidence.'
+              assert buttons(returned)['Save'] == 'agent_save'
+          
+              review, kept = run(event(researcher), event('agent_delete_review'), event(researcher))[-2:]
+              assert buttons(review)['Keep profile'] == researcher
+              assert kept['modal']['title'] == 'Research Desk'
+              run(event(researcher.replace('agent_manage', 'default_agent')))
+              after = run(event(researcher), event('agent_delete_review'), event('agent_delete'))[-1]
+              assert not any(label.startswith('Research Desk ') for label in buttons(after))
+              assert int(action_for(after, 'UI Specialist').split(':')[1]) == int(original_ui.split(':')[1]) - 1
+          
+              restarted = run(event('agents'))[-1]
+              assert buttons(restarted) == buttons(after)
+              assert not any(label.startswith('Researcher ') for label in buttons(restarted))
+              default = run(event('default_main_agent'))[-1]
+              assert any(label.endswith('General') and label.startswith('Default ') for label in buttons(default))
+              protected, editor = run(event(general), event(general.replace('manage', 'edit')))
+              assert 'Delete profile' not in buttons(protected)
+              assert sum(value == 'true' for key, value in fields(editor).items() if key.startswith('child_')) == 9
+          
+              new = run(event('agent_new'), event('agent_save', name='Temporary test profile', instructions='Disposable.'))[-1]
+              own = action_for(new, 'Temporary test profile')
+              after_custom = run(event(own), event('agent_delete_review'), event('agent_delete'))[-1]
+              assert buttons(after_custom) == buttons(restarted)
+          
+          print('Agent edit, pinned save action, model editor, delete confirmation, default fallback, child index remap and restart passed.')
+          PYTHON
+          xvfb-run -a bash -se -- "$app" "$scar" <<'GUI'
+          "$1" --root "$2" --state "$2/gui-state" --key "$2/gui-key" > "$2/gui.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; cat "$2/gui.log"' EXIT
+          for i in {1..20}; do
+            if xwininfo -root -tree | grep -i '"RLLM'; then exit 0; fi
+            kill -0 "$pid"
+            sleep 1
+          done
+          exit 1
+          GUI
