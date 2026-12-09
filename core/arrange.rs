@@ -630,6 +630,11 @@ fn dialog(pen: &mut Pen, view: &View, scene: &mut Scene) {
     pen.dry = false;
     let room = (h - pen.d(48) - head - foot).max(pen.d(80));
     let body = total.min(room).max(pen.d(24));
+    if std::env::var_os("RLLM_EV_DEBUG").is_some() {
+        eprintln!("rllm: dialog w={w} h={h} total={total} room={room} body={body} buttons={}", buttons.len());
+        let (left_, top_) = ((w - wide) / 2, (h - (head + body + foot)) / 2);
+        eprintln!("rllm: dlgwin left={left_} top={top_} clip=[{}, {}, {}, {}]", left_, top_ + head, left_ + wide, top_ + head + body);
+    }
     let tall = head + body + foot;
     let (left, top) = ((w - wide) / 2, (h - tall) / 2);
     let frame = [left, top, wide, tall];

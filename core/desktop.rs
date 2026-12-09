@@ -4392,15 +4392,20 @@ fn picker() -> bool {
     #[cfg(windows)]
     return window::showing();
     #[cfg(target_os = "linux")]
-    return std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok();
+    {
+        if window::showing() {
+            return true;
+        }
+        return std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok();
+    }
     #[cfg(not(any(windows, target_os = "linux")))]
     return std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok();
 }
 
 /// What a file dialog offers. The window has its own copy of this list.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use window::Files;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 #[allow(dead_code)]
 enum Files {
     Attachment,
@@ -4410,13 +4415,13 @@ enum Files {
 
 /// Asks for one directory. `Ok(None)` means the person closed the dialog.
 fn choose_folder(title: &str) -> Result<Option<String>> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     return window::choose_folder(title);
     #[cfg(target_os = "macos")]
     if let Ok(choice) = macos_open_panel(title) {
         return Ok(choice);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     browse_folder(title)
 }
 
@@ -6897,9 +6902,9 @@ fn file_uri_path(uri: &str) -> Result<String> {
 
 /// Asks for one file. `Ok(None)` means the person closed the dialog.
 fn choose_file(title: &str, files: Files) -> Result<Option<String>> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     return window::choose(title, files);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = files;
         choose_or_prompt(title, false, "", true, None)
@@ -6913,9 +6918,9 @@ fn choose_zip() -> Result<Option<String>> {
 
 /// Asks where to save a file. `Ok(None)` means the person closed the dialog.
 fn save_file(title: &str, name: &str) -> Result<Option<String>> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     return window::save(title, name);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     choose_or_prompt(title, true, name, true, None)
 }
 
@@ -7451,11 +7456,11 @@ fn parse_stdio_request(line: &str) -> Result<Json> {
 
 fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let _gateway_on_exit = GatewayOnExit;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if has_flag(args, "--scene-report") {
         return window::write_scene_report();
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(path) = option_path(args, "--write-icon")? {
         return std::fs::write(&path, window::icon_file()?).map_err(|error| format!("{}: {error}", path.display()));
     }
@@ -7484,21 +7489,21 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     // The click path paints from the resume surface and does not chase a network
     // effect, a model list, or a cleanup call. `--stdio` and `--mcp` still settle
     // effects before their first response.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let (mut state, ui) = if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") {
+        #[cfg(windows)]
         hide_console();
         window::show_shell()?;
         startup_window(&vault, &root)?
     } else {
         startup(&vault, &root)?
     };
-    #[cfg(not(windows))]
-    let (mut state, ui) = startup(&vault, &root)?;
     if has_flag(args, "--mcp") {
         return harness_mcp::serve(&mut state, &vault, &root);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if !has_flag(args, "--stdio") {
+        #[cfg(windows)]
         hide_console();
         return window::open(state, ui, vault, root);
     }
@@ -7540,7 +7545,6 @@ fn startup(vault: &Vault, root: &str) -> Result<(Json, Json)> {
 }
 
 /// Resume for the visible window. One core step, no model or cleanup request.
-#[cfg(windows)]
 fn startup_window(vault: &Vault, root: &str) -> Result<(Json, Json)> {
     let state = vault.load()?.unwrap_or(Null);
     let reply = core_event(&state, root, "resume", &Null)?;
@@ -8277,6 +8281,9 @@ fn lock_device_file(file: &std::fs::File) -> Result<()> {
 }
 
 #[cfg(windows)]
+mod window;
+#[cfg(target_os = "linux")]
+#[path = "linux_window.rs"]
 mod window;
 #[cfg(windows)]
 mod secure;
