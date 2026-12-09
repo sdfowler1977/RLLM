@@ -151,6 +151,16 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
 pub(super) fn uses_phone_app(st:&Json)->bool{
  boolean(bound_turn(st),"phone_app")
 }
+pub(super) fn take_phone_reply_recovery(st: &mut Json) -> bool {
+    let turn = bound_turn(st);
+    if !boolean(turn, "phone_app") || boolean(turn, "phone_reply_retried") {
+        return false;
+    }
+    let mut turn = turn.clone();
+    put(&mut turn, "phone_reply_retried", Bool(true));
+    put(st, "answer_turn", turn);
+    true
+}
 pub(super) fn uses_rea(st:&Json)->bool{
  get(st,"task_run")==&Null&&boolean(bound_turn(st),"rea")
 }
@@ -301,6 +311,8 @@ mod phone_request_tests {
         capture(&mut state, "Quickly look up this price in Chrome on my Flip7", &Null, false);
         assert!(uses_phone_app(&state));
         assert!(permits(&state, "device_phone", &Null));
+        assert!(take_phone_reply_recovery(&mut state));
+        assert!(!take_phone_reply_recovery(&mut state));
         capture(&mut state, "Quick lookup of the current price", &Null, false);
         assert!(!uses_phone_app(&state));
         assert!(!permits(&state, "device_phone", &Null));

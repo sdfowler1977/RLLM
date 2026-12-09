@@ -3202,6 +3202,7 @@ fn web_failure_followup(st:&mut Json,context:&Json,kind:&str,reason:&str)->Resul
  let (total_count,total_score)=tool_score_total(&candidate);put(&mut candidate,"tool_penalty_note",s(&penalty_note("web_error",count,score,total_count,total_score,&diagnostic,&fix)));
  if !web_operation::record_feedback(&mut candidate,context,&output){return Err("History cannot retain the web failure; no feedback request was dispatched".into());}
  let defer = get(&candidate, "task_run") == &Null && CALLER_DRIVES_APPROVAL.with(std::cell::Cell::get);
+ let queued = has_proposal_batch(&candidate) && harness::has_operation_room(&candidate);
  let next = if defer {
      Null
  } else if get(&candidate, "task_run") != &Null {
@@ -3210,7 +3211,10 @@ fn web_failure_followup(st:&mut Json,context:&Json,kind:&str,reason:&str)->Resul
      model_effect_at(&mut candidate, index)?
  };
  let pending = get(&candidate, "pending") != &Null;
- if !defer && !pending && (text(&next, "kind") != "network" || text(&next, "purpose") != "model") {
+ let model = matches!(text(&next, "kind").as_str(), "network" | "aicore" | "litert")
+     && text(&next, "purpose") == "model";
+ let waiting = get(&candidate, "harness_route_waiting") != &Null;
+ if !defer && !pending && !model && !waiting && !(queued && next != Null) {
      return Err("No requesting model continuation was prepared".into());
  }
  if number(&candidate,"request_index")!=index||array(&candidate,"profiles").get(index)!=Some(get(binding,"profile")){return Err("The original model connection changed; web error feedback retained locally".into());}
@@ -4970,7 +4974,16 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 return Ok(());
                             }
                             if !array(&st,"delegation_stack").is_empty(){return Err(format!("Subagent response interrupted by provider limit ({reason}); no final answer or tool proposal was accepted. Partial text is saved in the conversation."));}
+                            if unsupported_tool_markup(task_visible_reply(&reply)) && answer_mode::take_phone_reply_recovery(&mut st) {
+                                let owner = st.clone();
+                                effect = operation_failure_followup(&mut st, &owner, "model_response",
+                                    "The provider interrupted the last phone proposal before confirming it. No action ran. Continue from the last confirmed phone result. Send one complete tool proposal as bare JSON, or use the declared function.",
+                                    "interrupted_response")?;
+                                return Ok(());
+                            }
                             harness::reset_task(&mut st);put(&mut st,"pending",Null);put(&mut st,"agent_pending",Bool(false));put(&mut st,"dialog",Null);
+                            for key in ["model_expected","aicore_expected_handle","aicore_expected_target","active_tool","hosted_request"]{put(&mut st,key,Null);}
+                            put(&mut st,"busy",Bool(false));
                             put(&mut st,"notice",s("Provider output/context limit reached. Partial text is saved as interrupted; no tool proposal, final answer, compaction or refinement was accepted. Retry requires a new explicit request."));
                             return Ok(());
                         }
@@ -5095,6 +5108,11 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             tool_penalty(&mut st,"tool_misuse","tool_misuse_count","tool_misuse_score_tenths",TOOL_MISUSE_TENTHS,"The reply carried tool-call markup that no operation could execute. Nothing was executed on the device.");
                             if child_callback{return Err("The model returned unsupported tool-call markup instead of an answer. Nothing was executed on the device. Tap the message to inspect the raw response, or regenerate a reply in a new branch. Tool proposals must be bare JSON. Ask for ordinary text when no tool is needed.".into());}
                             harness::finish_attempt(&mut st,inputs,"error");
+                            if tool_format::proposal_phase(&st) && answer_mode::take_phone_reply_recovery(&mut st) {
+                                let owner = st.clone();
+                                effect = operation_failure_followup(&mut st, &owner, "tool_request", tool_format::FEEDBACK, "rejected_before_start")?;
+                                return Ok(());
+                            }
                             put(&mut st,"hosted_request",Null);put(&mut st,"busy",Bool(false));
                             if array(&st,"delegation_stack").is_empty(){harness::reset_task(&mut st);}
                             put(&mut st,"notice",s("The model returned unsupported tool-call markup. Nothing was executed on the device. The tool-guidance penalty is recorded (-10 tenths) and the reason rides into the next proposal. Tool proposals must be bare JSON. Ask for ordinary text when no tool is needed."));
@@ -5121,6 +5139,18 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             tool_penalty(&mut st,"tool_misuse","tool_misuse_count","tool_misuse_score_tenths",TOOL_MISUSE_TENTHS,"The reply claimed a tool result that no operation in this turn produced. Nothing was executed on the device.");
                         }
                         harness::finish_attempt(&mut st,inputs,"success");
+                        if !child_callback && prose_reply && !task_marked_complete(&reply)
+                            && web_operation::needs_replan(&st) && harness::can_request_operations(&st)
+                            && get(&st,"task_run")==&Null && get(&st,"pending")==&Null
+                        {
+                            put(&mut st,"stream_text",Null);
+                            append(&mut st,"assistant",&reply)?;
+                            append(&mut st,"user",web_operation::REPLAN)?;
+                            let index=number(&st,"request_index");
+                            effect=request_operation_feedback(&mut st,index)?;
+                            put(&mut st,"notice",s("Looking for another way to complete the request."));
+                            return Ok(());
+                        }
                         if desktop_task_feedback(&st) && !child_callback
                             && prose_reply && !task_marked_complete(&reply) && task_narration(&reply)
                         {
@@ -5850,7 +5880,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         match web_operation::alternative(&mut st,&web_context,result.as_ref().unwrap_err(),source_observed) {
             Ok(Some(next))=>{effect=next;Ok(())},
             Ok(None)=>result,
-            Err(reason)=>{let chain=get(&web_context,"search_chain");let exhausted=if let Arr(v)=get(chain,"remaining"){v.is_empty()}else{number(chain,"index")>=number(chain,"last")};if !exhausted{web_failure_kind=None;}Err(reason)},
+            Err(reason)=>Err(reason),
         }
     }else{result};
     // A terminal source failure returns once to its current model owner; it never replays a web request.
