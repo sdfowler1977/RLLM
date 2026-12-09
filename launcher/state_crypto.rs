@@ -265,4 +265,3 @@ pub fn open(sealed: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
     }
     Ok(plaintext)
 }
-

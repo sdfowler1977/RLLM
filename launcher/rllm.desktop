@@ -2,9 +2,10 @@
 Version=1.0
 Type=Application
 Name=RLLM
-Comment=RLLM harness launcher
+Comment=Chat with your language models
 Exec=RLLM
 Icon=rllm
 Terminal=false
 StartupNotify=false
+StartupWMClass=RLLM
 Categories=Development;

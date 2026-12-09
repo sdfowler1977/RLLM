@@ -178,8 +178,7 @@ mod system {
 
 #[cfg(windows)]
 mod wic {
-    use super::fit;
-    use super::raster::Picture;
+    use super::{fit, Picture};
     use std::ffi::c_void;
 
     static DARK: &[u8] = include_bytes!("../res/drawable-nodpi/wallpaper_dark.webp");

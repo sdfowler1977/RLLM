@@ -734,7 +734,7 @@ pub fn client_hello(host: &str, random: &[u8; 32], session: &[u8; 32], x_public:
     let groups = [0u8, 4u8, 0x00, 0x1d, 0x00, 0x17];
     ext(&mut extensions, 10, &groups)?;
     let mut sigs = Vec::new();
-    for algo in [0x0403u16, 0x0804, 0x0805, 0x0401, 0x0501, 0x0601] {
+    for algo in [0x0403u16, 0x0503, 0x0804, 0x0805, 0x0401, 0x0501, 0x0601] {
         sigs.extend_from_slice(&algo.to_be_bytes());
     }
     let mut sig_body = (sigs.len() as u16).to_be_bytes().to_vec();
@@ -2642,6 +2642,9 @@ fn p384_decode(bytes: &[u8]) -> Result<Point, String> {
 fn p384_on_curve(point: &Point) -> bool {
     if point.inf { return false; }
     let p = Nat::from_be(&P384_P);
+    if point.x.cmp(&p) != std::cmp::Ordering::Less || point.y.cmp(&p) != std::cmp::Ordering::Less {
+        return false;
+    }
     let y2 = point.y.mod_mul(&point.y, &p);
     let x2 = point.x.mod_mul(&point.x, &p);
     let x3 = x2.mod_mul(&point.x, &p);
@@ -2652,6 +2655,40 @@ fn p384_on_curve(point: &Point) -> bool {
     let mut right = right.add(&b);
     if right.cmp(&p) != std::cmp::Ordering::Less { right = right.sub(&p); }
     y2.cmp(&right) == std::cmp::Ordering::Equal
+}
+
+/// Binary extended GCD for the odd P-384 field prime and subgroup order.
+/// Its inputs are public certificate coordinates or signature values.
+fn p384_inverse(value: &Nat, modulus: &Nat) -> Result<Nat, String> {
+    let one = Nat::from_be(&[1]);
+    let (mut u, mut v) = (value.clone(), modulus.clone());
+    let (mut x, mut y) = (one.clone(), Nat::zero());
+    let halve = |number: &mut Nat, residue: &mut Nat| {
+        while !number.bit(0) {
+            number.halve();
+            if residue.bit(0) {
+                *residue = residue.add(modulus);
+            }
+            residue.halve();
+        }
+    };
+    let subtract = |left: &Nat, right: &Nat| {
+        if left.cmp(right).is_lt() { left.add(modulus).sub(right) } else { left.sub(right) }
+    };
+    while !u.is_zero() && !v.is_zero() {
+        halve(&mut u, &mut x);
+        halve(&mut v, &mut y);
+        if u.cmp(&one).is_eq() { return Ok(x); }
+        if v.cmp(&one).is_eq() { return Ok(y); }
+        if u.cmp(&v).is_lt() {
+            v = v.sub(&u);
+            y = subtract(&y, &x);
+        } else {
+            u = u.sub(&v);
+            x = subtract(&x, &y);
+        }
+    }
+    Err("Value has no inverse".into())
 }
 
 fn p384_add(a: &Point, b: &Point) -> Result<Point, String> {
@@ -2668,14 +2705,14 @@ fn p384_add(a: &Point, b: &Point) -> Result<Point, String> {
         let mut num = three_x2.add(&p).sub(&Nat::from_be(&[3]));
         if num.cmp(&p) != std::cmp::Ordering::Less { num = num.sub(&p); }
         let den = a.y.mod_mul(&Nat::from_be(&[2]), &p);
-        let slope = num.mod_mul(&den.mod_inv(&p)?, &p);
+        let slope = num.mod_mul(&p384_inverse(&den, &p)?, &p);
         return p384_slope(a, b, &slope, &p);
     }
     let mut num = b.y.add(&p).sub(&a.y);
     if num.cmp(&p) != std::cmp::Ordering::Less { num = num.sub(&p); }
     let mut den = b.x.add(&p).sub(&a.x);
     if den.cmp(&p) != std::cmp::Ordering::Less { den = den.sub(&p); }
-    let slope = num.mod_mul(&den.mod_inv(&p)?, &p);
+    let slope = num.mod_mul(&p384_inverse(&den, &p)?, &p);
     p384_slope(a, b, &slope, &p)
 }
 
@@ -2706,26 +2743,18 @@ fn p384_mul(scalar: &[u8], point: &Point) -> Result<Point, String> {
 }
 
 fn verify_ecdsa_p384(point: &Point, hash: &[u8], signature: &[u8]) -> Result<(), String> {
-    let (r, s) = if signature.len() == 96 {
-        (Nat::from_be(&signature[..48]), Nat::from_be(&signature[48..]))
-    } else {
-        let mut der = Der::new(signature);
-        let seq = der.sequence_bytes()?;
-        let mut body = Der::new(seq);
-        (Nat::from_be(&body.integer()?), Nat::from_be(&body.integer()?))
-    };
+    let mut der = Der::new(signature);
+    let mut body = Der::new(der.sequence_bytes()?);
+    let (r, s) = (Nat::from_be(&body.integer()?), Nat::from_be(&body.integer()?));
+    if der.at != signature.len() || body.at != body.data.len() {
+        return Err("Certificate signature has trailing data".into());
+    }
     let order = Nat::from_be(&P384_N);
     if r.is_zero() || s.is_zero() || r.cmp(&order) != std::cmp::Ordering::Less || s.cmp(&order) != std::cmp::Ordering::Less {
         return Err("Certificate signature is not valid".into());
     }
-    // ECDSA hashes are left-aligned onto the order's width when they are shorter.
-    let mut e = Nat::from_be(&hash[..hash.len().min(48)]);
-    if hash.len() < 48 {
-        let mut scale = vec![0u8; 49 - hash.len()];
-        scale[0] = 1;
-        e = e.mul(&Nat::from_be(&scale));
-    }
-    let w = s.mod_inv(&order)?;
+    let e = Nat::from_be(&hash[..hash.len().min(48)]);
+    let w = p384_inverse(&s, &order)?;
     let u1 = e.mod_mul(&w, &order);
     let u2 = r.mod_mul(&w, &order);
     let p1 = p384_mul(&u1.to_be(48), &p384_g())?;
@@ -2800,6 +2829,17 @@ impl Nat {
     }
     fn bit(&self, index: usize) -> bool {
         self.limb.get(index / 32).is_some_and(|limb| limb & (1 << (index % 32)) != 0)
+    }
+    fn halve(&mut self) {
+        let mut carry = 0;
+        for limb in self.limb.iter_mut().rev() {
+            let low = *limb & 1;
+            *limb = (*limb >> 1) | carry;
+            carry = low << 31;
+        }
+        if self.limb.len() > 1 && self.limb.last() == Some(&0) {
+            self.limb.pop();
+        }
     }
     fn cmp(&self, other: &Nat) -> std::cmp::Ordering {
         let len = self.limb.len().max(other.limb.len());
@@ -4308,11 +4348,11 @@ fn verify_certificate_signature_13(leaf: &Certificate, message: &[u8], transcrip
     content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
     content.push(0);
     content.extend_from_slice(transcript_hash);
-    let alg = match scheme {
-        0x0403 => SigAlg::EcdsaSha256,
-        0x0503 => SigAlg::EcdsaSha384,
-        0x0804 => pss_scheme(HashKind::Sha256),
-        0x0805 => pss_scheme(HashKind::Sha384),
+    let alg = match (scheme, &leaf.public) {
+        (0x0403, PublicKey::P256 { .. }) => SigAlg::EcdsaSha256,
+        (0x0503, PublicKey::P384 { .. }) => SigAlg::EcdsaSha384,
+        (0x0804, PublicKey::Rsa { .. }) => pss_scheme(HashKind::Sha256),
+        (0x0805, PublicKey::Rsa { .. }) => pss_scheme(HashKind::Sha384),
         _ => return Err("TLS certificate signature scheme is not supported".into()),
     };
     let fake = Certificate {
@@ -4941,7 +4981,7 @@ pub mod tests {
         assert!(hello.windows(4).any(|window| window == [0x00, 0x17, 0x00, 0x41]));
         assert!(!only.windows(4).any(|window| window == [0x00, 0x17, 0x00, 0x41]));
         assert!(only.windows(4).any(|window| window == [0x00, 0x1d, 0x00, 0x20]));
-        assert!(!hello.windows(2).any(|window| window == [0x05, 0x03]));
+        assert!(hello.windows(10).any(|window| window == [0, 10, 0, 6, 0, 4, 0, 0x1d, 0, 0x17]));
         let prefix = message_hash_prefix(HashKind::Sha256, &hello);
         assert_eq!(prefix[0], 254);
         assert_eq!(&prefix[1..4], &[0, 0, 32]);
@@ -5670,7 +5710,7 @@ pub mod tests {
         let hello = hello_of("example.com");
         assert!(hello.windows(2).any(|window| window == [0x03, 0x04]));
         assert!(hello.windows(2).any(|window| window == [0x03, 0x03]));
-        assert!(!hello.windows(2).any(|window| window == [0x03, 0x05]));
+        assert!(hello.windows(10).any(|window| window == [0, 13, 0, 16, 0, 14, 4, 3, 5, 3]));
         let offered = hello_retry_selection(&server_hello_body(TLS12_VERSION, &HELLO_RETRY_RANDOM, 0x1301, &retry_extensions(TLS13_VERSION, 0x001d))).expect("retry");
         assert_eq!(offered.suite, 0x1301);
         assert_eq!(offered.version, TLS13_VERSION);

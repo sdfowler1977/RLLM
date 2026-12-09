@@ -24,6 +24,9 @@ fn fail(message: String) -> ! {
 }
 
 fn app_dir() -> PathBuf {
+    if let Some(path) = env::var_os("RLLM_INSTALL_DIR").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
     let home = env::var("HOME").unwrap_or_else(|_| "/root".into());
     Path::new(&home).join(".local/lib/RLLM")
 }
@@ -140,6 +143,7 @@ impl Cursor {
                     }
                     if self.peek() == Some(b',') {
                         self.at += 1;
+                        self.skip_space();
                     }
                     let key = self.string()?;
                     self.skip_space();
@@ -195,7 +199,9 @@ impl Cursor {
 
 fn parse_json(text: &[u8]) -> Option<Json> {
     let mut cursor = Cursor { bytes: text.to_vec(), at: 0 };
-    cursor.value()
+    let value = cursor.value()?;
+    cursor.skip_space();
+    (cursor.at == cursor.bytes.len()).then_some(value)
 }
 
 // ---------------------------------------------------------------- sha256
@@ -285,6 +291,23 @@ struct Target {
     path: String,
 }
 
+fn chunk_body(mut wire: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = wire.windows(2).position(|bytes| bytes == b"\r\n")?;
+        let size = usize::from_str_radix(std::str::from_utf8(&wire[..line]).ok()?.split(';').next()?, 16).ok()?;
+        wire = &wire[line + 2..];
+        if size == 0 {
+            return (wire.starts_with(b"\r\n") || wire.ends_with(b"\r\n\r\n")).then_some(body);
+        }
+        if size > limit.saturating_sub(body.len()) || wire.get(size..)?.get(..2)? != b"\r\n" {
+            return None;
+        }
+        body.extend_from_slice(&wire[..size]);
+        wire = &wire[size + 2..];
+    }
+}
+
 fn parse_target(url: &str) -> Option<Target> {
     let rest = url.strip_prefix("https://")?;
     let (authority, path) = match rest.find('/') {
@@ -302,34 +325,54 @@ fn parse_target(url: &str) -> Option<Target> {
 }
 
 fn request_once(target: &Target) -> Option<Response> {
+    const RESPONSE_LIMIT: usize = 256 * 1024 * 1024;
     let address = (target.host.as_str(), target.port)
         .to_socket_addrs()
         .ok()?
         .next()?;
-    let stream = TcpStream::connect(address).ok()?;
+    let stream = TcpStream::connect_timeout(&address, Duration::from_secs(15)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
-    let mut link = tls_client::Client::open(stream, &target.host).ok()?;
+    let mut link = tls_client::Client::open(stream, &target.host).map_err(|error| {
+        eprintln!("RLLM: HTTPS connection to {} failed: {error}", target.host);
+    }).ok()?;
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RLLM-update\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
         target.path, target.host
     );
     link.write(request.as_bytes()).ok()?;
     let mut raw = Vec::new();
-    link.read_to_end(&mut raw).ok()?;
+    let read = (&mut link).take(RESPONSE_LIMIT as u64 + 1).read_to_end(&mut raw);
+    if raw.len() > RESPONSE_LIMIT {
+        return None;
+    }
     let split = raw.windows(4).position(|window| window == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-    let body = raw[split + 4..].to_vec();
     let mut status = 0u16;
     let mut location = None;
+    let mut chunked = false;
+    let mut length = None;
     for line in head.lines() {
         if let Some(rest) = line.strip_prefix("HTTP/") {
             status = rest.split_whitespace().nth(1)?.parse().ok()?;
         } else if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("location") {
                 location = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = value.trim().eq_ignore_ascii_case("chunked");
+                if !chunked { return None; }
+            } else if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<usize>().ok()?);
             }
         }
     }
+    let wire = &raw[split + 4..];
+    let body = if chunked {
+        chunk_body(wire, RESPONSE_LIMIT)?
+    } else {
+        if length.is_some_and(|required| required != wire.len()) { return None; }
+        if length.is_none() && read.is_err() { return None; }
+        raw.split_off(split + 4)
+    };
     Some(Response { status, location, body })
 }
 
@@ -366,8 +409,25 @@ fn version() {
     }
 }
 
+fn write_install_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let nonce = state_crypto::random_bytes(8)?;
+    let staged = path.with_extension(format!("new-{}-{}", std::process::id(), hex_digest(&nonce)));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&staged)
+        .map_err(|error| format!("{}: {error}", staged.display()))?;
+    let written = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        fs::rename(&staged, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    written.map_err(|error| format!("{}: {error}", path.display()))
+}
+
 fn update() -> i32 {
-    let release = match https_get("https://api.github.com/repos/sdfowler1977/RLLM/releases/latest") {
+    let release = match https_get("https://api.github.com/repos/sdfowler1977/RLLM/releases?per_page=30") {
         Some(response) if response.status == 200 => response.body,
         Some(response) => fail(format!("release feed returned status {}", response.status)),
         None => fail("could not reach the GitHub releases feed".into()),
@@ -377,27 +437,37 @@ fn update() -> i32 {
         Ok(document) => document,
         Err(message) => fail(message),
     };
-    let tag = document.get("tag_name").and_then(Json::text).unwrap_or("unknown").to_string();
     let wanted = arch_asset_name();
-    let asset = document
-        .get("assets")
-        .and_then(Json::items)
-        .and_then(|items| items.iter().find(|entry| entry.get("name").and_then(Json::text) == Some(wanted.as_str())));
-    let asset = match asset {
-        Some(asset) => asset,
-        None => fail(format!("release {tag} carries no {wanted} asset")),
+    let builds = document.items().unwrap_or_else(|| fail("release feed is not a list".into()));
+    let selected = builds.iter().find_map(|build| {
+        if build.get("draft").and_then(Json::text).is_some() || build.get("prerelease").and_then(Json::text).is_some() {
+            return None;
+        }
+        let tag = build.get("tag_name")?.text()?;
+        let asset = build.get("assets")?.items()?.iter().find(|entry| entry.get("name").and_then(Json::text) == Some(wanted.as_str()))?;
+        Some((tag, asset))
+    });
+    let (tag, asset) = match selected {
+        Some(value) => value,
+        None => fail(format!("no published release carries {wanted}")),
     };
-    let digest = asset.get("digest").and_then(Json::text).unwrap_or("").trim_start_matches("sha256:").to_string();
+    let digest = asset.get("digest").and_then(Json::text).and_then(|text| text.strip_prefix("sha256:"))
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .unwrap_or_else(|| fail("release asset lacks a valid SHA-256 digest".into()));
     let download = match asset.get("browser_download_url").and_then(Json::text) {
         Some(url) => url.to_string(),
         None => fail("release asset carries no download url".into()),
     };
-    let installed = fs::read_to_string(stamp_path()).unwrap_or_default();
-    if !digest.is_empty() && installed.contains(&format!(" {digest}")) {
-        println!("RLLM is already up to date ({tag}).");
-        return 0;
-    }
-    if digest.is_empty() && installed.starts_with(&tag) {
+    let directory = app_dir();
+    fs::create_dir_all(&directory).unwrap_or_else(|error| fail(error.to_string()));
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(directory.join("update.lock")).unwrap_or_else(|error| fail(error.to_string()));
+    lock.lock().unwrap_or_else(|error| fail(error.to_string()));
+    let stamp = format!("{tag} {digest}\n");
+    if fs::read(harness_path()).is_ok_and(|bytes| hex_digest(&sha256(&bytes)).eq_ignore_ascii_case(digest)) {
+        if fs::read_to_string(stamp_path()).ok().as_deref() != Some(stamp.as_str()) {
+            write_install_file(&stamp_path(), stamp.as_bytes(), 0o644).unwrap_or_else(|error| fail(error));
+        }
         println!("RLLM is already up to date ({tag}).");
         return 0;
     }
@@ -407,22 +477,11 @@ fn update() -> i32 {
         Some(response) => fail(format!("download returned status {}", response.status)),
         None => fail("download failed".into()),
     };
-    if !digest.is_empty() {
-        let actual = hex_digest(&sha256(&response.body));
-        if actual != digest {
-            fail("downloaded build does not match the published digest".into());
-        }
+    if !hex_digest(&sha256(&response.body)).eq_ignore_ascii_case(digest) {
+        fail("downloaded build does not match the published digest".into());
     }
-    let directory = app_dir();
-    fs::create_dir_all(&directory).ok();
-    let temporary = directory.join("RLLM-Desktop.new");
-    let mut file = fs::File::create(&temporary).unwrap_or_else(|error| fail(error.to_string()));
-    file.write_all(&response.body).unwrap_or_else(|error| fail(error.to_string()));
-    file.sync_all().ok();
-    drop(file);
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)).ok();
-    fs::rename(&temporary, harness_path()).unwrap_or_else(|error| fail(error.to_string()));
-    fs::write(stamp_path(), format!("{tag} {digest}\n")).ok();
+    write_install_file(&harness_path(), &response.body, 0o755).unwrap_or_else(|error| fail(error));
+    write_install_file(&stamp_path(), stamp.as_bytes(), 0o644).unwrap_or_else(|error| fail(error));
     println!("RLLM updated to {tag}.");
     0
 }

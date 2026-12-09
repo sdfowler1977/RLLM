@@ -211,6 +211,10 @@ impl Edit {
         held
     }
 
+    fn selected(&self) -> &str {
+        self.sel.map_or("", |(from, to)| &self.text[self.byte(from)..self.byte(to)])
+    }
+
     fn backspace(&mut self) {
         self.remember();
         if let Some((from, to)) = self.sel.take() {
@@ -282,50 +286,30 @@ impl Edit {
 /// painted text agree on where every line begins.
 fn wrap_indexed(text: &str, width: i32, family: &font::Family, size: i32, extra: i32) -> Vec<(usize, usize)> {
     let chars: Vec<char> = text.chars().collect();
-    let held = |range: std::ops::Range<usize>| family.width(&chars[range].iter().collect::<String>(), size, extra);
-    let mut lines: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0usize;
-    while at <= chars.len() {
-        let paragraph = at;
-        let mut end = paragraph;
-        while end < chars.len() && chars[end] != '\n' {
-            end += 1;
-        }
-        let mut line = paragraph;
-        let mut word = paragraph;
-        while word < end && chars[word] == ' ' {
-            word += 1;
-            line = word;
-        }
-        let mut open = false;
-        while word < end {
-            let mut stop = word;
-            while stop < end && chars[stop] != ' ' {
-                stop += 1;
-            }
-            if open && held(line..stop) <= width {
-                word = stop;
-                continue;
-            }
-            if open {
-                lines.push((line, word));
-                line = word;
-            }
-            let mut run = line;
-            while run < stop && held(run..stop) > width {
-                let mut reach = run + 1;
-                while reach < stop && held(run..reach) <= width {
-                    reach += 1;
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let ends = chars.iter().enumerate().filter_map(|(at, c)| (*c == '\n').then_some(at))
+        .chain(std::iter::once(chars.len()));
+    for end in ends {
+        let mut at = start;
+        let mut space = None;
+        while at < end {
+            let row: String = chars[start..=at].iter().collect();
+            if at > start && family.width(&row, size, extra) > width {
+                let stop = space.unwrap_or(at);
+                lines.push((start, stop));
+                start = stop;
+                at = stop;
+                space = None;
+            } else {
+                at += 1;
+                if chars[at - 1] == ' ' {
+                    space = Some(at);
                 }
-                lines.push((run, reach));
-                run = reach;
             }
-            line = run;
-            open = true;
-            word = stop;
         }
-        lines.push((line, end.max(line)));
-        at = end + 1;
+        lines.push((start, end));
+        start = end + 1;
     }
     lines
 }
@@ -497,13 +481,13 @@ fn offset_minutes() -> i32 {
     }
     unsafe extern "C" {
         fn time(at: *mut i64) -> i64;
-        fn localtime(at: *const i64, into: *mut BrokenTime) -> *mut BrokenTime;
+        fn localtime_r(at: *const i64, into: *mut BrokenTime) -> *mut BrokenTime;
     }
     let mut now = 0i64;
     let mut broken = BrokenTime { seconds: 0, minute: 0, hour: 0, day: 0, month: 0, year: 0, weekday: 0, yday: 0, daylight: 0, gmtoff: 0, zone: std::ptr::null() };
     unsafe {
         time(&mut now);
-        if localtime(&now, &mut broken).is_null() {
+        if localtime_r(&now, &mut broken).is_null() {
             return 0;
         }
     }
@@ -713,27 +697,12 @@ fn title_height(app: &App) -> i32 {
 /// The three caption buttons, right aligned the way the Windows caption sets
 /// them: minimize, maximize, close.
 fn title_cells(width: i32, height: i32) -> [([i32; 4], &'static str); 3] {
-    let cell = 46;
+    let cell = 46 * height / 32;
     [
         ([width - cell * 3, 0, cell, height], "minimize"),
         ([width - cell * 2, 0, cell, height], "maximize"),
         ([width - cell, 0, cell, height], "close"),
     ]
-}
-
-/// The caption string: the window title, plus the start of the conversation
-/// once there is one, the way the Windows caption carries it.
-fn window_caption(app: &App) -> String {
-    let messages = rows(&app.ui, "messages");
-    let content = messages.first().map(|message| text(message, "content"));
-    let line = content
-        .as_deref()
-        .and_then(|content| content.lines().next().map(str::trim))
-        .unwrap_or("");
-    if line.is_empty() {
-        return "RLLM".to_string();
-    }
-    format!("RLLM - {}", line.chars().take(52).collect::<String>())
 }
 
 /// Move an arranged scene below the caption strip.
@@ -763,6 +732,10 @@ fn shift_scene(scene: &mut Scene, dy: i32) {
     }
     for hit in &mut scene.hits {
         hit.area[1] += dy;
+        if let Some(clip) = &mut hit.clip {
+            clip[1] += dy;
+            clip[3] += dy;
+        }
     }
     for field in &mut scene.fields {
         field.area[1] += dy;
@@ -936,9 +909,12 @@ fn draw_editor(app: &App, canvas: &mut Canvas, area: [i32; 4], edit: &Edit, hint
     let chars: Vec<char> = display.chars().collect();
     let width_of = |range: std::ops::Range<usize>| family.width(&chars[range].iter().collect::<String>(), size, 0);
     let caret = edit.caret.min(chars.len());
+    let saved_clip = canvas.clip;
+    let clip = [area[0].max(saved_clip[0]), area[1].max(saved_clip[1]),
+        (area[0] + area[2]).min(saved_clip[2]), (area[1] + area[3]).min(saved_clip[3])];
+    canvas.set_clip(Some(clip));
     if multiline {
         let lines = wrap_indexed(&display, area[2], family, size, 0);
-        canvas.set_clip(Some(area));
         for (index, (start, end)) in lines.iter().enumerate() {
             let baseline = area[1] + index as i32 * line + ascent;
             let mut pen = area[0] as f32;
@@ -954,20 +930,21 @@ fn draw_editor(app: &App, canvas: &mut Canvas, area: [i32; 4], edit: &Edit, hint
                 canvas.rect(area[0] + column, baseline - ascent + 1, 2, line - 2, pal.ink);
             }
         }
-        canvas.set_clip(None);
+        canvas.set_clip(Some(saved_clip));
         return;
     }
     // One line: scroll the view so the caret stays visible, then clip.
-    let mut from = 0usize;
-    if width_of(0..chars.len()) > area[2] {
-        from = caret.saturating_sub(1);
-        while from > 0 && width_of(from..caret) > area[2] - 4 {
-            from -= 1;
+    let mut from = caret;
+    let mut shown = 0;
+    while from > 0 {
+        let advance = family.width(&chars[from - 1].to_string(), size, 0);
+        if shown + advance > (area[2] - 4).max(0) {
+            break;
         }
+        shown += advance;
+        from -= 1;
     }
-    let offset = width_of(0..from);
-    canvas.set_clip(Some(area));
-    let mut pen = (area[0] - offset) as f32;
+    let mut pen = area[0] as f32;
     for character in &chars[from..] {
         let outlines = family.outlines(*character, pen, (area[1] + (area[3] - line) / 2 + ascent) as f32, size);
         if !outlines.is_empty() {
@@ -981,7 +958,7 @@ fn draw_editor(app: &App, canvas: &mut Canvas, area: [i32; 4], edit: &Edit, hint
     if focused && caret >= from {
         canvas.rect(area[0] + width_of(from..caret), area[1] + (area[3] - line) / 2, 2, line, pal.ink);
     }
-    canvas.set_clip(None);
+    canvas.set_clip(Some(saved_clip));
 }
 
 fn paint(app: &mut App, surface: &mut Surface) {
@@ -1003,10 +980,10 @@ fn paint(app: &mut App, surface: &mut Surface) {
             px(12, app.dpi) as f32,
             ((dy - emblem) / 2) as f32,
             emblem as f32,
-            Some(pal.accent),
+            None,
         );
     }
-    let caption = window_caption(app);
+    let caption = caption_for(&app.ui);
     let caption_font = font::family(app.role, FACES[BODY].1);
     caption_font.draw(
         &mut canvas,
@@ -1236,7 +1213,7 @@ fn draw_pick(app: &App, canvas: &mut Canvas, pick: &Pick) {
             let top = body_top + px(24, app.dpi);
             let room = panel[1] + panel[3] - top - px(34, app.dpi);
             let visible = (room / row).max(1);
-            canvas.set_clip(Some([panel[0] + 8, top, panel[2] - 16, top + visible * row]));
+            canvas.set_clip(Some([panel[0] + 8, top, panel[0] + panel[2] - 8, top + visible * row]));
             for (index, entry) in pick.entries.iter().enumerate().skip(pick.top).take(visible as usize) {
                 let line_top = top + (index - pick.top) as i32 * row;
                 if index == pick.at {
@@ -1869,7 +1846,7 @@ fn key(app: &mut App, keysym: u32, control: bool, shift: bool, alt: bool) -> boo
                     }
                     0x63 => {
                         if let Some(state) = app.focus_edit() {
-                            let held = state.cut();
+                            let held = state.selected().to_owned();
                             if !held.is_empty() {
                                 app.clip = Some(held);
                             }
@@ -1951,25 +1928,24 @@ fn create_frame(title: &str) -> Result<()> {
         return Ok(());
     }
     let (screen_w, screen_h) = surface::screen_size();
-    let (screen_w, screen_h) = (screen_w.max(960) as i32, screen_h.max(640) as i32);
-    let window_w = ((screen_w * 3 / 4).clamp(960, screen_w - 32)) as u32;
-    let window_h = ((screen_h * 5 / 6).clamp(640, screen_h - 32)) as u32;
+    let window_w = (screen_w * 3 / 4).max(960).min(screen_w.saturating_sub(32).max(1));
+    let window_h = (screen_h * 5 / 6).max(640).min(screen_h.saturating_sub(32).max(1));
     let frame = Surface::open(title, window_w, window_h)?;
     *slot = Some(frame);
     Ok(())
 }
 
 /// The window appears before the saved vault and the first layout.
-pub fn show_shell() -> Result<()> {
+fn show_shell() -> Result<()> {
     create_frame("RLLM")?;
     if let Ok(mut slot) = SHELL.lock() {
         if let Some(frame) = slot.as_mut() {
             frame.set_min_size(720, 540);
-            if let Some(pixels) = emblem_pixels(48) {
-                frame.set_icon(&[(48, &pixels)]);
-            }
-            let mut blank = vec![0xFF_12_10_0Eu32; (frame.size().0 * frame.size().1) as usize];
-            let _ = frame.present(&mut blank);
+            let icons: Vec<_> = [48, 32, 16].into_iter()
+                .filter_map(|size| emblem_pixels(size).map(|pixels| (size, pixels)))
+                .collect();
+            let frames: Vec<_> = icons.iter().map(|(size, pixels)| (*size, pixels.as_slice())).collect();
+            frame.set_icon(&frames);
         }
     }
     Ok(())
@@ -2097,10 +2073,25 @@ pub fn save(title: &str, name: &str) -> Result<Option<String>> {
     request(title, PickKind::Save, name)
 }
 
-pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
-    create_frame(&caption_for(&ui))?;
-    let mut slot = SHELL.lock().map_err(|_| "The desktop session is unavailable".to_string())?;
-    let mut surface = slot.take().ok_or("The RLLM window is gone")?;
+pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)> + Send + 'static) -> Result<()> {
+    show_shell()?;
+    let mut surface = SHELL.lock().map_err(|_| "The desktop session is unavailable".to_string())?
+        .take().ok_or("The RLLM window is gone")?;
+    let (send, receive) = mpsc::sync_channel(1);
+    let workspace = root.clone();
+    std::thread::Builder::new().spawn(move || {
+        let _ = send.send(load(&workspace));
+    }).map_err(|error| format!("The desktop session could not start: {error}"))?;
+    let (state, ui, vault) = loop {
+        if surface.poll().contains(&Event::Close) {
+            return Ok(());
+        }
+        match receive.recv_timeout(Duration::from_millis(8)) {
+            Ok(result) => break result?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("The desktop session could not be loaded".into()),
+        }
+    };
     let (width, height) = surface.size();
     let mut app = App {
         state,
@@ -2155,11 +2146,6 @@ pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
         app.focus = Focus::Draft;
     }
     surface.set_title(&caption_for(&app.ui));
-    if let Some(pixels) = emblem_pixels(48) {
-        surface.set_icon(&[(32, &pixels), (48, &pixels)]);
-    }
-    surface.set_min_size(720, 540);
-    drop(slot);
     OPENED.store(true, Ordering::Relaxed);
     if std::env::var_os("RLLM_EV_DEBUG").is_some() {
         eprintln!("rllm: the window is open");
@@ -2312,17 +2298,26 @@ pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
                     }
                 }
                 Event::Key { keysym, control, shift, alt } => {
-                    if key(&mut app, keysym, control, shift, alt) {
+                    if control && matches!(keysym, 0x76 | 0x56) && (app.pick.is_some() || app.focus != Focus::None) {
+                        if let Some(value) = surface.clipboard() {
+                            if app.pick.is_some() {
+                                pick_text(&mut app, &value);
+                            } else if let Some(edit) = app.focus_edit() {
+                                edit.insert(&value);
+                            }
+                            app.dirty = true;
+                        }
+                    } else if key(&mut app, keysym, control, shift, alt) {
                         app.dirty = true;
+                    }
+                    if let Some(value) = app.clip.take() {
+                        surface.set_clipboard(&value);
                     }
                 }
             }
         }
         if !running {
             break;
-        }
-        if let Some(value) = app.clip.take() {
-            surface.set_clipboard(&value);
         }
         let now = Instant::now();
         if app.busy && now >= app.tick_at {

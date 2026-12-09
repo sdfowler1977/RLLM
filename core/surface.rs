@@ -8,13 +8,9 @@
 //!
 //! Pixel contract for [`Surface::present`]: row-major, one `u32` per pixel,
 //! `width * height` entries for the current [`Surface::size`], each packed
-//! 0xAARRGGBB. The staged frame is owned by the system allocator and handed
-//! to the X image for the duration of the put; the X image releases it, and
-//! the surface never frees it a second time. A short buffer is presented with
-//! the remaining pixels transparent-black; an oversized buffer is clipped.
+//! 0x00RRGGBB. Short buffers are padded with black and long buffers are clipped.
 
-use std::alloc::{alloc, dealloc, Layout};
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 
 // ---------------------------------------------------------------------------
@@ -56,13 +52,13 @@ struct XConfigureEvent {
     display: *mut c_void,
     event: c_ulong,
     window: c_ulong,
-    above: c_ulong,
-    override_redirect: c_int,
     x: c_int,
     y: c_int,
     width: c_int,
     height: c_int,
     border_width: c_int,
+    above: c_ulong,
+    override_redirect: c_int,
 }
 
 #[repr(C)]
@@ -93,6 +89,9 @@ struct XImageHeader {
     depth: c_int,
     bytes_per_line: c_int,
     bits_per_pixel: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
 }
 
 /// The leading fields of an X visual description, as XMatchVisualInfo fills
@@ -133,60 +132,14 @@ struct XSetWindowAttributesRaw {
     cursor: c_ulong,
 }
 
-/// The window attributes as XGetWindowAttributes fills them. The layout
-/// follows Xlib.h so `map_state` lands where the server writes it.
 #[repr(C)]
-struct XWindowAttributesRaw {
-    x: c_int,
-    y: c_int,
-    width: c_int,
-    height: c_int,
-    border_width: c_int,
-    depth: c_int,
-    visual: *mut c_void,
-    root: c_ulong,
-    class: c_int,
-    bit_gravity: c_int,
-    win_gravity: c_int,
-    backing_store: c_int,
-    backing_planes: c_ulong,
-    backing_pixel: c_ulong,
-    save_under: c_int,
-    colormap: c_ulong,
-    map_installed: c_int,
-    map_state: c_int,
-    all_event_masks: c_long,
-    your_event_mask: c_long,
-    do_not_propagate_mask: c_long,
-    override_redirect: c_int,
-    screen: *mut c_void,
-}
-
-/// The colour masks of a visual, at their offsets in the Xlib Visual record:
-/// ext_data (8), visual_id (4), alignment (4), class (4), then the three
-/// masks as 4-byte unsigned ints. Reading them as 8-byte longs swaps the
-/// green and blue slots, which tints the whole UI.
-#[repr(C)]
-struct XVisualRaw {
-    ext_data: *mut c_void,
-    visual_id: c_int,
-    _pad: [u8; 4],
-    class: c_uint,
-    red_mask: c_uint,
-    green_mask: c_uint,
-    blue_mask: c_uint,
-    bits_rgb: c_uchar,
-    _pad2: [u8; 3],
-    map_entries: c_int,
+struct XClassHint {
+    name: *const c_char,
+    class: *const c_char,
 }
 
 #[link(name = "X11")]
 extern "C" {
-    fn XGetWindowAttributes(
-        display: *mut c_void,
-        window: c_ulong,
-        attributes: *mut XWindowAttributesRaw,
-    ) -> c_int;
     fn XMatchVisualInfo(
         display: *mut c_void,
         screen: c_int,
@@ -279,19 +232,10 @@ extern "C" {
     ) -> c_int;
     fn XLookupKeysym(event: *mut XEventButton, index: c_int) -> c_ulong;
     fn XInternAtom(display: *mut c_void, name: *const c_char, only_if_exists: c_int) -> c_ulong;
-    fn XSetWMNormalHints(display: *mut c_void, window: c_ulong, hints: *const c_void) -> c_int;
+    fn XSetWMNormalHints(display: *mut c_void, window: c_ulong, hints: *const XSizeHints);
+    fn XSetClassHint(display: *mut c_void, window: c_ulong, hint: *const XClassHint) -> c_int;
+    fn XIconifyWindow(display: *mut c_void, window: c_ulong, screen: c_int) -> c_int;
     fn XSync(display: *mut c_void, discard: c_int) -> c_int;
-    fn XGetImage(
-        display: *mut c_void,
-        drawable: c_ulong,
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-        plane_mask: c_ulong,
-        format: c_int,
-    ) -> *mut c_void;
-    fn XDestroyWindow(display: *mut c_void, window: c_ulong) -> c_int;
     fn XScreenOfDisplay(display: *mut c_void, screen: c_int) -> *mut c_void;
     fn XWidthOfScreen(screen: *mut c_void) -> c_int;
     fn XHeightOfScreen(screen: *mut c_void) -> c_int;
@@ -301,6 +245,7 @@ extern "C" {
         display: *mut c_void,
         selection: c_ulong,
         target: c_ulong,
+        property: c_ulong,
         requestor: c_ulong,
         time: c_ulong,
     ) -> c_int;
@@ -329,10 +274,10 @@ extern "C" {
         long_length: c_long,
         delete: c_int,
         kind: c_ulong,
-        after: *mut c_ulong,
-        actual: *mut c_ulong,
+        actual_type: *mut c_ulong,
+        actual_format: *mut c_int,
+        item_count: *mut c_ulong,
         bytes_after: *mut c_ulong,
-        format: *mut c_int,
         value: *mut *mut c_char,
     ) -> c_int;
     fn XFree(pointer: *mut c_void) -> c_int;
@@ -391,7 +336,7 @@ const EXPOSE: c_int = 12;
 const DESTROY_NOTIFY: c_int = 17;
 const CONFIGURE_NOTIFY: c_int = 22;
 const CLIENT_MESSAGE: c_int = 33;
-const SELECTION_REQUEST: c_int = 24;
+const SELECTION_REQUEST: c_int = 30;
 const SELECTION_NOTIFY: c_int = 31;
 
 // Event mask bits.
@@ -401,7 +346,9 @@ const BUTTON_PRESS_MASK: c_long = 1 << 2;
 const BUTTON_RELEASE_MASK: c_long = 1 << 3;
 const EXPOSURE_MASK: c_long = 1 << 15;
 const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
-const BUTTON_MOTION_MASK: c_long = 1 << 6;
+const WINDOW_MANAGER_MASK: c_long = (1 << 19) | (1 << 20);
+const LEAVE_WINDOW_MASK: c_long = 1 << 5;
+const POINTER_MOTION_MASK: c_long = 1 << 6;
 
 // X modifier mask bits.
 const SHIFT_MASK: c_uint = 1 << 0;
@@ -416,14 +363,6 @@ const Z_PIXMAP_FORMAT: c_int = 2;
 const TRUE_COLOR_CLASS: c_int = 4;
 const LSB_FIRST: c_int = 0;
 const MSB_FIRST: c_int = 1;
-
-const fn host_byte_order() -> c_int {
-    if cfg!(target_endian = "little") {
-        LSB_FIRST
-    } else {
-        MSB_FIRST
-    }
-}
 
 /// The largest frame the surface presents; a larger request is refused before
 /// any allocation so a bad resize cannot drive the process into swap.
@@ -445,24 +384,43 @@ struct XSelectionEvent {
     time: c_ulong,
 }
 
+#[repr(C)]
+struct XSelectionRequestEvent {
+    etype: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut c_void,
+    owner: c_ulong,
+    requestor: c_ulong,
+    selection: c_ulong,
+    target: c_ulong,
+    property: c_ulong,
+    time: c_ulong,
+}
+
 /// Classic size hints; only the flags and the minimum edge are ever set.
 #[repr(C)]
 struct XSizeHints {
     flags: c_long,
     x: c_int,
     y: c_int,
-    width: c_uint,
-    height: c_uint,
-    min_width: c_long,
-    min_height: c_long,
-    max_width: c_long,
-    max_height: c_long,
-    width_inc: c_long,
-    height_inc: c_long,
+    width: c_int,
+    height: c_int,
+    min_width: c_int,
+    min_height: c_int,
+    max_width: c_int,
+    max_height: c_int,
+    width_inc: c_int,
+    height_inc: c_int,
+    min_aspect: [c_int; 2],
+    max_aspect: [c_int; 2],
+    base_width: c_int,
+    base_height: c_int,
+    win_gravity: c_int,
 }
 
-const PMIN_SIZE: c_long = 1 << 2;
-const PROP_MODE_REPLACE: c_int = 1;
+const PMIN_SIZE: c_long = 1 << 4;
+const PROP_MODE_REPLACE: c_int = 0;
 const CURSOR_ARROW: c_uint = 68;
 const CURSOR_HAND: c_uint = 60;
 
@@ -497,7 +455,7 @@ pub struct Surface {
     display: *mut c_void,
     visual: *mut c_void,
     depth: c_int,
-    byte_order: c_int,
+    staging: Vec<u8>,
     window: c_ulong,
     gc: *mut c_void,
     delete_atom: c_ulong,
@@ -506,6 +464,7 @@ pub struct Surface {
     text_atom: c_ulong,
     card_atom: c_ulong,
     icon_atom: c_ulong,
+    clipboard_property: c_ulong,
     clip_text: String,
     clip_result: Option<String>,
     arrow: *mut c_void,
@@ -513,10 +472,6 @@ pub struct Surface {
     pending: Vec<Event>,
     width: u32,
     height: u32,
-    /// Which client component each output slot carries: 0 red, 1 green,
-    /// 2 blue, 3 the constant. The server's byte placement varies per window,
-    /// so it is measured once and undone on every frame.
-    perm: [u8; 4],
     /// Polled-input fallback: some X servers deliver no events to any client
     /// (not even the window's own Expose), so until the first event arrives
     /// the pointer and keyboard are sampled directly instead.
@@ -580,10 +535,7 @@ pub fn screen_size() -> (u32, u32) {
 unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
-/// Ask the manager to leave the frame off: the app paints its own caption,
-/// and a manager-drawn bar reads as a browser page over it. The manager
-/// re-reads _MOTIF_WM_HINTS when the property changes after the map, so this
-/// runs once the window is up.
+/// Ask the manager to use the caption drawn by the application.
 fn strip_frame_on(display: *mut c_void, window: c_ulong) {
     unsafe {
         let hints_atom = XInternAtom(display, c"_MOTIF_WM_HINTS".as_ptr(), 0);
@@ -603,10 +555,7 @@ fn strip_frame_on(display: *mut c_void, window: c_ulong) {
     }
 }
 
-/// Create the client frame on the matched visual. XCreateSimpleWindow drops
-/// the matched visual back to the depth-24 default, whose lossy frame path
-/// pins one channel and tints the whole UI green; the 32-bit TrueColor
-/// visual stores frames exactly as presented.
+/// Create the frame on the selected visual and use its colormap.
 unsafe fn create_frame(
     display: *mut c_void,
     visual: *mut c_void,
@@ -621,7 +570,7 @@ unsafe fn create_frame(
     let colormap = XCreateColormap(display, root, visual, 0);
     let mut attrs = XSetWindowAttributesRaw {
         background_pixmap: 0,
-        background_pixel: 0x05_09_10,
+        background_pixel: 0xff_05_09_10,
         border_pixmap: 0,
         border_pixel: 0x05_09_10,
         bit_gravity: 0,
@@ -668,9 +617,6 @@ impl Surface {
                 return Err("X display unavailable (is DISPLAY set?)".to_string());
             }
             let screen = XDefaultScreen(display);
-            // The depth-24 default visual makes the server convert our frame
-            // through a lossy path that pins one channel; a 32-bit TrueColor
-            // visual stores the frame as presented.
             let mut info = XVisualInfoRaw {
                 visual: std::ptr::null_mut(),
                 visual_id: 0,
@@ -683,7 +629,6 @@ impl Surface {
                 colormap_size: 0,
                 bits_per_rgb: 0,
             };
-            let mut nmatch = 0;
             let matched = XMatchVisualInfo(display, screen, 32, TRUE_COLOR_CLASS, &mut info);
             let (visual, depth) = if matched != 0 && !info.visual.is_null() {
                 (info.visual, info.depth)
@@ -694,7 +639,6 @@ impl Surface {
                 XCloseDisplay(display);
                 return Err(format!("the X screen reports depth {depth}; the surface needs 24 or 32"));
             }
-            let byte_order = host_byte_order();
             XSetErrorHandler(Some(report_error));
             let window = create_frame(display, visual, depth, width, height);
             if window == 0 {
@@ -702,6 +646,8 @@ impl Surface {
                 return Err("the X window could not be created".to_string());
             }
             XStoreName(display, window, title_c.as_ptr());
+            let class = XClassHint { name: c"rllm".as_ptr(), class: c"RLLM".as_ptr() };
+            XSetClassHint(display, window, &class);
             let delete_atom = XInternAtom(display, c"WM_DELETE_WINDOW".as_ptr(), 0);
             XSetWMProtocols(display, window, &delete_atom, 1);
             // The app paints its own caption, so the window manager frame has
@@ -710,7 +656,7 @@ impl Surface {
                 display,
                 window,
                 KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK
-                    | BUTTON_RELEASE_MASK | BUTTON_MOTION_MASK | EXPOSURE_MASK
+                    | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | LEAVE_WINDOW_MASK | EXPOSURE_MASK
                     | STRUCTURE_NOTIFY_MASK,
             );
             let gc = XCreateGC(display, window, 0, std::ptr::null_mut());
@@ -718,23 +664,24 @@ impl Surface {
                 XCloseDisplay(display);
                 return Err("the X graphics context could not be created".to_string());
             }
-            let atom = |name: &[u8]| XInternAtom(display, name.as_ptr().cast::<c_char>(), 0);
-            let clip_atom = atom(b"CLIPBOARD");
-            let utf8_atom = atom(b"UTF8_STRING");
-            let text_atom = atom(b"TEXT");
-            let card_atom = atom(b"CARDINAL");
-            let icon_atom = atom(b"_NET_WM_ICON");
+            let atom = |name: &std::ffi::CStr| XInternAtom(display, name.as_ptr(), 0);
+            let clip_atom = atom(c"CLIPBOARD");
+            let utf8_atom = atom(c"UTF8_STRING");
+            let text_atom = atom(c"TEXT");
+            let card_atom = atom(c"CARDINAL");
+            let icon_atom = atom(c"_NET_WM_ICON");
+            let clipboard_property = atom(c"RLLM_CLIPBOARD");
+            strip_frame_on(display, window);
             XMapWindow(display, window);
             XFlush(display);
-            strip_frame_on(display, window);
             if std::env::var_os("RLLM_EV_DEBUG").is_some() {
                 eprintln!("rllm: evdebug window {:x}", window);
             }
-            let mut surface = Self {
+            Ok(Self {
                 display,
                 visual,
                 depth,
-                byte_order,
+                staging: Vec::new(),
                 window,
                 gc,
                 delete_atom,
@@ -743,6 +690,7 @@ impl Surface {
                 text_atom,
                 card_atom,
                 icon_atom,
+                clipboard_property,
                 clip_text: String::new(),
                 clip_result: None,
                 arrow: std::ptr::null_mut(),
@@ -750,7 +698,6 @@ impl Surface {
                 pending: Vec::new(),
                 width,
                 height,
-                perm: [0, 1, 2, 3],
                 prev_keymap: [0; 32],
                 prev_buttons: 0,
                 mod_state: 0,
@@ -759,207 +706,8 @@ impl Surface {
                 saw_event: false,
                 poll_on: false,
                 opened_at: std::time::Instant::now(),
-            };
-            surface.calibrate(title_c.as_c_str());
-            if std::env::var_os("RLLM_EV_DEBUG").is_some() {
-                eprintln!("rllm: placement {:?}", surface.perm);
-            }
-            Ok(surface)
+            })
         }
-    }
-
-    /// Measure where the server places each byte of a pixel and keep the
-    /// window only while the placement can be undone. The placement changes
-    /// from window to window, so a window whose placement pins a channel to
-    /// the constant is destroyed and opened again.
-    fn calibrate(&mut self, title: &CStr) {
-        let debug = std::env::var_os("RLLM_EV_DEBUG").is_some();
-        let (w, h) = (self.width, self.height);
-        let mut frame = vec![0u32; (w as usize).saturating_mul(h as usize)];
-        // Four pixels whose components are all distinct, so a stored byte can
-        // be traced back to the component that fed it.
-        frame[0] = 0x0011_2233;
-        frame[1] = 0x0044_5566;
-        frame[2] = 0x0077_8899;
-        frame[3] = 0x00AA_BBCC;
-        let calib = [frame[0], frame[1], frame[2], frame[3]];
-        // The server refuses frames for a window the compositor has not made
-        // viewable, and destroying the window resets that wait, so settle on
-        // the map state first and keep the window alive across the offers.
-        let mut attributes: XWindowAttributesRaw = unsafe { std::mem::zeroed() };
-        for tick in 0..60 {
-            if unsafe { XGetWindowAttributes(self.display, self.window, &mut attributes) } != 0
-                && attributes.map_state == 2
-            {
-                break;
-            }
-            if tick % 10 == 0 && debug {
-                eprintln!("rllm: map_state {}", attributes.map_state);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if debug {
-            eprintln!("rllm: calibrate map_state {}", attributes.map_state);
-        }
-        let (red, green, blue) = self.mask_slots();
-        let orders: [[u8; 3]; 6] = [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ];
-        for round in 0..2 {
-            for order in orders {
-                self.perm = [order[0], order[1], order[2], 3];
-                let mut shown = false;
-                for _ in 0..20 {
-                    // The window only becomes ready once its map and configure
-                    // notices have been read back, so drain before each offer.
-                    self.poll();
-                    match self.present(&frame) {
-                        Ok(()) => {
-                            shown = true;
-                            break;
-                        }
-                        Err(error) => {
-                            if debug {
-                                eprintln!("rllm: calibrate refused: {error}");
-                            }
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                if !shown {
-                    continue;
-                }
-                let words = unsafe { self.readback(0, 0, 4, 1) };
-                if debug {
-                    eprintln!(
-                        "rllm: calibrate words {:08x} {:08x} {:08x} {:08x}",
-                        words.first().copied().unwrap_or(0),
-                        words.get(1).copied().unwrap_or(0),
-                        words.get(2).copied().unwrap_or(0),
-                        words.get(3).copied().unwrap_or(0)
-                    );
-                }
-                if words.len() == 4 && self.shows(&words, &calib, red, green, blue) {
-                    if debug {
-                        eprintln!("rllm: calibrate perm {:?}", self.perm);
-                    }
-                    return;
-                }
-            }
-            // One fresh window mid-way, in case the first one settled into a
-            // state the server keeps refusing; never once per round, because
-            // remapping restarts the compositor's map wait.
-            if round == 0 {
-                unsafe { self.recreate_window(title) };
-            }
-        }
-        if debug {
-            eprintln!("rllm: calibrate gave up, keeping {:?}", self.perm);
-        }
-    }
-
-    /// Whether the window now shows the client's own red, green and blue at
-    /// the byte slots the visual's masks call those channels.
-    fn shows(&self, words: &[u32], calib: &[u32; 4], red: u8, green: u8, blue: u8) -> bool {
-        for index in 0..4 {
-            let word = words[index];
-            let pixel = calib[index];
-            if ((word >> (red * 8)) & 0xFF) != ((pixel >> 16) & 0xFF) {
-                return false;
-            }
-            if ((word >> (green * 8)) & 0xFF) != ((pixel >> 8) & 0xFF) {
-                return false;
-            }
-            if ((word >> (blue * 8)) & 0xFF) != (pixel & 0xFF) {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// The byte slots the visual's red, green and blue masks select.
-    fn mask_slots(&self) -> (u8, u8, u8) {
-        let visual = unsafe { &*(self.visual as *const XVisualRaw) };
-        let slot = |mask: c_uint| (mask.trailing_zeros() / 8) as u8;
-        (
-            slot(visual.red_mask),
-            slot(visual.green_mask),
-            slot(visual.blue_mask),
-        )
-    }
-
-    /// The bytes the server will receive for one pixel under the current
-    /// arrangement: each output slot carries the client component it names.
-    fn stage(&self, pixel: u32) -> [u8; 4] {
-        let comps = [
-            ((pixel >> 16) & 0xFF) as u8,
-            ((pixel >> 8) & 0xFF) as u8,
-            (pixel & 0xFF) as u8,
-            0xFF,
-        ];
-        [
-            comps[self.perm[0] as usize],
-            comps[self.perm[1] as usize],
-            comps[self.perm[2] as usize],
-            0xFF,
-        ]
-    }
-
-    /// One row of window contents as the server stores it.
-    unsafe fn readback(&self, x: i32, y: i32, width: u32, height: u32) -> Vec<u32> {
-        let image = XGetImage(
-            self.display,
-            self.window,
-            x,
-            y,
-            width,
-            height,
-            0xFFFF_FFFF,
-            Z_PIXMAP_FORMAT,
-        );
-        if image.is_null() {
-            return Vec::new();
-        }
-        let header = &*(image as *const XImageHeader);
-        let stride = (header.bytes_per_line as usize) / 4;
-        let data = header.data as *const u32;
-        let mut words = Vec::with_capacity((width * height) as usize);
-        for row in 0..height as usize {
-            for column in 0..width as usize {
-                words.push(*data.add(row * stride + column));
-            }
-        }
-        XDestroyImage(image);
-        words
-    }
-
-    /// Destroy the window and open an identical one in its place.
-    unsafe fn recreate_window(&mut self, title: &CStr) {
-        XDestroyWindow(self.display, self.window);
-        XFreeGC(self.display, self.gc);
-        self.window = create_frame(self.display, self.visual, self.depth, self.width, self.height);
-        if self.window == 0 {
-            return;
-        }
-        XStoreName(self.display, self.window, title.as_ptr());
-        let delete = XInternAtom(self.display, c"WM_DELETE_WINDOW".as_ptr(), 0);
-        XSetWMProtocols(self.display, self.window, &delete, 1);
-        XSelectInput(
-            self.display,
-            self.window,
-            KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK
-                | BUTTON_RELEASE_MASK | BUTTON_MOTION_MASK | EXPOSURE_MASK
-                | STRUCTURE_NOTIFY_MASK,
-        );
-        self.gc = XCreateGC(self.display, self.window, 0, std::ptr::null_mut());
-        XMapWindow(self.display, self.window);
-        XFlush(self.display);
-        strip_frame_on(self.display, self.window);
     }
 
     /// Current window contents size in pixels.
@@ -976,7 +724,7 @@ impl Surface {
     }
 
     /// Deliver a client message to a window on this connection.
-    fn send_message(&self, destination: c_ulong, kind: c_ulong, data: [c_ulong; 5]) {
+    fn send_message(&self, destination: c_ulong, mask: c_long, kind: c_ulong, data: [c_ulong; 5]) {
         unsafe {
             let mut msg = XEventUnion { pad: [0; 24] };
             let slot = &mut msg as *mut XEventUnion as *mut XClientMessageEvent;
@@ -986,7 +734,7 @@ impl Surface {
             (*slot).message_type = kind;
             (*slot).format = 32;
             (*slot).data = data;
-            XSendEvent(self.display, destination, 0, 0, &mut msg);
+            XSendEvent(self.display, destination, 0, mask, &mut msg);
             XFlush(self.display);
         }
     }
@@ -994,7 +742,7 @@ impl Surface {
     /// Deliver a manager-directed client message to the root window.
     fn client_message(&self, kind: c_ulong, data: [c_ulong; 5]) {
         let root = unsafe { XDefaultRootWindow(self.display) };
-        self.send_message(root, kind, data)
+        self.send_message(root, WINDOW_MANAGER_MASK, kind, data)
     }
 
     /// Close through the protocol the window manager offered, so the app and
@@ -1003,13 +751,14 @@ impl Surface {
     /// delivers the delete to its own window for the event loop to read.
     pub fn request_close(&self) {
         let protocols = unsafe { XInternAtom(self.display, c"WM_PROTOCOLS".as_ptr(), 0) };
-        self.send_message(self.window, protocols, [self.delete_atom, 0, 0, 0, 0]);
+        self.send_message(self.window, 0, protocols, [self.delete_atom, 0, 0, 0, 0]);
     }
 
     pub fn minimize(&self) {
-        let state = unsafe { XInternAtom(self.display, c"_NET_WM_STATE".as_ptr(), 0) };
-        let hidden = unsafe { XInternAtom(self.display, c"_NET_WM_STATE_HIDDEN".as_ptr(), 0) };
-        self.client_message(state, [1, hidden, 0, 0, 0]);
+        unsafe {
+            XIconifyWindow(self.display, self.window, XDefaultScreen(self.display));
+            XFlush(self.display);
+        }
     }
 
     pub fn toggle_maximize(&self) {
@@ -1017,33 +766,7 @@ impl Surface {
             let state = XInternAtom(self.display, c"_NET_WM_STATE".as_ptr(), 0);
             let vert = XInternAtom(self.display, c"_NET_WM_STATE_MAXIMIZED_VERT".as_ptr(), 0);
             let horiz = XInternAtom(self.display, c"_NET_WM_STATE_MAXIMIZED_HORZ".as_ptr(), 0);
-            let mut after: c_ulong = 0;
-            let mut actual: c_ulong = 0;
-            let mut format: c_int = 0;
-            let mut value: *mut c_char = std::ptr::null_mut();
-            let code = XGetWindowProperty(
-                self.display,
-                self.window,
-                state,
-                0,
-                32,
-                0,
-                0,
-                &mut after,
-                &mut actual,
-                &mut after,
-                &mut format,
-                &mut value,
-            );
-            let mut maximized = false;
-            if code == 0 && !value.is_null() && actual >= 2 {
-                let words = std::slice::from_raw_parts(value.cast::<c_ulong>(), actual as usize);
-                maximized = words.contains(&vert) && words.contains(&horiz);
-            }
-            if !value.is_null() {
-                XFree(value.cast::<c_void>());
-            }
-            self.client_message(state, [if maximized { 0 } else { 1 }, vert, horiz, 0, 0]);
+            self.client_message(state, [2, vert, horiz, 1, 0]);
         }
     }
 
@@ -1056,21 +779,11 @@ impl Surface {
             let mut child: c_ulong = 0;
             XTranslateCoordinates(self.display, self.window, root, x, y, &mut rx, &mut ry, &mut child);
             let atom = XInternAtom(self.display, c"_NET_WM_MOVERESIZE".as_ptr(), 0);
-            let mut msg = XEventUnion { pad: [0; 24] };
-            let slot = &mut msg as *mut XEventUnion as *mut XClientMessageEvent;
-            (*slot).etype = CLIENT_MESSAGE;
-            (*slot).display = self.display;
-            (*slot).window = self.window;
-            (*slot).message_type = atom;
-            (*slot).format = 32;
-            (*slot).data = [rx as c_ulong, ry as c_ulong, 1, 8, 0];
-            XSendEvent(self.display, root, 0, 0, &mut msg);
-            XFlush(self.display);
+            self.send_message(root, WINDOW_MANAGER_MASK, atom, [rx as c_ulong, ry as c_ulong, 8, 1, 1]);
         }
     }
 
-    /// Present a row-major 0xAARRGGBB framebuffer of `size().0 * size().1`
-    /// pixels. Short buffers pad with transparent black; long buffers clip.
+    /// Present a row-major RGB framebuffer sized to the visible window.
     pub fn present(&mut self, pixels: &[u32]) -> Result<(), String> {
         let (w, h) = self.size();
         if w == 0 || h == 0 || w > MAX_EDGE || h > MAX_EDGE {
@@ -1080,112 +793,57 @@ impl Surface {
         if want > MAX_PIXELS {
             return Err(format!("the window frame holds {want} pixels, above the surface ceiling"));
         }
-        let layout = match Layout::from_size_align(want * 4, 4) {
-            Ok(layout) => layout,
-            Err(_) => return Err("the framebuffer size cannot be described to the allocator".into()),
-        };
         unsafe {
-            let staged = alloc(layout);
-            if staged.is_null() {
-                return Err("the framebuffer allocation failed".into());
-            }
-            std::ptr::write_bytes(staged as *mut u8, 0, want * 4);
-            let copy = pixels.len().min(want);
-            // The server reads a depth-24 image three bytes per pixel and
-            // ignores the fourth, so the frame is staged as packed RGB rows.
-            let staged_bytes = staged as *mut u8;
-            let mut sent_first = 0u32;
-            for (index, pixel) in pixels.iter().take(copy).enumerate() {
-                let row = self.stage(*pixel);
-                let at = index * 4;
-                *staged_bytes.add(at) = row[0];
-                *staged_bytes.add(at + 1) = row[1];
-                *staged_bytes.add(at + 2) = row[2];
-                *staged_bytes.add(at + 3) = row[3];
-                if index == 0 {
-                    sent_first =
-                        row[0] as u32 | (row[1] as u32) << 8 | (row[2] as u32) << 16 | (row[3] as u32) << 24;
-                }
-            }
             let image = XCreateImage(
-                self.display,
-                self.visual,
-                self.depth,
-                Z_PIXMAP_FORMAT,
-                0,
-                staged as *mut c_char,
-                w,
-                h,
-                32,
-                (w as c_int) * 4,
+                self.display, self.visual, self.depth, Z_PIXMAP_FORMAT,
+                0, std::ptr::null_mut(), w, h, 32, 0,
             );
             if image.is_null() {
-                dealloc(staged, layout);
-                return Err("the X image could not be created".into());
+                return Err("The X image could not be created".into());
             }
-            let header = &*(image as *const XImageHeader);
-            let refused = if header.data != staged as *mut c_char {
-                Some("the X image does not carry the staged frame")
-            } else if header.depth != self.depth {
-                Some("the X image depth does not match the screen")
-            } else if header.bits_per_pixel != 24 && header.bits_per_pixel != 32 {
-                Some("the X image reports neither 24 nor 32 bits per pixel")
-            } else if header.byte_order != self.byte_order {
-                Some("the X image byte order does not match the host")
-            } else if header.bytes_per_line != (w as c_int) * 4 {
-                Some("the X image row stride does not match the frame width")
-            } else {
-                None
-            };
-            if let Some(reason) = refused {
-                XDestroyImage(image);
-                dealloc(staged, layout);
-                return Err(reason.to_string());
-            }
-            let mut put = XPutImage(self.display, self.window, self.gc, image, 0, 0, 0, 0, w, h);
-            if std::env::var_os("RLLM_PUT_DEBUG").is_some() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|since| since.as_millis() % 1_000_000)
-                    .unwrap_or(0);
-                eprintln!("rllm: put {put} t={now}");
-            }
-            // A frame presented before the server has finished mapping the
-            // window is refused once; settle the request and offer it again.
-            if put == 0 {
-                XSync(self.display, 0);
-                put = XPutImage(self.display, self.window, self.gc, image, 0, 0, 0, 0, w, h);
-                if std::env::var_os("RLLM_PUT_DEBUG").is_some() {
-                    eprintln!("rllm: put retry {put}");
+            let header = &mut *(image as *mut XImageHeader);
+            let masks = [header.red_mask as u32, header.green_mask as u32, header.blue_mask as u32];
+            let byte_order = header.byte_order;
+            let bytes_per_pixel = (header.bits_per_pixel / 8) as usize;
+            let stride = header.bytes_per_line as usize;
+            let result = (|| {
+                if !matches!(header.bits_per_pixel, 24 | 32)
+                    || !matches!(byte_order, LSB_FIRST | MSB_FIRST)
+                    || stride < w as usize * bytes_per_pixel
+                    || masks.contains(&0)
+                {
+                    return Err("The X image has an unsupported pixel format".into());
                 }
-            }
-            // Some servers report a refused put while the pixels still land.
-            // Reading one pixel back settles it: the stored bytes are a
-            // rearrangement of the staged bytes when the put landed, and the
-            // window's older contents when it did not.
-            if put == 0 {
-                if let Some(word) = self.readback(0, 0, 1, 1).first().copied() {
-                    let mut stored = [0u8; 4];
-                    let mut sent = [0u8; 4];
-                    for slot in 0..4 {
-                        stored[slot] = ((word >> (slot * 8)) & 0xFF) as u8;
-                        sent[slot] = ((sent_first >> (slot * 8)) & 0xFF) as u8;
-                    }
-                    stored.sort_unstable();
-                    sent.sort_unstable();
-                    if stored == sent {
-                        put = 1;
+                let length = stride.checked_mul(h as usize).ok_or("X image size overflow")?;
+                self.staging.try_reserve(length.saturating_sub(self.staging.len()))
+                    .map_err(|_| "Insufficient memory for the X frame")?;
+                self.staging.resize(length, 0);
+                let shifts = masks.map(u32::trailing_zeros);
+                let limits = std::array::from_fn::<_, 3, _>(|index| masks[index] >> shifts[index]);
+                let opaque = if self.depth == 32 { !masks.iter().fold(0, |all, mask| all | mask) } else { 0 };
+                for (y, row) in self.staging.chunks_exact_mut(stride).enumerate() {
+                    for (x, dest) in row.chunks_exact_mut(bytes_per_pixel).take(w as usize).enumerate() {
+                        let pixel = pixels.get(y * w as usize + x).copied().unwrap_or(0);
+                        let channels = [(pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255];
+                        let value = (0..3).fold(opaque, |value, index| {
+                            let sample = ((channels[index] as u64 * limits[index] as u64 + 127) / 255) as u32;
+                            value | ((sample << shifts[index]) & masks[index])
+                        });
+                        if byte_order == LSB_FIRST {
+                            dest.copy_from_slice(&value.to_le_bytes()[..bytes_per_pixel]);
+                        } else {
+                            dest.copy_from_slice(&value.to_be_bytes()[4 - bytes_per_pixel..]);
+                        }
                     }
                 }
-            }
-            // The X image releases the staged frame through its own allocator;
-            // the surface never frees it again.
+                header.data = self.staging.as_mut_ptr().cast();
+                XPutImage(self.display, self.window, self.gc, image, 0, 0, 0, 0, w, h);
+                header.data = std::ptr::null_mut();
+                XFlush(self.display);
+                Ok(())
+            })();
             XDestroyImage(image);
-            XFlush(self.display);
-            if put == 0 {
-                return Err("the X server refused the frame".into());
-            }
-            Ok(())
+            result
         }
     }
 
@@ -1200,9 +858,7 @@ impl Surface {
         unsafe {
             while XPending(self.display) > 0 {
                 let mut raw = XEventUnion { pad: [0; 24] };
-                if XNextEvent(self.display, &mut raw) == 0 {
-                    break;
-                }
+                XNextEvent(self.display, &mut raw);
                 if debug {
                     eprintln!("rllm: evdebug type {}", raw.etype);
                 }
@@ -1211,9 +867,13 @@ impl Surface {
                     DESTROY_NOTIFY => events.push(Event::Close),
                     CONFIGURE_NOTIFY => {
                         let cfg = &*(&raw as *const XEventUnion as *const XConfigureEvent);
-                        if cfg.event == self.window && cfg.width > 0 && cfg.height > 0 {
-                            self.width = cfg.width as u32;
-                            self.height = cfg.height as u32;
+                        let (width, height) = (cfg.width as u32, cfg.height as u32);
+                        if cfg.window == self.window && (1..=MAX_EDGE).contains(&width)
+                            && (1..=MAX_EDGE).contains(&height) && width as usize * height as usize <= MAX_PIXELS
+                            && (width, height) != self.size()
+                        {
+                            self.width = width;
+                            self.height = height;
                             events.push(Event::Resize { width: self.width, height: self.height });
                         }
                     }
@@ -1270,7 +930,7 @@ impl Surface {
                     }
                     LEAVE_NOTIFY => events.push(Event::Leave),
                     SELECTION_REQUEST => {
-                        let sel = &*(&raw as *const XEventUnion as *const XSelectionEvent);
+                        let sel = &*(&raw as *const XEventUnion as *const XSelectionRequestEvent);
                         if sel.selection == self.clip_atom {
                             self.answer_selection(sel);
                         }
@@ -1422,8 +1082,9 @@ impl Surface {
 
     /// Serve a clipboard request as the owner: hand over the text the window
     /// last copied, or report that this target is not offered.
-    unsafe fn answer_selection(&mut self, request: &XSelectionEvent) {
+    unsafe fn answer_selection(&mut self, request: &XSelectionRequestEvent) {
         let offered = request.target == self.utf8_atom || request.target == self.text_atom;
+        let property = if request.property != 0 { request.property } else { request.target };
         let mut reply = XEventUnion { pad: [0; 24] };
         let slot = &mut reply as *mut XEventUnion as *mut XSelectionEvent;
         (*slot).etype = SELECTION_NOTIFY;
@@ -1431,14 +1092,14 @@ impl Surface {
         (*slot).requestor = request.requestor;
         (*slot).selection = request.selection;
         (*slot).target = request.target;
-        (*slot).property = if offered { request.property } else { 0 };
+        (*slot).property = if offered { property } else { 0 };
         (*slot).time = request.time;
         if offered {
             let letters = self.clip_text.as_bytes();
             XChangeProperty(
                 self.display,
                 request.requestor,
-                request.property,
+                property,
                 request.target,
                 8,
                 PROP_MODE_REPLACE,
@@ -1456,7 +1117,7 @@ impl Surface {
             self.clip_result = None;
             return;
         }
-        let (mut actual, mut after, mut format) = (0u64, 0u64, 0i32);
+        let (mut kind, mut items, mut after, mut format) = (0, 0, 0, 0);
         let mut value: *mut c_char = std::ptr::null_mut();
         let code = XGetWindowProperty(
             self.display,
@@ -1466,14 +1127,14 @@ impl Surface {
             1_048_576,
             1,
             self.utf8_atom,
-            &mut after,
-            &mut actual,
-            &mut after,
+            &mut kind,
             &mut format,
+            &mut items,
+            &mut after,
             &mut value,
         );
-        if code == 0 && !value.is_null() && actual > 0 {
-            let bytes = std::slice::from_raw_parts(value.cast::<u8>(), actual as usize);
+        if code == 0 && !value.is_null() && kind == self.utf8_atom && format == 8 && after == 0 {
+            let bytes = std::slice::from_raw_parts(value.cast::<u8>(), items as usize);
             self.clip_result = String::from_utf8(bytes.to_vec()).ok();
         }
         if !value.is_null() {
@@ -1498,16 +1159,16 @@ impl Surface {
             return Some(self.clip_text.clone());
         }
         unsafe {
-            XConvertSelection(self.display, self.clip_atom, self.utf8_atom, self.window, 0);
+            XConvertSelection(self.display, self.clip_atom, self.utf8_atom, self.clipboard_property, self.window, 0);
             XFlush(self.display);
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
             while std::time::Instant::now() < deadline {
                 if self.clip_result.is_some() || unsafe { XPending(self.display) } > 0 {
                     let events = self.poll();
-                    if self.clip_result.is_some() {
-                        return self.clip_result.clone();
-                    }
                     self.pending.extend(events);
+                    if self.clip_result.is_some() {
+                        return self.clip_result.take();
+                    }
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
@@ -1541,15 +1202,20 @@ impl Surface {
             y: 0,
             width: 0,
             height: 0,
-            min_width: width as c_long,
-            min_height: height as c_long,
+            min_width: width as c_int,
+            min_height: height as c_int,
             max_width: 0,
             max_height: 0,
             width_inc: 0,
             height_inc: 0,
+            min_aspect: [0; 2],
+            max_aspect: [0; 2],
+            base_width: 0,
+            base_height: 0,
+            win_gravity: 0,
         };
         unsafe {
-            XSetWMNormalHints(self.display, self.window, &hints as *const XSizeHints as *const c_void);
+            XSetWMNormalHints(self.display, self.window, &hints);
             XFlush(self.display);
         }
     }
@@ -1558,6 +1224,9 @@ impl Surface {
     pub fn set_icon(&mut self, images: &[(i32, &[u32])]) {
         let mut data: Vec<c_ulong> = Vec::new();
         for (size, pixels) in images {
+            if *size <= 0 || pixels.len() != *size as usize * *size as usize {
+                continue;
+            }
             data.push(*size as c_ulong);
             data.push(*size as c_ulong);
             data.extend(pixels.iter().map(|pixel| *pixel as c_ulong));
@@ -1592,4 +1261,3 @@ impl Drop for Surface {
         }
     }
 }
-

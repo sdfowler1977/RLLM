@@ -4393,6 +4393,7 @@ fn picker() -> bool {
     return window::showing();
     #[cfg(target_os = "linux")]
     {
+        #[cfg(not(target_env = "musl"))]
         if window::showing() {
             return true;
         }
@@ -4403,9 +4404,9 @@ fn picker() -> bool {
 }
 
 /// What a file dialog offers. The window has its own copy of this list.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
 use window::Files;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, all(target_os = "linux", not(target_env = "musl")))))]
 #[allow(dead_code)]
 enum Files {
     Attachment,
@@ -4415,13 +4416,17 @@ enum Files {
 
 /// Asks for one directory. `Ok(None)` means the person closed the dialog.
 fn choose_folder(title: &str) -> Result<Option<String>> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     return window::choose_folder(title);
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if window::showing() {
+        return window::choose_folder(title);
+    }
     #[cfg(target_os = "macos")]
     if let Ok(choice) = macos_open_panel(title) {
         return Ok(choice);
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(not(windows))]
     browse_folder(title)
 }
 
@@ -6902,9 +6907,13 @@ fn file_uri_path(uri: &str) -> Result<String> {
 
 /// Asks for one file. `Ok(None)` means the person closed the dialog.
 fn choose_file(title: &str, files: Files) -> Result<Option<String>> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     return window::choose(title, files);
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if window::showing() {
+        return window::choose(title, files);
+    }
+    #[cfg(not(windows))]
     {
         let _ = files;
         choose_or_prompt(title, false, "", true, None)
@@ -6918,9 +6927,13 @@ fn choose_zip() -> Result<Option<String>> {
 
 /// Asks where to save a file. `Ok(None)` means the person closed the dialog.
 fn save_file(title: &str, name: &str) -> Result<Option<String>> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     return window::save(title, name);
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if window::showing() {
+        return window::save(title, name);
+    }
+    #[cfg(not(windows))]
     choose_or_prompt(title, true, name, true, None)
 }
 
@@ -7456,11 +7469,11 @@ fn parse_stdio_request(line: &str) -> Result<Json> {
 
 fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let _gateway_on_exit = GatewayOnExit;
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
     if has_flag(args, "--scene-report") {
         return window::write_scene_report();
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
     if let Some(path) = option_path(args, "--write-icon")? {
         return std::fs::write(&path, window::icon_file()?).map_err(|error| format!("{}: {error}", path.display()));
     }
@@ -7471,8 +7484,9 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let directory = data_directory();
     let state_path = option_path(args, "--state")?.unwrap_or_else(|| directory.join("state.bin"));
     let key_path = option_path(args, "--key")?.unwrap_or_else(|| directory.join("key"));
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
     if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") && !has_flag(args, "--check") {
+        #[cfg(windows)]
         hide_console();
         return window::open(root, move |root| {
             let vault = desktop_vault(state_path, &key_path)?;
@@ -7492,14 +7506,6 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         let outcome = self_test(&trial, &root);
         let _ = std::fs::remove_dir_all(&scratch);
         return outcome;
-    }
-    // The Linux window shows its frame before the vault settles, the same
-    // responsiveness the Windows path gets from its early return above.
-    #[cfg(target_os = "linux")]
-    if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") && !has_flag(args, "--check") {
-        window::show_shell()?;
-        let (state, ui) = startup_window(&vault, &root)?;
-        return window::open(state, ui, vault, root);
     }
     let (mut state, ui) = startup(&vault, &root)?;
     if has_flag(args, "--mcp") {
@@ -7540,14 +7546,6 @@ fn startup(vault: &Vault, root: &str) -> Result<(Json, Json)> {
     let mut state = vault.load()?.unwrap_or(Null);
     let ui = advance(&mut state, root, "resume", Null)?;
     Ok((state, ui))
-}
-
-/// Resume for the visible window. One core step, no model or cleanup request.
-#[cfg(target_os = "linux")]
-fn startup_window(vault: &Vault, root: &str) -> Result<(Json, Json)> {
-    let state = vault.load()?.unwrap_or(Null);
-    let reply = core_event(&state, root, "resume", &Null)?;
-    Ok((reply.get("state")?.clone(), reply.get("ui")?.clone()))
 }
 
 fn desktop_vault(path: PathBuf, key_path: &Path) -> Result<Vault> {
@@ -8287,7 +8285,7 @@ fn lock_device_file(file: &std::fs::File) -> Result<()> {
 
 #[cfg(windows)]
 mod window;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 #[path = "linux_window.rs"]
 mod window;
 #[cfg(windows)]
