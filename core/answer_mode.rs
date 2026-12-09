@@ -60,12 +60,22 @@ fn phone_game_request(parts: &[&str], on_android: bool) -> bool {
 
 fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
     let target = names_phone(parts);
+    let command = parts.strip_prefix(&["please"]).unwrap_or(parts);
+    let launch = matches!(command, ["open" | "launch", _, ..]);
+    let on_phone = parts.windows(3).any(|phrase|
+        matches!(phrase, ["on" | "in", "this" | "my" | "the", "phone" | "flip"]));
+    let desktop_target = parts.iter().any(|word| matches!(*word, "desktop" | "computer" | "laptop" | "file" | "folder" | "url" | "link"));
+    let visible_screen = parts.windows(3).any(|phrase|
+        matches!(phrase, ["on", "the" | "my" | "this", "screen"]));
     let app = parts.iter().any(|word| matches!(*word, "chrome" | "browser" | "calendar" | "notepad" | "notes" | "app" | "screen" | "game" | "polytopia"));
     let action = parts.iter().any(|word| matches!(*word,
         "connect" | "open" | "use" | "check" | "test" | "diagnose" | "debug" | "troubleshoot" |
         "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch" | "play" |
         "read" | "explain" | "understand" | "see" | "say" | "help" | "access" | "sign" | "log"));
-    phone_game_request(parts, on_android) || action && ((target && app) || (target && parts.iter().any(|word|
+    phone_game_request(parts, on_android)
+        || launch && (on_phone || (target || on_android) && !desktop_target)
+        || on_android && visible_screen && matches!(command.first().copied(), Some("what" | "read" | "explain" | "help" | "tell"))
+        || action && (on_phone || (target && app) || (target && parts.iter().any(|word|
         matches!(*word, "connect" | "check" | "diagnose" | "debug" | "troubleshoot"))) ||
         (on_android && app && (parts.contains(&"chrome") || parts.contains(&"polytopia") ||
             parts.windows(2).any(|pair| matches!(pair, ["my", "browser" | "calendar" | "notepad" | "notes" | "screen" | "app"])) ||
@@ -340,6 +350,11 @@ mod phone_request_tests {
             ("write this down in my notepad", true),
             ("enter this onto my google calendar", true),
             ("what does my screen say", true),
+            ("what is on the screen", true),
+            ("open calculator", true),
+            ("launch the weather program on this phone", false),
+            ("open the camera on my flip7", false),
+            ("help me use the calculator on this phone", true),
             ("help me log into the banking app", true),
             ("add this date to the calendar on my phone", false),
             ("open chrome on the flip7 and search for the price", false),
@@ -349,6 +364,8 @@ mod phone_request_tests {
         }
         assert!(!phone_app_request(&words("look up a price for this gpu"), true));
         assert!(!phone_app_request(&words("test chrome on this computer"), false));
+        assert!(!phone_app_request(&words("open the file"), true));
+        assert!(!phone_app_request(&words("open the calendar on my computer"), true));
         assert!(!phone_app_request(&words("debug the android app build"), false));
         assert!(phone_game_request(&words("play chess on this phone"), true));
         assert!(phone_game_request(&words("finish the settlers game on my flip7"), false));
