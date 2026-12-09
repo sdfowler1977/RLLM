@@ -20,7 +20,19 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     let result: Result<super::CommandOutput, String> = if status.secure && status.identity_confirmed && status.command_tier == "shell"
     {
         (|| {
-            if let Some(package) = &scope { ensure_foreground(&mut session, package)?; }
+            if screenshot {
+                let first = observe_screen(&mut session, scope.as_deref(), &command);
+                if first.as_ref().is_ok_and(|output| output.partial)
+                    || first.as_ref().is_err_and(|error| {
+                        error.starts_with("secure write failed") || error.starts_with("secure read failed")
+                            || error.contains("not connected") || error.contains("did not answer in time")
+                    })
+                {
+                    session.reconnect_phone()?;
+                    return observe_screen(&mut session, scope.as_deref(), &command);
+                }
+                return first;
+            }
             let output = if let Some(package) = &open_package {
                 let resolution = session.shell(&format!("cmd package resolve-activity --brief --user current {package}"))?;
                 let resolved = String::from_utf8_lossy(&resolution.stdout);
@@ -30,7 +42,6 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
                 if !output.partial && output.exit_code == Some(0) { ensure_foreground(&mut session, package)?; }
                 output
             } else { session.shell(&command)? };
-            if let Some(package) = &scope { ensure_foreground(&mut session, package)?; }
             Ok(output)
         })()
     } else {
@@ -55,6 +66,13 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     let clipped = output.stdout.len() > UI_BYTES;
     let body = String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(UI_BYTES)]);
     Ok(format!("{{\"output\":\"{}\",\"truncated\":{clipped}}}", esc(body.trim())))
+}
+
+fn observe_screen(session: &mut super::Session, package: Option<&str>, command: &str) -> Result<super::CommandOutput, String> {
+    if let Some(package) = package { ensure_foreground(session, package)?; }
+    let output = session.phone_observation(command)?;
+    if let Some(package) = package { ensure_foreground(session, package)?; }
+    Ok(output)
 }
 
 fn ensure_foreground(session: &mut super::Session, package: &str) -> Result<(), String> {

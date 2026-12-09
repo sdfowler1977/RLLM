@@ -75,6 +75,7 @@ const HOST_BANNER: &[u8] = b"host::features=shell_v2,cmd,stat_v2,ls_v2,sendrecv_
 const FRAME_MAGIC: u32 = 0x184D_2204;
 const FRAME_BLOCK: usize = 64 * 1024;
 
+#[derive(Clone)]
 pub struct ConnectOptions {
     pub host: String,
     pub port: u16,
@@ -213,6 +214,7 @@ pub struct Session {
     sync_remote: u32,
     sync_buf: Vec<u8>,
     io_timeout: Duration,
+    reconnect_options: Option<ConnectOptions>,
     deadline: Instant,
     shell_hold: Option<ShellHold>,
     read_hold: Option<ReadHold>,
@@ -587,6 +589,7 @@ pub fn connect(options: &ConnectOptions) -> Result<Session, String> {
         sync_remote: 0,
         sync_buf: Vec::new(),
         io_timeout: timeout,
+        reconnect_options: (secure && paired && !options.opt_in_root).then(|| options.clone()),
         deadline,
         shell_hold: None,
         read_hold: None,
@@ -823,6 +826,24 @@ impl Session {
         }
         let wrapped = if self.root_wrap { quote_privilege(command) } else { command.to_string() };
         self.shell_raw(&wrapped)
+    }
+
+    fn phone_observation(&mut self, command: &str) -> Result<CommandOutput, String> {
+        let prior = self.io_timeout;
+        self.io_timeout = prior.max(Duration::from_secs(25));
+        let result = self.shell(command);
+        self.io_timeout = prior;
+        result
+    }
+
+    fn reconnect_phone(&mut self) -> Result<(), String> {
+        let options = self.reconnect_options.as_ref().ok_or("No saved paired phone connection to reopen")?;
+        let next = connect(options)?;
+        if !next.secure || !next.identity_confirmed || next.command_tier != "shell" {
+            return Err("The phone could not be reopened as the paired, root-disabled device".into());
+        }
+        *self = next;
+        Ok(())
     }
 
     pub fn shell_resume(&mut self) -> Result<CommandOutput, String> {

@@ -2995,6 +2995,22 @@ fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
     Some((name, fields))
 }
 
+fn closed_game_gesture(st: &Json, reply: &str) -> Option<Json> {
+    if !answer_mode::plays_polytopia(st) || !harness::can_request_operations(st) {
+        return None;
+    }
+    let (name, args) = function_tag_proposal(task_visible_reply(reply))?;
+    let args = Obj(args);
+    if name != "device_phone" || !matches!(text(&args, "action").as_str(), "tap" | "swipe" | "screen")
+        || get(&args, "session") != get(get(st, "answer_turn"), "game_view_session")
+    {
+        return None;
+    }
+    let proposal = super::provider_calls::canonical(name, &args).ok()?;
+    validate_tool(&proposal).ok()?;
+    Some(proposal)
+}
+
 #[cfg(test)]
 #[test]
 fn complete_phone_gesture_has_an_explicit_end() {
@@ -3003,6 +3019,16 @@ fn complete_phone_gesture_has_an_explicit_end() {
     let proposal = super::provider_calls::canonical(name, &Obj(arguments)).unwrap();
     assert!(validate_tool(&proposal).is_ok());
     assert!(function_tag_proposal(call.strip_suffix("</tool_call>").unwrap()).is_none());
+    let mut state = obj(vec![
+        ("active", s("game")),
+        ("harness_native_source", obj(vec![("chat", s("game")), ("id", s("request"))])),
+    ]);
+    answer_mode::capture(&mut state, "Play Polytopia on my phone", &Null, false);
+    let mut turn = get(&state, "answer_turn").clone();
+    put(&mut turn, "game_view_session", s("abc123"));
+    put(&mut state, "answer_turn", turn);
+    assert_eq!(closed_game_gesture(&state, call), Some(proposal));
+    assert!(closed_game_gesture(&state, &call.replace("abc123", "other_phone")).is_none());
 }
 
 fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
@@ -4402,6 +4428,17 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             }
             "failure" => {
                 if text(inputs,"purpose")=="model" { release_model_route_seat(&mut st); }
+                if text(inputs, "purpose") == "model" && boolean(inputs, "sent")
+                    && get(&st, "pending") == &Null
+                {
+                    if let Some(proposal) = closed_game_gesture(&st, &text(&st, "stream_text")) {
+                        harness::finish_attempt(&mut st, inputs, "success");
+                        put(&mut st, "stream_text", Null);
+                        put(&mut st, "model_expected", Null);
+                        effect = model_proposal(&mut st, proposal)?;
+                        return Ok(());
+                    }
+                }
                 if text(inputs,"purpose")=="model"{if let Some(next)=aicore_capability_fallback(&mut st,&callback_original,inputs,&text(inputs,"error"))?{effect=next;return Ok(());}}
                 if text(inputs,"purpose")=="model"{let error=text(inputs,"error");if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}}
                 if crate::verifier::expects_failure(&st, inputs) {
@@ -4984,7 +5021,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         };
                         let raw = if original_text.is_empty() { &reply } else { &original_text };
                         let visible = reasoning_text::project(raw, false);
-                        let phone_proposal = if proposal.is_none() && answer_mode::uses_phone_app(&st)
+                        let phone_proposal = if proposal.is_none() && received.interrupted {
+                            closed_game_gesture(&st, &reply)
+                        } else if proposal.is_none() && answer_mode::uses_phone_app(&st)
                             && !visible.pending
                         {
                             function_tag_proposal(visible.text).and_then(|(name, args)| {
@@ -4994,17 +5033,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 {
                                     return None;
                                 }
-                                let call = super::provider_calls::canonical(name, &args).ok()?;
-                                // An explicit closing envelope can finish a single typed
-                                // device call even when the provider marks the enclosing reply
-                                // as limited. Partial calls still reach the retry path.
-                                if received.interrupted && (name != "device_phone"
-                                    || !answer_mode::plays_polytopia(&st)
-                                    || validate_tool(&call).is_err())
-                                {
-                                    return None;
-                                }
-                                Some(call)
+                                super::provider_calls::canonical(name, &args).ok()
                             })
                         } else { None };
                         let phone_call_recovered = phone_proposal.is_some();
