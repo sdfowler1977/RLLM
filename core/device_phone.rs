@@ -13,6 +13,7 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     let (id, action) = request(args)?;
     let screenshot = matches!(&action, Action::Screen(_));
     let scope = if let Action::Screen(package) = &action { package.clone() } else { None };
+    let open_package = if let Action::OpenApp(package) = &action { Some(package.clone()) } else { None };
     let command = action.command()?;
     let mut session = take_session(&id)?;
     let status = session.status();
@@ -20,7 +21,15 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     {
         (|| {
             if let Some(package) = &scope { ensure_foreground(&mut session, package)?; }
-            let output = session.shell(&command)?;
+            let output = if let Some(package) = &open_package {
+                let resolution = session.shell(&format!("cmd package resolve-activity --brief --user current {package}"))?;
+                let resolved = String::from_utf8_lossy(&resolution.stdout);
+                let component = resolved.lines().rev().find(|line| component_for(line.trim(), package));
+                let explicit = component.map(|component| format!("am start -W -n '{}'", component.trim()));
+                let output = session.shell(explicit.as_deref().unwrap_or(&command))?;
+                if !output.partial && output.exit_code == Some(0) { ensure_foreground(&mut session, package)?; }
+                output
+            } else { session.shell(&command)? };
             if let Some(package) = &scope { ensure_foreground(&mut session, package)?; }
             Ok(output)
         })()
@@ -59,6 +68,12 @@ fn ensure_foreground(session: &mut super::Session, package: &str) -> Result<(), 
     Err("The requested Android app is not in the foreground. Bring that app into view before capturing.".into())
 }
 
+fn component_for(component: &str, package: &str) -> bool {
+    component.split_once('/').is_some_and(|(owner, class)|
+        owner == package && !class.is_empty() && class.len() <= 512 &&
+        class.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'$')))
+}
+
 enum Action {
     Info,
     Foreground,
@@ -85,7 +100,7 @@ impl Action {
                 let path = format!("/data/local/tmp/rllm-ui-{suffix}.xml");
                 format!("trap 'rm -f {path}' EXIT; uiautomator dump {path} >/dev/null && head -c {limit} {path}", limit = UI_BYTES + 1)
             }
-            Self::OpenApp(package) => format!("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package}"),
+            Self::OpenApp(package) => format!("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package}"),
             Self::BrowserSearch { package, query } => {
                 let query = encode_search_query(&query);
                 format!("am start -W -a android.intent.action.VIEW -d 'https://www.google.com/search?q={query}' -p {package}")
@@ -240,5 +255,8 @@ mod tests {
         ] {
             assert!(validate(input).is_err(), "accepted {input}");
         }
+        assert!(component_for("com.example/.Game$Launcher", "com.example"));
+        assert!(!component_for("other.example/.Game", "com.example"));
+        assert!(!component_for("com.example/.Game';id", "com.example"));
     }
 }
