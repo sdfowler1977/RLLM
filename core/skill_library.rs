@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) const TOOL: &str = "skill_library";
-pub(super) const REFERENCE: &str = "skill_library searches, loads, saves, revises and prepares reusable skills for review. search takes query and load takes an exact name or built-in ID. save takes name, when and instructions. revise takes name, base_revision, when, instructions and evidence. review takes name and reads the current revision's portable review record. Load the active revision before revising it. After a verified run, keep what worked and use the observed failure or result to test one specific improvement. State what changed, why and how to check it next time. Keep credentials, personal data and raw screenshots out of skills and evidence summaries. Submit review records only to the user's authorized repository and preserve the target branch for reviewer approval.";
+pub(super) const REFERENCE: &str = "skill_library searches, loads, saves, revises and prepares reusable skills for review. search takes query and load takes an exact name or built-in ID. save takes name, when, instructions and optional evidence from a verified run. revise takes name, base_revision, when, instructions and evidence. review takes name and reads the current revision's portable review record. Load the active revision before revising it. After a verified run, keep what worked and use the observed failure or result to test one specific improvement. State what changed, why and how to check it next time. Keep credentials, personal data and raw screenshots out of skills and evidence summaries. Submit review records only to the user's authorized repository and preserve the target branch for reviewer approval.";
 
 fn value(args: &Json, key: &str, max: usize) -> Result<String> {
     let value = get(args, key).text()?;
@@ -22,7 +22,12 @@ pub(super) fn validate(args: &Json) -> Result<()> {
             for (key, max) in [("name", 128), ("when", 512), ("instructions", 8_192)] {
                 value(args, key, max)?;
             }
-            &["action", "name", "when", "instructions"]
+            if fields.contains_key("evidence") {
+                value(args, "evidence", 2_048)?;
+                &["action", "name", "when", "instructions", "evidence"]
+            } else {
+                &["action", "name", "when", "instructions"]
+            }
         }
         "revise" => {
             for (key, max) in [("name", 128), ("when", 512), ("instructions", 8_192), ("evidence", 2_048)] {
@@ -76,14 +81,14 @@ fn matching_name(skill: &Json, needle: &str) -> bool {
     name.trim().to_lowercase() == needle || text(skill, "id") == needle
 }
 
-fn review_record(current: &Json, parent: &Json) -> Json {
+fn review_record(current: &Json, parent: Option<&Json>) -> Json {
     obj(vec![
         ("schema", Num("1".into())),
         ("kind", s("rllm-skill-review")),
         ("name", get(current, "name").clone()),
         ("revision", get(current, "revision").clone()),
-        ("parent_revision", get(parent, "revision").clone()),
-        ("base_instructions_sha256", s(&harness_rules::sha256(text(parent, "instructions").as_bytes()))),
+        ("parent_revision", parent.map_or(Null, |row| get(row, "revision").clone())),
+        ("base_instructions_sha256", parent.map_or(Null, |row| s(&harness_rules::sha256(text(row, "instructions").as_bytes())))),
         ("when", get(current, "when").clone()),
         ("instructions", get(current, "instructions").clone()),
         ("evidence", get(current, "evidence").clone()),
@@ -120,21 +125,26 @@ pub(super) fn execute(st: &mut Json, args: &Json) -> Result<String> {
             let parent_revision = revision.checked_sub(1).ok_or("There is no learned revision to review")?;
             let parent_revision = Num(parent_revision.to_string());
             let parent = array(st, "skill_revisions").into_iter().rev().find(|previous|
-                get(previous, "name") == get(&skill, "name") && get(previous, "revision") == &parent_revision)
-                .ok_or("There is no retained parent revision for review")?;
-            Ok(review_record(&skill, &parent).string())
+                get(previous, "name") == get(&skill, "name") && get(previous, "revision") == &parent_revision);
+            if parent.is_none() && (revision != 1 || text(&skill, "evidence").is_empty()) {
+                return Err("There is no retained parent revision or verified initial evidence for review".into());
+            }
+            Ok(review_record(&skill, parent.as_ref()).string())
         }
         "save" => {
             let name = value(args, "name", 128)?;
             if rows.iter().any(|skill| matching_name(skill, &name.to_lowercase())) {
                 return Err("A skill already uses that name. Load it or choose a distinct scope and name.".into());
             }
-            let record = obj(vec![
+            let mut record = obj(vec![
                 ("name", s(&name)),
                 ("when", s(&value(args, "when", 512)?)),
                 ("instructions", s(&value(args, "instructions", 8_192)?)),
                 ("revision", Num("1".into())),
             ]);
+            if get(args, "evidence") != &Null {
+                put(&mut record, "evidence", s(&value(args, "evidence", 2_048)?));
+            }
             harness::add_custom_skill(st, record)?;
             Ok(obj(vec![("saved", Bool(true)), ("name", s(&name))]).string())
         }
@@ -220,5 +230,17 @@ mod tests {
         let saved = state.clone();
         assert!(execute(&mut state, &candidate).is_err());
         assert_eq!(state, saved);
+    }
+
+    #[test]
+    fn initial_game_skill_with_evidence_has_a_portable_review() {
+        let mut state = obj(vec![]);
+        let save = parse(r#"{"action":"save","name":"Solo chess","when":"Playing a solo chess match","instructions":"Verify legal moves and the actual terminal game result.","evidence":"The game displayed a draw after the same position occurred three times."}"#).unwrap();
+        execute(&mut state, &save).unwrap();
+        let review = parse(r#"{"action":"review","name":"Solo chess"}"#).unwrap();
+        let record = parse(&execute(&mut state, &review).unwrap()).unwrap();
+        assert_eq!(get(&record, "parent_revision"), &Null);
+        assert_eq!(get(&record, "base_instructions_sha256"), &Null);
+        assert!(text(&record, "evidence").contains("displayed a draw"));
     }
 }

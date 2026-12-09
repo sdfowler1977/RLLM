@@ -270,12 +270,16 @@ public final class TurnService extends Service {
         TurnService service=current;
         if(service!=null&&service.active){
             try{service.extend(value,holderToken,from,window,cadenceMs,text);return true;}
-            catch(Exception refused){if(live==scope)live=null;service.stop();return false;}
+            catch(Exception refused){service.stop();return false;}
         }
         try{
             activity.startForegroundService(new Intent(activity,TurnService.class).putExtra(EXTRA_TICKET,value).putExtra(EXTRA_HOLDER,holderToken).putExtra(EXTRA_LABEL,text).putExtra(EXTRA_STARTED,from).putExtra(EXTRA_WINDOW,window).putExtra(EXTRA_CADENCE,cadenceMs));
             return true;
-        }catch(RuntimeException refused){if(live==scope)live=null;return false;}
+        }catch(RuntimeException refused){
+            // Android can refuse the foreground notification after the game comes
+            // into view. The transport token still owns the admitted Rust turn.
+            return false;
+        }
     }
     /**
      * The turn ended. The live scope is released only for the holder that owns

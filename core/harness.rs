@@ -680,6 +680,14 @@ fn builtin_skill_instructions(skill: &builtin_skills::Skill) -> String {
 
 pub(super) const PHONE_TASK: &str = "This request concerns the phone or a real app on it. Use the phone tools to act on that device. For this Android phone, connect with no arguments. For a different phone, use its known Tailscale or network address and Wireless debugging port. Use the returned session for device_phone. For a search in Chrome, use action browser_search with the user's plain search terms as query. For other apps, inspect the installed apps and use their visible controls and existing sign-in. If Android exposes only a canvas or a game view, request device_phone action screen with the active app's package, then use the actual attached image and its coordinates. Recheck the result after acting. Continue until the user's requested outcome has been observed or the available tools identify a concrete blocker.";
 
+pub(super) fn game_skill(st: &Json) -> String {
+    if answer_mode::plays_polytopia(st) {
+        format!("{}\n{}", builtin_skills::PLAY_GAME, polytopia_skill(st))
+    } else {
+        builtin_skills::PLAY_GAME.to_owned()
+    }
+}
+
 pub(super) fn polytopia_skill(st: &Json) -> String {
     array(st, "skills").iter().rev()
         .find(|skill| text(skill, "name").eq_ignore_ascii_case("Polytopia single player"))

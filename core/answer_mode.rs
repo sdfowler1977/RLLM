@@ -40,16 +40,31 @@ pub(super) fn save(st:&mut Json,key:&str)->Result<()>{
 
 fn words(prompt:&str)->Vec<&str>{prompt.split(|c:char|!c.is_alphanumeric()).filter(|part|!part.is_empty()).collect()}
 
-fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
-    let target = parts.iter().any(|word| matches!(*word, "phone" | "flip" | "tailscale")
+fn names_phone(parts: &[&str]) -> bool {
+    parts.iter().any(|word| matches!(*word, "phone" | "flip" | "tailscale")
         || word.strip_prefix("flip").is_some_and(|suffix|
             !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())))
-        || parts.windows(2).any(|pair| matches!(pair, ["android", "device"] | ["wireless", "debugging"]));
+        || parts.windows(2).any(|pair| matches!(pair, ["android", "device"] | ["wireless", "debugging"]))
+}
+
+fn phone_game_request(parts: &[&str], on_android: bool) -> bool {
+    let command = parts.strip_prefix(&["please"]).unwrap_or(parts);
+    if command.first().is_some_and(|word| matches!(*word, "how" | "what" | "why" | "when" | "where" | "who")) {
+        return false;
+    }
+    let match_words = parts.iter().any(|word| matches!(*word, "game" | "match" | "polytopia" | "singleplayer"));
+    let play = parts.contains(&"play") || match_words && parts.iter().any(|word| matches!(*word, "resume" | "finish" | "win"));
+    let audio_or_video = parts.iter().any(|word| matches!(*word, "song" | "music" | "playlist" | "podcast" | "video" | "movie"));
+    play && (names_phone(parts) || on_android && match_words) && (match_words || !audio_or_video)
+}
+
+fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
+    let target = names_phone(parts);
     let app = parts.iter().any(|word| matches!(*word, "chrome" | "browser" | "calendar" | "notepad" | "notes" | "app" | "game" | "polytopia"));
     let action = parts.iter().any(|word| matches!(*word,
         "connect" | "open" | "use" | "check" | "test" | "diagnose" | "debug" | "troubleshoot" |
         "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch" | "play"));
-    action && ((target && app) || (target && parts.iter().any(|word|
+    phone_game_request(parts, on_android) || action && ((target && app) || (target && parts.iter().any(|word|
         matches!(*word, "connect" | "check" | "diagnose" | "debug" | "troubleshoot"))) ||
         (on_android && app && (parts.contains(&"chrome") || parts.contains(&"polytopia") ||
             parts.windows(2).any(|pair| matches!(pair, ["my", "browser" | "calendar" | "notepad" | "notes"])) ||
@@ -147,17 +162,21 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&rea_question(&parts);
  put(st,"answer_turn",obj(vec![("chat",get(st,"active").clone()),("source",get(get(st,"harness_native_source"),"id").clone()),
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
-  ("polytopia",Bool(phone&&parts.contains(&"polytopia")&&parts.contains(&"play"))),
+  ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
+  ("polytopia",Bool(parts.contains(&"polytopia"))),
   ("this_phone",Bool(parts.windows(3).any(|phrase|phrase==["on","this","phone"])))]));
 }
 pub(super) fn uses_phone_app(st:&Json)->bool{
  boolean(bound_turn(st),"phone_app")
 }
 pub(super) fn plays_polytopia(st:&Json)->bool{
- boolean(bound_turn(st),"polytopia")
+ plays_phone_game(st) && boolean(bound_turn(st),"polytopia")
 }
-pub(super) fn plays_polytopia_here(st:&Json)->bool{
- cfg!(target_os="android") && plays_polytopia(st) && boolean(bound_turn(st),"this_phone")
+pub(super) fn plays_phone_game(st:&Json)->bool{
+ boolean(bound_turn(st),"play_game")
+}
+pub(super) fn plays_phone_game_here(st:&Json)->bool{
+ cfg!(target_os="android") && plays_phone_game(st) && boolean(bound_turn(st),"this_phone")
 }
 pub(super) fn take_phone_reply_recovery(st: &mut Json) -> bool {
     let turn = bound_turn(st);
@@ -165,7 +184,7 @@ pub(super) fn take_phone_reply_recovery(st: &mut Json) -> bool {
         return false;
     }
     let mut turn = turn.clone();
-    if boolean(&turn, "polytopia") {
+    if boolean(&turn, "play_game") {
         let step = number(st, "steps");
         if get(&turn, "phone_recovery_step") != &Null && number(&turn, "phone_recovery_step") == step {
             return false;
@@ -296,9 +315,9 @@ pub(super) fn project_lightweight(st:&Json,messages:&mut Vec<Json>){
  }
 }
 pub(super) fn permits(st:&Json,tool:&str,args:&Json)->bool{
- if plays_polytopia(st) {
+ if plays_phone_game(st) {
   return matches!(tool, "device_shell_connect" | "device_shell_status" | "device_shell_close"
-      | "device_phone" | "web_search" | "web_read" | "skill_library");
+      | "device_phone" | "web_search" | "web_read" | "skill_library" | "hypotheses" | "observations");
  }
  match current(st){
   Mode::Direct=>false,
@@ -326,6 +345,10 @@ mod phone_request_tests {
         assert!(!phone_app_request(&words("look up a price for this gpu"), true));
         assert!(!phone_app_request(&words("test chrome on this computer"), false));
         assert!(!phone_app_request(&words("debug the android app build"), false));
+        assert!(phone_game_request(&words("play chess on this phone"), true));
+        assert!(phone_game_request(&words("finish the settlers game on my flip7"), false));
+        assert!(!phone_game_request(&words("how do you play polytopia on this phone"), true));
+        assert!(!phone_game_request(&words("play a jazz playlist on this phone"), true));
 
         let mut state = obj(vec![
             ("active", Num("0".into())),
@@ -345,6 +368,10 @@ mod phone_request_tests {
         assert!(!take_phone_reply_recovery(&mut state));
         put(&mut state, "steps", Num("1".into()));
         assert!(take_phone_reply_recovery(&mut state));
+        capture(&mut state, "Play chess on this phone", &Null, false);
+        assert!(plays_phone_game(&state));
+        assert!(!plays_polytopia(&state));
+        assert!(permits(&state, "hypotheses", &Null));
         capture(&mut state, "Quick lookup of the current price", &Null, false);
         assert!(!uses_phone_app(&state));
         assert!(!permits(&state, "device_phone", &Null));
