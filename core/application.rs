@@ -2576,7 +2576,7 @@ fn completed_tool_with_source(st:&mut Json,output:&str,index:Option<usize>,sourc
         Ok(Null)
     }
 }
-fn phone_game_opening(st: &mut Json, pending: &Json, output: &str) -> Result<Option<Json>> {
+fn phone_game_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Option<Json>> {
     const PACKAGE: &str = "air.com.midjiwan.polytopia";
     if !answer_mode::plays_polytopia(st) || !harness::can_request_operations(st) {
         return Ok(None);
@@ -2596,6 +2596,9 @@ fn phone_game_opening(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
         "device_phone" if text(args, "action") == "open_app" && text(args, "package") == PACKAGE
             && get(args, "session") == get(&turn, "game_view_session")
             && !boolean(&turn, "game_view_requested") => (text(args, "session"), "screen"),
+        "device_phone" if matches!(text(args, "action").as_str(), "tap" | "swipe")
+            && get(args, "session") == get(&turn, "game_view_session")
+            && boolean(&turn, "game_view_requested") => (text(args, "session"), "screen"),
         _ => return Ok(None),
     };
     let proposal = obj(vec![
@@ -2627,7 +2630,7 @@ fn synchronous_result(st:&mut Json,mut next:Json,tool:&str,result:Result<String>
  let pending = get(st, "pending").clone();
  put(&mut next,"agent_running",Bool(model));put(&mut next,"agent_pending",Bool(false));put(&mut next,"steps",Num((steps+1).to_string()));put(&mut next,"pending",Null);put(&mut next,"dialog",Null);*st=next;
  if model && matches!(tool, "device_shell_connect" | "device_phone") {
-     if let Some(effect) = phone_game_opening(st, &pending, &output)? { return Ok(effect); }
+     if let Some(effect) = phone_game_followup(st, &pending, &output)? { return Ok(effect); }
  }
  match completed_tool(st,&output){
   Ok(effect)=>Ok(effect),
@@ -2986,6 +2989,16 @@ fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
         rest = remaining.trim();
     }
     Some((name, fields))
+}
+
+#[cfg(test)]
+#[test]
+fn complete_phone_gesture_has_an_explicit_end() {
+    let call = "<tool_call>\n<function=device_phone>\n<parameter=action>tap</parameter>\n<parameter=x>337</parameter>\n<parameter=y>1295</parameter>\n<parameter=session>abc123</parameter>\n</function>\n</tool_call>";
+    let (name, arguments) = function_tag_proposal(call).unwrap();
+    let proposal = super::provider_calls::canonical(name, &Obj(arguments)).unwrap();
+    assert!(validate_tool(&proposal).is_ok());
+    assert!(function_tag_proposal(call.strip_suffix("</tool_call>").unwrap()).is_none());
 }
 
 fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
@@ -4968,7 +4981,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         let raw = if original_text.is_empty() { &reply } else { &original_text };
                         let visible = reasoning_text::project(raw, false);
                         let phone_proposal = if proposal.is_none() && answer_mode::uses_phone_app(&st)
-                            && !received.interrupted && !visible.pending
+                            && !visible.pending
                         {
                             function_tag_proposal(visible.text).and_then(|(name, args)| {
                                 let args = Obj(args);
@@ -4977,9 +4990,21 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 {
                                     return None;
                                 }
-                                super::provider_calls::canonical(name, &args).ok()
+                                let call = super::provider_calls::canonical(name, &args).ok()?;
+                                // An explicit closing envelope can finish a single typed
+                                // device call even when the provider marks the enclosing reply
+                                // as limited. Partial calls still reach the retry path.
+                                if received.interrupted && (name != "device_phone"
+                                    || !answer_mode::plays_polytopia(&st)
+                                    || validate_tool(&call).is_err())
+                                {
+                                    return None;
+                                }
+                                Some(call)
                             })
                         } else { None };
+                        let phone_call_recovered = phone_proposal.is_some();
+                        let interrupted = received.interrupted && !phone_call_recovered;
                         let proposal = proposal.or(phone_proposal);
                         let recovered = if desktop_text && !received.interrupted && !visible.pending && !harness_rules::is_report(raw)
                             && (proposal.is_none() || boolean(&st, "request_native_task_tools"))
@@ -5040,7 +5065,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             effect=harness::evaluation_reply(&mut st,complete.then_some(reply.as_str()))?;
                             return Ok(());
                         }
-                        if received.interrupted {
+                        if interrupted {
                             if harness::repeating_refinement(&st){harness::finish_attempt(&mut st,inputs,"interrupted");effect=harness::interrupted_refinement(&mut st)?;return Ok(());}
                             let reason=received.stop_reason.as_deref().unwrap_or("output_limit");
                             retain_interruption(&mut st,&reply,reason)?;
@@ -5103,7 +5128,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         let native_proposal = first_proposal.clone();
                         let reply=if let Some(proposal)=first_proposal {
                             if !tool_format::proposal_phase(&st){return Err("A structured tool proposal cannot replace this task phase's required text result; no tool was executed".into());}
-                            if !reply.trim().is_empty() {
+                            if !phone_call_recovered && !reply.trim().is_empty() {
                                 append(&mut st, "assistant", &reply)?;
                                 if let Ok(call) = proposal.get("task_chat_call") {
                                     annotate_chat_tail(&mut st, "task_chat_intro", get(call, "turn").clone());
