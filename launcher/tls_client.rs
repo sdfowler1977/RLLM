@@ -1672,28 +1672,15 @@ fn ghash_update(y: &mut [u8; 16], h: &[u8; 16], data: &[u8]) {
 }
 
 fn ghash_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
-    let mut z = [0u8; 16];
-    let mut v = *y;
-    for bit_index in 0..128 {
-        let bit = (x[bit_index / 8] >> (7 - (bit_index % 8))) & 1;
-        let mask = bit.wrapping_neg();
-        for index in 0..16 {
-            z[index] ^= v[index] & mask;
-        }
-        let lsb = v[15] & 1;
-        let reduce = lsb.wrapping_neg();
-        let mut next = [0u8; 16];
-        for index in (0..16).rev() {
-            let mut value = v[index] >> 1;
-            if index > 0 {
-                value |= (v[index - 1] & 1) << 7;
-            }
-            next[index] = value;
-        }
-        next[0] ^= 0xe1 & reduce;
-        v = next;
+    let x = u128::from_be_bytes(*x);
+    let mut z = 0u128;
+    let mut v = u128::from_be_bytes(*y);
+    for bit in (0..128).rev() {
+        z ^= v & ((x >> bit) & 1).wrapping_neg();
+        let low = v & 1;
+        v = (v >> 1) ^ ((0xe1u128 << 120) & low.wrapping_neg());
     }
-    z
+    z.to_be_bytes()
 }
 
 fn chacha_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {

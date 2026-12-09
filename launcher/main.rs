@@ -409,16 +409,27 @@ fn version() {
     }
 }
 
-fn write_install_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+#[derive(Clone, Copy)]
+enum InstallFile { Desktop, Version }
+
+fn write_install_file(path: &Path, bytes: &[u8], kind: InstallFile) -> Result<()> {
     let nonce = state_crypto::random_bytes(8)?;
     let staged = path.with_extension(format!("new-{}-{}", std::process::id(), hex_digest(&nonce)));
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&staged)
         .map_err(|error| format!("{}: {error}", staged.display()))?;
-    let written = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-        file.sync_all()?;
-        fs::rename(&staged, path)
+    let written = (|| -> Result<()> {
+        let mode = match kind { InstallFile::Desktop => 0o755, InstallFile::Version => 0o644 };
+        file.write_all(bytes).and_then(|()| file.set_permissions(fs::Permissions::from_mode(mode)))
+            .and_then(|()| file.sync_all()).map_err(|error| error.to_string())?;
+        drop(file);
+        if matches!(kind, InstallFile::Desktop) {
+            let probe = Command::new(&staged).arg("--tls-self-check").output()
+                .map_err(|error| format!("This desktop build cannot start on this system: {error}"))?;
+            if !probe.status.success() || !probe.stdout.starts_with(b"tls primitives ok") {
+                return Err(format!("This desktop build failed its startup check: {}", String::from_utf8_lossy(&probe.stderr).trim()));
+            }
+        }
+        fs::rename(&staged, path).map_err(|error| error.to_string())
     })();
     if written.is_err() {
         let _ = fs::remove_file(staged);
@@ -466,7 +477,7 @@ fn update() -> i32 {
     let stamp = format!("{tag} {digest}\n");
     if fs::read(harness_path()).is_ok_and(|bytes| hex_digest(&sha256(&bytes)).eq_ignore_ascii_case(digest)) {
         if fs::read_to_string(stamp_path()).ok().as_deref() != Some(stamp.as_str()) {
-            write_install_file(&stamp_path(), stamp.as_bytes(), 0o644).unwrap_or_else(|error| fail(error));
+            write_install_file(&stamp_path(), stamp.as_bytes(), InstallFile::Version).unwrap_or_else(|error| fail(error));
         }
         println!("RLLM is already up to date ({tag}).");
         return 0;
@@ -480,8 +491,8 @@ fn update() -> i32 {
     if !hex_digest(&sha256(&response.body)).eq_ignore_ascii_case(digest) {
         fail("downloaded build does not match the published digest".into());
     }
-    write_install_file(&harness_path(), &response.body, 0o755).unwrap_or_else(|error| fail(error));
-    write_install_file(&stamp_path(), stamp.as_bytes(), 0o644).unwrap_or_else(|error| fail(error));
+    write_install_file(&harness_path(), &response.body, InstallFile::Desktop).unwrap_or_else(|error| fail(error));
+    write_install_file(&stamp_path(), stamp.as_bytes(), InstallFile::Version).unwrap_or_else(|error| fail(error));
     println!("RLLM updated to {tag}.");
     0
 }

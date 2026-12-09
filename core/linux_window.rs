@@ -985,15 +985,20 @@ fn paint(app: &mut App, surface: &mut Surface) {
     }
     let caption = caption_for(&app.ui);
     let caption_font = font::family(app.role, FACES[BODY].1);
-    caption_font.draw(
-        &mut canvas,
-        &caption,
-        [px(40, app.dpi), 0, (width - px(170, app.dpi)).max(1), dy],
-        app.sizes[BODY],
-        pal.ink,
-        0,
-        0,
-    );
+    let start = px(40, app.dpi);
+    let end = (width - px(140, app.dpi)).max(start + 1);
+    let size = app.sizes[BODY];
+    if let Some((brand, title)) = caption.split_once(" · ") {
+        let name_width = caption_font.width(brand, size, 0);
+        let space = caption_font.width(" ", size, 0).max(2);
+        let dot = start + name_width + space + px(1, app.dpi);
+        let title_x = dot + space + px(3, app.dpi);
+        caption_font.draw(&mut canvas, brand, [start, 0, name_width.max(1), dy], size, pal.ink, 0, 0);
+        canvas.disc(dot as f32, (dy / 2) as f32, px(1, app.dpi).max(1) as f32, pal.ink);
+        caption_font.draw(&mut canvas, title, [title_x, 0, (end - title_x).max(1), dy], size, pal.ink, 0, 0);
+    } else {
+        caption_font.draw(&mut canvas, &caption, [start, 0, end - start, dy], size, pal.ink, 0, 0);
+    }
     for (area, name) in title_cells(width, dy) {
         let hot = inside(area, app.pointer.0, app.pointer.1);
         let color = if hot { pal.ink } else { pal.muted };
