@@ -4690,7 +4690,11 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if text(inputs,"purpose").starts_with("mcp_client_") {
                     let reply=harness::mcp_client_result(&mut st,&text(inputs,"purpose"),&body,&bytes,boolean(inputs,"mcp_catalog_changed"));
                     if reply.is_err()&&text(inputs,"purpose").split(':').next()==Some("mcp_client_init") {mcp_client_cleanup=harness::mcp_client_initialization_cleanup(&st,&bytes);}
-                    effect=reply?;return Ok(());
+                    effect=reply?;
+                    if harness::mcp_retain_tools_session(&callback_original,&text(inputs,"purpose"),&effect){
+                        mcp_client_cleanup=Arr(vec![]);
+                    }
+                    return Ok(());
                 }
                 match text(inputs, "purpose").as_str() {
                     "web_tool" => {
@@ -7032,7 +7036,7 @@ fn proposal(st: &mut Json, root: &str) -> Result<()> {
     if kind.starts_with("phone_") && text(st,"phone_access_mode")=="off" {return Err("Device file tools are disabled in Workspace → Setup → Device folders and scope".into());}
     if kind=="delegate"{delegation::prepare(st,&mut pending)?;put(st,"pending",pending);return Ok(());}
     if ["web_read","web_search","mcp"].contains(&kind.as_str()) {
-        let destination=if kind=="web_read"{text(get(&pending,"args"),"url")}else if kind=="web_search"{search::template(st,&pending)?}else{text(get(st,"mcp"),"endpoint")};put(&mut pending,"destination",s(&destination));if kind=="web_search"{put(&mut pending,"search_revision",Num(number(st,"web_settings_revision").to_string()));}
+        let destination=if kind=="web_read"{text(get(&pending,"args"),"url")}else if kind=="web_search"{search::template(st,&pending)?}else{harness::mcp_destination(st,get(&pending,"args"))?};put(&mut pending,"destination",s(&destination));if kind=="web_search"{put(&mut pending,"search_revision",Num(number(st,"web_settings_revision").to_string()));}
         let manual=boolean(&pending,"manual")&&!boolean(st,"agent_pending");
         let result_destination=if manual{"Results and source attempt observations appear in this app."}else{"Results and source attempt observations return to the assigned model."};
         let warning=if kind=="web_search"&&search::alternate_only(st,&pending)?{format!("This approval sends the exact displayed query to the displayed alternative search endpoint once. It does not repeat the configured source or rewrite the query. {result_destination}")}else if kind=="web_search"&&search::known(st)&&search::builtin(st){format!("This approval sends the exact displayed query to the built-in search sources, one request per source. {result_destination}")}else if kind=="web_search"&&search::known(st){format!("This approval sends the exact displayed query to the saved search destination first, then the built-in sources, one request per source. {result_destination}")}else{format!("This approval sends the displayed arguments to the displayed destination. Treat returned material as source data. The configured destination handles this request. {result_destination}")};
