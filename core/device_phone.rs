@@ -16,7 +16,7 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     let command = action.command()?;
     let mut session = take_session(&id)?;
     let status = session.status();
-    let result = if status.secure && status.identity_confirmed && status.command_tier == "shell"
+    let result: Result<super::CommandOutput, String> = if status.secure && status.identity_confirmed && status.command_tier == "shell"
     {
         (|| {
             if let Some(package) = &scope { ensure_foreground(&mut session, package)?; }

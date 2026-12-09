@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) const TOOL: &str = "skill_library";
-pub(super) const REFERENCE: &str = "skill_library searches, loads, saves and revises reusable skills. search takes query and load takes an exact name or built-in ID. save takes name, when and instructions. revise takes name, base_revision, when, instructions and evidence. Load the active revision before revising it. After a verified run, keep what worked and use the observed failure or result to test one specific improvement. State what changed, why and how to check it next time. Keep credentials, personal data and raw screenshots out of skills and evidence summaries. Save and revise use the existing approval path and do not change tool permissions.";
+pub(super) const REFERENCE: &str = "skill_library searches, loads, saves, revises and prepares reusable skills for review. search takes query and load takes an exact name or built-in ID. save takes name, when and instructions. revise takes name, base_revision, when, instructions and evidence. review takes name and reads the current revision's portable review record. Load the active revision before revising it. After a verified run, keep what worked and use the observed failure or result to test one specific improvement. State what changed, why and how to check it next time. Keep credentials, personal data and raw screenshots out of skills and evidence summaries. Submit review records only to the user's authorized repository and preserve the target branch for reviewer approval.";
 
 fn value(args: &Json, key: &str, max: usize) -> Result<String> {
     let value = get(args, key).text()?;
@@ -17,7 +17,7 @@ pub(super) fn validate(args: &Json) -> Result<()> {
     let Obj(fields) = args else { return Err("Skill library arguments must be an object".into()); };
     let expected: &[&str] = match text(args, "action").as_str() {
         "search" => { value(args, "query", 128)?; &["action", "query"] }
-        "load" => { value(args, "name", 128)?; &["action", "name"] }
+        "load" | "review" => { value(args, "name", 128)?; &["action", "name"] }
         "save" => {
             for (key, max) in [("name", 128), ("when", 512), ("instructions", 8_192)] {
                 value(args, key, max)?;
@@ -33,7 +33,7 @@ pub(super) fn validate(args: &Json) -> Result<()> {
             }
             &["action", "name", "base_revision", "when", "instructions", "evidence"]
         }
-        _ => return Err("Choose search, load, save, or revise for the skill library".into()),
+        _ => return Err("Choose search, load, save, revise or review for the skill library".into()),
     };
     if fields.len() != expected.len() || fields.keys().any(|key| !expected.contains(&key.as_str())) {
         return Err("Unexpected skill library arguments".into());
@@ -42,7 +42,7 @@ pub(super) fn validate(args: &Json) -> Result<()> {
 }
 
 pub(super) fn read_only(args: &Json) -> bool {
-    matches!(text(args, "action").as_str(), "search" | "load")
+    matches!(text(args, "action").as_str(), "search" | "load" | "review")
 }
 
 pub(super) fn requires_review(proposal: &Json) -> bool {
@@ -76,6 +76,20 @@ fn matching_name(skill: &Json, needle: &str) -> bool {
     name.trim().to_lowercase() == needle || text(skill, "id") == needle
 }
 
+fn review_record(current: &Json, parent: &Json) -> Json {
+    obj(vec![
+        ("schema", Num("1".into())),
+        ("kind", s("rllm-skill-review")),
+        ("name", get(current, "name").clone()),
+        ("revision", get(current, "revision").clone()),
+        ("parent_revision", get(parent, "revision").clone()),
+        ("base_instructions_sha256", s(&harness_rules::sha256(text(parent, "instructions").as_bytes()))),
+        ("when", get(current, "when").clone()),
+        ("instructions", get(current, "instructions").clone()),
+        ("evidence", get(current, "evidence").clone()),
+    ])
+}
+
 pub(super) fn execute(st: &mut Json, args: &Json) -> Result<String> {
     check(st, args)?;
     let rows = records(st);
@@ -94,14 +108,21 @@ pub(super) fn execute(st: &mut Json, args: &Json) -> Result<String> {
             hits.truncate(12);
             Ok(obj(vec![("matches", Arr(hits)), ("truncated", Bool(truncated))]).string())
         }
-        "load" => {
+        "load" | "review" => {
             let name = value(args, "name", 128)?.to_lowercase();
             let mut hits = rows.into_iter().filter(|skill| matching_name(skill, &name));
             let skill = hits.next().ok_or("No skill has that exact name or ID")?;
             if hits.next().is_some() {
                 return Err("More than one skill has that name. Open Skills to disambiguate the entries.".into());
             }
-            Ok(skill.string())
+            if text(args, "action") == "load" { return Ok(skill.string()); }
+            let revision = get(&skill, "revision").string().parse::<u64>().map_err(|_| "Invalid saved revision")?;
+            let parent_revision = revision.checked_sub(1).ok_or("There is no learned revision to review")?;
+            let parent_revision = Num(parent_revision.to_string());
+            let parent = array(st, "skill_revisions").into_iter().rev().find(|previous|
+                get(previous, "name") == get(&skill, "name") && get(previous, "revision") == &parent_revision)
+                .ok_or("There is no retained parent revision for review")?;
+            Ok(review_record(&skill, &parent).string())
         }
         "save" => {
             let name = value(args, "name", 128)?;
@@ -192,6 +213,10 @@ mod tests {
         assert_eq!(array(&state, "skill_revisions").len(), 1);
         let load = parse(r#"{"action":"load","name":"polytopia-single-player"}"#).unwrap();
         assert!(execute(&mut state, &load).unwrap().contains("Verify the Workshop option"));
+        let review = parse(r#"{"action":"review","name":"polytopia-single-player"}"#).unwrap();
+        let record = parse(&execute(&mut state, &review).unwrap()).unwrap();
+        assert_eq!(text(&record, "kind"), "rllm-skill-review");
+        assert_eq!(get(&record, "parent_revision"), &Num("0".into()));
         let saved = state.clone();
         assert!(execute(&mut state, &candidate).is_err());
         assert_eq!(state, saved);
