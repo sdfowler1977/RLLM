@@ -4319,11 +4319,14 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     #[cfg(target_os = "android")]
                     {
                         profile(&next)?;
-                        let connect = obj(vec![("tool", s("device_shell_connect")), ("args", obj(vec![]))]);
-                        if answer_mode::plays_polytopia_here(&next) && harness::can_request_operations(&next)
-                            && harness::allowed_tool(&next, &connect).is_ok()
-                        {
-                            effect = model_proposal(&mut next, connect)?;
+                        if answer_mode::plays_polytopia_here(&next) && harness::can_request_operations(&next) {
+                            let mut connect = obj(vec![("tool", s("device_shell_connect")), ("args", obj(vec![]))]);
+                            harness::own_model_device_identity(&next, &mut connect);
+                            if allowed_proposal(&next, &device_scope_probe(&connect)).is_ok() {
+                                effect = model_proposal(&mut next, connect)?;
+                            } else {
+                                effect = parallel_or_model(&mut next)?;
+                            }
                         } else {
                             effect = parallel_or_model(&mut next)?;
                         }
