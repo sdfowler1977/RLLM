@@ -2236,7 +2236,13 @@ pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
                             match name.as_str() {
                                 "minimize" => surface.minimize(),
                                 "maximize" => surface.toggle_maximize(),
-                                _ => surface.request_close(),
+                                _ => {
+                                    surface.request_close();
+                                    // The protocol message alone may never come
+                                    // back on every X stack, so the loop stops
+                                    // on the click itself.
+                                    running = false;
+                                }
                             }
                             app.dirty = true;
                             continue;

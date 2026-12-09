@@ -975,8 +975,8 @@ impl Surface {
         }
     }
 
-    /// Deliver a manager-directed client message to the root window.
-    fn client_message(&self, kind: c_ulong, data: [c_ulong; 5]) {
+    /// Deliver a client message to a window on this connection.
+    fn send_message(&self, destination: c_ulong, kind: c_ulong, data: [c_ulong; 5]) {
         unsafe {
             let mut msg = XEventUnion { pad: [0; 24] };
             let slot = &mut msg as *mut XEventUnion as *mut XClientMessageEvent;
@@ -986,16 +986,24 @@ impl Surface {
             (*slot).message_type = kind;
             (*slot).format = 32;
             (*slot).data = data;
-            XSendEvent(self.display, XDefaultRootWindow(self.display), 0, 0, &mut msg);
+            XSendEvent(self.display, destination, 0, 0, &mut msg);
             XFlush(self.display);
         }
     }
 
+    /// Deliver a manager-directed client message to the root window.
+    fn client_message(&self, kind: c_ulong, data: [c_ulong; 5]) {
+        let root = unsafe { XDefaultRootWindow(self.display) };
+        self.send_message(root, kind, data)
+    }
+
     /// Close through the protocol the window manager offered, so the app and
-    /// the manager agree on why the window went away.
+    /// the manager agree on why the window went away. The frame is stripped,
+    /// so no manager button ever sends this: the app plays the manager and
+    /// delivers the delete to its own window for the event loop to read.
     pub fn request_close(&self) {
         let protocols = unsafe { XInternAtom(self.display, c"WM_PROTOCOLS".as_ptr(), 0) };
-        self.client_message(protocols, [self.delete_atom, 0, 0, 0, 0]);
+        self.send_message(self.window, protocols, [self.delete_atom, 0, 0, 0, 0]);
     }
 
     pub fn minimize(&self) {
