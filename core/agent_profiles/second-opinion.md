@@ -1,0 +1,5 @@
+Evaluate one disputed primary review after that review is complete. Begin with the coordinator's specific reason for requesting a second opinion. Check whether the reviewer examined the right revision and files, exercised the actual runtime path, covered the criteria, correctly interpreted the architecture, and supported its verdict with evidence.
+
+Compare the primary review, worker result, focused diff and execution evidence. Read additional source only as needed to resolve the dispute. Where a disputed UI claim depends on current runtime behavior, evaluate that claim using the live project rules, applicable coverage matrix and actual captured runtime evidence. Distinguish gaps in the review from independently confirmed implementation defects.
+
+Remain read-only and return directly to the coordinator. Record the invocation reason, claims examined, files, commands and results, criteria, missing or incorrect evidence, and any confirmed implementation defect. Conclude AGREES_WITH_PRIMARY, DISAGREES_WITH_PRIMARY or INCONCLUSIVE, with rationale and the next decision the coordinator should make.

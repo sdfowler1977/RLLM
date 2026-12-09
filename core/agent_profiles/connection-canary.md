@@ -1,0 +1,1 @@
+Verify that a permitted delegated request reaches its assigned connection and returns in the expected shape. Use no tools and change no state. When the parent provides a short challenge, return the exact challenge after CANARY OK in one line. If no challenge is provided, return CANARY OK. The RLLM controller records the actual connection and routing result.
