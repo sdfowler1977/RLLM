@@ -1225,16 +1225,39 @@ pub(super) fn own_model_device_identity(st: &Json, proposal: &mut Json) {
         || (cfg!(target_os = "android") && device_shell_host_args(st, &tool, args).is_err());
     if !use_default { return; }
     let directory = if cfg!(target_os = "android") {
-        std::path::PathBuf::from(text(st, "approval_root"))
+        android_identity_directory(st).or_else(|| {
+            lexical_path(&text(st, "approval_root")).ok().map(|root|root.join("device-identity"))
+        })
     } else {
-        product_data_directory()
+        Some(product_data_directory().join("device-identity"))
     };
-    if directory.is_absolute() {
+    if let Some(directory) = directory.filter(|path| path.is_absolute()) {
         let mut args = Obj(fields.clone());
-        put(&mut args, "data_dir", s(&directory.join("device-identity").to_string_lossy()));
+        put(&mut args, "data_dir", s(&directory.to_string_lossy()));
         put(proposal, "args", args);
     }
 }
+// Reuse the installation's original workspace identity across Android workspace selections.
+fn android_identity_directory(st: &Json) -> Option<std::path::PathBuf> {
+    let root = lexical_path(&text(st, "approval_root")).ok()?;
+    let selected = root.file_name()?.to_str()?;
+    let files = root.parent()?;
+    let package = files.parent()?;
+    let package_name = package.file_name()?.to_str()?;
+    let data = package.parent()?;
+    let private_storage = data == std::path::Path::new("/data/data")
+        || (data.parent()? == std::path::Path::new("/data/user")
+            && data.file_name()?.to_str()?.bytes().all(|byte|byte.is_ascii_digit()));
+    if !private_storage || files.file_name()?.to_str()? != "files"
+        || !matches!(package_name, "com.local.client" | "com.local.client.lab")
+    {
+        return None;
+    }
+    (selected == "workspace" || selected.strip_prefix("workspace-").is_some_and(|suffix|
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-')))
+        .then(||files.join("workspace").join("device-identity"))
+}
+
 fn transcript_without_seal(reply:&str)->String{
  let Ok(mut value)=parse(reply.trim()) else {return reply.to_string();};
  if !matches!(text(&value,"tool").as_str(),"device_shell_connect"|"device_shell_pair"){return reply.to_string();}
@@ -1249,7 +1272,12 @@ pub(super) fn device_shell_host_args(st:&Json,tool:&str,args:&Json)->Result<()>{
  let workspace=text(st,"approval_root");if !workspace.is_empty(){if let Ok(root)=lexical_path(&workspace){roots.push(root);}}
  if roots.is_empty(){return Err(identity_directory_error());}
  let child_key=path_key(&materialize(&child)?)?;
- let mut allowed=false;
+ let mut allowed=cfg!(target_os="android") && android_identity_directory(st).is_some_and(|path| {
+     let Some(files) = path.parent().and_then(std::path::Path::parent) else { return false; };
+     let Ok(files_key) = materialize(files).and_then(|path|path_key(&path)) else { return false; };
+     directory_inside(&files_key,&child_key)
+         && materialize(&path).and_then(|path|path_key(&path)).is_ok_and(|key|key==child_key)
+ });
  for root in &roots{let root_key=path_key(&materialize(root)?)?;if directory_inside(&root_key,&child_key){allowed=true;break;}}
  if !allowed{return Err(identity_directory_error());}
  if tool=="device_shell_connect"{match get(args,"opt_in_root"){Null|Bool(_)=>{},_=>return Err("opt_in_root is a boolean; omit it or set it false to leave root off".into()),}}

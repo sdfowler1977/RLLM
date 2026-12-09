@@ -6,6 +6,7 @@ const ACCESS:[&str;3]=["inherit","ask","off"];
 fn mode_label(key:&str)->&'static str{match key{"yolo"=>"YOLO","limited"=>"Limited",_=>"Ask"}}
 pub(super) fn mode(st:&Json)->String{let m=text(st,"permission_mode");if MODES.contains(&m.as_str()){m}else{"review".into()}}
 pub(super) fn label(st:&Json)->&'static str{mode_label(&mode(st))}
+pub(super) fn chat_label(st: &Json) -> &'static str { mode_label(&effective(st).0) }
 // The connection whose limits apply is the one this conversation would run on, so a
 // child task is bounded by the child connection rather than the chat connection.
 fn role(st:&Json)->&'static str{if get(st,"task_run")!=&Null{"subagent"}else{"primary"}}
@@ -44,7 +45,14 @@ fn options(class:&str)->Vec<(&'static str,&'static str)>{
  else{vec![("Follow the permission mode","inherit"),("Always ask first","ask"),("Off: refuse the operation","off")]}
 }
 pub(super) fn dialog(st:&Json)->Json{
- modal("Permission mode",vec![field_ui("current","Current mode",label(st),"readonly"),
+ let effective = chat_label(st);
+ let current = if effective != label(st) {
+     format!("Harness setting: {}. {} uses {}. Change the connection override in App settings → Permissions.",
+          label(st), connection(st), effective)
+ } else {
+     format!("Current mode: {effective}")
+ };
+ modal("Permission mode",vec![field_ui("current","Current mode",&current,"readonly"),
   field_ui("description","What each mode allows","Ask reviews every proposed operation except web search and page reads, which run without a dialog. Limited lets read-only operations run and reviews anything that writes, captures or uploads. YOLO runs a proposed operation without a review dialog. Web search is never reviewed unless you set that connection's web limit to Always ask. Harness rules you wrote, per-connection limits and Workspace source access still apply. Set per-connection limits in App settings → Permissions.","readonly")],
   MODES.into_iter().map(|key|button(mode_label(key),&format!("permission_mode:{key}"))).collect())
 }
@@ -53,7 +61,9 @@ pub(super) fn settings(st:&Json)->Json{
  for(i,p)in array(st,"profiles").into_iter().enumerate(){
   let current=get(get(st,"permissions"),&i.to_string());let name=format!("{} · {}",text(&p,"name"),text(&p,"model"));
   for class in ["mode","web","file"]{let value=text(&current,class);let value=if ACCESS.contains(&value.as_str())||MODES.contains(&value.as_str()){value}else{"inherit".into()};
-   fields.push(interaction::choice(&format!("{class}_{i}"),&format!("{name} — {class} permission"),&value,&options(class)));}
+   let mut choices = options(class);
+   if class == "mode" { choices.insert(0, ("Follow the harness permission mode", "inherit")); }
+   fields.push(interaction::choice(&format!("{class}_{i}"),&format!("{name} — {class} permission"),&value,&choices));}
  }
  modal("Permissions",fields,vec![button("Save permissions","permissions_save")])
 }
