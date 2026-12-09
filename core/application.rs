@@ -2603,15 +2603,12 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
             if session.is_empty() || !boolean(status, "secure") || !boolean(status, "identity_confirmed") {
                 return Ok(None);
             }
-            if answer_mode::plays_polytopia(st) {
-                (session, "open_app", "air.com.midjiwan.polytopia".to_owned())
-            } else if playing {
-                (session, "apps", String::new())
-            } else {
-                put(&mut turn, "phone_app_session", s(&session));
-                put(st, "answer_turn", turn);
-                return Ok(None);
-            }
+            // Start the model while RLLM is still visible. On Android, the
+            // host can then start its foreground turn service before any
+            // subsequent open_app action brings another app to the front.
+            put(&mut turn, "phone_app_session", s(&session));
+            put(st, "answer_turn", turn);
+            return Ok(None);
         }
         "device_phone" if text(args, "action") == "open_app"
             && get(args, "session") == get(&turn, "phone_app_session") =>
