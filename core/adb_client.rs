@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub const PAIRING_REQUIRED: &str = "Android Wireless debugging responded. This RLLM installation needs one-time pairing. On the target phone, open Settings → Developer options → Wireless debugging → Pair device with pairing code.";
+
 pub const TOOLS: &[&str] = &[
     "device_shell_connect",
     "device_shell_pair",
@@ -549,7 +551,7 @@ pub fn connect(options: &ConnectOptions) -> Result<Session, String> {
     let (io, mut incoming, secure, link) = if first.cmd == A_STLS {
         match &stored_pin {
             Some(pin) if !pin.is_empty() => {}
-            _ => return Err("the device has not been paired, so the secure connection cannot be authenticated".into()),
+            _ => return Err(PAIRING_REQUIRED.into()),
         };
         let arg = if first.arg0 == 1 || first.arg0 == 0x0100_0000 { first.arg0 } else { 0x0100_0000 };
         write_socket(&mut stream, &frame_bytes(A_STLS, arg, 0, &[])?, deadline)?;

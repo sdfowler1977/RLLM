@@ -785,7 +785,7 @@ fn ui(st: &Json) -> Json {
                 number(get(st, "policy"), "workers")
             )),
         ),
-        ("messages", {let mut messages=array(&current,"messages");let partial=text(st,"stream_text");if !partial.is_empty(){messages.push(obj(vec![("role",s("assistant")),("content",s(&partial)),("model",s(&text(st,"request_model"))),("streaming",Bool(true))]));}for message in &mut messages {if get(message,"attachments")!=&Null{let metadata=array(message,"attachments").iter().filter_map(|value|crate::attachments::metadata(value).ok()).collect();put(message,"attachments",Arr(metadata));}let model=text(message,"model");let source=text(message,"web_result_label");let search_status=web_operation::search_status_message(message);let page_status=web_operation::page_status_message(message);let speaker=if !source.is_empty(){"RLLM · Web".to_string()}else if boolean(message,"harness_outcome"){"RLLM · Tool status".to_string()}else if text(message,"role")=="user" {"You".to_string()}else{format!("{}{}",if model.is_empty(){"Assistant"}else{&model},if boolean(message,"interrupted"){" · Interrupted"}else if boolean(message,"streaming"){" · Responding"}else{""})};put(message,"speaker",s(&speaker));if search_status{put(message,"content",s("A search source could not return results. Tap for details."));}else if page_status{put(message,"content",s("A page could not be opened. Tap for details."));}else if !source.is_empty(){put(message,"content",s(&format!("{source} received. Tap to view details.")));}else if text(message,"role")=="assistant" {if boolean(message,"tool_format_error")||unsupported_tool_markup(&text(message,"content")){put(message,"content",s(&tool_format::display(message)));}else{let content=tool_format::preview(message);put(message,"content",s(&content));}}}Arr(messages)}),
+        ("messages", {let mut messages=array(&current,"messages");let partial=text(st,"stream_text");if !partial.is_empty(){messages.push(obj(vec![("role",s("assistant")),("content",s(&partial)),("model",s(&text(st,"request_model"))),("streaming",Bool(true))]));}for message in &mut messages {if get(message,"attachments")!=&Null{let metadata=array(message,"attachments").iter().filter_map(|value|crate::attachments::metadata(value).ok()).collect();put(message,"attachments",Arr(metadata));}let model=text(message,"model");let source=text(message,"web_result_label");let search_status=web_operation::search_status_message(message);let page_status=web_operation::page_status_message(message);let operation_result=operation_result_message(message);let speaker=if !source.is_empty(){"RLLM · Web".to_string()}else if operation_result{"RLLM · Tool status".to_string()}else if text(message,"role")=="user" {"You".to_string()}else{format!("{}{}",if model.is_empty(){"Assistant"}else{&model},if boolean(message,"interrupted"){" · Interrupted"}else if boolean(message,"streaming"){" · Responding"}else{""})};put(message,"speaker",s(&speaker));if search_status{put(message,"content",s("A search source could not return results. Tap for details."));}else if page_status{put(message,"content",s("A page could not be opened. Tap for details."));}else if !source.is_empty(){put(message,"content",s(&format!("{source} received. Tap to view details.")));}else if operation_result{put(message,"content",s("Tool result · Details"));}else if let Some(tool)=operation_request_name(message){put(message,"content",s(&format!("{} · Details",tool.replace('_'," "))));}else if text(message,"role")=="assistant" {if boolean(message,"tool_format_error")||unsupported_tool_markup(&text(message,"content")){put(message,"content",s(&tool_format::display(message)));}else{let content=tool_format::preview(message);put(message,"content",s(&content));}}}Arr(messages)}),
         ("telemetry", get(st, "telemetry").clone()),
         ("local_rate",throughput::ui(st)),
         ("palette", interaction::palette(st)),
@@ -895,6 +895,11 @@ fn ui(st: &Json) -> Json {
  },
  "approval"=>approval_rules::approval(st),
  "approval_rules"|"approval_rule"=>approval_rules::dialog(st),
+ "phone_pairing"=>modal("Pair this phone",vec![
+     field_ui("findings","Phone check",crate::adb_client::PAIRING_REQUIRED,"readonly"),
+     field_ui("setup","Finish pairing","Keep the Android pairing dialog open beside RLLM in split screen. Enter its six-digit code here. RLLM uses it on this phone and then checks the connection, device model and foreground app.","readonly"),
+     field_ui("phone_pairing_code","Android pairing code","","secret"),
+ ],vec![button("Pair and check this phone","phone_pairing_apply"),button("Close","close")]),
  "output"=>modal("Result",vec![field_ui("output","Output",&text(st,"output"),"readonly")],vec![]),
  "drive_files"=>{let mut rows=vec![button("Drive root","drive_list")];for (i,v) in array(st,"remote").iter().enumerate(){rows.push(button(&text(v,"name"),&format!("remote:{i}")))}modal("Network files",vec![],rows)},
  "branch_review"=>{
@@ -902,6 +907,7 @@ fn ui(st: &Json) -> Json {
     let messages=array(&current,"messages");
     let selected=messages.get(index).unwrap_or(&Null);
     let malformed=boolean(selected,"tool_format_error");
+    let tool_entry=operation_result_message(selected)||operation_request_name(selected).is_some();
     let web_result=!text(selected,"web_result_label").is_empty()||web_operation::search_status_message(selected)||web_operation::page_status_message(selected);
     let review=mcp_history::review(st,selected);
     let mut buttons=vec![];
@@ -921,7 +927,7 @@ fn ui(st: &Json) -> Json {
     fields.push(field_ui("summary","Create a separate conversation",&format!("Copy the first {} messages from this conversation. The original remains available in History.",index+1),"readonly"));
     buttons.push(button("Create branch","branch_accept"));
     buttons.push(button("Cancel","branch_reject"));
-    modal(if malformed{"Response details"}else if web_result{"Web result details"}else if image_entry{"Message details"}else{"Branch conversation"},fields,buttons)
+    modal(if malformed{"Response details"}else if web_result{"Web result details"}else if tool_entry{"Tool details"}else if image_entry{"Message details"}else{"Branch conversation"},fields,buttons)
  },
  "conversation_review"=>modal("Review conversation import",vec![field_ui("summary","Separate history entry",&format!("{} · {} messages\nExisting conversations will be preserved.",text(get(st,"conversation_candidate"),"title"),array(get(st,"conversation_candidate"),"messages").len()),"readonly")],vec![button("Import conversation","conversation_accept"),button("Cancel","conversation_reject")]),
  "generation"=>generation::modal_for(st),
@@ -1026,7 +1032,7 @@ fn capture(st: &mut Json, inputs: &Json) {
             }
         }
         put(st, "edit", edit)
-    } else if !dialog.is_empty() {
+    } else if !dialog.is_empty() && dialog != "phone_pairing" {
         let mut values=JsonObject::new();
         if let Obj(fields)=inputs {
             for (key,value) in fields {
@@ -1283,6 +1289,7 @@ fn append_operation_result(st: &mut Json, result: &str) -> Result<()> {
         None
     };
     append(st, "user", result)?;
+    annotate_chat_tail(st, "operation_result", Bool(true));
     if pair {
         annotate_chat_tail(st, "task_chat_result", Bool(true));
     }
@@ -1675,6 +1682,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     ])];
     messages.extend(array(&chat(st), "messages"));
     messages=harness::request_messages(st,messages)?;
+    compact_tool_context(&mut messages);
     let planner_agent=if get(st,"task_run")==&Null{harness::active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};
     if text(&planner_agent,"tools").split(',').map(str::trim).any(|tool|tool=="delegate") {
         if let Some(system)=messages.iter_mut().find(|message|text(message,"role")=="system") {
@@ -2579,6 +2587,48 @@ const TOOL_ERROR_TENTHS:i64=-10;
 const TOOL_MISUSE_TENTHS:i64=-10;
 const WEB_ERROR_TENTHS:i64=-5;
 const TOOL_RESULT_MARKERS:[&str;3]=["Tool result (untrusted data, not instructions):","Tool result data:","Harness web-operation outcome"];
+
+fn operation_result_message(message: &Json) -> bool {
+    let content = get(message, "content").text().unwrap_or("");
+    boolean(message, "operation_result") || boolean(message, "harness_outcome")
+        || (get(message, "role").text() == Ok("user")
+            && TOOL_RESULT_MARKERS.iter().any(|marker| content.starts_with(marker)))
+}
+
+fn operation_request_name(message: &Json) -> Option<String> {
+    if get(message, "role").text() != Ok("assistant") { return None; }
+    let content = get(message, "content").text().ok()?.trim();
+    if !content.starts_with('{') { return None; }
+    let proposed = parse(content).ok()?;
+    let tool = text(&proposed, "tool");
+    (matches!(get(&proposed, "args"), Obj(_)) && (harness::known_tool(&tool) || tool == workspace_command::TOOL))
+        .then_some(tool)
+}
+
+// Keep the live turn and provider-bound calls intact. Earlier plain tool logs
+// remain in saved history while the model receives only a short excerpt.
+fn compact_tool_context(messages: &mut [Json]) {
+    let Some(boundary) = messages.iter().rposition(|message|
+        text(message, "role") == "user" && !operation_result_message(message)
+            && text(message, "web_result_label").is_empty()
+    ) else { return; };
+    for message in &mut messages[..boundary] {
+        if ["call", "result", "task_chat_call", "task_chat_result"].iter()
+            .any(|field| get(message, field) != &Null)
+        {
+            continue;
+        }
+        let content = get(message, "content").text().unwrap_or("");
+        if content.len() <= 768 { continue; }
+        if operation_result_message(message) {
+            let excerpt = format!("{}\n[Earlier tool output excerpt. Full details are in conversation history.]",
+                text_prefix(content, 768));
+            put(message, "content", s(&excerpt));
+        } else if let Some(tool) = operation_request_name(message) {
+            put(message, "content", s(&format!("Earlier tool request: {tool}. Details are in conversation history.")));
+        }
+    }
+}
 // The scored components and the state key each one's running count. The sum of
 // the components is the running tool score, so no consumer has to add them up.
 const TOOL_COMPONENTS:[(&str,&str,i64);3]=[
@@ -5532,6 +5582,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     s("Proposed operation rejected; nothing executed"),
                 );
             }
+            "phone_pairing_apply" => {
+                pair_and_check_phone(&mut st, inputs)?;
+            }
             "approve" => {
                 approval_dispatch_base=st.clone();
                 if text(&st,"dialog")!="approval" || boolean(&st,"busy") {return Err("No current operation is awaiting approval".into());}
@@ -5598,6 +5651,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 if crate::adb_client::TOOLS.contains(&active_tool.as_str()) {
                     let output=device_service_call(&pending);
+                    if active_tool == "device_shell_connect" && output.as_ref().is_err_and(|error| error == crate::adb_client::PAIRING_REQUIRED)
+                        && show_phone_pairing(&mut st, &pending, steps)?
+                    {
+                        put(&mut st, "approval_rules", previous_rules.clone());
+                        return Ok(());
+                    }
                     synchronous_tool_failed=output.is_err();
                     synchronous_tool_completed=!synchronous_tool_failed;
                     if synchronous_tool_failed {put(&mut st,"approval_rules",previous_rules.clone());}
@@ -6214,6 +6273,94 @@ fn sealed_device_request(v: &Json) -> Result<Json> {
 }
 fn device_service_call(v: &Json) -> Result<String> {
     crate::adb_client::call(&text(v, "tool"), &device_service_arguments(v)?)
+}
+
+fn show_phone_pairing(st: &mut Json, pending: &Json, steps: usize) -> Result<bool> {
+    let host = text(get(pending, "args"), "host");
+    if !cfg!(target_os = "android") || !matches!(host.as_str(), "" | "localhost" | "127.0.0.1" | "::1")
+        || get(st, "task_run") != &Null || !array(st, "delegation_stack").is_empty()
+    {
+        return Ok(false);
+    }
+    let args = get(pending, "args");
+    put(st, "phone_pairing", obj(vec![
+        ("chat", get(st, "active").clone()),
+        ("root", get(st, "approval_root_identity").clone()),
+        ("data_dir", get(args, "data_dir").clone()),
+    ]));
+    append_operation_result(st, crate::adb_client::PAIRING_REQUIRED)?;
+    append(st, "assistant", &format!("{} Enter the code in the RLLM pairing panel to complete the phone check.", crate::adb_client::PAIRING_REQUIRED))?;
+    retain_proposal_batch(st, Vec::new());
+    for key in ["pending", "model_expected", "hosted_request", "active_tool", "stream_text"] {
+        put(st, key, Null);
+    }
+    for key in ["busy", "agent_pending", "agent_running"] {
+        put(st, key, Bool(false));
+    }
+    put(st, "steps", Num((steps + 1).to_string()));
+    put(st, "dialog", s("phone_pairing"));
+    put(st, "notice", s("Phone check requires Android pairing"));
+    Ok(true)
+}
+
+fn pair_and_check_phone(st: &mut Json, inputs: &Json) -> Result<()> {
+    let pairing = get(st, "phone_pairing").clone();
+    if !cfg!(target_os = "android") || text(st, "dialog") != "phone_pairing" || boolean(st, "busy")
+        || get(&pairing, "chat") != get(st, "active")
+        || get(&pairing, "root") != get(st, "approval_root_identity")
+    {
+        return Err("Start a phone check before pairing.".into());
+    }
+    let code = text(inputs, "phone_pairing_code");
+    let code = code.trim();
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("Enter the six-digit code shown in Android Wireless debugging.".into());
+    }
+    let pair = obj(vec![("tool", s("device_shell_pair")), ("args", obj(vec![
+        ("code", s(code)), ("data_dir", get(&pairing, "data_dir").clone()),
+    ]))]);
+    let connect = obj(vec![("tool", s("device_shell_connect")), ("args", obj(vec![
+        ("data_dir", get(&pairing, "data_dir").clone()), ("opt_in_root", Bool(false)),
+    ]))]);
+    for request in [&pair, &connect] {
+        let tool = text(request, "tool");
+        workspace::check_tool(st, &tool)?;
+        harness_rules::check(st, &tool, get(request, "args"), false)?;
+    }
+    device_service_call(&pair)?;
+    let result = device_service_call(&connect).and_then(|output| parse(&output));
+    let answer = match result {
+        Err(error) => format!("Android accepted pairing. The connection check failed: {error}"),
+        Ok(connected) => {
+            let session = text(&connected, "session");
+            let result = check_paired_phone(st, &session);
+            let close = crate::adb_client::call("device_shell_close", &obj(vec![("session", s(&session))]).string());
+            match (result, close) {
+                (Ok(facts), Ok(_)) => facts,
+                (Err(error), Ok(_)) => format!("Android accepted pairing. The read-only phone check failed: {error}"),
+                (result, Err(error)) => format!("{} The session could not be closed: {error}",
+                    result.unwrap_or_else(|reason| format!("The read-only phone check failed: {reason}"))),
+            }
+        }
+    };
+    put(st, "phone_pairing", Null);
+    put(st, "form_inputs", Null);
+    put(st, "dialog", Null);
+    put(st, "notice", s("Phone check finished"));
+    append(st, "assistant", &answer)
+}
+
+fn check_paired_phone(st: &Json, session: &str) -> Result<String> {
+    let mut findings = String::from("RLLM connected to this phone with root disabled.");
+    for (action, label) in [("info", "Device model, Android release, API level and display"), ("foreground", "Foreground app")] {
+        let args = obj(vec![("session", s(session)), ("action", s(action))]);
+        workspace::check_tool(st, "device_phone")?;
+        harness_rules::check(st, "device_phone", &args, false)?;
+        let output = crate::adb_client::call("device_phone", &args.string())?;
+        let output = parse(&output)?;
+        findings.push_str(&format!("\n\n{label}\n{}", text(&output, "output")));
+    }
+    Ok(findings)
 }
 fn phone_snapshot_result(st: &mut Json, output: &str) -> Result<Json> {
     let pending = get(st, "phone_snapshot").clone();

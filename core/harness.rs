@@ -1333,7 +1333,7 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   ("drive_update","drive_update(path,content) preserves and verifies a prior revision, conditionally updates existing text in the configured WebDAV folder, and verifies the target readback."),
   ("drive_folder","drive_folder(path) creates a new folder inside the configured WebDAV folder without replacing existing names."),
   ("device_shell_connect","device_shell_connect opens an Android debugging session. When the user asks to check this Android phone, start with an empty argument object so RLLM discovers its own debugging endpoint. For another device, send the user-supplied host and debugging port. Leave opt_in_root off unless explicitly requested. RLLM manages data_dir and seal_b64 when omitted."),
-  ("device_shell_pair","device_shell_pair enrolls this client with Android using the temporary code as text. For this Android phone send only code while its pairing dialog is open. For another device, also send the user-supplied host and pairing port. RLLM owns the pairing identity."),
+  ("device_shell_pair","device_shell_pair enrolls this client with Android using the temporary code as text. For this Android phone, the native RLLM pairing panel takes the code locally. Never ask someone to put that code in chat. For a remote device, report the pairing requirement and use the approved target host and pairing endpoint. RLLM owns the pairing identity."),
   ("device_shell_status","device_shell_status(session) reports the current device session."),
   ("device_shell_command","device_shell_command(session,command) runs one command in an open device session."),
   (skill_library::TOOL,skill_library::REFERENCE),
