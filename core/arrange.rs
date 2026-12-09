@@ -164,9 +164,13 @@ impl Pal {
 }
 
 pub fn rows(value: &Json, key: &str) -> Vec<Json> {
+    elements(value, key).to_vec()
+}
+
+pub fn elements<'a>(value: &'a Json, key: &str) -> &'a [Json] {
     match get(value, key) {
-        Arr(values) => values.clone(),
-        _ => Vec::new(),
+        Arr(values) => values,
+        _ => &[],
     }
 }
 
@@ -768,7 +772,7 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
     }
     let window = [cx, top, cw, (floor - top - pen.d(4)).max(pen.d(40))];
     scene.view = Some(window);
-    let messages = rows(ui, "messages");
+    let messages = elements(ui, "messages");
     if messages.is_empty() {
         let connected = boolean(ui, "connected_profile");
         let help = if connected { text(ui, "connection_label") } else { "Connect any LLM with its URL, model name and optional API key. Your conversations and tools stay on this computer.".to_string() };
@@ -799,18 +803,18 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
     let gap = pen.d(10);
     let mut blocks = Vec::with_capacity(messages.len());
     let mut total = pen.d(6);
-    for message in &messages {
+    for message in messages {
         let verify = verify_row(pen, message, inner);
-        let mut content = text(message, "content");
+        let mut content = get(message, "content").text().unwrap_or_default();
         // The saved reply may also include the same verification record.
         if let Some(row) = verify.as_ref().filter(|row| !row.body.is_empty()) {
             if let Some(reply) = content.strip_suffix(&row.body).and_then(|text| text.strip_suffix("\n\n")) {
-                content.truncate(reply.len());
+                content = reply;
             }
         }
-        let shown = if content.is_empty() { "…".to_string() } else { content };
-        let body = pen.ruler.height(BODY, &shown, inner);
-        let extra = rows(message, "attachments").len() as i32 * (small + pen.d(2));
+        let shown = if content.is_empty() { "…" } else { content };
+        let body = pen.ruler.height(BODY, shown, inner);
+        let extra = elements(message, "attachments").len() as i32 * (small + pen.d(2));
         let verify_extra = verify.as_ref().map_or(0, |row| {
             let detail = if row.body_height > 0 { pen.d(4) + row.body_height } else { 0 };
             pen.d(4) + row.row + detail
@@ -842,8 +846,8 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
             pen.text([cx + pad, y + pen.d(10), inner, role], LABEL, if user { pal.muted } else { pal.accent }, &speaker, 0);
             pen.text([cx + pad, y + pen.d(14) + role, inner, *body], BODY, pal.ink, shown, WRAP);
             let mut below = y + pen.d(14) + role + body;
-            for image in rows(message, "attachments") {
-                let name = format!("Image: {} · {}×{}", text(&image, "name"), number(&image, "width"), number(&image, "height"));
+            for image in elements(message, "attachments") {
+                let name = format!("Image: {} · {}×{}", text(image, "name"), number(image, "width"), number(image, "height"));
                 pen.text([cx + pad, below, inner, small + pen.d(2)], SMALL, pal.muted, &name, 0);
                 below += small + pen.d(2);
             }

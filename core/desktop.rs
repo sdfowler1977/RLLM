@@ -7469,11 +7469,20 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         None => std::env::current_dir().map(|value| path_text(&value)).unwrap_or_else(|_| ".".into()),
     };
     let directory = data_directory();
-    let vault = Vault {
-        path: option_path(args, "--state")?.unwrap_or_else(|| directory.join("state.bin")),
-        key: read_key(&option_path(args, "--key")?.unwrap_or_else(|| directory.join("key")))?,
-    };
-    let _ = EXPORT_STORE.set((vault.path.with_file_name("export.bin"), vault.key));
+    let state_path = option_path(args, "--state")?.unwrap_or_else(|| directory.join("state.bin"));
+    let key_path = option_path(args, "--key")?.unwrap_or_else(|| directory.join("key"));
+    #[cfg(windows)]
+    if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") && !has_flag(args, "--check") {
+        hide_console();
+        return window::open(root, move |root| {
+            let vault = desktop_vault(state_path, &key_path)?;
+            let state = vault.load()?.unwrap_or(Null);
+            // Show the resume surface without settling network or cleanup effects.
+            let reply = core_event(&state, root, "resume", &Null)?;
+            Ok((reply.get("state")?.clone(), reply.get("ui")?.clone(), vault))
+        });
+    }
+    let vault = desktop_vault(state_path, &key_path)?;
     if has_flag(args, "--check") {
         // The self-test writes a vault of its own. It never opens the person's
         // saved state, so checking the program cannot replace their history.
@@ -7484,28 +7493,17 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         let _ = std::fs::remove_dir_all(&scratch);
         return outcome;
     }
-    // The window and its icon are on screen before the vault is opened. Reading
-    // the sealed state and settling resume stay off the path that creates the frame.
-    // The click path paints from the resume surface and does not chase a network
-    // effect, a model list, or a cleanup call. `--stdio` and `--mcp` still settle
-    // effects before their first response.
-    #[cfg(any(windows, target_os = "linux"))]
-    let (mut state, ui) = if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") {
-        #[cfg(windows)]
-        hide_console();
+    // The Linux window shows its frame before the vault settles, the same
+    // responsiveness the Windows path gets from its early return above.
+    #[cfg(target_os = "linux")]
+    if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") && !has_flag(args, "--check") {
         window::show_shell()?;
-        startup_window(&vault, &root)?
-    } else {
-        startup(&vault, &root)?
-    };
+        let (state, ui) = startup_window(&vault, &root)?;
+        return window::open(state, ui, vault, root);
+    }
+    let (mut state, ui) = startup(&vault, &root)?;
     if has_flag(args, "--mcp") {
         return harness_mcp::serve(&mut state, &vault, &root);
-    }
-    #[cfg(any(windows, target_os = "linux"))]
-    if !has_flag(args, "--stdio") {
-        #[cfg(windows)]
-        hide_console();
-        return window::open(state, ui, vault, root);
     }
     println!("{}", ui.string());
     // The text surface drives the runtime one action at a time; the sealed
@@ -7545,10 +7543,17 @@ fn startup(vault: &Vault, root: &str) -> Result<(Json, Json)> {
 }
 
 /// Resume for the visible window. One core step, no model or cleanup request.
+#[cfg(target_os = "linux")]
 fn startup_window(vault: &Vault, root: &str) -> Result<(Json, Json)> {
     let state = vault.load()?.unwrap_or(Null);
     let reply = core_event(&state, root, "resume", &Null)?;
     Ok((reply.get("state")?.clone(), reply.get("ui")?.clone()))
+}
+
+fn desktop_vault(path: PathBuf, key_path: &Path) -> Result<Vault> {
+    let vault = Vault { path, key: read_key(key_path)? };
+    let _ = EXPORT_STORE.set((vault.path.with_file_name("export.bin"), vault.key));
+    Ok(vault)
 }
 
 /// A loopback model peer so the Linux host is verified over a real socket, not a

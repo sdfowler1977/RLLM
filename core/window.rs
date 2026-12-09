@@ -14,7 +14,7 @@ mod picture;
 #[path = "raster.rs"]
 mod raster;
 
-use arrange::{compose, rows, Item, Pal, Ruler, Scene, View, BODY, CENTER, FACES, FONTS, RIGHT, SPACED, WRAP};
+use arrange::{compose, elements, rows, Item, Pal, Ruler, Scene, View, BODY, CENTER, FACES, FONTS, RIGHT, SPACED, WRAP};
 use raster::{over, with_alpha, Canvas, Glyph, Picture};
 
 const WM_DESTROY: u32 = 0x0002;
@@ -43,6 +43,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP: u32 = 0x8000;
 const WM_SHOWN: u32 = WM_APP + 1;
+const WM_STARTUP: u32 = WM_APP + 2;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_CHILD: u32 = 0x4000_0000;
@@ -175,7 +176,6 @@ unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(context: isize) -> i32;
     fn RegisterClassExW(class: *const WndClassEx) -> u16;
     fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
-    fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn GetDpiForWindow(hwnd: isize) -> u32;
@@ -657,6 +657,17 @@ fn replace_edit(hwnd: isize, value: &str) {
 
 fn invalidate(hwnd: isize) {
     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+}
+
+fn invalidate_area(hwnd: isize, [x, y, width, height]: [i32; 4]) {
+    let rect = Rect { left: x, top: y, right: x + width, bottom: y + height };
+    unsafe { InvalidateRect(hwnd, &rect, 0); }
+}
+
+fn invalidate_hit(app: &App, index: Option<usize>) {
+    if let Some(hit) = index.and_then(|index| app.scene.hits.get(index)) {
+        invalidate_area(app.frame, hit.area);
+    }
 }
 
 fn put(target: &mut Json, key: &str, value: Json) {
@@ -1247,7 +1258,7 @@ fn inset_pill(area: [i32; 4], inset: i32) -> [i32; 4] {
     [area[0] + inset, area[1] + inset, (area[2] - inset * 2).max(1), (area[3] - inset * 2).max(1)]
 }
 
-fn paint(app: &mut App) {
+fn paint(app: &mut App, full: bool) {
     let mut info = PaintInfo { hdc: 0, erase: 0, area: Rect { left: 0, top: 0, right: 0, bottom: 0 }, restore: 0, update: 0, reserved: [0; 32] };
     let hdc = unsafe { BeginPaint(app.frame, &mut info) };
     let (width, height) = (app.width.max(1), app.height.max(1));
@@ -1256,16 +1267,31 @@ fn paint(app: &mut App) {
         unsafe { EndPaint(app.frame, &info); }
         return;
     }
+    let damage = if full {
+        [0, 0, width, height]
+    } else {
+        [info.area.left.max(0), info.area.top.max(0), info.area.right.min(width), info.area.bottom.min(height)]
+    };
+    let [left, top, right, bottom] = damage;
+    if left >= right || top >= bottom {
+        unsafe { EndPaint(app.frame, &info); }
+        return;
+    }
     let pal = Pal::of(&app.ui);
     backdrop(app, &pal);
     let pixels = unsafe { std::slice::from_raw_parts_mut(app.bits, (width * height) as usize) };
-    pixels.copy_from_slice(&app.backdrop);
+    for row in top..bottom {
+        let span = (row * width + left) as usize..(row * width + right) as usize;
+        pixels[span.clone()].copy_from_slice(&app.backdrop[span]);
+    }
     let mut canvas = Canvas::new(pixels, width, height);
+    canvas.set_clip(Some(damage));
     let dc = app.canvas;
     let line = px(1, app.dpi).max(1) as f32;
     unsafe {
         SetBkMode(dc, 1);
         SelectClipRgn(dc, 0);
+        IntersectClipRect(dc, left, top, right, bottom);
     }
     let standard = px(10, app.dpi);
     let modal = get(&app.ui, "modal");
@@ -1273,8 +1299,16 @@ fn paint(app: &mut App) {
     let button_pills = modal != &Null && presentation == "pills";
     let list_pills = modal != &Null && presentation == "list";
     let composer = app.menu && modal == &Null;
-    let submenu_events: BTreeSet<String> = rows(modal, "buttons").into_iter().map(|button| text(&button, "event")).collect();
-    let composer_events: BTreeSet<String> = rows(&app.ui, "composer_menu").into_iter().map(|choice| text(&choice, "event")).collect();
+    let submenu_events: BTreeSet<String> = if list_pills {
+        elements(modal, "buttons").iter().map(|button| text(button, "event")).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let composer_events: BTreeSet<String> = if composer {
+        elements(&app.ui, "composer_menu").iter().map(|choice| text(choice, "event")).collect()
+    } else {
+        BTreeSet::new()
+    };
     let mut in_dialog = false;
     let items = std::mem::take(&mut app.scene.items);
     for item in &items {
@@ -1299,9 +1333,12 @@ fn paint(app: &mut App) {
                 }
             }
             Item::Clip(area) => {
-                canvas.set_clip(*area);
+                canvas.set_clip(Some(area.map_or(damage, |area| [
+                    left.max(area[0]), top.max(area[1]), right.min(area[2]), bottom.min(area[3]),
+                ])));
                 unsafe {
                     SelectClipRgn(dc, 0);
+                    IntersectClipRect(dc, left, top, right, bottom);
                     if let Some(area) = area {
                         IntersectClipRect(dc, area[0], area[1], area[2], area[3]);
                     }
@@ -1310,10 +1347,10 @@ fn paint(app: &mut App) {
             Item::Hot(index) => {
                 if let Some(hit) = app.scene.hits.get(*index) {
                     let area = hit.area;
-                    let action = hit.action.clone();
+                    let action = hit.action.as_str();
                     let hit_radius = hit.radius;
-                    let list_row = list_pills && in_dialog && submenu_events.contains(&action);
-                    let composer_row = composer && composer_events.contains(&action);
+                    let list_row = list_pills && in_dialog && submenu_events.contains(action);
+                    let composer_row = composer && composer_events.contains(action);
                     if list_row || composer_row {
                         let pill = inset_pill(area, px(3, app.dpi));
                         let radius = submenu_pill_radius(pill[3]) as f32;
@@ -1384,7 +1421,7 @@ fn paint(app: &mut App) {
     app.scene.items = items;
     unsafe {
         SelectClipRgn(dc, 0);
-        BitBlt(hdc, 0, 0, width, height, dc, 0, 0, 0x00CC_0020);
+        BitBlt(hdc, left, top, right - left, bottom - top, dc, left, top, 0x00CC_0020);
         EndPaint(app.frame, &info);
     }
 }
@@ -1424,7 +1461,7 @@ fn editing(app: &App) -> bool {
 /// shown on the way (the turn being sent, the reply arriving) does not.
 fn adopt(app: &mut App, ui: Json, settled: bool) {
     let typing = editing(app);
-    let before = (text(&app.ui, "page"), text(&app.ui, "conversation_id"), rows(&app.ui, "messages").len(), identity(&app.ui));
+    let before = (text(&app.ui, "page"), text(&app.ui, "conversation_id"), elements(&app.ui, "messages").len(), identity(&app.ui));
     let draft = text(&ui, "draft");
     app.ui = ui;
     replace_edit(app.draft, &draft);
@@ -1432,7 +1469,7 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
         app.synced_draft = draft;
     }
     let page = text(&app.ui, "page");
-    let messages = rows(&app.ui, "messages");
+    let messages = elements(&app.ui, "messages");
     // A navigation the user is not in the middle of typing may start at the top.
     // A refresh while a field is focused keeps the offset and the focused control.
     if !typing && (page != before.0 || text(&app.ui, "conversation_id") != before.1) {
@@ -1456,8 +1493,11 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
     let title = wide(&caption_for(&app.ui));
     unsafe { SetWindowTextW(app.frame, title.as_ptr()); }
     place(app);
-    app.draft_lines = draft_lines(app);
-    place(app);
+    let lines = draft_lines(app);
+    if lines != app.draft_lines {
+        app.draft_lines = lines;
+        place(app);
+    }
     if settled && !typing {
         unsafe {
             let focused = GetFocus();
@@ -1666,7 +1706,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             return 0;
         }
         WM_PAINT => {
-            if with_app(paint).is_none() {
+            if with_app(|app| paint(app, false)).is_none() {
                 let mut info = PaintInfo { hdc: 0, erase: 0, area: Rect { left: 0, top: 0, right: 0, bottom: 0 }, restore: 0, update: 0, reserved: [0; 32] };
                 unsafe {
                     BeginPaint(hwnd, &mut info);
@@ -1681,9 +1721,13 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
                     app.tick += 1;
                     if app.tick == 4 {
                         place(app);
-                    }
-                    if app.tick >= 4 {
                         invalidate(app.frame);
+                    } else if app.tick > 4 {
+                        for item in &app.scene.items {
+                            if let Item::Busy { area, .. } = item {
+                                invalidate_area(app.frame, *area);
+                            }
+                        }
                     }
                 } else if wparam == 2 {
                     unsafe { KillTimer(app.frame, 2); }
@@ -1705,8 +1749,9 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
                 app.pointer = point;
                 let now = hit_at(app, point.0, point.1);
                 if now != app.hover {
+                    invalidate_hit(app, app.hover);
                     app.hover = now;
-                    invalidate(app.frame);
+                    invalidate_hit(app, now);
                 }
                 if !app.tracking {
                     let mut track = Track { size: std::mem::size_of::<Track>() as u32, flags: 2, hwnd, hover: 0 };
@@ -1719,9 +1764,8 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             with_app(|app| {
                 app.tracking = false;
                 app.pointer = (-1, -1);
-                if app.hover.take().is_some() {
-                    invalidate(app.frame);
-                }
+                let previous = app.hover.take();
+                invalidate_hit(app, previous);
             });
             return 0;
         }
@@ -1736,7 +1780,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             with_app(|app| {
                 app.press_at = Some(point);
                 app.pressed = hit_at(app, point.0, point.1);
-                invalidate(app.frame);
+                invalidate_hit(app, app.pressed);
             });
             unsafe { SetCapture(hwnd); }
             return 0;
@@ -1746,9 +1790,9 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             let action = with_app(|app| {
                 let now = hit_at(app, point.0, point.1);
                 let fire = if now.is_some() && now == app.pressed { now.and_then(|index| app.scene.hits.get(index)).map(|hit| hit.action.clone()) } else { None };
+                invalidate_hit(app, app.pressed);
                 app.pressed = None;
                 app.press_at = None;
-                invalidate(app.frame);
                 fire
             })
             .flatten();
@@ -1760,8 +1804,8 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
         WM_RBUTTONUP => {
             with_app(|app| {
                 let index = hit_at(app, point.0, point.1).and_then(|index| app.scene.hits.get(index)).and_then(|hit| hit.action.strip_prefix("branch:").and_then(|value| value.parse::<usize>().ok()));
-                if let Some(message) = index.and_then(|index| rows(&app.ui, "messages").get(index).cloned()) {
-                    let done = copy(app.frame, &text(&message, "content"));
+                if let Some(message) = index.and_then(|index| elements(&app.ui, "messages").get(index)) {
+                    let done = copy(app.frame, get(message, "content").text().unwrap_or_default());
                     toast(app, if done { "Message copied" } else { "The clipboard is busy; the message was not copied" });
                     place(app);
                     invalidate(app.frame);
@@ -2116,7 +2160,7 @@ fn save_menu(app: &mut App, dir: &str, file: &str, ui: &Json, menu: bool) -> Res
     app.scroll = 0;
     tune(app);
     place(app);
-    paint(app);
+    paint(app, true);
     let (width, height) = app.size;
     if app.bits.is_null() || width <= 0 || height <= 0 {
         return Err("The submenu frame was not drawn".into());
@@ -2269,6 +2313,8 @@ fn create_frame(title_text: &str) -> Result<isize> {
     let title = wide(title_text);
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
     let cursor = unsafe { LoadCursorW(0, 32512 as *const u16) };
+    let icon = emblem(48);
+    let small_icon = emblem(20);
     let class = WndClassEx {
         size: std::mem::size_of::<WndClassEx>() as u32,
         style: 0,
@@ -2276,12 +2322,12 @@ fn create_frame(title_text: &str) -> Result<isize> {
         cls_extra: 0,
         wnd_extra: 0,
         instance,
-        icon: emblem(48),
+        icon,
         cursor,
         background: 0,
         menu: std::ptr::null(),
         class: class_name.as_ptr(),
-        small_icon: emblem(20),
+        small_icon,
     };
     if unsafe { RegisterClassExW(&class) } == 0 {
         let code = unsafe { GetLastError() };
@@ -2291,10 +2337,10 @@ fn create_frame(title_text: &str) -> Result<isize> {
     }
     let mut work = Rect { left: 0, top: 0, right: 1280, bottom: 800 };
     unsafe { SystemParametersInfoW(0x30, 0, &mut work, 0); }
-    let screen_w = (work.right - work.left).max(960);
-    let screen_h = (work.bottom - work.top).max(640);
-    let window_w = (screen_w * 3 / 4).clamp(960, screen_w - 32);
-    let window_h = (screen_h * 5 / 6).clamp(640, screen_h - 32);
+    let screen_w = (work.right - work.left).max(1);
+    let screen_h = (work.bottom - work.top).max(1);
+    let window_w = (screen_w * 3 / 4).max(960).min((screen_w - 32).max(1));
+    let window_h = (screen_h * 5 / 6).max(640).min((screen_h - 32).max(1));
     let frame = unsafe {
         CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, work.left + (screen_w - window_w) / 2, work.top + (screen_h - window_h) / 3, window_w, window_h, 0, 0, instance, std::ptr::null_mut())
     };
@@ -2303,32 +2349,14 @@ fn create_frame(title_text: &str) -> Result<isize> {
     }
     FRAME.store(frame, Ordering::Relaxed);
     unsafe {
-        SendMessageW(frame, WM_SETICON, 1, emblem(48));
-        SendMessageW(frame, WM_SETICON, 0, emblem(20));
+        SendMessageW(frame, WM_SETICON, 1, icon);
+        SendMessageW(frame, WM_SETICON, 0, small_icon);
         ShowWindow(frame, 5);
     }
     Ok(frame)
 }
 
-/// The icon and window appear before the saved vault and the first layout.
-/// Creation messages are dispatched here so the frame paints before that work.
-pub fn show_shell() -> Result<()> {
-    let frame = create_frame("RLLM")?;
-    let mut message = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, point_x: 0, point_y: 0 };
-    for _ in 0..64 {
-        if unsafe { PeekMessageW(&mut message, frame, 0, 0, 1) } == 0 {
-            break;
-        }
-        unsafe {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-    Ok(())
-}
-
-pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
-    let frame = create_frame(&caption_for(&ui))?;
+fn session(frame: isize, state: Json, ui: Json, vault: Vault, root: String) -> App {
     let dpi = unsafe { GetDpiForWindow(frame) }.max(96);
     let mut area = Rect { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe { GetClientRect(frame, &mut area); }
@@ -2382,27 +2410,56 @@ pub fn open(state: Json, ui: Json, vault: Vault, root: String) -> Result<()> {
     app.synced_draft = text(&app.ui, "draft");
     set_text(app.draft, &app.synced_draft);
     place(&mut app);
-    app.draft_lines = draft_lines(&app);
-    place(&mut app);
-    if let Ok(dir) = std::env::var("RLLM_PILL_PROOF") {
-        if !dir.is_empty() {
-            let saved = capture_pill_proof(&mut app, &dir);
-            unsafe { DestroyWindow(frame); }
-            return saved;
+    let lines = draft_lines(&app);
+    if lines != app.draft_lines {
+        app.draft_lines = lines;
+        place(&mut app);
+    }
+    app
+}
+
+pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)> + Send + 'static) -> Result<()> {
+    let frame = create_frame("RLLM")?;
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let workspace = root.clone();
+    std::thread::Builder::new().spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&workspace)))
+            .unwrap_or_else(|_| Err("The desktop session could not be loaded".into()));
+        if send.send(result).is_ok() {
+            unsafe { PostMessageW(frame, WM_STARTUP, 0, 0); }
         }
-    }
-    let draft = app.draft;
-    *APP.lock().map_err(|_| "Desktop session is unavailable".to_string())? = Some(app);
-    unsafe {
-        ShowWindow(frame, 5);
-        SetFocus(draft);
-        SetTimer(frame, 3, 15000, 0);
-    }
+    }).map_err(|error| format!("The desktop session could not start: {error}"))?;
     let mut message = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, point_x: 0, point_y: 0 };
     loop {
         let code = unsafe { GetMessageW(&mut message, 0, 0, 0) };
-        if code == 0 || code == -1 {
+        if code < 0 {
+            return Err("The desktop message loop failed".into());
+        }
+        if code == 0 {
             break;
+        }
+        if message.hwnd == frame && message.message == WM_STARTUP {
+            if let Ok(result) = receive.try_recv() {
+                let (state, ui, vault) = result?;
+                let title = wide(&caption_for(&ui));
+                let mut app = session(frame, state, ui, vault, root.clone());
+                if let Ok(dir) = std::env::var("RLLM_PILL_PROOF") {
+                    if !dir.is_empty() {
+                        let saved = capture_pill_proof(&mut app, &dir);
+                        unsafe { DestroyWindow(frame); }
+                        return saved;
+                    }
+                }
+                let draft = app.draft;
+                *APP.lock().map_err(|_| "Desktop session is unavailable".to_string())? = Some(app);
+                unsafe {
+                    SetWindowTextW(frame, title.as_ptr());
+                    SetFocus(draft);
+                    SetTimer(frame, 3, 15000, 0);
+                }
+                invalidate(frame);
+            }
+            continue;
         }
         if key(&message) {
             continue;

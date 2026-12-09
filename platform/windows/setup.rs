@@ -11,6 +11,7 @@ static ARM64: Option<&[u8]> = Some(include_bytes!(env!("RLLM_ARM64")));
 #[cfg(not(rllm_arm64))]
 static ARM64: Option<&[u8]> = None;
 static X64: &[u8] = include_bytes!(env!("RLLM_X64"));
+static ICON: &[u8] = include_bytes!("rllm.ico");
 
 const TITLE: &str = "RLLM Setup";
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RLLM";
@@ -134,7 +135,7 @@ unsafe fn method<T>(object: *mut c_void, index: usize) -> T {
     unsafe { std::mem::transmute_copy(&*table.add(index)) }
 }
 
-fn shortcut(link: &Path, target: &Path, directory: &Path) -> Result<(), String> {
+fn shortcut(link: &Path, target: &Path, directory: &Path, icon: &Path) -> Result<(), String> {
     type Text = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
     type Icon = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
     type Query = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
@@ -149,7 +150,10 @@ fn shortcut(link: &Path, target: &Path, directory: &Path) -> Result<(), String> 
         method::<Text>(link_object, 20)(link_object, target_text.as_ptr());
         method::<Text>(link_object, 9)(link_object, wide_path(directory).as_ptr());
         method::<Text>(link_object, 7)(link_object, wide("Chat with your language models").as_ptr());
-        method::<Icon>(link_object, 17)(link_object, target_text.as_ptr(), 0);
+        let set_icon = method::<Icon>(link_object, 17);
+        if set_icon(link_object, wide_path(icon).as_ptr(), 0) < 0 {
+            set_icon(link_object, target_text.as_ptr(), 0);
+        }
         let mut file = std::ptr::null_mut();
         let saved = if method::<Query>(link_object, 0)(link_object, &PERSIST_FILE, &mut file) >= 0 {
             let result = method::<Save>(file, 6)(file, wide_path(link).as_ptr(), 1);
@@ -163,7 +167,20 @@ fn shortcut(link: &Path, target: &Path, directory: &Path) -> Result<(), String> 
     }
 }
 
-fn register(places: &Places, size: u64) -> Result<(), String> {
+fn shortcut_icon(places: &Places) -> PathBuf {
+    let icon = places.directory.join("RLLM.ico");
+    if std::fs::read(&icon).is_ok_and(|bytes| bytes == ICON) {
+        return icon;
+    }
+    let staged = places.directory.join(format!("RLLM.ico.{}.new", std::process::id()));
+    if std::fs::write(&staged, ICON).is_ok() && std::fs::rename(&staged, &icon).is_ok() {
+        return icon;
+    }
+    let _ = std::fs::remove_file(staged);
+    places.program.clone()
+}
+
+fn register(places: &Places, icon: &Path, size: u64) -> Result<(), String> {
     let mut key = 0isize;
     if unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr(), 0, std::ptr::null(), 0, 0x20006, std::ptr::null(), &mut key, std::ptr::null_mut()) } != 0 {
         return Err("Windows did not accept the Apps & features entry.".into());
@@ -178,7 +195,7 @@ fn register(places: &Places, size: u64) -> Result<(), String> {
     text("DisplayName", "RLLM");
     text("DisplayVersion", "0.1");
     text("Publisher", "RLLM");
-    text("DisplayIcon", &format!("{},0", places.program.display()));
+    text("DisplayIcon", &format!("{},0", icon.display()));
     text("InstallLocation", &places.directory.display().to_string());
     text("UninstallString", &format!("\"{}\" --uninstall", places.uninstaller.display()));
     number("NoModify", 1);
@@ -239,9 +256,10 @@ fn install() -> Result<(), String> {
         let bytes = std::fs::read(&setup).map_err(|error| format!("{}: {error}", setup.display()))?;
         replace(&places.uninstaller, &bytes)?;
     }
-    shortcut(&places.start_menu, &places.program, &places.directory)?;
-    shortcut(&places.desktop, &places.program, &places.directory)?;
-    register(&places, payload.len() as u64)?;
+    let icon = shortcut_icon(&places);
+    shortcut(&places.start_menu, &places.program, &places.directory, &icon)?;
+    shortcut(&places.desktop, &places.program, &places.directory, &icon)?;
+    register(&places, &icon, payload.len() as u64)?;
     unsafe { SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null()) };
     if ask("RLLM is installed. Open it now?", MB_YESNO | MB_ICONINFORMATION) == IDYES {
         unsafe {
