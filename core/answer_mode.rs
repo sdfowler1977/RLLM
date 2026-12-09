@@ -147,13 +147,17 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&rea_question(&parts);
  put(st,"answer_turn",obj(vec![("chat",get(st,"active").clone()),("source",get(get(st,"harness_native_source"),"id").clone()),
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
-  ("polytopia",Bool(phone&&parts.contains(&"polytopia")&&parts.contains(&"play")))]));
+  ("polytopia",Bool(phone&&parts.contains(&"polytopia")&&parts.contains(&"play"))),
+  ("this_phone",Bool(parts.windows(3).any(|phrase|phrase==["on","this","phone"])))]));
 }
 pub(super) fn uses_phone_app(st:&Json)->bool{
  boolean(bound_turn(st),"phone_app")
 }
 pub(super) fn plays_polytopia(st:&Json)->bool{
  boolean(bound_turn(st),"polytopia")
+}
+pub(super) fn plays_polytopia_here(st:&Json)->bool{
+ cfg!(target_os="android") && plays_polytopia(st) && boolean(bound_turn(st),"this_phone")
 }
 pub(super) fn take_phone_reply_recovery(st: &mut Json) -> bool {
     let turn = bound_turn(st);

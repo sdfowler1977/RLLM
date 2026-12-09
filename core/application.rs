@@ -1724,7 +1724,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     if phone_app && !evidence_only {
         if let Some(system) = messages.iter_mut().find(|message| text(message, "role") == "system") {
             let guidance = if answer_mode::plays_polytopia(st) {
-                format!("{}\n{}", harness::PHONE_TASK, harness::polytopia_skill(st))
+                format!("{}\n{}\nWhen a move or an observation remains, call the next available tool instead of describing the plan in prose. After the verified match outcome or a concrete blocker, give the report and end it with a line that is exactly TASK_COMPLETE.", harness::PHONE_TASK, harness::polytopia_skill(st))
             } else { harness::PHONE_TASK.to_owned() };
             put(system, "content", s(&format!("{guidance}\n{}", text(system, "content"))));
         }
@@ -4317,7 +4317,17 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         }else{profile(&next)?;effect=parallel_or_model(&mut next)?;}
                     }
                     #[cfg(target_os = "android")]
-                    {profile(&next)?;effect=parallel_or_model(&mut next)?;}
+                    {
+                        profile(&next)?;
+                        let connect = obj(vec![("tool", s("device_shell_connect")), ("args", obj(vec![]))]);
+                        if answer_mode::plays_polytopia_here(&next) && harness::can_request_operations(&next)
+                            && harness::allowed_tool(&next, &connect).is_ok()
+                        {
+                            effect = model_proposal(&mut next, connect)?;
+                        } else {
+                            effect = parallel_or_model(&mut next)?;
+                        }
+                    }
                 }
                 st=next;
             }
@@ -5287,15 +5297,32 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             put(&mut st,"notice",s("Looking for another way to complete the request."));
                             return Ok(());
                         }
-                        if !child_callback && prose_reply && task_narration(&reply)
+                        if !child_callback && prose_reply && !task_marked_complete(&reply)
                             && answer_mode::plays_polytopia(&st) && harness::can_request_operations(&st)
                             && answer_mode::take_phone_reply_recovery(&mut st)
                         {
                             put(&mut st, "stream_text", Null);
                             append(&mut st, "assistant", &reply)?;
-                            append_operation_result(&mut st, "Continue playing from the latest confirmed board state. Call the next phone tool now. Only stop after the actual match outcome or a concrete blocker.")?;
+                            append_operation_result(&mut st, "Continue playing from the latest confirmed board state. Call the next phone tool now. Only stop after the actual match outcome or a concrete blocker and end that report with TASK_COMPLETE.")?;
                             let index = number(&st, "request_index");
-                            effect = request_operation_feedback(&mut st, index)?;
+                            let mut turn = get(&st, "answer_turn").clone();
+                            let session = text(&turn, "game_view_session");
+                            let screen = obj(vec![
+                                ("tool", s("device_phone")),
+                                ("args", obj(vec![
+                                    ("session", s(&session)),
+                                    ("action", s("screen")),
+                                    ("package", s("air.com.midjiwan.polytopia")),
+                                ])),
+                            ]);
+                            if !session.is_empty() && allowed_proposal(&st, &screen).is_ok() {
+                                // Refreshing the same board does not earn another prose retry.
+                                put(&mut turn, "phone_recovery_step", Num(number(&st, "steps").saturating_add(1).to_string()));
+                                put(&mut st, "answer_turn", turn);
+                                effect = model_proposal(&mut st, screen)?;
+                            } else {
+                                effect = request_operation_feedback(&mut st, index)?;
+                            }
                             put(&mut st, "notice", s("Continuing the phone game."));
                             return Ok(());
                         }
