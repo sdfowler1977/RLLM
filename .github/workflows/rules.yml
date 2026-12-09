@@ -1,0 +1,27 @@
+name: R Rules
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: R Rules source check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - name: Check proposed merge tree
+        shell: bash
+        run: |
+          git init -q
+          git fetch --quiet --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA" "$BASE"
+          git checkout --quiet --detach "$GITHUB_SHA"
+          rustc --edition=2021 tools/rules.rs -o "$RUNNER_TEMP/rllm-rules"
+          "$RUNNER_TEMP/rllm-rules" "$BASE" "$GITHUB_SHA"
