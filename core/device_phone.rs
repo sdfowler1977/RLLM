@@ -41,6 +41,7 @@ enum Action {
     Apps,
     UiTree,
     OpenApp(String),
+    BrowserSearch { package: String, query: String },
     Tap(u64, u64),
     Swipe(u64, u64, u64, u64, u64),
     Press(&'static str),
@@ -59,6 +60,10 @@ impl Action {
                 format!("trap 'rm -f {path}' EXIT; uiautomator dump {path} >/dev/null && head -c {limit} {path}", limit = UI_BYTES + 1)
             }
             Self::OpenApp(package) => format!("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package}"),
+            Self::BrowserSearch { package, query } => {
+                let query = encode_search_query(&query);
+                format!("am start -W -a android.intent.action.VIEW -d 'https://www.google.com/search?q={query}' -p {package}")
+            }
             Self::Tap(x, y) => format!("input tap {x} {y}"),
             Self::Swipe(x, y, to_x, to_y, ms) => format!("input swipe {x} {y} {to_x} {to_y} {ms}"),
             Self::Press(key) => format!("input keyevent {key}"),
@@ -80,10 +85,21 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
         "ui_tree" => (&[], Action::UiTree),
         "open_app" => {
             let package = required_str(args, "package")?;
-            if package.len() > 255 || !package.contains('.') || !package.split('.').all(package_segment) {
-                return Err("Enter a valid Android package identifier".into());
-            }
+            validate_package(&package)?;
             (&["package"], Action::OpenApp(package))
+        }
+        "browser_search" => {
+            let query = required_str(args, "query")?;
+            let query = query.trim();
+            if query.is_empty() || query.len() > 1024 || query.chars().any(char::is_control) {
+                return Err("Enter a browser search of up to 1024 UTF-8 bytes without control characters".into());
+            }
+            let package = match args.get("package") {
+                None => "com.android.chrome".to_owned(),
+                Some(_) => required_str(args, "package")?,
+            };
+            validate_package(&package)?;
+            (&["package", "query"], Action::BrowserSearch { package, query: query.to_owned() })
         }
         "tap" => (&["x", "y"], Action::Tap(coordinate(args, "x")?, coordinate(args, "y")?)),
         "swipe" => (&["x", "y", "to_x", "to_y", "duration_ms"], Action::Swipe(
@@ -126,6 +142,29 @@ fn package_segment(segment: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn validate_package(package: &str) -> Result<(), String> {
+    if package.len() <= 255 && package.contains('.') && package.split('.').all(package_segment) {
+        Ok(())
+    } else {
+        Err("Enter a valid Android package identifier".into())
+    }
+}
+
+fn encode_search_query(query: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(query.len());
+    for byte in query.bytes() {
+        match byte {
+            b' ' => encoded.push('+'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(char::from(byte));
+            }
+            _ => write!(encoded, "%{byte:02X}").expect("writing to a String cannot fail"),
+        }
+    }
+    encoded
+}
+
 fn coordinate(args: &HashMap<String, Json>, key: &str) -> Result<u64, String> {
     number(args, key, 0, 32_767)
 }
@@ -147,6 +186,7 @@ mod tests {
             (r#"{"session":"phone","action":"tap","x":0,"y":1080}"#, "input tap 0 1080"),
             (r#"{"session":"phone","action":"press","key":"back"}"#, "input keyevent KEYCODE_BACK"),
             (r#"{"session":"phone","action":"type_text","text":"one two's; $HOME"}"#, "input text 'one%stwo'\\''s;%s$HOME'"),
+            (r#"{"session":"phone","action":"browser_search","query":"My café's GPU & price"}"#, "am start -W -a android.intent.action.VIEW -d 'https://www.google.com/search?q=My+caf%C3%A9%27s+GPU+%26+price' -p com.android.chrome"),
         ] {
             let args = parse_object(input).unwrap();
             assert_eq!(request(&args).unwrap().1.command().unwrap(), command);
@@ -163,6 +203,7 @@ mod tests {
             r#"{"session":"phone","action":"tap","x":32768,"y":0}"#,
             r#"{"session":"phone","action":"press","key":"power"}"#,
             r#"{"session":"phone","action":"type_text","text":"reserved%s"}"#,
+            r#"{"session":"phone","action":"browser_search","query":"GPU","package":"com.android.chrome;id"}"#,
         ] {
             assert!(validate(input).is_err(), "accepted {input}");
         }

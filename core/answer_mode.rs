@@ -39,6 +39,22 @@ pub(super) fn save(st:&mut Json,key:&str)->Result<()>{
 }
 
 fn words(prompt:&str)->Vec<&str>{prompt.split(|c:char|!c.is_alphanumeric()).filter(|part|!part.is_empty()).collect()}
+
+fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
+    let target = parts.iter().any(|word| matches!(*word, "phone" | "flip" | "tailscale")
+        || word.strip_prefix("flip").is_some_and(|suffix|
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())))
+        || parts.windows(2).any(|pair| matches!(pair, ["android", "device"] | ["wireless", "debugging"]));
+    let app = parts.iter().any(|word| matches!(*word, "chrome" | "browser" | "calendar" | "notepad" | "notes" | "app"));
+    let action = parts.iter().any(|word| matches!(*word,
+        "connect" | "open" | "use" | "check" | "test" | "diagnose" | "debug" | "troubleshoot" |
+        "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch"));
+    action && ((target && app) || (target && parts.iter().any(|word|
+        matches!(*word, "connect" | "check" | "diagnose" | "debug" | "troubleshoot"))) ||
+        (on_android && app && (parts.contains(&"chrome") ||
+            parts.windows(2).any(|pair| matches!(pair, ["my", "browser" | "calendar" | "notepad" | "notes"])) ||
+            parts.windows(3).any(|phrase| phrase == ["my", "google", "calendar"]))))
+}
 fn clock_kind(parts:&[&str])->Option<bool>{
  let parts=parts.strip_prefix(&["please"]).unwrap_or(parts);
  let parts=parts.strip_suffix(&["please"]).unwrap_or(parts);
@@ -122,13 +138,18 @@ pub(super) fn current(st:&Json)->Mode{
 }
 pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  let selected=preference(st);
- let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
- else if selected==Mode::Adaptive{classify(prompt,attachments)}else{selected};
  let lower=prompt.to_lowercase();
  let parts=words(&lower);
+ let phone=matches!(selected,Mode::Adaptive|Mode::Investigate)
+     && phone_app_request(&parts,cfg!(target_os="android"));
+ let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
+ else if selected==Mode::Adaptive&&!phone{classify(prompt,attachments)}else{selected};
  let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&rea_question(&parts);
  put(st,"answer_turn",obj(vec![("chat",get(st,"active").clone()),("source",get(get(st,"harness_native_source"),"id").clone()),
-  ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea))]));
+  ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone))]));
+}
+pub(super) fn uses_phone_app(st:&Json)->bool{
+ boolean(bound_turn(st),"phone_app")
 }
 pub(super) fn uses_rea(st:&Json)->bool{
  get(st,"task_run")==&Null&&boolean(bound_turn(st),"rea")
@@ -251,4 +272,37 @@ pub(super) fn permits(st:&Json,tool:&str,args:&Json)->bool{
   Mode::Lookup=>tool=="web_search"||(tool=="web_read"&&get(args,"capture")==&Null&&page_program::enabled(args)==Ok(false)),
   _=>true,
  }
+}
+
+#[cfg(test)]
+mod phone_request_tests {
+    use super::*;
+
+    #[test]
+    fn natural_app_requests_keep_phone_tools_available() {
+        for (prompt, on_android) in [
+            ("on this phone please open chrome and look up the price", true),
+            ("test my browser and find out why this is failing", true),
+            ("write this down in my notepad", true),
+            ("enter this onto my google calendar", true),
+            ("open chrome on the flip7 and search for the price", false),
+            ("connect to my android device over wireless debugging", false),
+        ] {
+            assert!(phone_app_request(&words(prompt), on_android), "{prompt}");
+        }
+        assert!(!phone_app_request(&words("look up a price for this gpu"), true));
+        assert!(!phone_app_request(&words("test chrome on this computer"), false));
+        assert!(!phone_app_request(&words("debug the android app build"), false));
+
+        let mut state = obj(vec![
+            ("active", Num("0".into())),
+            ("harness_native_source", obj(vec![("id", s("user-turn")), ("chat", Num("0".into()))])),
+        ]);
+        capture(&mut state, "Quickly look up this price in Chrome on my Flip7", &Null, false);
+        assert!(uses_phone_app(&state));
+        assert!(permits(&state, "device_phone", &Null));
+        capture(&mut state, "Quick lookup of the current price", &Null, false);
+        assert!(!uses_phone_app(&state));
+        assert!(!permits(&state, "device_phone", &Null));
+    }
 }

@@ -1665,7 +1665,8 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     let search_authorized=(search::automatic(st)||search::user_requested(st))
         && harness_rules::permits_hosted_search(st,&native_endpoint)
         && (native_endpoint==selected_endpoint||harness_rules::check(st,"model",&obj(vec![("endpoint",s(&native_endpoint))]),false).is_ok());
-    let hosted=mode.is_some() && search_permitted && harness::can_request_operations(st) && !search_deferred && search_authorized && !answer_mode::native_started(st) && !boolean(st,"parallel_lane");
+    let phone_app = answer_mode::uses_phone_app(st);
+    let hosted=mode.is_some() && search_permitted && harness::can_request_operations(st) && !phone_app && !search_deferred && search_authorized && !answer_mode::native_started(st) && !boolean(st,"parallel_lane");
     if hosted && (get(&p,"hosted_identity")==&Null || get(&p,"hosted_binding")!=&super::hosted_search::binding(&p)) {let binding=super::hosted_search::binding(&p);put(&mut p,"hosted_binding",binding);put(&mut p,"hosted_identity",super::hosted_search::identity()?);let mut profiles=array(st,"profiles");profiles[index]=p.clone();put(st,"profiles",Arr(profiles));}
     put(st,"request_hosted_search",Bool(hosted));put(st,"request_hosted_mode",Bool(super::hosted_search::enabled(&p)));put(st,"hosted_received",Null);put(st,"hosted_request",Null);
     let desktop_task = boolean(&chat(st), "desktop_agent_task") && get(st, "task_run") == &Null;
@@ -1720,6 +1721,11 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     }
     if !evaluating&&!evidence_only&&!boolean(st,"consult_plain"){tool_format::messages(st,&mut messages);}
     harness_rules::request(st,&mut messages);
+    if phone_app && !evidence_only {
+        if let Some(system) = messages.iter_mut().find(|message| text(message, "role") == "system") {
+            put(system, "content", s(&format!("{}\n{}", harness::PHONE_TASK, text(system, "content"))));
+        }
+    }
     super::hosted_search::project(&mut messages,get(&p,"hosted_identity"),hosted && mode==Some(super::hosted_search::Mode::Messages))?;
     if hosted {if let Some(system)=messages.first_mut(){let content=format!("{}\n{}",text(system,"content"),super::hosted_search::PROMPT);put(system,"content",s(&content));}}
     else if super::hosted_search::enabled(&p){if let Some(system)=messages.first_mut(){let reason=if search_deferred{"The current user request defers web search; no provider search tool is enabled for this request."}else if !search_permitted{"The selected agent has not permitted web_search; no provider search tool is enabled for this request."}else if !search_authorized{"Current web search settings or harness rules require review; no provider search tool is enabled for this request."}else{"The current phase or exhausted operation allowance uses captured evidence only; no provider search tool is enabled for this request."};let content=format!("{}\nThe connection selects provider-hosted search. {reason} Continue with the operations and captured evidence listed for this request.",text(system,"content"));put(system,"content",s(&content));}}
@@ -1784,8 +1790,12 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     // A device without function calling receives them in the text envelope.
     #[cfg(target_os="android")]
     if protocol=="aicore" && aicore_wire(st,&protocol)=="native" {
-        let web:Vec<String>=harness::available_tools(st,&active).into_iter().filter(|tool|tool=="web_search"||tool=="web_read").collect();
-        super::aicore::declare_web_tools(&mut body,&web)?;
+        let available = harness::available_tools(st, &active);
+        if phone_app {
+            super::aicore::declare_phone_tools(&mut body, &available)?;
+        } else {
+            super::aicore::declare_web_tools(&mut body, &available)?;
+        }
     }
     generation::apply(&p,&mut body,model_messages)?;
     if protocol=="aicore" {
