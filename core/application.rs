@@ -2850,7 +2850,37 @@ fn task_json_call(value: &Json) -> Json {
     task_text_call(name, args)
 }
 
+// Some providers write one complete call using function= and parameter= tags.
+fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
+    let body = reply.trim().strip_prefix("<tool_call>")?.strip_suffix("</tool_call>")?.trim();
+    let (name, parameters) = body.strip_prefix("<function=")?.split_once('>')?;
+    let mut rest = parameters.strip_suffix("</function>")?.trim();
+    let mut fields = JsonObject::new();
+    while !rest.is_empty() {
+        let (key, after) = rest.strip_prefix("<parameter=")?.split_once('>')?;
+        if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+            return None;
+        }
+        let (raw, remaining) = after.split_once("</parameter>")?;
+        if raw.contains('<') || fields.contains_key(key) {
+            return None;
+        }
+        let raw = raw.trim();
+        let value = if matches!(key, "code" | "host" | "data_dir" | "session") {
+            s(&xml_unescape(raw).ok()?)
+        } else {
+            task_xml_value(key, raw)
+        };
+        fields.insert(key.to_string(), value);
+        rest = remaining.trim();
+    }
+    Some((name, fields))
+}
+
 fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
+    if let Some((name, args)) = function_tag_proposal(reply) {
+        return Some(vec![task_text_call(name, Ok(Obj(args)))]);
+    }
     match parse(reply.trim()) {
         Ok(Arr(values)) if values.iter().any(|value| get(value, "tool") != &Null || get(value, "arguments") != &Null) => {
             return Some(values.iter().map(task_json_call).collect());
@@ -2901,6 +2931,16 @@ fn malformed_tool_request(reply: &str) -> bool {
 }
 
 fn text_tool_proposal(reply: &str) -> Option<Result<Json>> {
+    if let Some((name, args)) = function_tag_proposal(reasoning_text::project(reply, false).text) {
+        let proposal = super::provider_calls::canonical(name, &Obj(args)).and_then(|proposal| {
+            let tool = text(&proposal, "tool");
+            if !harness::known_tool(&tool) && tool != workspace_command::TOOL {
+                return Err("Tool proposal names an unknown operation".into());
+            }
+            Ok(proposal)
+        });
+        return Some(proposal);
+    }
     let Ok(Obj(fields)) = parse(reply.trim()) else { return None };
     let tool = fields.get("tool");
     if tool.is_none() && !fields.contains_key("args") && !fields.contains_key("arguments") {
@@ -3058,6 +3098,7 @@ fn stage_model_proposal(st: &mut Json, mut proposed: Json, raw: &str) -> Result<
     if !answer_mode::permits(st, &text(&proposed, "tool"), get(&proposed, "args")) {
         return proposal_failure(st, &proposed, "The current answer mode does not permit this operation", raw);
     }
+    harness::own_model_device_identity(st, &mut proposed);
     let admission = device_scope_probe(&proposed);
     if let Err(error) = allowed_proposal(st, &admission).and_then(|_| validate_tool(&admission)) {
         if text(&proposed, "tool") == "delegate" { return delegation::blocked(st, &error, None); }

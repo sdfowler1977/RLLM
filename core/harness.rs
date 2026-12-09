@@ -631,8 +631,21 @@ fn skill_library(st: &Json) -> Json {
 
 pub(super) fn builtin_skill_entries() -> Vec<Json> {
     builtin_skills::GROUPS.iter().flat_map(|(_, _, group)| group.iter()).map(|skill| {
-        obj(vec![("id", s(skill.id)), ("name", s(skill.name)), ("instructions", s(skill.instructions))])
+        let mut entry = obj(vec![("id", s(skill.id)), ("name", s(skill.name)),
+            ("instructions", s(&builtin_skill_instructions(skill)))]);
+        if skill.id == "phone-harness" {
+            put(&mut entry, "when", s("Connect to, pair, debug or inspect an Android phone through Wireless debugging."));
+        }
+        entry
     }).collect()
+}
+
+fn builtin_skill_instructions(skill: &builtin_skills::Skill) -> String {
+    if skill.id != "phone-harness" {
+        return skill.instructions.to_string();
+    }
+    format!("{} RLLM chooses its private identity directory automatically. Omit data_dir and seal_b64.",
+        skill.instructions)
 }
 
 pub(super) fn add_custom_skill(st: &mut Json, record: Json) -> Result<()> {
@@ -713,18 +726,7 @@ fn append_skills(st: &Json, agent: &Json, prompt: &mut String) {
         match selection {
             Str(id) => {
                 if let Some(skill) = builtin_skills::find(&id) {
-                    prompt.push_str(&format!("\nSkill {}:\n{}", skill.name, skill.instructions));
-                    if skill.id == "phone-harness" {
-                        let directory = if cfg!(target_os = "android") {
-                            std::path::PathBuf::from(text(st, "approval_root"))
-                        } else {
-                            product_data_directory()
-                        };
-                        if directory.is_absolute() {
-                            prompt.push_str(&format!(" Use this private identity directory as data_dir for both pairing and connecting: {}.",
-                                directory.join("device-identity").display()));
-                        }
-                    }
+                    prompt.push_str(&format!("\nSkill {}:\n{}", skill.name, builtin_skill_instructions(skill)));
                 }
             }
             Num(index) => {
@@ -1213,6 +1215,26 @@ fn omit_model_seal(proposal:&mut Json){
  if !matches!(text(proposal,"tool").as_str(),"device_shell_connect"|"device_shell_pair"){return;}
  if let Obj(fields)=proposal{if let Some(Obj(args))=fields.get_mut("args"){args.remove("seal_b64");}}
 }
+pub(super) fn own_model_device_identity(st: &Json, proposal: &mut Json) {
+    let tool = text(proposal, "tool");
+    if !matches!(tool.as_str(), "device_shell_connect" | "device_shell_pair") { return; }
+    omit_model_seal(proposal);
+    let args = get(proposal, "args");
+    let Obj(fields) = args else { return; };
+    let use_default = text(args, "data_dir").is_empty()
+        || (cfg!(target_os = "android") && device_shell_host_args(st, &tool, args).is_err());
+    if !use_default { return; }
+    let directory = if cfg!(target_os = "android") {
+        std::path::PathBuf::from(text(st, "approval_root"))
+    } else {
+        product_data_directory()
+    };
+    if directory.is_absolute() {
+        let mut args = Obj(fields.clone());
+        put(&mut args, "data_dir", s(&directory.join("device-identity").to_string_lossy()));
+        put(proposal, "args", args);
+    }
+}
 fn transcript_without_seal(reply:&str)->String{
  let Ok(mut value)=parse(reply.trim()) else {return reply.to_string();};
  if !matches!(text(&value,"tool").as_str(),"device_shell_connect"|"device_shell_pair"){return reply.to_string();}
@@ -1310,8 +1332,8 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   ("drive_create","drive_create(path,content) creates a new UTF-8 file in the configured WebDAV folder without replacing existing files; success requires matching readback."),
   ("drive_update","drive_update(path,content) preserves and verifies a prior revision, conditionally updates existing text in the configured WebDAV folder, and verifies the target readback."),
   ("drive_folder","drive_folder(path) creates a new folder inside the configured WebDAV folder without replacing existing names."),
-  ("device_shell_connect","device_shell_connect(host,port,data_dir,opt_in_root) opens one device service session. Built-in access is first, the in-product shell tier is second, and root is opt-in. opt_in_root is a boolean; omit it or set it false to leave root off. Omit seal_b64. The application generates the identity seal when the proposal omits it and stores that seal with the device identity. Do not include a seal value. data_dir stores the sealed identity and must be the product data directory or a directory inside the selected workspace. A caller-selected path outside those roots is refused and is not created."),
-  ("device_shell_pair","device_shell_pair(host,port,code,data_dir) pairs this client with the device service. Omit seal_b64. The application generates the identity seal when the proposal omits it. Do not include a seal value. data_dir must be the product data directory or a directory inside the selected workspace. A caller-selected path outside those roots is refused and is not created."),
+  ("device_shell_connect","device_shell_connect opens an Android debugging session. When the user asks to check this Android phone, start with an empty argument object so RLLM discovers its own debugging endpoint. For another device, send the user-supplied host and debugging port. Leave opt_in_root off unless explicitly requested. RLLM manages data_dir and seal_b64 when omitted."),
+  ("device_shell_pair","device_shell_pair enrolls this client with Android using the temporary code as text. For this Android phone send only code while its pairing dialog is open. For another device, also send the user-supplied host and pairing port. RLLM owns the pairing identity."),
   ("device_shell_status","device_shell_status(session) reports the current device session."),
   ("device_shell_command","device_shell_command(session,command) runs one command in an open device session."),
   (skill_library::TOOL,skill_library::REFERENCE),
@@ -1501,7 +1523,7 @@ pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
  let mut run=get(st,"task_run").clone();if run==Null{return Ok(None);}put(st,"stream_text",Null);if text(&run,"chat")!=text(st,"active"){return Err("Task conversation changed; result was not applied".into());}
  let phase=text(&run,"phase");
  if phase=="verify_answer"{append(st,"assistant",&format!("Medical check:\n{reply}"))?;reset_task(st);put(st,"consult_plain",Bool(false));put(st,"notice",s("Medical check saved under the answer. It does not replace that answer."));return Ok(Some(Null));}
- if tool_format::proposal_phase(st){if let Ok(mut p)=parse(reply.trim()){if text(&p,"tool")=="delegate"{delegation::unreviewed(&mut p);}if get(&p,"tool")!=&Null{let spoken=transcript_without_seal(reply);omit_model_seal(&mut p);if let Err(error)=allowed_tool(st,&p).and_then(|_|validate_tool(&p)){if text(&p,"tool")=="delegate"{return Ok(Some(delegation::blocked(st,&error,Some(&spoken))?));}if array(st,"delegation_stack").is_empty(){return Ok(Some(proposal_failure(st,&p,&error,&spoken)?));}return Err(error);}if web_operation::is_web(&p){web_operation::own_model(st,&mut p);}claim_records::own(st,&mut p)?;experiment_records::own(st,&mut p)?;if !has_operation_room(st){return Err(format!("Task reached the orchestrator operation limit {}; original agent preserved",operation_limit(st)));}let mut trail=array(&run,"tool_trail");let mut message=obj(vec![("role",s("assistant")),("content",s(&spoken))]); if text(st,"request_protocol")=="aicore"{if let Ok(call)=p.get("task_chat_call"){let wire=get(call,"wire");if wire!=&Null{if let Some(row)=super::super::aicore_wire::wire_call(wire){put(&mut message,"call",row);}}}} hosted_decorate(st,&mut message);trail.push(message);put(&mut run,"tool_trail",Arr(trail));put(st,"task_run",run);put(st,"pending",p);put(st,"agent_pending",Bool(true));put(st,"dialog",s("approval"));return Ok(Some(Null));}}inquiry::answer(st,reply);}
+ if tool_format::proposal_phase(st){if let Ok(mut p)=parse(reply.trim()){if text(&p,"tool")=="delegate"{delegation::unreviewed(&mut p);}if get(&p,"tool")!=&Null{let spoken=transcript_without_seal(reply);own_model_device_identity(st,&mut p);if let Err(error)=allowed_tool(st,&p).and_then(|_|validate_tool(&p)){if text(&p,"tool")=="delegate"{return Ok(Some(delegation::blocked(st,&error,Some(&spoken))?));}if array(st,"delegation_stack").is_empty(){return Ok(Some(proposal_failure(st,&p,&error,&spoken)?));}return Err(error);}if web_operation::is_web(&p){web_operation::own_model(st,&mut p);}claim_records::own(st,&mut p)?;experiment_records::own(st,&mut p)?;if !has_operation_room(st){return Err(format!("Task reached the orchestrator operation limit {}; original agent preserved",operation_limit(st)));}let mut trail=array(&run,"tool_trail");let mut message=obj(vec![("role",s("assistant")),("content",s(&spoken))]); if text(st,"request_protocol")=="aicore"{if let Ok(call)=p.get("task_chat_call"){let wire=get(call,"wire");if wire!=&Null{if let Some(row)=super::super::aicore_wire::wire_call(wire){put(&mut message,"call",row);}}}} hosted_decorate(st,&mut message);trail.push(message);put(&mut run,"tool_trail",Arr(trail));put(st,"task_run",run);put(st,"pending",p);put(st,"agent_pending",Bool(true));put(st,"dialog",s("approval"));return Ok(Some(Null));}}inquiry::answer(st,reply);}
  if boolean(st,"web_answer_only")&&matches!(phase.as_str(),"baseline"|"probe"|"verify"|"delegate"){inquiry::answer(st,reply);}
  if phase=="delegate"{if let Some(effect)=delegation::complete(st,reply)?{return Ok(Some(effect));}append(st,"assistant",&standalone_result(reply))?;reset_task(st);put(st,"notice",s("Agent task result saved"));return Ok(Some(Null));}
  if phase=="compact"{let mut c=chat(st);put(&mut c,"context_summary",s(reply));put(&mut c,"compacted_count",get(&run,"count").clone());let scope=mcp_history::summary_scope(&c,number(&run,"count"));put(&mut c,"summary_image_scope",scope);replace_chat(st,c);reset_task(st);put(st,"notice",s("Context compacted using the assigned model; complete history retained"));return Ok(Some(Null));}
