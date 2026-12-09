@@ -11,8 +11,8 @@ pub fn validate(arguments: &str) -> Result<(), String> {
 
 pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     let (id, action) = request(args)?;
-    let screenshot = matches!(&action, Action::Screen(_));
-    let scope = if let Action::Screen(package) = &action { package.clone() } else { None };
+    let screenshot = matches!(&action, Action::Screen { .. });
+    let scope = if let Action::Screen { package, .. } = &action { package.clone() } else { None };
     let open_package = if let Action::OpenApp(package) = &action { Some(package.clone()) } else { None };
     let command = action.command()?;
     let mut session = take_session(&id)?;
@@ -47,8 +47,8 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
         return Err(format!("Android operation failed ({:?}) {detail}", output.exit_code));
     }
     if screenshot {
-        if output.stdout.len() > 2 * 1024 * 1024 || !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err("Android did not return a PNG screen image within the 2 MiB attachment limit".into());
+        if !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("Android did not return a PNG screen image".into());
         }
         return Ok(format!("{{\"screen_png\":\"{}\",\"bytes\":{}}}", adb_tls::b64(&output.stdout), output.stdout.len()));
     }
@@ -79,7 +79,7 @@ enum Action {
     Foreground,
     Apps,
     UiTree,
-    Screen(Option<String>),
+    Screen { package: Option<String>, settle_ms: u64 },
     OpenApp(String),
     BrowserSearch { package: String, query: String },
     Tap(u64, u64),
@@ -94,7 +94,8 @@ impl Action {
             Self::Info => "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; wm size".into(),
             Self::Foreground => "dumpsys window | grep -m 4 -E 'mCurrentFocus|mFocusedApp'".into(),
             Self::Apps => "pm list packages -3".into(),
-            Self::Screen(_) => "screencap -p".into(),
+            Self::Screen { settle_ms: 0, .. } => "screencap -p".into(),
+            Self::Screen { settle_ms, .. } => format!("sleep {}.{:03}; screencap -p", settle_ms / 1000, settle_ms % 1000),
             Self::UiTree => {
                 let suffix = hex_bytes(&adb_tls::random_bytes(12)?);
                 let path = format!("/data/local/tmp/rllm-ui-{suffix}.xml");
@@ -127,7 +128,8 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
         "screen" => {
             let package = args.get("package").map(|_| required_str(args, "package")).transpose()?;
             if let Some(package) = &package { validate_package(package)?; }
-            (&["package"], Action::Screen(package))
+            let settle_ms = if args.contains_key("settle_ms") { number(args, "settle_ms", 0, 1500)? } else { 0 };
+            (&["package", "settle_ms"], Action::Screen { package, settle_ms })
         }
         "open_app" => {
             let package = required_str(args, "package")?;
