@@ -63,7 +63,14 @@ pub(super) fn ensure_general(st:&mut Json){
   put(&mut agent,"name",s(name));
   let previous_default=TOOLS.iter().copied().filter(|name|*name!=skill_library::TOOL).collect::<Vec<_>>().join(",");
   let older_default=previous_default.replace("device_phone,","");
-  if get(&agent,"tools")==&Null||text(&agent,"tools")==previous_default||text(&agent,"tools")==older_default{put(&mut agent,"tools",s(&TOOLS.join(",")));}
+  let saved_tools=text(&agent,"tools");
+  // An older Android General profile stored MCP twice and omitted desktop REA.
+  // Match that saved catalog exactly so custom tool choices remain respected.
+  if older_default.strip_suffix(",rea").is_some_and(|base| saved_tools==format!("{base},mcp")){
+   put(&mut agent,"tools",s(&format!("{saved_tools},device_phone,{}",skill_library::TOOL)));
+  }else if get(&agent,"tools")==&Null||saved_tools==previous_default||saved_tools==older_default{
+   put(&mut agent,"tools",s(&TOOLS.join(",")));
+  }
   agents[index]=agent;index
  }else{
   let name=if agents.iter().any(|agent|text(agent,"name")=="General"){"General (built-in)"}else{"General"};
@@ -86,6 +93,29 @@ pub(super) fn ensure_general(st:&mut Json){
  migrate_models(st);
  if get(st,"default_agent")==&Null||number(st,"default_agent")>=array(st,"agents").len(){put(st,"default_agent",Num(general.to_string()));}
 }
+
+#[cfg(test)]
+#[test]
+fn restores_phone_and_skill_tools_for_the_legacy_android_default() {
+    let base = TOOLS.iter().copied()
+        .filter(|name| !matches!(*name, "device_phone" | skill_library::TOOL | "rea"))
+        .collect::<Vec<_>>().join(",");
+    let legacy = format!("{base},mcp");
+    let custom = legacy.replace("device_shell_connect,", "");
+    for (saved, expected) in [
+        (&legacy, format!("{legacy},device_phone,{}", skill_library::TOOL)),
+        (&custom, custom.clone()),
+    ] {
+        let mut state = obj(vec![
+            ("starter_team_seeded", Bool(true)),
+            ("agents", Arr(vec![obj(vec![("builtin_id", s("general")), ("tools", s(saved))])])),
+        ]);
+        ensure_general(&mut state);
+        ensure_general(&mut state);
+        assert_eq!(text(&array(&state, "agents")[0], "tools"), expected);
+    }
+}
+
 /// The conversation's explicit connection, otherwise the user's selected default.
 pub(super) fn chat_connection(st:&Json)->Option<usize>{
  let current=chat(st);

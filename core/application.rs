@@ -3163,6 +3163,10 @@ pub(super) fn task_narration(reply: &str) -> bool {
     // Look for a commitment to act in the closing prose. Earlier discussion
     // can describe planned work even when the reply ends with a result.
     let reply = task_visible_reply(reply);
+    let reply = reply.trim_end();
+    let reply = reply.strip_suffix("```")
+        .and_then(|prefix| prefix.trim_end().strip_suffix("```json"))
+        .unwrap_or(reply);
     if reply.trim().is_empty() { return true; }
     if reply.lines().any(|line| line.trim() == TASK_COMPLETE_LINE) { return false; }
     let Some(line) = reply.trim_end().lines().last() else { return false; };
@@ -4963,6 +4967,20 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         };
                         let raw = if original_text.is_empty() { &reply } else { &original_text };
                         let visible = reasoning_text::project(raw, false);
+                        let phone_proposal = if proposal.is_none() && answer_mode::uses_phone_app(&st)
+                            && !received.interrupted && !visible.pending
+                        {
+                            function_tag_proposal(visible.text).and_then(|(name, args)| {
+                                let args = Obj(args);
+                                if !matches!(name, "device_phone" | "device_shell_connect" | "device_shell_status"
+                                    | "device_shell_close" | "web_read" | "web_search" | "skill_library")
+                                {
+                                    return None;
+                                }
+                                super::provider_calls::canonical(name, &args).ok()
+                            })
+                        } else { None };
+                        let proposal = proposal.or(phone_proposal);
                         let recovered = if desktop_text && !received.interrupted && !visible.pending && !harness_rules::is_report(raw)
                             && (proposal.is_none() || boolean(&st, "request_native_task_tools"))
                         {
