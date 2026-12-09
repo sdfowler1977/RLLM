@@ -53,6 +53,10 @@ Build instructions for both platforms are in [docs/BUILD.md](docs/BUILD.md).
 
 ## Feature details
 
+Open **Agent settings → Skills** to browse the built-in library on Windows, Linux, and Android. Choose **Use with** to attach a skill to the active agent. Custom skills stay in the same library.
+
+The **Android phone harness** skill uses RLLM's native Rust debugging client to pair with an authorized Android phone over its local or Tailscale address. It can inspect the foreground app and UI tree, list apps, and request a launch, tap, swipe, key press, or text entry. [Phone harness setup](docs/PHONE-HARNESS.md)
+
 The linked Windows builds include the desktop responsiveness and shortcut icon fixes. The downloads link the REA core into the program on every platform. The Windows installers add the Windows on ARM desktop app, HTTPS on Windows and compatibility with MiniMax's streaming replies, on top of the MCP connections, conversation menu, web search, transport and authorization changes described in the release notes. The Android download is package 2026120901, whose Browse device files opens a real file browser with icons, thumbnails, selection and the system document picker. Its + button opens New conversation, Attach image or file, and More options, and More options opens the conversation menu. A saved agent profile belongs to one LLM, and a stream limit is capacity on that connection. Owner validation, unavailable historical comparisons and pending device/independent acceptance are recorded separately.
 
 RLLM connects your Android device to configured language models and integrates investigation into ordinary command following.

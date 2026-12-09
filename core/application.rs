@@ -6157,6 +6157,9 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")=="delegate"{return delegation::validate(v);}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
+    if name == "device_phone" {
+        return crate::adb_client::validate_phone(&get(v, "args").string());
+    }
     if crate::adb_client::TOOLS.contains(&name.as_str()) {
         let args = get(v, "args");
         if args != &Null && !matches!(args, Obj(_)) {
@@ -6736,6 +6739,16 @@ fn proposal(st: &mut Json, root: &str) -> Result<()> {
     if kind=="reconstruct"{reconstruction::prepare(st,&mut pending,boolean(st,"agent_pending"))?;put(st,"pending",pending);return Ok(());}
     if kind=="self_build"{fs::create_dir_all(root).map_err(|e| e.to_string())?;self_build::prepare(Path::new(root), &mut pending)?;put(st,"pending",pending);return Ok(());}
     if kind=="experiments"{experiment_records::prepare(st,&mut pending,boolean(st,"agent_pending"))?;put(st,"pending",pending);return Ok(());}
+    if kind=="device_phone" {
+        let warning = if harness_rules::readonly(&kind, get(&pending,"args")) {
+            "Reads the requested information from the paired Android session. Visible screen text can be sensitive and is returned to the assigned model."
+        } else {
+            "Sends the exact displayed action to the paired Android session. Verify the current screen and target before approving."
+        };
+        put(&mut pending,"warning",s(warning));
+        put(st,"pending",pending);
+        return Ok(());
+    }
     if let Obj(fields)=&mut pending{fields.remove("experiment");}put(st,"pending",pending.clone());
     if web_operation::is_web(&pending) && get(&pending,"web_owner")==&Null {web_operation::own(st,&mut pending);put(st,"pending",pending.clone());}
     if kind.starts_with("phone_") && text(st,"phone_access_mode")=="off" {return Err("Device file tools are disabled in Workspace → Setup → Device folders and scope".into());}

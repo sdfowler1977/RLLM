@@ -1,0 +1,170 @@
+//! Bounded UI operations on a paired Android device. The existing native
+//! debugging client carries only commands generated from validated inputs.
+use super::{adb_tls, esc, hex_bytes, parse_object, required_str, restore_session, take_session, Json};
+use std::collections::HashMap;
+
+const UI_BYTES: usize = 32 * 1024;
+
+pub fn validate(arguments: &str) -> Result<(), String> {
+    request(&parse_object(arguments)?).map(|_| ())
+}
+
+pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
+    let (id, action) = request(args)?;
+    let command = action.command()?;
+    let mut session = take_session(&id)?;
+    let status = session.status();
+    let result = if status.secure && status.identity_confirmed && status.command_tier == "shell"
+    {
+        session.shell(&command)
+    } else {
+        Err("Open a paired, identity-confirmed wireless debugging session with root disabled".into())
+    };
+    restore_session(id, session);
+    let output = result?;
+    if output.partial {
+        return Err("The Android response is incomplete. Close the session and reconnect before retrying.".into());
+    }
+    if output.exit_code != Some(0) {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail: String = detail.trim().chars().take(256).collect();
+        return Err(format!("Android operation failed ({:?}) {detail}", output.exit_code));
+    }
+    let clipped = output.stdout.len() > UI_BYTES;
+    let body = String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(UI_BYTES)]);
+    Ok(format!("{{\"output\":\"{}\",\"truncated\":{clipped}}}", esc(body.trim())))
+}
+
+enum Action {
+    Info,
+    Foreground,
+    Apps,
+    UiTree,
+    OpenApp(String),
+    Tap(u64, u64),
+    Swipe(u64, u64, u64, u64, u64),
+    Press(&'static str),
+    TypeText(String),
+}
+
+impl Action {
+    fn command(self) -> Result<String, String> {
+        Ok(match self {
+            Self::Info => "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; wm size".into(),
+            Self::Foreground => "dumpsys window | grep -m 4 -E 'mCurrentFocus|mFocusedApp'".into(),
+            Self::Apps => "pm list packages -3".into(),
+            Self::UiTree => {
+                let suffix = hex_bytes(&adb_tls::random_bytes(12)?);
+                let path = format!("/data/local/tmp/rllm-ui-{suffix}.xml");
+                format!("trap 'rm -f {path}' EXIT; uiautomator dump {path} >/dev/null && head -c {limit} {path}", limit = UI_BYTES + 1)
+            }
+            Self::OpenApp(package) => format!("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package}"),
+            Self::Tap(x, y) => format!("input tap {x} {y}"),
+            Self::Swipe(x, y, to_x, to_y, ms) => format!("input swipe {x} {y} {to_x} {to_y} {ms}"),
+            Self::Press(key) => format!("input keyevent {key}"),
+            Self::TypeText(value) => format!("input text '{}'", value.replace(' ', "%s").replace('\'', "'\\''")),
+        })
+    }
+}
+
+fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
+    let id = required_str(args, "session")?;
+    let name = required_str(args, "action")?;
+    if id.len() > 128 || id.chars().any(char::is_control) {
+        return Err("Use the session identifier returned by the connection".into());
+    }
+    let (keys, action): (&[&str], Action) = match name.as_str() {
+        "info" => (&[], Action::Info),
+        "foreground" => (&[], Action::Foreground),
+        "apps" => (&[], Action::Apps),
+        "ui_tree" => (&[], Action::UiTree),
+        "open_app" => {
+            let package = required_str(args, "package")?;
+            if package.len() > 255 || !package.contains('.') || !package.split('.').all(package_segment) {
+                return Err("Enter a valid Android package identifier".into());
+            }
+            (&["package"], Action::OpenApp(package))
+        }
+        "tap" => (&["x", "y"], Action::Tap(coordinate(args, "x")?, coordinate(args, "y")?)),
+        "swipe" => (&["x", "y", "to_x", "to_y", "duration_ms"], Action::Swipe(
+            coordinate(args, "x")?, coordinate(args, "y")?,
+            coordinate(args, "to_x")?, coordinate(args, "to_y")?,
+            number(args, "duration_ms", 1, 5_000)?,
+        )),
+        "press" => {
+            let key = match required_str(args, "key")?.as_str() {
+                "back" => "KEYCODE_BACK",
+                "home" => "KEYCODE_HOME",
+                "enter" => "KEYCODE_ENTER",
+                "tab" => "KEYCODE_TAB",
+                "up" => "KEYCODE_DPAD_UP",
+                "down" => "KEYCODE_DPAD_DOWN",
+                "left" => "KEYCODE_DPAD_LEFT",
+                "right" => "KEYCODE_DPAD_RIGHT",
+                _ => return Err("Choose back, home, enter, tab, up, down, left or right".into()),
+            };
+            (&["key"], Action::Press(key))
+        }
+        "type_text" => {
+            let value = required_str(args, "text")?;
+            if value.len() > 512 || !value.bytes().all(|byte| (32..=126).contains(&byte)) || value.contains("%s") {
+                return Err("Android debugging input accepts up to 512 printable ASCII characters, excluding the reserved %s sequence".into());
+            }
+            (&["text"], Action::TypeText(value))
+        }
+        _ => return Err("Unknown Android phone action".into()),
+    };
+    if args.keys().any(|key| !["session", "action"].contains(&key.as_str()) && !keys.contains(&key.as_str())) {
+        return Err("Unexpected argument for this Android phone action".into());
+    }
+    Ok((id, action))
+}
+
+fn package_segment(segment: &str) -> bool {
+    let mut bytes = segment.bytes();
+    bytes.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn coordinate(args: &HashMap<String, Json>, key: &str) -> Result<u64, String> {
+    number(args, key, 0, 32_767)
+}
+
+fn number(args: &HashMap<String, Json>, key: &str, min: u64, max: u64) -> Result<u64, String> {
+    match args.get(key) {
+        Some(Json::Num(value)) if (min..=max).contains(value) => Ok(*value),
+        _ => Err(format!("{key} must be an integer from {min} to {max}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_fixed_commands_from_typed_arguments() {
+        for (input, command) in [
+            (r#"{"session":"phone","action":"tap","x":0,"y":1080}"#, "input tap 0 1080"),
+            (r#"{"session":"phone","action":"press","key":"back"}"#, "input keyevent KEYCODE_BACK"),
+            (r#"{"session":"phone","action":"type_text","text":"one two's; $HOME"}"#, "input text 'one%stwo'\\''s;%s$HOME'"),
+        ] {
+            let args = parse_object(input).unwrap();
+            assert_eq!(request(&args).unwrap().1.command().unwrap(), command);
+        }
+    }
+
+    #[test]
+    fn rejects_shell_and_out_of_range_input() {
+        for input in [
+            r#"{"session":"phone","action":"shell","command":"id"}"#,
+            r#"{"session":"phone","action":"info","command":"id"}"#,
+            r#"{"session":"phone","action":"open_app","package":"com.example;id"}"#,
+            r#"{"session":"phone","action":"tap","x":"1","y":0}"#,
+            r#"{"session":"phone","action":"tap","x":32768,"y":0}"#,
+            r#"{"session":"phone","action":"press","key":"power"}"#,
+            r#"{"session":"phone","action":"type_text","text":"reserved%s"}"#,
+        ] {
+            assert!(validate(input).is_err(), "accepted {input}");
+        }
+    }
+}

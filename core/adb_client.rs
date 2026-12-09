@@ -5,6 +5,10 @@
 //! Research: RFC 7932, RFC 8446, RFC 8878, FIPS 180-4, FIPS 186-5, NIST SP 800-38D.
 
 mod adb_tls;
+#[path = "device_phone.rs"]
+mod device_phone;
+
+pub use device_phone::validate as validate_phone;
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -20,6 +24,7 @@ pub const TOOLS: &[&str] = &[
     "device_shell_pair",
     "device_shell_status",
     "device_shell_command",
+    "device_phone",
     "device_shell_list",
     "device_shell_stat",
     "device_shell_read",
@@ -381,6 +386,7 @@ pub fn call(tool: &str, arguments: &str) -> Result<String, String> {
                 esc(&output.reason)
             ))
         }
+        "device_phone" => device_phone::call(&args),
         "device_shell_list" => {
             let id = required_str(&args, "session")?;
             let path = required_str(&args, "path")?;
