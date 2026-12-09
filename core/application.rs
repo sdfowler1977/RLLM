@@ -5887,7 +5887,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if active_tool=="observations"{
                     let output=observation_records::query(&st,get(&pending,"args"),boolean(&st,"agent_pending"));synchronous_tool_failed=output.is_err();synchronous_tool_completed=!synchronous_tool_failed;if synchronous_tool_failed{put(&mut st,"approval_rules",previous_rules.clone());}let next=st.clone();effect=synchronous_result(&mut st,next,"observations",output,steps)?;return Ok(());
                 }
-                if crate::adb_client::TOOLS.contains(&active_tool.as_str()) {
+                let phone_worker = active_tool == "device_phone" && boolean(&st, "agent_pending");
+                if crate::adb_client::TOOLS.contains(&active_tool.as_str()) && !phone_worker {
                     let output=device_service_call(&pending);
                     if active_tool == "device_shell_connect" && output.as_ref().is_err_and(|error| error == crate::adb_client::PAIRING_REQUIRED)
                         && show_phone_pairing(&mut st, &pending, steps)?
@@ -5895,21 +5896,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         put(&mut st, "approval_rules", previous_rules.clone());
                         return Ok(());
                     }
-                    let (output, frame) = if active_tool == "device_phone"
-                        && text(get(&pending, "args"), "action") == "screen" && boolean(&st, "agent_pending")
-                    {
-                        match output.and_then(|raw| phone_frame_receipt(&raw)) {
-                            Ok(frame) => (Ok("Android screen captured. The current image accompanies this tool result.".into()), Some(frame)),
-                            Err(error) => (Err(error), None),
-                        }
-                    } else { (output, None) };
                     synchronous_tool_failed=output.is_err();
                     synchronous_tool_completed=!synchronous_tool_failed;
                     if synchronous_tool_failed {put(&mut st,"approval_rules",previous_rules.clone());}
-                    let mut next=st.clone();
-                    if let Some(image) = frame {
-                        put(&mut next, "phone_live_frame", obj(vec![("chat", get(&st, "active").clone()), ("image", image)]));
-                    }
+                    let next=st.clone();
                     effect=synchronous_result(&mut st,next,&active_tool,output,steps)?;
                     return Ok(());
                 }
@@ -5966,7 +5956,21 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     }
                     return Err(reason.into());
                 }
-                let raw_output = text(inputs, "output");
+                let mut raw_output = text(inputs, "output");
+                let phone = get(get(&callback_original, "operation_expected"), "phone");
+                if phone != &Null {
+                    if text(phone, "action") == "screen" {
+                        let image = parse(&raw_output)?;
+                        let active = get(&st, "active").clone();
+                        put(&mut st, "phone_live_frame", obj(vec![("chat", active), ("image", image)]));
+                        raw_output = "Android screen captured. The current image accompanies this tool result.".into();
+                    }
+                    let request = obj(vec![("tool", s("device_phone")), ("args", phone.clone())]);
+                    if let Some(next) = phone_app_followup(&mut st, &request, &raw_output)? {
+                        effect = next;
+                        return Ok(());
+                    }
+                }
                 let (mut output,graphs,graph_note)=if observation_format{observation_graph::unpack(&raw_output)}else{(raw_output,Null,String::new())};
                 inquiry::local_result(&mut st,&text(inputs,"tool_ticket"),&output);
                 if web_callback&&capture_phase{if !text(&web_context,"program_summary").is_empty(){output.push_str(&format!("\n{}",text(&web_context,"program_summary")));}web_fetched=true;let mut candidate=st.clone();let completion=completed_web(&mut candidate,&web_context,&output,&capture_artifact);web_evidence::adopt_retention(&mut st,&candidate);let next=completion.map_err(|e|format!("Capture returned a new PNG named {}; model follow-up failed: {e}",text(get(&web_context,"capture"),"output")))?;let bytes=super::mcp_schema::state_bytes(&candidate);let policy=super::resources::policy(get(&candidate,"device"),get(&candidate,"resources"),bytes);if bytes>6*1024*1024-8192||(text(&next,"kind")=="network"&&number(&policy,"response_bytes")<65536){return Err("Capture completed, but current history or memory cannot admit its model follow-up; new PNG remains and existing conversation was retained".into());}st=candidate;effect=next;}
@@ -7033,7 +7037,13 @@ pub fn tool(v: &Json) -> Result<Json> {
     let inspection_access=operation::authorize_scoped(v)?;
     if crate::adb_client::TOOLS.contains(&text(v,"tool").as_str()) {
         validate_tool(v)?;
-        return device_service_call(v).map(|value| s(&value));
+        let output = device_service_call(v)?;
+        if text(v, "tool") == "device_phone" && text(get(v, "args"), "action") == "screen"
+            && !text(v, "tool_ticket").is_empty()
+        {
+            return phone_frame_receipt(&output).map(|image| s(&image.string()));
+        }
+        return Ok(s(&output));
     }
     tool_access(v,inspection_access)
 }
