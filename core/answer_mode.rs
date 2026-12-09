@@ -60,14 +60,16 @@ fn phone_game_request(parts: &[&str], on_android: bool) -> bool {
 
 fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
     let target = names_phone(parts);
-    let app = parts.iter().any(|word| matches!(*word, "chrome" | "browser" | "calendar" | "notepad" | "notes" | "app" | "game" | "polytopia"));
+    let app = parts.iter().any(|word| matches!(*word, "chrome" | "browser" | "calendar" | "notepad" | "notes" | "app" | "screen" | "game" | "polytopia"));
     let action = parts.iter().any(|word| matches!(*word,
         "connect" | "open" | "use" | "check" | "test" | "diagnose" | "debug" | "troubleshoot" |
-        "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch" | "play"));
+        "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch" | "play" |
+        "read" | "explain" | "understand" | "see" | "say" | "help" | "access" | "sign" | "log"));
     phone_game_request(parts, on_android) || action && ((target && app) || (target && parts.iter().any(|word|
         matches!(*word, "connect" | "check" | "diagnose" | "debug" | "troubleshoot"))) ||
         (on_android && app && (parts.contains(&"chrome") || parts.contains(&"polytopia") ||
-            parts.windows(2).any(|pair| matches!(pair, ["my", "browser" | "calendar" | "notepad" | "notes"])) ||
+            parts.windows(2).any(|pair| matches!(pair, ["my", "browser" | "calendar" | "notepad" | "notes" | "screen" | "app"])) ||
+            (parts.contains(&"app") && parts.iter().any(|word| matches!(*word, "open" | "sign" | "log" | "access"))) ||
             parts.windows(3).any(|phrase| phrase == ["my", "google", "calendar"]))))
 }
 fn clock_kind(parts:&[&str])->Option<bool>{
@@ -164,19 +166,19 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
   ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
   ("polytopia",Bool(parts.contains(&"polytopia"))),
-  ("this_phone",Bool(parts.windows(3).any(|phrase|phrase==["on","this","phone"])))]));
+  ("this_phone",Bool(parts.windows(3).any(|phrase|phrase==["on","this","phone"]) || !names_phone(&parts)))]));
 }
 pub(super) fn uses_phone_app(st:&Json)->bool{
  boolean(bound_turn(st),"phone_app")
+}
+pub(super) fn uses_this_phone_app(st:&Json)->bool{
+ cfg!(target_os="android") && uses_phone_app(st) && boolean(bound_turn(st),"this_phone")
 }
 pub(super) fn plays_polytopia(st:&Json)->bool{
  plays_phone_game(st) && boolean(bound_turn(st),"polytopia")
 }
 pub(super) fn plays_phone_game(st:&Json)->bool{
  boolean(bound_turn(st),"play_game")
-}
-pub(super) fn plays_phone_game_here(st:&Json)->bool{
- cfg!(target_os="android") && plays_phone_game(st) && boolean(bound_turn(st),"this_phone")
 }
 pub(super) fn take_phone_reply_recovery(st: &mut Json) -> bool {
     let turn = bound_turn(st);
@@ -337,6 +339,9 @@ mod phone_request_tests {
             ("test my browser and find out why this is failing", true),
             ("write this down in my notepad", true),
             ("enter this onto my google calendar", true),
+            ("what does my screen say", true),
+            ("help me log into the banking app", true),
+            ("add this date to the calendar on my phone", false),
             ("open chrome on the flip7 and search for the price", false),
             ("connect to my android device over wireless debugging", false),
         ] {

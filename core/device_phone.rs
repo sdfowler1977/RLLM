@@ -4,6 +4,7 @@ use super::{adb_tls, esc, hex_bytes, parse_object, required_str, restore_session
 use std::collections::HashMap;
 
 const UI_BYTES: usize = 32 * 1024;
+const UI_CAPTURE_BYTES: usize = 256 * 1024;
 
 pub fn validate(arguments: &str) -> Result<(), String> {
     request(&parse_object(arguments)?).map(|_| ())
@@ -12,7 +13,16 @@ pub fn validate(arguments: &str) -> Result<(), String> {
 pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     let (id, action) = request(args)?;
     let screenshot = matches!(&action, Action::Screen { .. });
-    let scope = if let Action::Screen { package, .. } = &action { package.clone() } else { None };
+    let ui_tree = matches!(&action, Action::UiTree(_));
+    let recent_app = matches!(&action, Action::RecentApp);
+    let typing = matches!(&action, Action::TypeText(_));
+    let (scope, protect_input) = if let Action::Screen { package, protect_input, .. } = &action {
+        (package.clone(), *protect_input)
+    } else if let Action::UiTree(package) = &action {
+        (package.clone(), false)
+    } else {
+        (None, false)
+    };
     let open_package = if let Action::OpenApp(package) = &action { Some(package.clone()) } else { None };
     let command = action.command()?;
     let mut session = take_session(&id)?;
@@ -21,7 +31,7 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     {
         (|| {
             if screenshot {
-                let first = observe_screen(&mut session, scope.as_deref(), &command);
+                let first = observe_screen(&mut session, scope.as_deref(), &command, protect_input);
                 if first.as_ref().is_ok_and(|output| output.partial)
                     || first.as_ref().is_err_and(|error| {
                         error.starts_with("secure write failed") || error.starts_with("secure read failed")
@@ -29,9 +39,17 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
                     })
                 {
                     session.reconnect_phone()?;
-                    return observe_screen(&mut session, scope.as_deref(), &command);
+                    return observe_screen(&mut session, scope.as_deref(), &command, protect_input);
                 }
                 return first;
+            }
+            if let Some(package) = &scope { ensure_foreground(&mut session, package)?; }
+            if typing {
+                if session.shell(&Action::UiTree(None).command()?).is_ok_and(|snapshot|
+                    password_field(&String::from_utf8_lossy(&snapshot.stdout), true))
+                {
+                    return Err("The password field is focused. Let the user enter the password directly in the app.".into());
+                }
             }
             let output = if let Some(package) = &open_package {
                 let resolution = session.shell(&format!("cmd package resolve-activity --brief --user current {package}"))?;
@@ -42,6 +60,7 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
                 if !output.partial && output.exit_code == Some(0) { ensure_foreground(&mut session, package)?; }
                 output
             } else { session.shell(&command)? };
+            if let Some(package) = &scope { ensure_foreground(&mut session, package)?; }
             Ok(output)
         })()
     } else {
@@ -65,11 +84,90 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     }
     let clipped = output.stdout.len() > UI_BYTES;
     let body = String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(UI_BYTES)]);
-    Ok(format!("{{\"output\":\"{}\",\"truncated\":{clipped}}}", esc(body.trim())))
+    let body = if ui_tree {
+        private_tree(&body)
+    } else if recent_app {
+        return Ok(match recent_package(&body) {
+            Some(package) => format!("{{\"package\":\"{}\"}}", esc(package)),
+            None => "{\"package\":null}".into(),
+        });
+    } else {
+        body.trim().to_owned()
+    };
+    Ok(format!("{{\"output\":\"{}\",\"truncated\":{clipped}}}", esc(&body)))
 }
 
-fn observe_screen(session: &mut super::Session, package: Option<&str>, command: &str) -> Result<super::CommandOutput, String> {
+fn password_field(xml: &str, focused_only: bool) -> bool {
+    xml.split('<').any(|node| {
+        node.strip_prefix("node ").and_then(|node| node.split_once('>')).is_some_and(|(attributes, _)|
+            attributes.contains(" password=\"true\"")
+                && (!focused_only || attributes.contains(" focused=\"true\"")))
+    })
+}
+
+fn private_tree(xml: &str) -> String {
+    let mut clean = String::with_capacity(xml.len());
+    for (index, element) in xml.split('<').enumerate() {
+        if index == 0 { clean.push_str(element); continue; }
+        let Some((node, tail)) = element.split_once('>') else { break; };
+        clean.push('<');
+        if node.starts_with("node ") && node.contains(" password=\"true\"") {
+            let mut attributes = node.to_owned();
+            for name in ["text", "content-desc"] {
+                let key = format!(" {name}=\"");
+                if let Some(start) = attributes.find(&key).map(|position| position + key.len()) {
+                    if let Some(end) = attributes[start..].find('"') {
+                        attributes.replace_range(start..start + end, "");
+                    }
+                }
+            }
+            clean.push_str(&attributes);
+        } else {
+            clean.push_str(node);
+        }
+        clean.push('>');
+        clean.push_str(tail);
+    }
+    clean
+}
+
+fn recent_package(activity: &str) -> Option<&str> {
+    activity.lines().filter(|line| line.trim_start().starts_with("* Task{") && line.contains(" type=standard "))
+        .filter_map(|line| {
+            let affinity = line.split_whitespace().find_map(|part| part.strip_prefix("A="))?;
+            affinity.split_once(':').map(|(_, package)| package)
+        })
+        .find(|package| !matches!(*package, "com.local.client" | "com.local.client.lab")
+            && validate_package(package).is_ok())
+}
+
+#[cfg(test)]
+#[test]
+fn phone_observations_preserve_controls_without_password_values() {
+    let xml = r#"<hierarchy><node text="Sign in" password="false" focused="false" /><node text="secret-text" content-desc="secret-description" password="true" focused="true" /><node text="incomplete-private-text""#;
+    assert!(password_field(xml, true));
+    let redacted = private_tree(xml);
+    assert!(redacted.contains("Sign in"));
+    assert!(redacted.contains("password=\"true\""));
+    assert!(!redacted.contains("secret-text"));
+    assert!(!redacted.contains("secret-description"));
+    assert!(!redacted.contains("incomplete-private-text"));
+}
+
+#[cfg(test)]
+#[test]
+fn recent_phone_app_skips_rllm_and_the_launcher() {
+    let tasks = "  * Task{x type=standard A=10115:com.local.client.lab U=0}\n  * Task{y type=home A=10001:com.android.launcher U=0}\n  * Task{z type=standard A=10301:com.acme.calendar U=0}";
+    assert_eq!(recent_package(tasks), Some("com.acme.calendar"));
+}
+
+fn observe_screen(session: &mut super::Session, package: Option<&str>, command: &str, protect_input: bool) -> Result<super::CommandOutput, String> {
     if let Some(package) = package { ensure_foreground(session, package)?; }
+    if protect_input && session.shell(&Action::UiTree(None).command()?).is_ok_and(|snapshot|
+        password_field(&String::from_utf8_lossy(&snapshot.stdout), false))
+    {
+        return Err("The current Android screen has a password field. Let the user enter the password directly, then continue using the new screen.".into());
+    }
     let output = session.phone_observation(command)?;
     if let Some(package) = package { ensure_foreground(session, package)?; }
     Ok(output)
@@ -96,8 +194,9 @@ enum Action {
     Info,
     Foreground,
     Apps,
-    UiTree,
-    Screen { package: Option<String>, settle_ms: u64 },
+    RecentApp,
+    UiTree(Option<String>),
+    Screen { package: Option<String>, settle_ms: u64, protect_input: bool },
     OpenApp(String),
     BrowserSearch { package: String, query: String },
     Tap(u64, u64),
@@ -112,12 +211,13 @@ impl Action {
             Self::Info => "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; wm size".into(),
             Self::Foreground => "dumpsys window | grep -m 4 -E 'mCurrentFocus|mFocusedApp'".into(),
             Self::Apps => "pm list packages -3".into(),
+            Self::RecentApp => format!("dumpsys activity activities | head -c {}", UI_BYTES + 1),
             Self::Screen { settle_ms: 0, .. } => "screencap -p".into(),
             Self::Screen { settle_ms, .. } => format!("sleep {}.{:03}; screencap -p", settle_ms / 1000, settle_ms % 1000),
-            Self::UiTree => {
+            Self::UiTree(_) => {
                 let suffix = hex_bytes(&adb_tls::random_bytes(12)?);
                 let path = format!("/data/local/tmp/rllm-ui-{suffix}.xml");
-                format!("trap 'rm -f {path}' EXIT; uiautomator dump {path} >/dev/null && head -c {limit} {path}", limit = UI_BYTES + 1)
+                format!("trap 'rm -f {path}' EXIT; uiautomator dump {path} >/dev/null && head -c {UI_CAPTURE_BYTES} {path}")
             }
             Self::OpenApp(package) => format!("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package}"),
             Self::BrowserSearch { package, query } => {
@@ -142,12 +242,22 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
         "info" => (&[], Action::Info),
         "foreground" => (&[], Action::Foreground),
         "apps" => (&[], Action::Apps),
-        "ui_tree" => (&[], Action::UiTree),
+        "recent_app" => (&[], Action::RecentApp),
+        "ui_tree" => {
+            let package = args.get("package").map(|_| required_str(args, "package")).transpose()?;
+            if let Some(package) = &package { validate_package(package)?; }
+            (&["package"], Action::UiTree(package))
+        }
         "screen" => {
             let package = args.get("package").map(|_| required_str(args, "package")).transpose()?;
             if let Some(package) = &package { validate_package(package)?; }
             let settle_ms = if args.contains_key("settle_ms") { number(args, "settle_ms", 0, 1500)? } else { 0 };
-            (&["package", "settle_ms"], Action::Screen { package, settle_ms })
+            let protect_input = match args.get("protect_input") {
+                None | Some(Json::Bool(false)) => false,
+                Some(Json::Bool(true)) => true,
+                _ => return Err("protect_input must be boolean".into()),
+            };
+            (&["package", "settle_ms", "protect_input"], Action::Screen { package, settle_ms, protect_input })
         }
         "open_app" => {
             let package = required_str(args, "package")?;

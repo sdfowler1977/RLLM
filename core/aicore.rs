@@ -245,9 +245,9 @@ pub fn declare_phone_tools(body: &mut Json, available: &[String]) -> Result<()> 
     declare("device_phone", "Operate the connected phone. For a search in Chrome use browser_search and query. Use the phone UI for installed apps.",
         &[
             ("session", "string", "Session returned by device_shell_connect"),
-            ("action", "string", "Choose browser_search, open_app, apps, info, foreground, ui_tree, screen, tap, swipe, press, or type_text"),
+            ("action", "string", "Choose browser_search, open_app, apps, info, foreground, recent_app, ui_tree, screen, tap, swipe, press, or type_text"),
             ("query", "string", "Plain search terms for browser_search"),
-            ("package", "string", "Android package for open_app, screen, or browser_search. Browser search defaults to Chrome."),
+            ("package", "string", "Android package for open_app, ui_tree, screen, or browser_search. Browser search defaults to Chrome."),
             ("text", "string", "Text for type_text"),
             ("key", "string", "Key for press, such as enter or back"),
             ("x", "integer", "Horizontal position for tap or swipe"),
