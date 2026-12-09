@@ -648,7 +648,15 @@ fn builtin_skill_instructions(skill: &builtin_skills::Skill) -> String {
         skill.instructions)
 }
 
-pub(super) const PHONE_TASK: &str = "This request concerns the phone or a real app on it. Use the phone tools to act on that device. For this Android phone, connect with no arguments. For a different phone, use its known Tailscale or network address and Wireless debugging port. Use the returned session for device_phone. For a search in Chrome, use action browser_search with the user's plain search terms as query. For other apps, inspect the installed apps and use their visible controls and existing sign-in. Check the result in the phone UI. Ask only for an essential setup step or missing task detail you cannot determine.";
+pub(super) const PHONE_TASK: &str = "This request concerns the phone or a real app on it. Use the phone tools to act on that device. For this Android phone, connect with no arguments. For a different phone, use its known Tailscale or network address and Wireless debugging port. Use the returned session for device_phone. For a search in Chrome, use action browser_search with the user's plain search terms as query. For other apps, inspect the installed apps and use their visible controls and existing sign-in. If Android exposes only a canvas or a game view, request device_phone action screen with the active app's package, then use the actual attached image and its coordinates. Recheck the result after acting. Continue until the user's requested outcome has been observed or the available tools identify a concrete blocker.";
+
+pub(super) fn polytopia_skill(st: &Json) -> String {
+    array(st, "skills").iter().rev()
+        .find(|skill| text(skill, "name").eq_ignore_ascii_case("Polytopia single player"))
+        .map(|skill| text(skill, "instructions"))
+        .filter(|instructions| !instructions.trim().is_empty())
+        .unwrap_or_else(|| builtin_skills::POLYTOPIA.to_owned())
+}
 
 pub(super) fn add_custom_skill(st: &mut Json, record: Json) -> Result<()> {
     save_item(st, "skills", usize::MAX, record).map(|_| ())
@@ -1367,7 +1375,7 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   ("device_shell_status","device_shell_status(session) reports the current device session."),
   ("device_shell_command","device_shell_command(session,command) runs one command in an open device session."),
   (skill_library::TOOL,skill_library::REFERENCE),
-  ("device_phone","device_phone(session,action) operates the paired phone with root disabled. For a search the user wants in Chrome on the phone, use browser_search with plain query text. It opens the results in Chrome, or in the browser package supplied as package. open_app requires package. Actions info, foreground, apps, and ui_tree take only the session. tap needs x and y. swipe needs x, y, to_x, to_y and duration_ms. press needs key: back, home, enter, tab, up, down, left or right. type_text needs printable ASCII text. For app tasks use this tool and inspect the visible screen after a change."),
+  ("device_phone","device_phone(session,action) operates the paired phone with root disabled. screen delivers a current image to the model and accepts the foreground app's package. Use screen for games and other canvases. For a search in Chrome, browser_search takes plain query text and accepts an optional browser package. open_app requires package. Actions info, foreground, apps, and ui_tree take only the session. tap needs x and y. swipe needs x, y, to_x, to_y and duration_ms. press needs key: back, home, enter, tab, up, down, left or right. type_text needs printable ASCII text. Inspect the screen after changing it."),
   ("device_shell_list","device_shell_list(session,path) lists one device directory through the open session."),
   ("device_shell_stat","device_shell_stat(session,path) reports one device file through the open session."),
   ("device_shell_read","device_shell_read(session,path) reads one device file through the open session."),

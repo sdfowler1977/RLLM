@@ -45,13 +45,13 @@ fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
         || word.strip_prefix("flip").is_some_and(|suffix|
             !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())))
         || parts.windows(2).any(|pair| matches!(pair, ["android", "device"] | ["wireless", "debugging"]));
-    let app = parts.iter().any(|word| matches!(*word, "chrome" | "browser" | "calendar" | "notepad" | "notes" | "app"));
+    let app = parts.iter().any(|word| matches!(*word, "chrome" | "browser" | "calendar" | "notepad" | "notes" | "app" | "game" | "polytopia"));
     let action = parts.iter().any(|word| matches!(*word,
         "connect" | "open" | "use" | "check" | "test" | "diagnose" | "debug" | "troubleshoot" |
-        "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch"));
+        "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch" | "play"));
     action && ((target && app) || (target && parts.iter().any(|word|
         matches!(*word, "connect" | "check" | "diagnose" | "debug" | "troubleshoot"))) ||
-        (on_android && app && (parts.contains(&"chrome") ||
+        (on_android && app && (parts.contains(&"chrome") || parts.contains(&"polytopia") ||
             parts.windows(2).any(|pair| matches!(pair, ["my", "browser" | "calendar" | "notepad" | "notes"])) ||
             parts.windows(3).any(|phrase| phrase == ["my", "google", "calendar"]))))
 }
@@ -146,10 +146,14 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  else if selected==Mode::Adaptive&&!phone{classify(prompt,attachments)}else{selected};
  let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&rea_question(&parts);
  put(st,"answer_turn",obj(vec![("chat",get(st,"active").clone()),("source",get(get(st,"harness_native_source"),"id").clone()),
-  ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone))]));
+  ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
+  ("polytopia",Bool(phone&&parts.contains(&"polytopia")&&parts.contains(&"play")))]));
 }
 pub(super) fn uses_phone_app(st:&Json)->bool{
  boolean(bound_turn(st),"phone_app")
+}
+pub(super) fn plays_polytopia(st:&Json)->bool{
+ boolean(bound_turn(st),"polytopia")
 }
 pub(super) fn take_phone_reply_recovery(st: &mut Json) -> bool {
     let turn = bound_turn(st);

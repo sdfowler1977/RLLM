@@ -55,7 +55,7 @@ fn requested_binding(st:&Json)->(String,String){
 fn role(st:&Json)->String{let (r,s)=requested_binding(st);role_binding_label(&r,&s)}
 pub(super) fn readonly(t:&str,a:&Json)->bool{
  if t==skill_library::TOOL {return skill_library::read_only(a);}
- if t=="device_phone" {return matches!(text(a,"action").as_str(),"info"|"foreground"|"apps"|"ui_tree");}
+ if t=="device_phone" {return matches!(text(a,"action").as_str(),"info"|"foreground"|"apps"|"ui_tree"|"screen");}
  ["list","read","search","inspect","compare","web_search","phone_list","phone_read","phone_stat","phone_search","drive_list","drive_read","script_check","observation","observations","import","device_shell_status","device_shell_list","device_shell_stat","device_shell_read"].contains(&t)||t=="hypotheses"||t=="experiments"||(t=="web_read"&&get(a,"capture")==&Null)
 }
 pub(super) fn phone_folder_tool(tool:&str)->bool{matches!(tool,"phone_stat"|"phone_search"|"phone_create"|"phone_create_file"|"phone_write"|"phone_update"|"phone_mkdir"|"phone_create_folder"|"phone_rename"|"phone_move"|"phone_copy")}

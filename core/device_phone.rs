@@ -11,12 +11,19 @@ pub fn validate(arguments: &str) -> Result<(), String> {
 
 pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     let (id, action) = request(args)?;
+    let screenshot = matches!(&action, Action::Screen(_));
+    let scope = if let Action::Screen(package) = &action { package.clone() } else { None };
     let command = action.command()?;
     let mut session = take_session(&id)?;
     let status = session.status();
     let result = if status.secure && status.identity_confirmed && status.command_tier == "shell"
     {
-        session.shell(&command)
+        (|| {
+            if let Some(package) = &scope { ensure_foreground(&mut session, package)?; }
+            let output = session.shell(&command)?;
+            if let Some(package) = &scope { ensure_foreground(&mut session, package)?; }
+            Ok(output)
+        })()
     } else {
         Err("Open a paired, identity-confirmed wireless debugging session with root disabled".into())
     };
@@ -30,9 +37,26 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
         let detail: String = detail.trim().chars().take(256).collect();
         return Err(format!("Android operation failed ({:?}) {detail}", output.exit_code));
     }
+    if screenshot {
+        if output.stdout.len() > 2 * 1024 * 1024 || !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("Android did not return a PNG screen image within the 2 MiB attachment limit".into());
+        }
+        return Ok(format!("{{\"screen_png\":\"{}\",\"bytes\":{}}}", adb_tls::b64(&output.stdout), output.stdout.len()));
+    }
     let clipped = output.stdout.len() > UI_BYTES;
     let body = String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(UI_BYTES)]);
     Ok(format!("{{\"output\":\"{}\",\"truncated\":{clipped}}}", esc(body.trim())))
+}
+
+fn ensure_foreground(session: &mut super::Session, package: &str) -> Result<(), String> {
+    let foreground = session.shell("dumpsys activity activities | grep -m 1 topResumedActivity")?;
+    let name = format!("{package}/");
+    if !foreground.partial && foreground.exit_code == Some(0)
+        && String::from_utf8_lossy(&foreground.stdout).split_whitespace().any(|field| field.starts_with(&name))
+    {
+        return Ok(());
+    }
+    Err("The requested Android app is not in the foreground. Bring that app into view before capturing.".into())
 }
 
 enum Action {
@@ -40,6 +64,7 @@ enum Action {
     Foreground,
     Apps,
     UiTree,
+    Screen(Option<String>),
     OpenApp(String),
     BrowserSearch { package: String, query: String },
     Tap(u64, u64),
@@ -54,6 +79,7 @@ impl Action {
             Self::Info => "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; wm size".into(),
             Self::Foreground => "dumpsys window | grep -m 4 -E 'mCurrentFocus|mFocusedApp'".into(),
             Self::Apps => "pm list packages -3".into(),
+            Self::Screen(_) => "screencap -p".into(),
             Self::UiTree => {
                 let suffix = hex_bytes(&adb_tls::random_bytes(12)?);
                 let path = format!("/data/local/tmp/rllm-ui-{suffix}.xml");
@@ -83,6 +109,11 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
         "foreground" => (&[], Action::Foreground),
         "apps" => (&[], Action::Apps),
         "ui_tree" => (&[], Action::UiTree),
+        "screen" => {
+            let package = args.get("package").map(|_| required_str(args, "package")).transpose()?;
+            if let Some(package) = &package { validate_package(package)?; }
+            (&["package"], Action::Screen(package))
+        }
         "open_app" => {
             let package = required_str(args, "package")?;
             validate_package(&package)?;
@@ -187,6 +218,7 @@ mod tests {
             (r#"{"session":"phone","action":"press","key":"back"}"#, "input keyevent KEYCODE_BACK"),
             (r#"{"session":"phone","action":"type_text","text":"one two's; $HOME"}"#, "input text 'one%stwo'\\''s;%s$HOME'"),
             (r#"{"session":"phone","action":"browser_search","query":"My café's GPU & price"}"#, "am start -W -a android.intent.action.VIEW -d 'https://www.google.com/search?q=My+caf%C3%A9%27s+GPU+%26+price' -p com.android.chrome"),
+            (r#"{"session":"phone","action":"screen","package":"air.com.midjiwan.polytopia"}"#, "screencap -p"),
         ] {
             let args = parse_object(input).unwrap();
             assert_eq!(request(&args).unwrap().1.command().unwrap(), command);
@@ -204,6 +236,7 @@ mod tests {
             r#"{"session":"phone","action":"press","key":"power"}"#,
             r#"{"session":"phone","action":"type_text","text":"reserved%s"}"#,
             r#"{"session":"phone","action":"browser_search","query":"GPU","package":"com.android.chrome;id"}"#,
+            r#"{"session":"phone","action":"screen","package":"air.com.midjiwan.polytopia;id"}"#,
         ] {
             assert!(validate(input).is_err(), "accepted {input}");
         }
