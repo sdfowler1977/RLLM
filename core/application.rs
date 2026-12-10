@@ -1739,6 +1739,12 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
                 format!("{}\n{}", harness::PHONE_TASK, harness::game_skill(st))
             } else { format!("{}\n{}", harness::PHONE_TASK, harness::phone_assistance_skill()) };
             guidance.push_str("\nWhen an action or observation remains, call the next tool. After verifying the requested outcome or identifying a concrete blocker, give the user the result and end with a line that is exactly TASK_COMPLETE.");
+            let observations = number(get(st, "answer_turn"), "phone_observations_since_input");
+            if observations > 1 {
+                guidance.push_str(&format!(
+                    "\nThe phone has returned {observations} observations since the last app input. Compare the latest observation with the change you expected. If waiting has not revealed that change, choose a different available action based on the latest state. If a visual target is unclear, use an available accessibility observation, pan to inspect a different part of the app, or choose a clearly visible alternative that advances the task."
+                ));
+            }
             if answer_mode::plays_polytopia(st) && !text(get(st, "answer_turn"), "phone_app_session").is_empty()
                 && text(get(st, "answer_turn"), "phone_app_package").is_empty()
             {
@@ -2619,12 +2625,38 @@ fn completed_tool_with_source(st:&mut Json,output:&str,index:Option<usize>,sourc
         Ok(Null)
     }
 }
+fn record_phone_observation(turn: &mut Json, action: &str) {
+    let count = match action {
+        "screen" | "ui_tree" => number(turn, "phone_observations_since_input").saturating_add(1),
+        "open_app" | "tap" | "swipe" | "type_text" | "press" => 0,
+        _ => return,
+    };
+    put(turn, "phone_observations_since_input", Num(count.to_string()));
+}
+
+#[cfg(test)]
+#[test]
+fn tracks_repeated_observation_and_resets_on_app_input() {
+    let mut turn = obj(vec![]);
+    record_phone_observation(&mut turn, "screen");
+    record_phone_observation(&mut turn, "ui_tree");
+    record_phone_observation(&mut turn, "info");
+    assert_eq!(number(&turn, "phone_observations_since_input"), 2);
+    record_phone_observation(&mut turn, "tap");
+    record_phone_observation(&mut turn, "screen");
+    assert_eq!(number(&turn, "phone_observations_since_input"), 1);
+}
+
 fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Option<Json>> {
     if !answer_mode::uses_phone_app(st) || !harness::can_request_operations(st) {
         return Ok(None);
     }
     let mut turn = get(st, "answer_turn").clone();
     let args = get(pending, "args");
+    if text(pending, "tool") == "device_phone" && phone_capture_session(st, args) {
+        record_phone_observation(&mut turn, &text(args, "action"));
+        put(st, "answer_turn", turn.clone());
+    }
     let playing = answer_mode::plays_phone_game(st);
     let observation = if playing { "screen" } else { "ui_tree" };
     let (session, action, package) = match text(pending, "tool").as_str() {
