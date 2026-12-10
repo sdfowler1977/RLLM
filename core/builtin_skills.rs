@@ -12,6 +12,7 @@ pub(super) const ASSIST_IN_APP: &str = concat!(
     "After a normal action verify the changed screen, and continue until the goal is reached or you can describe a concrete blocker. ",
     "For a repeated, difficult, or app-specific workflow, load a relevant saved skill if available. ",
     "Once the steps and outcome have been observed, create or revise a skill with the app, stable control labels, the verified steps, and how to recognize success. ",
+    "Resolve positions from the current screen or accessibility bounds each time so the skill works with different layouts and display sizes. ",
     "Keep personal content, account details, and screenshots out of the skill. Use the skill library review record when sharing an improvement.",
 );
 

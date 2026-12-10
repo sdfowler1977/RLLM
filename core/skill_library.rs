@@ -50,8 +50,22 @@ pub(super) fn read_only(args: &Json) -> bool {
     matches!(text(args, "action").as_str(), "search" | "load" | "review")
 }
 
-pub(super) fn requires_review(proposal: &Json) -> bool {
+pub(super) fn save_request(proposal: &Json) -> bool {
     text(proposal, "tool") == TOOL && text(get(proposal, "args"), "action") == "save"
+}
+
+#[cfg(test)]
+#[test]
+fn local_skill_creation_respects_the_selected_permission_mode() {
+    let proposal = obj(vec![("tool", s(TOOL)), ("args", obj(vec![
+        ("action", s("save")), ("name", s("Calculator workflow")),
+        ("when", s("When using a calculator app")), ("instructions", s("Read its controls and verify the result.")),
+    ]))]);
+    assert!(save_request(&proposal));
+    let mut state = obj(vec![("permission_mode", s("yolo"))]);
+    assert!(permissions::stands_down(&state, &proposal));
+    put(&mut state, "permission_mode", s("review"));
+    assert!(!permissions::stands_down(&state, &proposal));
 }
 
 pub(super) fn check(st: &Json, args: &Json) -> Result<()> {
