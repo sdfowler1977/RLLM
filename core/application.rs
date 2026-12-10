@@ -1865,7 +1865,8 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         hosted_budget(&p,&body,crate::generation::content_bytes(&messages)?)?;
     }
     let body_snapshot=body.clone();
-    let streaming=!boolean(st,"consult_plain") && !boolean(st,"parallel_lane") && !hosted && !evidence_only && !improvement::evaluating(st) && ["local","chat","messages","content"].contains(&protocol.as_str()) && get(&p,"stream")!=&Bool(false) && text(&p,"stream")!="false";
+    let buffered_phone_reply = phone_app && boolean(get(st, "answer_turn"), "buffered_phone_reply");
+    let streaming=!buffered_phone_reply && !boolean(st,"consult_plain") && !boolean(st,"parallel_lane") && !hosted && !evidence_only && !improvement::evaluating(st) && ["local","chat","messages","content"].contains(&protocol.as_str()) && get(&p,"stream")!=&Bool(false) && text(&p,"stream")!="false";
     if streaming && protocol!="content" {put(&mut body,"stream",Bool(true));}
     let body=body.string();
     let authentication = super::provider::authorization(&p)?;
@@ -1896,6 +1897,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     if desktop_task && tool_format::proposal_phase(st) { put(&mut effect, "desktop_task_text", Bool(true)); }
     put(&mut effect,"stream",Bool(streaming));
     put(&mut effect,"stream_protocol",s(&protocol));
+    put(st, "request_streaming", Bool(streaming));
     put(st,"stream_text",Null);
     put(st, "request_index", Num(index.to_string()));
     put(st, "request_model", s(&text(&p,"model")));
@@ -4734,6 +4736,11 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     harness::finish_attempt(&mut st, inputs, "error");
                     put(&mut st, "stream_text", Null);
                     put(&mut st, "model_expected", Null);
+                    if boolean(&callback_original, "request_streaming") {
+                        let mut turn = get(&st, "answer_turn").clone();
+                        put(&mut turn, "buffered_phone_reply", Bool(true));
+                        put(&mut st, "answer_turn", turn);
+                    }
                     append_operation_result(&mut st, "The model connection stopped before a complete reply. Continue from the latest confirmed phone state; the previous phone action will not be repeated.")?;
                     effect = match refresh_phone_task(&mut st)? {
                         Some(observation) => observation,
