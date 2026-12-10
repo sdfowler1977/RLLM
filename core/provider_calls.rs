@@ -31,6 +31,13 @@ fn canonical_proposal(name: &str, args: &Json) -> Result<Json> {
         let tool=field(args,"tool")?;if tool=="workspace"{return Err("Nested workspace proposals are invalid".into());}
         return canonical_proposal(tool,&parse(field(args,"arguments_json")?)?);
     }
+    if name == "skill_library" && matches!(args, Obj(fields)
+        if fields.len() == 1 && fields.get("query").is_some_and(|query| query.text().is_ok()))
+    {
+        return Ok(obj(vec![("tool", s(name)), ("args", obj(vec![
+            ("action", s("search")), ("query", value(args, "query").clone()),
+        ]))]));
+    }
     Ok(obj(vec![("tool", s(name)), ("args", args.clone())]))
 }
 fn args(v: &Json, encoded: bool) -> Result<Json> {
@@ -121,6 +128,28 @@ fn chat_function(name: &str, description: &str, parameters: Json) -> Json {
         ("type", s("function")),
         ("function", obj(vec![("name", s(name)), ("description", s(description)), ("parameters", parameters)])),
     ])
+}
+
+pub(super) fn declare_phone_chat(body: &mut Json, protocol: &str, tools: &[String]) -> Result<()> {
+    if !matches!(protocol, "chat" | "local") {
+        return declare(body, protocol, tools);
+    }
+    let direct = ["device_phone", "skill_library"];
+    let workspace = tools.iter().filter(|tool| !direct.contains(&tool.as_str())).cloned().collect::<Vec<_>>();
+    declare(body, protocol, &workspace)?;
+    let mut declarations = value(body, "tools").array().cloned().unwrap_or_default();
+    let has = |name: &str| tools.iter().any(|tool| tool == name);
+    if has("device_phone") {
+        let schema = parse(r#"{"type":"object","additionalProperties":false,"required":["session","action"],"properties":{"session":{"type":"string"},"action":{"type":"string","enum":["info","foreground","apps","recent_app","ui_tree","screen","open_app","zoom","browser_search","tap","long_press","swipe","press","type_text"]},"package":{"type":"string"},"direction":{"type":"string","enum":["in","out"]},"query":{"type":"string"},"coordinates":{"type":"string","enum":["image"]},"x":{"type":"integer"},"y":{"type":"integer"},"to_x":{"type":"integer"},"to_y":{"type":"integer"},"duration_ms":{"type":"integer"},"settle_ms":{"type":"integer"},"key":{"type":"string"},"text":{"type":"string"}}}"#)?;
+        declarations.push(chat_function("device_phone", "Read or operate the paired Android app. Pass the session and action directly. Add package for open_app, x and y for tap, or text for type_text. Zoom uses package and direction in or out. Use the observed controls and verify the changed screen.", schema));
+    }
+    if has("skill_library") {
+        let schema = parse(r#"{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["search","load","save","revise","review"]},"query":{"type":"string"},"name":{"type":"string"},"when":{"type":"string"},"instructions":{"type":"string"},"evidence":{"type":"string"},"base_revision":{"type":"integer"}}}"#)?;
+        declarations.push(chat_function("skill_library", "Search, load, or revise a reusable workflow. Pass action directly. Use action search with query, load or review with name, and save or revise with the workflow fields.", schema));
+    }
+    let Obj(fields) = body else { return Err("Invalid phone model request".into()); };
+    if !declarations.is_empty() { fields.insert("tools".into(), Arr(declarations)); }
+    Ok(())
 }
 
 pub(super) fn declare_task_chat(body: &mut Json, tools: &[String], shell: bool) -> Result<()> {

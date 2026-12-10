@@ -39,6 +39,72 @@ pub(super) fn save(st:&mut Json,key:&str)->Result<()>{
 }
 
 fn words(prompt:&str)->Vec<&str>{prompt.split(|c:char|!c.is_alphanumeric()).filter(|part|!part.is_empty()).collect()}
+
+fn names_phone(parts: &[&str]) -> bool {
+    parts.iter().any(|word| matches!(*word, "phone" | "flip" | "tailscale")
+        || word.strip_prefix("flip").is_some_and(|suffix|
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())))
+        || parts.windows(2).any(|pair| matches!(pair, ["android", "device"] | ["wireless", "debugging"]))
+}
+
+fn requested_command<'a>(parts: &'a [&'a str]) -> &'a [&'a str] {
+    let mut parts = parts;
+    loop {
+        parts = match parts {
+            ["please" | "hey", rest @ ..] => rest,
+            ["i" | "we", "want" | "need", "you", "to", rest @ ..] |
+            ["want" | "need", "you", "to", rest @ ..] |
+            ["i", "would", "like", "you", "to", rest @ ..] |
+            ["can" | "could" | "would" | "will", "you", rest @ ..] => rest,
+            _ => return parts,
+        };
+    }
+}
+
+fn phone_game_request(parts: &[&str], on_android: bool) -> bool {
+    let command = requested_command(parts);
+    if command.first().is_some_and(|word| matches!(*word, "how" | "what" | "why" | "when" | "where" | "who")) {
+        return false;
+    }
+    let match_words = parts.iter().any(|word| matches!(*word, "game" | "match" | "polytopia" | "singleplayer"));
+    let turn_action = match_words
+        && (parts.contains(&"polytopia") || parts.iter().any(|word| matches!(*word, "saved" | "current")))
+        && parts.iter().any(|word| matches!(*word, "continue" | "train" | "recruit" | "upgrade" | "spend" | "zoom" | "move" | "build"));
+    let play = parts.contains(&"play") || turn_action
+        || match_words && parts.iter().any(|word| matches!(*word, "resume" | "finish" | "win"));
+    let audio_or_video = parts.iter().any(|word| matches!(*word, "song" | "music" | "playlist" | "podcast" | "video" | "movie"));
+    let launch_and_play = matches!(command, ["open" | "launch" | "start", _, ..])
+        && command.windows(2).any(|part| part == ["and", "play"]);
+    let play_named = matches!(command, ["play", _, ..]);
+    let other_target = parts.iter().any(|word| matches!(*word, "desktop" | "computer" | "laptop" | "file" | "folder" | "url" | "link"));
+    play && (names_phone(parts) || on_android && !other_target && (match_words || launch_and_play || play_named))
+        && (match_words || !audio_or_video)
+}
+
+fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
+    let target = names_phone(parts);
+    let command = requested_command(parts);
+    let launch = matches!(command, ["open" | "launch", _, ..]);
+    let on_phone = parts.windows(3).any(|phrase|
+        matches!(phrase, ["on" | "in", "this" | "my" | "the", "phone" | "flip"]));
+    let desktop_target = parts.iter().any(|word| matches!(*word, "desktop" | "computer" | "laptop" | "file" | "folder" | "url" | "link"));
+    let visible_screen = parts.windows(3).any(|phrase|
+        matches!(phrase, ["on", "the" | "my" | "this", "screen"]));
+    let app = parts.iter().any(|word| matches!(*word, "chrome" | "browser" | "calendar" | "notepad" | "notes" | "app" | "screen" | "game" | "polytopia"));
+    let action = parts.iter().any(|word| matches!(*word,
+        "connect" | "open" | "use" | "check" | "test" | "diagnose" | "debug" | "troubleshoot" |
+        "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch" | "play" |
+        "read" | "explain" | "understand" | "see" | "say" | "help" | "access" | "sign" | "log"));
+    phone_game_request(parts, on_android)
+        || launch && (on_phone || (target || on_android) && !desktop_target)
+        || on_android && visible_screen && matches!(command.first().copied(), Some("what" | "read" | "explain" | "help" | "tell"))
+        || action && (on_phone || (target && app) || (target && parts.iter().any(|word|
+        matches!(*word, "connect" | "check" | "diagnose" | "debug" | "troubleshoot"))) ||
+        (on_android && app && (parts.contains(&"chrome") || parts.contains(&"polytopia") ||
+            parts.windows(2).any(|pair| matches!(pair, ["my", "browser" | "calendar" | "notepad" | "notes" | "screen" | "app"])) ||
+            (parts.contains(&"app") && parts.iter().any(|word| matches!(*word, "open" | "sign" | "log" | "access"))) ||
+            parts.windows(3).any(|phrase| phrase == ["my", "google", "calendar"]))))
+}
 fn clock_kind(parts:&[&str])->Option<bool>{
  let parts=parts.strip_prefix(&["please"]).unwrap_or(parts);
  let parts=parts.strip_suffix(&["please"]).unwrap_or(parts);
@@ -122,13 +188,44 @@ pub(super) fn current(st:&Json)->Mode{
 }
 pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  let selected=preference(st);
- let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
- else if selected==Mode::Adaptive{classify(prompt,attachments)}else{selected};
  let lower=prompt.to_lowercase();
  let parts=words(&lower);
+ let phone=matches!(selected,Mode::Adaptive|Mode::Investigate)
+     && phone_app_request(&parts,cfg!(target_os="android"));
+ let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
+ else if selected==Mode::Adaptive&&!phone{classify(prompt,attachments)}else{selected};
  let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&rea_question(&parts);
  put(st,"answer_turn",obj(vec![("chat",get(st,"active").clone()),("source",get(get(st,"harness_native_source"),"id").clone()),
-  ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea))]));
+  ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
+  ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
+  ("polytopia",Bool(parts.contains(&"polytopia"))),
+  ("this_phone",Bool(parts.windows(3).any(|phrase|phrase==["on","this","phone"]) || !names_phone(&parts)))]));
+}
+pub(super) fn uses_phone_app(st:&Json)->bool{
+ boolean(bound_turn(st),"phone_app")
+}
+pub(super) fn uses_this_phone_app(st:&Json)->bool{
+ cfg!(target_os="android") && uses_phone_app(st) && boolean(bound_turn(st),"this_phone")
+}
+pub(super) fn plays_polytopia(st:&Json)->bool{
+ plays_phone_game(st) && boolean(bound_turn(st),"polytopia")
+}
+pub(super) fn plays_phone_game(st:&Json)->bool{
+ boolean(bound_turn(st),"play_game")
+}
+pub(super) fn take_phone_reply_recovery(st: &mut Json) -> bool {
+    let turn = bound_turn(st);
+    if !boolean(turn, "phone_app") {
+        return false;
+    }
+    let mut turn = turn.clone();
+    let step = number(st, "steps");
+    if get(&turn, "phone_recovery_step") != &Null && number(&turn, "phone_recovery_step") == step {
+        return false;
+    }
+    put(&mut turn, "phone_recovery_step", Num(step.to_string()));
+    put(st, "answer_turn", turn);
+    true
 }
 pub(super) fn uses_rea(st:&Json)->bool{
  get(st,"task_run")==&Null&&boolean(bound_turn(st),"rea")
@@ -246,9 +343,91 @@ pub(super) fn project_lightweight(st:&Json,messages:&mut Vec<Json>){
  }
 }
 pub(super) fn permits(st:&Json,tool:&str,args:&Json)->bool{
+ if plays_phone_game(st) {
+  return matches!(tool, "device_shell_connect" | "device_shell_status" | "device_shell_close"
+      | "device_phone" | "web_search" | "web_read" | "skill_library" | "hypotheses" | "observations");
+ }
  match current(st){
   Mode::Direct=>false,
   Mode::Lookup=>tool=="web_search"||(tool=="web_read"&&get(args,"capture")==&Null&&page_program::enabled(args)==Ok(false)),
   _=>true,
  }
+}
+
+#[cfg(test)]
+mod phone_request_tests {
+    use super::*;
+
+    #[test]
+    fn natural_app_requests_keep_phone_tools_available() {
+        for (prompt, on_android) in [
+            ("on this phone please open chrome and look up the price", true),
+            ("test my browser and find out why this is failing", true),
+            ("write this down in my notepad", true),
+            ("enter this onto my google calendar", true),
+            ("what does my screen say", true),
+            ("what is on the screen", true),
+            ("open calculator", true),
+            ("launch the weather program on this phone", false),
+            ("open the camera on my flip7", false),
+            ("help me use the calculator on this phone", true),
+            ("help me log into the banking app", true),
+            ("add this date to the calendar on my phone", false),
+            ("open chrome on the flip7 and search for the price", false),
+            ("connect to my android device over wireless debugging", false),
+        ] {
+            assert!(phone_app_request(&words(prompt), on_android), "{prompt}");
+        }
+        assert!(!phone_app_request(&words("look up a price for this gpu"), true));
+        assert!(!phone_app_request(&words("test chrome on this computer"), false));
+        assert!(!phone_app_request(&words("open the file"), true));
+        for prompt in ["want you to open and play brotato", "please could you launch and play quartz garden", "i want you to please open unfamiliar app"] {
+            assert!(phone_app_request(&words(prompt), true), "{prompt}");
+        }
+        assert!(phone_game_request(&words("want you to open and play brotato"), true));
+        assert!(phone_game_request(&words("play quartz garden"), true));
+        assert!(!phone_game_request(&words("please open and play a movie"), true));
+        assert!(!phone_app_request(&words("want you to open and play quartz garden on my computer"), true));
+        assert!(!phone_app_request(&words("open the calendar on my computer"), true));
+        assert!(!phone_app_request(&words("debug the android app build"), false));
+        assert!(phone_game_request(&words("play chess on this phone"), true));
+        assert!(phone_game_request(&words("finish the settlers game on my flip7"), false));
+        assert!(!phone_game_request(&words("how do you play polytopia on this phone"), true));
+        let economy = words("in my saved polytopia match train one useful unit and build one improvement");
+        assert!(phone_game_request(&economy, true));
+        assert!(phone_app_request(&economy, true));
+        assert!(!phone_app_request(&economy, false));
+        assert!(!phone_game_request(&words("build a new game on my phone"), true));
+        assert!(!phone_game_request(&words("how do i train soldiers in polytopia"), true));
+        assert!(!phone_game_request(&words("play a jazz playlist on this phone"), true));
+
+        let mut state = obj(vec![
+            ("active", Num("0".into())),
+            ("harness_native_source", obj(vec![("id", s("user-turn")), ("chat", Num("0".into()))])),
+        ]);
+        capture(&mut state, "Quickly look up this price in Chrome on my Flip7", &Null, false);
+        assert!(uses_phone_app(&state));
+        assert!(permits(&state, "device_phone", &Null));
+        assert!(take_phone_reply_recovery(&mut state));
+        assert!(!take_phone_reply_recovery(&mut state));
+        put(&mut state, "steps", Num("1".into()));
+        assert!(take_phone_reply_recovery(&mut state));
+        put(&mut state, "steps", Num("0".into()));
+        capture(&mut state, "Play Polytopia on this phone and finish the match", &Null, false);
+        assert!(plays_polytopia(&state));
+        assert!(permits(&state, "device_phone", &Null));
+        assert!(permits(&state, "web_read", &Null));
+        assert!(!permits(&state, "device_shell_command", &Null));
+        assert!(take_phone_reply_recovery(&mut state));
+        assert!(!take_phone_reply_recovery(&mut state));
+        put(&mut state, "steps", Num("1".into()));
+        assert!(take_phone_reply_recovery(&mut state));
+        capture(&mut state, "Play chess on this phone", &Null, false);
+        assert!(plays_phone_game(&state));
+        assert!(!plays_polytopia(&state));
+        assert!(permits(&state, "hypotheses", &Null));
+        capture(&mut state, "Quick lookup of the current price", &Null, false);
+        assert!(!uses_phone_app(&state));
+        assert!(!permits(&state, "device_phone", &Null));
+    }
 }

@@ -411,16 +411,33 @@ fn gf8(mut left: u8, mut right: u8) -> u8 {
     product
 }
 
-fn aes_encrypt_block(key: &[u8], block: &[u8; 16]) -> Result<[u8; 16], String> {
+fn aes_round_keys(key: &[u8]) -> Result<Vec<u8>, String> {
     if !matches!(key.len(), 16 | 24 | 32) {
         return Err("cipher key length is not supported".into());
     }
-    let expanded = expand_key(key);
-    let rounds = match key.len() {
-        16 => 10,
-        24 => 12,
-        _ => 14,
-    };
+    Ok(expand_key(key))
+}
+
+#[cfg(test)]
+fn aes_encrypt_block(key: &[u8], block: &[u8; 16]) -> Result<[u8; 16], String> {
+    Ok(aes_encrypt_expanded(&aes_round_keys(key)?, block))
+}
+
+fn aes_encrypt_expanded(expanded: &[u8], block: &[u8; 16]) -> [u8; 16] {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("aes") {
+        // The expanded key consists of complete AES rounds.
+        return unsafe { aes_encrypt_arm(expanded, block) };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("aes") {
+        return unsafe { aes_encrypt_x86(expanded, block) };
+    }
+    aes_encrypt_portable(expanded, block)
+}
+
+fn aes_encrypt_portable(expanded: &[u8], block: &[u8; 16]) -> [u8; 16] {
+    let rounds = expanded.len() / 16 - 1;
     let mut state = *block;
     add_round(&mut state, &expanded[..16]);
     for round in 1..rounds {
@@ -432,7 +449,41 @@ fn aes_encrypt_block(key: &[u8], block: &[u8; 16]) -> Result<[u8; 16], String> {
     sub_bytes(&mut state);
     shift_rows(&mut state);
     add_round(&mut state, &expanded[rounds * 16..(rounds + 1) * 16]);
-    Ok(state)
+    state
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "aes")]
+unsafe fn aes_encrypt_arm(expanded: &[u8], block: &[u8; 16]) -> [u8; 16] {
+    use std::arch::aarch64::{vaeseq_u8, vaesmcq_u8, veorq_u8, vld1q_u8, vst1q_u8};
+    let last = expanded.len() - 16;
+    let mut state = vld1q_u8(block.as_ptr());
+    for key in expanded[..last - 16].chunks_exact(16) {
+        state = vaesmcq_u8(vaeseq_u8(state, vld1q_u8(key.as_ptr())));
+    }
+    state = vaeseq_u8(state, vld1q_u8(expanded[last - 16..].as_ptr()));
+    state = veorq_u8(state, vld1q_u8(expanded[last..].as_ptr()));
+    let mut result = [0u8; 16];
+    vst1q_u8(result.as_mut_ptr(), state);
+    result
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "aes,sse2")]
+unsafe fn aes_encrypt_x86(expanded: &[u8], block: &[u8; 16]) -> [u8; 16] {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{_mm_aesenc_si128, _mm_aesenclast_si128, _mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128};
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{_mm_aesenc_si128, _mm_aesenclast_si128, _mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128};
+    let last = expanded.len() - 16;
+    let mut state = _mm_xor_si128(_mm_loadu_si128(block.as_ptr().cast()), _mm_loadu_si128(expanded.as_ptr().cast()));
+    for key in expanded[16..last].chunks_exact(16) {
+        state = _mm_aesenc_si128(state, _mm_loadu_si128(key.as_ptr().cast()));
+    }
+    state = _mm_aesenclast_si128(state, _mm_loadu_si128(expanded[last..].as_ptr().cast()));
+    let mut result = [0u8; 16];
+    _mm_storeu_si128(result.as_mut_ptr().cast(), state);
+    result
 }
 
 fn expand_key(key: &[u8]) -> Vec<u8> {
@@ -538,7 +589,8 @@ fn aes_gcm(key: &[u8], nonce: &[u8; 12], aad: &[u8], plain: &[u8]) -> Result<(Ve
     if aad.len() > MAX_AEAD_BYTES || plain.len() > MAX_AEAD_BYTES {
         return Err("cipher input exceeds the size budget".into());
     }
-    let hash = aes_encrypt_block(key, &[0u8; 16])?;
+    let expanded = aes_round_keys(key)?;
+    let hash = aes_encrypt_expanded(&expanded, &[0u8; 16]);
     let mut j0 = [0u8; 16];
     j0[..12].copy_from_slice(nonce);
     j0[15] = 1;
@@ -547,7 +599,7 @@ fn aes_gcm(key: &[u8], nonce: &[u8; 12], aad: &[u8], plain: &[u8]) -> Result<(Ve
     let mut cipher = vec![0u8; plain.len()];
     let mut offset = 0;
     while offset < plain.len() {
-        let stream = aes_encrypt_block(key, &counter)?;
+        let stream = aes_encrypt_expanded(&expanded, &counter);
         let n = (plain.len() - offset).min(16);
         for i in 0..n {
             cipher[offset + i] = plain[offset + i] ^ stream[i];
@@ -556,7 +608,7 @@ fn aes_gcm(key: &[u8], nonce: &[u8; 12], aad: &[u8], plain: &[u8]) -> Result<(Ve
         inc32(&mut counter);
     }
     let digest = ghash(&hash, aad, &cipher);
-    let mask = aes_encrypt_block(key, &j0)?;
+    let mask = aes_encrypt_expanded(&expanded, &j0);
     let mut tag = [0u8; 16];
     for i in 0..16 {
         tag[i] = digest[i] ^ mask[i];
@@ -568,12 +620,13 @@ fn aes_gcm_decrypt(key: &[u8], nonce: &[u8; 12], aad: &[u8], cipher: &[u8], tag:
     if aad.len() > MAX_AEAD_BYTES || cipher.len() > MAX_AEAD_BYTES {
         return Err("cipher input exceeds the size budget".into());
     }
-    let hash = aes_encrypt_block(key, &[0u8; 16])?;
+    let expanded = aes_round_keys(key)?;
+    let hash = aes_encrypt_expanded(&expanded, &[0u8; 16]);
     let mut j0 = [0u8; 16];
     j0[..12].copy_from_slice(nonce);
     j0[15] = 1;
     let digest = ghash(&hash, aad, cipher);
-    let mask = aes_encrypt_block(key, &j0)?;
+    let mask = aes_encrypt_expanded(&expanded, &j0);
     let mut expect = [0u8; 16];
     for i in 0..16 {
         expect[i] = digest[i] ^ mask[i];
@@ -586,7 +639,7 @@ fn aes_gcm_decrypt(key: &[u8], nonce: &[u8; 12], aad: &[u8], cipher: &[u8], tag:
     let mut plain = vec![0u8; cipher.len()];
     let mut offset = 0;
     while offset < cipher.len() {
-        let stream = aes_encrypt_block(key, &counter)?;
+        let stream = aes_encrypt_expanded(&expanded, &counter);
         let n = (cipher.len() - offset).min(16);
         for i in 0..n {
             plain[offset + i] = cipher[offset + i] ^ stream[i];

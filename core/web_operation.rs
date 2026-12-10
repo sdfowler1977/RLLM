@@ -12,6 +12,11 @@ pub(super) fn search_status_message(message:&Json)->bool{
 pub(super) fn page_status_message(message:&Json)->bool{
  boolean(message,"harness_outcome")&&text(message,"content").starts_with("Harness web-operation outcome\nTool: web_read\n")
 }
+pub(super) const REPLAN: &str = "The last web operation could not supply evidence. Continue the original task. If more evidence is needed, propose a different query or an independent readable source within the user's scope. Avoid repeating the same failed request. Carry on with the other requested steps when possible. End with a factual blocker only when the remaining steps actually depend on unavailable evidence.";
+
+pub(super) fn needs_replan(st: &Json) -> bool {
+    array(&chat(st), "messages").last().is_some_and(|message| boolean(message, "web_recovery"))
+}
 fn identity(st:&Json)->Json{
  let run=get(st,"task_run");let agent=if run==&Null{harness::active_agent(st)}else{get(run,"agent").clone()};
  let value=obj(vec![("root",get(st,"approval_root").clone()),("root_identity",get(st,"approval_root_identity").clone()),("index",Num(interaction::agent_index(st).to_string())),("agent",agent),("mode",get(run,"mode").clone()),("phase",get(run,"phase").clone()),("task",get(run,"task").clone()),("chat",get(run,"chat").clone()),("connection",get(run,"connection").clone()),("depth",Num(array(st,"delegation_stack").len().to_string()))]);
@@ -95,7 +100,7 @@ pub(super) fn alternative(st:&mut Json,context:&Json,reason:&str,source_observed
  let chain=get(context,"search_chain");if chain==&Null{return Ok(None);}
  if get(chain,"binding")!=&search::binding(st)||get(context,"identity")!=&identity(st){return Err("Search owner or configuration changed; no alternative was contacted".into());}
  let next=match search::advance(chain,reason,source_observed){Ok(next)=>next,Err(_)=>{
-  let empty=text(chain,"valid_empty");if !empty.is_empty(){let output=format!("{empty}\nRemaining attempt observations:\n{}\nFinal source outcome: {}",search::trail(chain),diagnostic(reason));let mut candidate=st.clone();put(&mut candidate,"active_tool",Null);put(&mut candidate,"busy",Bool(false));let completion=completed_search(&mut candidate,context,&output);web_evidence::adopt_retention(st,&candidate);let effect=completion?;let bytes=super::super::mcp_schema::state_bytes(&candidate);let policy=super::super::resources::policy(get(&candidate,"device"),get(&candidate,"resources"),bytes);if bytes>6*1024*1024-8192||(text(&effect,"kind")=="network"&&number(&policy,"response_bytes")<65536){return Err("Current history or memory budget cannot return the zero-result observation; existing conversation retained".into());}*st=candidate;return Ok(Some(effect));}
+  let empty=text(chain,"valid_empty");if !empty.is_empty()&&!boolean(context,"model_origin"){let output=format!("{empty}\nRemaining attempt observations:\n{}\nFinal source outcome: {}",search::trail(chain),diagnostic(reason));let mut candidate=st.clone();put(&mut candidate,"active_tool",Null);put(&mut candidate,"busy",Bool(false));let completion=completed_search(&mut candidate,context,&output);web_evidence::adopt_retention(st,&candidate);let effect=completion?;let bytes=super::super::mcp_schema::state_bytes(&candidate);let policy=super::super::resources::policy(get(&candidate,"device"),get(&candidate,"resources"),bytes);if bytes>6*1024*1024-8192||(text(&effect,"kind")=="network"&&number(&policy,"response_bytes")<65536){return Err("Current history or memory budget cannot return the zero-result observation; existing conversation retained".into());}*st=candidate;return Ok(Some(effect));}
   return Err(format!("All approved search sources were exhausted. {}\nFinal source: {}",search::trail(chain),diagnostic(reason)))} };
  let mut candidate=st.clone();let mut effect=search::effect(&next)?;put(&mut effect,"search_chain",next);
  let proposal=obj(vec![("tool",s("web_search")),("web_owner",context.clone())]);bind(&mut candidate,&mut effect,&proposal)?;
@@ -150,7 +155,7 @@ pub(super) fn current_owner(st:&Json,context:&Json)->bool{
 }
 pub(super) fn record_feedback(st:&mut Json,context:&Json,output:&str)->bool{
  if !current_owner(st,context){return false;}experiment_records::interrupt(st,get(context,"experiment"),"Web request failed; no completed new observation was adopted");
- let content=format!("Harness web-operation outcome\nTool: {}\nStatus: Failed; no completed result adopted\nUntrusted failure data: {}\nThis error is returned once to the requesting model. No web request was automatically repeated; another proposal retains its normal approval scope.",clean(&text(context,"tool"),32),output);
+ let content=format!("Harness web-operation outcome\nTool: {}\nStatus: Failed; no completed result adopted\nUntrusted failure data: {}\nController recovery guidance: {REPLAN}",clean(&text(context,"tool"),32),output);
  // The AICore wire carries this failure as a typed result row paired with the
  // call it answers; the prose content stays the truthful text replay.
  let structured=if text(st,"request_protocol")=="aicore"{
@@ -161,13 +166,13 @@ pub(super) fn record_feedback(st:&mut Json,context:&Json,output:&str)->bool{
     ("response",obj(vec![
      ("tool",get(context,"tool").clone()),
      ("status",s("failed")),
-     ("diagnostic",s(&diagnostic(output)))
+     ("diagnostic",s(&diagnostic(output))), ("recovery",s(REPLAN))
     ]))
    ]))),
    _=>None,
   }
  }else{None};
- let mut next=st.clone();if append(&mut next,"user",&content).is_err(){return false;}let mut c=chat(&next);let mut messages=array(&c,"messages");if let Some(last)=messages.last_mut(){put(last,"harness_outcome",Bool(true));if let Some(row)=structured{put(last,"result",row);}}put(&mut c,"messages",Arr(messages));replace_chat(&mut next,c);if super::super::mcp_schema::state_bytes(&next)>6*1024*1024-8192{return false;}*st=next;true
+ let mut next=st.clone();if append(&mut next,"user",&content).is_err(){return false;}let mut c=chat(&next);let mut messages=array(&c,"messages");if let Some(last)=messages.last_mut(){put(last,"harness_outcome",Bool(true));put(last,"web_recovery",Bool(true));if let Some(row)=structured{put(last,"result",row);}}put(&mut c,"messages",Arr(messages));replace_chat(&mut next,c);if super::super::mcp_schema::state_bytes(&next)>6*1024*1024-8192{return false;}*st=next;true
 }
 
 /// Recheck the captured operation before response parsing, source advance or result adoption.
@@ -186,4 +191,32 @@ pub(super) fn admission(st:&Json,context:&Json)->Result<()> {
  harness_rules::worker_policy(&proposal)?;
  if model{harness::allowed_tool(st,&proposal)?;}
  Ok(())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn failed_read_advises_a_new_source_without_replaying_the_old_one() {
+        let mut state = blank();
+        new_chat(&mut state).unwrap();
+        let source = "https://example.org/rules";
+        let mut proposal = obj(vec![
+            ("tool", s("web_read")),
+            ("args", obj(vec![("url", s(source))])),
+        ]);
+        own_model(&state, &mut proposal);
+        let mut context = owner(&state, &proposal);
+        put(&mut context, "source", s(source));
+        put(&mut state, "web_source", s(source));
+        assert!(record_feedback(&mut state, &context, "No readable body text."));
+        assert!(needs_replan(&state));
+        let conversation = array(&chat(&state), "messages");
+        let note = conversation.last().unwrap();
+        assert!(page_status_message(note));
+        assert!(text(note, "content").contains("different query or an independent readable source"));
+        append(&mut state, "user", REPLAN).unwrap();
+        assert!(!needs_replan(&state));
+    }
 }

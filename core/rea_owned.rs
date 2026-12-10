@@ -93,6 +93,16 @@ pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
     })
 }
 
+/// Describe the operation that the native dispatcher will actually perform.
+pub(crate) fn core_query(args: &Json) -> bool {
+    let action = text(args, "action");
+    if get(args, "args") != &Null { return false; }
+    matches!(action, "list" | "catalog" | "schema")
+        || (cfg!(not(target_os="android"))
+            && matches!(action, "route" | "offload_status")
+            && !TOOLS.iter().any(|(owned,_)| *owned==text(args,"name")))
+}
+
 pub fn operation(a:&Json)->Result<Json>{
     let args=if get(a,"args")==&Null{a}else{get(a,"args")};
     if matches!(text(args,"action"),"list"|"catalog"){return Ok(obj(vec![("tools",Arr(definitions()))]));}

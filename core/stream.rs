@@ -1009,8 +1009,17 @@ pub(super) fn namespaced_tool_calls(text: &str) -> (String, Vec<Json>) {
     while let Some((start, open_end)) = find_wrapped(text, cursor, "tool_call", false) {
         if let Some((close_start, close_end)) = find_wrapped(text, open_end, "tool_call", true) {
             let inner = &text[open_end..close_start];
+            // The controller decodes function/parameter tags with the active
+            // tool schema. Their embedded JSON describes arguments, not an
+            // independent call. Preserve the complete reply for that decoder.
+            if inner.trim_start().starts_with("<function=") {
+                return (text.to_owned(), Vec::new());
+            }
             let invokes = invoke_spans(inner);
             let objects = json_call_spans(inner);
+            if invokes.is_empty() && objects.is_empty() {
+                return (text.to_owned(), Vec::new());
+            }
             for (call, from, to) in invokes.into_iter().chain(objects) {
                 ordered.push((open_end + from, open_end + to, call));
             }

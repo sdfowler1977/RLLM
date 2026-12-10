@@ -61,9 +61,9 @@ fn decode(raw:&[u8],limit:usize,room:usize)->std::result::Result<Decoded,PageErr
 pub(super) fn read(raw:&[u8],room:usize,owner:&Json)->std::result::Result<(u16,String),PageError>{read_with_room(raw,room,owner)}
 pub(super) fn read_with_room(raw:&[u8],room:usize,owner:&Json)->std::result::Result<(u16,String),PageError>{read_context_classified(raw,room,owner)}
 pub(super) fn read_classified(raw:&[u8],room:usize)->std::result::Result<(u16,String),PageError>{read_owner(raw,room,&Null)}
-/// A static read has the same result as a null owner. Automatic public reads and inline programs keep the captured owner.
+/// Manual static reads preserve the full observation, including title-only pages.
 pub(super) fn read_context_classified(raw:&[u8],room:usize,owner:&Json)->std::result::Result<(u16,String),PageError>{
- if !boolean(owner,"automatic_public_read")&&matches!(page_program::enabled(get(owner,"args")),Ok(false)){return read_classified(raw,room);}
+ if !boolean(owner,"model_origin")&&!boolean(owner,"automatic_public_read")&&matches!(page_program::enabled(get(owner,"args")),Ok(false)){return read_classified(raw,room);}
  read_owner(raw,room,owner)
 }
 fn read_owner(raw:&[u8],room:usize,owner:&Json)->std::result::Result<(u16,String),PageError>{
@@ -73,7 +73,16 @@ fn read_owner(raw:&[u8],room:usize,owner:&Json)->std::result::Result<(u16,String
   if d.html{investigation::search_challenge(&d.body)?;}
  }
  let mut program_note=String::new();if page_program::enabled(get(owner,"args"))?{if !d.html{return Err("Inline page programs require an HTML representation".into());}let(token,remaining)=page_program::web_limits(owner).map_err(program_error)?;let output=page_program::run(d.body.as_bytes(),room,&||page_program::web_cancelled(&token),remaining).map_err(program_error)?;d.body=output.html;program_note=output.summary;}let(code,body,html)=(d.code,d.body.as_str(),d.html);
- let kind=if html&&!program_note.is_empty(){"owned inline-program DOM extraction"}else if html{"HTML static extraction"}else{"literal text data (no HTML interpretation)"};let declared=d.media.as_deref().unwrap_or("absent; legacy leading-markup heuristic retained");let text=if html{investigation::html_page_with_room(body,room)?}else{let text=investigation::byte_limit(body,98304);if text.len()<body.len(){format!("{text}\n[Text evidence abbreviated at a UTF-8 boundary; source has {} UTF-8 bytes.]",body.len())}else{text}};
+ let kind=if html&&!program_note.is_empty(){"owned inline-program DOM extraction"}else if html{"HTML static extraction"}else{"literal text data (no HTML interpretation)"};let declared=d.media.as_deref().unwrap_or("absent; legacy leading-markup heuristic retained");
+ let (text, has_source_text)=if html{investigation::html_page_observation(body,room)?}else{
+  let text=investigation::byte_limit(body,98304);
+  let has_text=!text.trim().is_empty();
+  let report=if text.len()<body.len(){format!("{text}\n[Text evidence abbreviated at a UTF-8 boundary; source has {} UTF-8 bytes.]",body.len())}else{text};
+  (report,has_text)
+ };
+ if code==200&&boolean(owner,"model_origin")&&!has_source_text{
+  return Err(PageError::Response("The page opened but contained no readable body text. The title and page structure cannot establish the requested facts.".into()));
+ }
  let mut output=format!("Response representation: Content-Type {declared}; decoding {}; content coding {}; {kind}. Typed HTML byte-order marks take precedence; otherwise absent HTTP charset uses the harness UTF-8 default. In-document encoding declarations and general browser encoding detection are not evaluated.\n{text}",d.encoding,if d.gzip{"gzip"}else{"identity"});if !program_note.is_empty(){output.push_str(&format!("\n{program_note}"));}Ok((code,output))
 }
 
@@ -85,3 +94,23 @@ fn program_error(e:page_program::Error)->PageError{match e{page_program::Error::
 pub(super) fn capture_context_classified(raw:&[u8],room:usize,owner:&Json)->std::result::Result<(String,String),PageError>{let html=capture_html_classified(raw,room)?;if !page_program::enabled(get(owner,"args"))?{return Ok((html,String::new()));}let(token,remaining)=page_program::web_limits(owner).map_err(program_error)?;let output=page_program::run(html.as_bytes(),room,&||page_program::web_cancelled(&token),remaining).map_err(program_error)?;Ok((output.html,output.summary))}
 
 pub(super) fn response_room(st:&Json)->usize{let bytes=crate::mcp_schema::state_bytes(st);let policy=crate::resources::policy(get(st,"device"),get(st,"resources"),bytes);number(&policy,"budget_bytes").saturating_sub(bytes.saturating_mul(3))}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn page(html: &str) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}", html.len()).into_bytes()
+    }
+
+    #[test]
+    fn a_title_and_script_shell_cannot_finish_a_models_read() {
+        let shell = page("<html><head><title>Rules wiki</title></head><body><div id='app'>&nbsp;</div><script>boot()</script></body></html>");
+        let owner = obj(vec![("model_origin", Bool(true))]);
+        assert!(matches!(read(&shell, 64 * 1024 * 1024, &owner),
+            Err(PageError::Response(reason)) if reason.contains("no readable body text")));
+        assert!(read(&shell, 64 * 1024 * 1024, &Null).unwrap().1.contains("Rules wiki"));
+        let article = page("<html><head><title>Rules wiki</title></head><body><article>Capture the opposing cities to win.</article></body></html>");
+        assert!(read(&article, 64 * 1024 * 1024, &owner).unwrap().1.contains("Capture the opposing cities to win."));
+    }
+}

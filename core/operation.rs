@@ -165,6 +165,14 @@ pub(super) fn bind(st: &mut Json, effect: &mut Json, root: &str, model_origin:bo
     let mut expected = obj(vec![("binding",Num("1".into())),("ticket",s(&ticket)),
       ("tool",s(&tool)),("active_tool",s(&active)),("context",owner),("editor",Bool(boolean(effect,"editor"))),
       ("editor_dialog",s(&text(effect,"editor_dialog")))]);
+    if model_origin && tool == "device_phone" {
+        let args = get(effect, "args");
+        put(&mut expected, "phone", obj(vec![
+            ("action", get(args, "action").clone()),
+            ("session", get(args, "session").clone()),
+            ("package", get(args, "package").clone()),
+        ]));
+    }
     let mut next = st.clone();
     let experiment=experiment_records::bind(&mut next,effect,&ticket)?;if experiment!=Null{put(&mut expected,"experiment",experiment);}
     put(&mut next,"operation_expected",expected.clone());

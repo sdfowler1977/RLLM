@@ -284,9 +284,6 @@ final class AiCore {
             if (roles.length() == 0 || roles.length() != texts.length() || roles.length() > 2000) {
                 throw new IOException("AICore requires the complete ordered conversation; no turns were removed.");
             }
-            if (enableThinking && roles.length() > 1) {
-                throw new IOException("AICore thinking mode supports single-turn requests only; this request contains multiple turns. No conversation turns were removed.");
-            }
             if (imageTurns != null && imageTurns.length() != roles.length()) {
                 throw new IOException("AICore image rows must align with every conversation turn.");
             }
@@ -468,7 +465,11 @@ final class AiCore {
                 }
             };
             final long generationStarted = System.nanoTime();
-            ListenableFuture<GenerateContentResponse> future = client.generateContent(request, stream);
+            // Tool requests use the SDK's completed candidate. Some AICore versions
+            // stream raw call control markers before returning a typed FunctionCall.
+            ListenableFuture<GenerateContentResponse> future = declarations.isEmpty()
+                    ? client.generateContent(request, stream)
+                    : client.generateContent(request);
             REQUESTS.put(handle, future);
             Futures.addCallback(future, new FutureCallback<GenerateContentResponse>() {
                 @Override public void onSuccess(GenerateContentResponse response) {

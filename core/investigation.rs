@@ -331,7 +331,20 @@ pub(super) fn validate_remote(v:&Json)->Result<bool>{
     let args=get(v,"args");match text(v,"tool").as_str(){
         "web_read"=>{page_program::enabled(args)?;let u=text(args,"url");if u.len()>2048{return Err("Web URL exceeds 2048 bytes".into());}network::url(&u,u.starts_with("http://"))?;let c=get(args,"capture");if c!=&Null{let Obj(fields)=c else{return Err("Page capture settings must be an object".into());};if c.string().len()>4096||fields.keys().any(|k|!["font","output","width","height","resources"].contains(&k.as_str())){return Err("Unsupported or oversized page capture settings".into());}capture_file::validate(c)?;}},
         "web_search"=>{let q=text(args,"query");if q.trim().is_empty()||q.len()>2048||q.chars().any(char::is_control){return Err("Enter a search query of at most 2048 bytes".into());}search::alternative(v)?;},
-        "mcp"=>{if get(args,"discover")==&Bool(true){if args!=&obj(vec![("discover",Bool(true))]){return Err("Discovery accepts only discover:true".into());}return Ok(true);}let n=text(args,"name");if n.is_empty()||n.len()>256||!matches!(get(args,"arguments"),Obj(_))||args.string().len()>65536{return Err("MCP requires a tool name and bounded JSON object arguments".into());}},
+        "mcp"=>{
+            if let Ok(server)=args.get("server"){
+                let id=server.text()?.strip_prefix("server-").ok_or("Use a saved MCP server ID")?;
+                if id.len()!=16||!id.bytes().all(|byte|byte.is_ascii_hexdigit()){return Err("Use a saved MCP server ID".into());}
+            }
+            if get(args,"discover")==&Bool(true){
+                if !matches!(args,Obj(fields) if fields.keys().all(|key|matches!(key.as_str(),"discover"|"server"))){
+                    return Err("Discovery accepts discover:true and an optional server ID".into());
+                }
+                return Ok(true);
+            }
+            let n=text(args,"name");
+            if n.is_empty()||n.len()>256||!matches!(get(args,"arguments"),Obj(_))||args.string().len()>65536{return Err("MCP requires a tool name and bounded JSON object arguments".into());}
+        },
         _=>return Ok(false)
     }Ok(true)
 }
@@ -406,11 +419,16 @@ fn page_entities(text:&str)->String{
 fn page_append(output:&mut String,text:&str)->bool{let remaining=98304-output.len();output.push_str(&byte_limit(text,remaining));text.len()>remaining}
 pub(super) fn html_page(body:&str)->Result<String>{html_page_with_room(body,usize::MAX)}
 pub(super) fn html_page_with_room(body:&str,room:usize)->Result<String>{
+    html_page_observation(body, room).map(|(report, _)| report)
+}
+pub(super) fn html_page_observation(body:&str,room:usize)->Result<(String, bool)>{
     if body.len()>2*1024*1024{return Err("Web response exceeds 2 MiB".into());}
     let mut output=String::new();let mut p=0;let mut links=Vec::new();let mut hidden=Vec::<String>::new();let mut raw=None::<String>;let mut rcdata=None::<String>;let mut incomplete=false;let mut omitted_links=0usize;let mut text_abbreviated=false;
+    let mut head=false;
+    let mut body_text=false;
     while p<body.len()&&output.len()<98304{
         if let Some(name)=raw.take(){if let Some(end)=page_end_raw(body,p,&name){p=end;}else{incomplete=true;break;}}
-        if let Some(name)=rcdata.take(){let end=page_end_raw(body,p,&name).unwrap_or(body.len());if hidden.is_empty(){text_abbreviated|=page_append(&mut output,&body[p..end]);}p=end;if p==body.len(){break;}}
+        if let Some(name)=rcdata.take(){let end=page_end_raw(body,p,&name).unwrap_or(body.len());if hidden.is_empty(){let chunk=&body[p..end];if !body_text&&!head&&name!="title"{body_text=!page_entities(chunk).trim().is_empty();}text_abbreviated|=page_append(&mut output,chunk);}p=end;if p==body.len(){break;}}
         let rest=&body[p..];
         if rest.starts_with("<!--"){if let Some(end)=rest[4..].find("-->"){p+=4+end+3;}else{incomplete=true;break;}continue;}
         if rest.starts_with("<!")||rest.starts_with("<?"){if let Some(end)=rest.find('>'){p+=end+1;}else{incomplete=true;break;}continue;}
@@ -418,6 +436,8 @@ pub(super) fn html_page_with_room(body:&str,room:usize)->Result<String>{
             if let Some(tag)=page_tag(body,p){
                 let name=tag.name;let closing=tag.closing;let start=p;p=tag.end;
                 if !tag.complete{incomplete=true;break;}
+                if name.eq_ignore_ascii_case("head"){head=!closing;}
+                if name.eq_ignore_ascii_case("body")&&!closing{head=false;}
                 if name.eq_ignore_ascii_case("script")||name.eq_ignore_ascii_case("style"){if !closing{raw=Some(name.to_ascii_lowercase());}continue;}
                 if name.eq_ignore_ascii_case("template")||name.eq_ignore_ascii_case("noscript"){
                     if closing{if hidden.last().is_some_and(|v|v.eq_ignore_ascii_case(name)){hidden.pop();}}else{if hidden.len()==64{incomplete=true;break;}hidden.push(name.to_ascii_lowercase());}continue;
@@ -431,7 +451,7 @@ pub(super) fn html_page_with_room(body:&str,room:usize)->Result<String>{
             }
             // '<' followed by ordinary text is a literal data character.
             if hidden.is_empty(){output.push('<');}p+=1;
-        }else{let end=body[p..].find('<').map(|n|p+n).unwrap_or(body.len());if hidden.is_empty(){text_abbreviated|=page_append(&mut output,&body[p..end]);}p=end;}
+        }else{let end=body[p..].find('<').map(|n|p+n).unwrap_or(body.len());if hidden.is_empty(){let chunk=&body[p..end];if !body_text&&!head{body_text=!page_entities(chunk).trim().is_empty();}text_abbreviated|=page_append(&mut output,chunk);}p=end;}
     }
     let output=page_entities(&output);let abbreviated=text_abbreviated||(p<body.len()&&!incomplete);
     // Visible text/link evidence has its own bounded buffers. Optional structure
@@ -443,7 +463,7 @@ pub(super) fn html_page_with_room(body:&str,room:usize)->Result<String>{
     let observed=format!("{}\n\nPage link targets (up to 100, each at most 2048 source bytes; may be relative; not fetched):\n{}\nThis extraction stage executes no scripts; a preceding selected inline-program stage, if any, is described separately.{notes}",output.trim(),links.join("\n"));
     let limit=120000usize.saturating_sub(summary.len()+2);
     let observed=if observed.len()>limit{let note="\nStatic extraction report abbreviated at 120000 UTF-8 bytes; later text/link records omitted.";format!("{}{}",byte_limit(&observed,limit.saturating_sub(note.len())),note)}else{observed};
-    Ok(format!("{observed}\n\n{summary}"))
+    Ok((format!("{observed}\n\n{summary}"), body_text))
 }
 
 fn page_geometry(document:&super::html_document::Document)->String{
