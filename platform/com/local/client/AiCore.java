@@ -468,7 +468,11 @@ final class AiCore {
                 }
             };
             final long generationStarted = System.nanoTime();
-            ListenableFuture<GenerateContentResponse> future = client.generateContent(request, stream);
+            // Tool requests use the SDK's completed candidate. Some AICore versions
+            // stream raw call control markers before returning a typed FunctionCall.
+            ListenableFuture<GenerateContentResponse> future = declarations.isEmpty()
+                    ? client.generateContent(request, stream)
+                    : client.generateContent(request);
             REQUESTS.put(handle, future);
             Futures.addCallback(future, new FutureCallback<GenerateContentResponse>() {
                 @Override public void onSuccess(GenerateContentResponse response) {

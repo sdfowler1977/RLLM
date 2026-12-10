@@ -222,6 +222,66 @@ pub fn declare_web_tools(body: &mut Json, available: &[String]) -> Result<()> {
     else { Err("Invalid AICore request body".into()) }
 }
 
+pub fn declare_phone_tools(body: &mut Json, available: &[String]) -> Result<()> {
+    let mut tools = Vec::new();
+    let mut declare = |name: &str, description: &str, parameters: &[(&str, &str, &str)], required: &[&str]| {
+        if !available.iter().any(|tool| tool == name) { return; }
+        let properties = obj(parameters.iter().map(|&(key, kind, detail)| {
+            (key, obj(vec![("type", s(kind)), ("description", s(detail))]))
+        }).collect());
+        let function = obj(vec![
+            ("name", s(name)), ("description", s(description)),
+            ("parameters", obj(vec![
+                ("type", s("object")), ("properties", properties),
+                ("required", Arr(required.iter().map(|key| s(key)).collect())),
+                ("additionalProperties", Bool(false)),
+            ])),
+        ]);
+        tools.push(obj(vec![("type", s("function")), ("function", function)]));
+    };
+    declare("device_shell_connect", "Connect over Android Wireless debugging. For this phone call with no arguments. Wait for the returned session.",
+        &[("host", "string", "Address of a different phone supplied by the user"),
+          ("port", "integer", "Wireless debugging port of that different phone")], &[]);
+    declare("device_phone", "Operate the connected phone. For a search in Chrome use browser_search and query. Use the phone UI for installed apps.",
+        &[
+            ("session", "string", "Session returned by device_shell_connect"),
+            ("action", "string", "Choose browser_search, open_app, apps, info, foreground, recent_app, ui_tree, screen, tap, swipe, press, or type_text"),
+            ("query", "string", "Plain search terms for browser_search"),
+            ("package", "string", "Android package for open_app, ui_tree, screen, or browser_search. Browser search defaults to Chrome."),
+            ("text", "string", "Text for type_text"),
+            ("key", "string", "Key for press, such as enter or back"),
+            ("x", "integer", "Horizontal position for tap or swipe"),
+            ("y", "integer", "Vertical position for tap or swipe"),
+            ("to_x", "integer", "Swipe end horizontal position"),
+            ("to_y", "integer", "Swipe end vertical position"),
+            ("duration_ms", "integer", "Swipe duration in milliseconds"),
+        ], &["session", "action"]);
+    declare("device_shell_close", "Close the phone debugging connection after the task. Leave the open app and its screen in place.",
+        &[("session", "string", "Session returned by device_shell_connect")], &["session"]);
+    let Obj(fields) = body else { return Err("Invalid AICore request body".into()); };
+    if !tools.is_empty() { fields.insert("tools".into(), Arr(tools)); }
+    Ok(())
+}
+
+#[cfg(test)]
+mod phone_tool_tests {
+    use super::*;
+
+    #[test]
+    fn phone_functions_expose_the_device_operations_in_the_enabled_catalog() {
+        let mut body = obj(vec![]);
+        declare_phone_tools(&mut body, &["device_shell_connect".into(), "device_phone".into(), "web_search".into()]).unwrap();
+        let functions = body.get("tools").unwrap().array().unwrap();
+        assert_eq!(functions.len(), 2);
+        let connect = functions[0].get("function").unwrap();
+        assert_eq!(field(connect, "name").unwrap(), "device_shell_connect");
+        assert!(connect.get("parameters").unwrap().get("required").unwrap().array().unwrap().is_empty());
+        let phone = functions[1].get("function").unwrap();
+        assert_eq!(field(phone, "name").unwrap(), "device_phone");
+        assert!(phone.get("parameters").unwrap().get("properties").unwrap().get("query").is_ok());
+    }
+}
+
 fn same_image(left: &Json, right: &Json) -> bool {
     field(left, "mime") == field(right, "mime") && field(left, "data") == field(right, "data")
 }

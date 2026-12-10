@@ -97,6 +97,7 @@ public final class Activity extends android.app.Activity {
     private final Resolution resolution=new Resolution();
     private volatile int generation=0;
     private volatile long activeAiCoreHandle;
+    private boolean activeAiCorePhoneTask;
     private volatile String appOwner="";
     private AlertDialog dialog;
     private DeviceBrowser deviceBrowser;
@@ -1859,6 +1860,9 @@ public final class Activity extends android.app.Activity {
         if(!userTyping()||currentRoot==null||lastRenderedUi==null||deviceBrowser!=null)return false;
         if(ui.optString("page").equals("diagnostics"))return false;
         if(builtViewportWidth>0&&Math.abs(viewportWidth-builtViewportWidth)>dp(48))return false;
+        // The existing composer button captures its action when its view is built.
+        if(ui.optBoolean("busy")!=lastRenderedUi.optBoolean("busy")
+                ||ui.optBoolean("capture_active")!=lastRenderedUi.optBoolean("capture_active"))return false;
         boolean showing=dialog!=null&&dialog.isShowing();JSONObject modal=ui.optJSONObject("modal");
         if(showing!=(modal!=null))return false;
         if(!ui.optString("page").equals(lastRenderedUi.optString("page")))return false;
@@ -2358,6 +2362,7 @@ public final class Activity extends android.app.Activity {
         final long deadline=started+120000;
         final boolean model="model".equals(effect.optString("purpose"));
         activeAiCoreHandle=handle;
+        activeAiCorePhoneTask=model&&effect.optBoolean("phone_app_task");
         if(model)startRateClock(token,effect.optString("model_ticket"),started);
         workers.execute(()->{
             boolean complete=false;
@@ -3421,7 +3426,7 @@ public final class Activity extends android.app.Activity {
     @Override public boolean onKeyDown(int keyCode,android.view.KeyEvent event){if(keyCode==android.view.KeyEvent.KEYCODE_BACK&&event.getRepeatCount()==0){handleBack();return true;}return super.onKeyDown(keyCode,event);}
     @SuppressWarnings("deprecation")
     @Override public void onBackPressed(){handleBack();}
-    @Override protected void onPause(){PackageInstall.pause(this);ratePaused=true;if(activeAiCoreHandle!=0)try{dispatch("cancel");}catch(Throwable ignored){cancelAiCore();}boolean background=state!=null&&VoiceSession.owns(this,state.optString("voice_consent"));if(state!=null&&state.optBoolean("voice_open")&&!background&&!media.permissionPending())dispatch("voice_suspend");media.pause(background);preserveInputs();flushPendingSave();uiStale=true;super.onPause();}
+    @Override protected void onPause(){PackageInstall.pause(this);ratePaused=true;if(activeAiCoreHandle!=0&&!activeAiCorePhoneTask)try{dispatch("cancel");}catch(Throwable ignored){cancelAiCore();}boolean background=state!=null&&VoiceSession.owns(this,state.optString("voice_consent"));if(state!=null&&state.optBoolean("voice_open")&&!background&&!media.permissionPending())dispatch("voice_suspend");media.pause(background);preserveInputs();flushPendingSave();uiStale=true;super.onPause();}
     @Override protected void onStop(){flushPendingSave();super.onStop();}
     @Override protected void onResume(){boolean skipRootRefresh=skipNextDeviceRootResumeRefresh;skipNextDeviceRootResumeRefresh=false;ratePaused=false;media.resume();super.onResume();if(!loopArmed){loopArmed=true;rateHandler.postDelayed(loopTick,15000);}if(state!=null&&!closed){if(state.optString("model_expected").isEmpty()){sendDispatchInFlight=false;turnActive=false;cancelSendWatchdog();}if(!skipRootRefresh)refreshDeviceRoot();deliverPendingAnnouncement();announcePendingProtectionLoss();dispatch("phone_access_status");refreshRateClock();openRequestedConversation();}}
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){super.onConfigurationChanged(configuration);viewportWidth=0;viewportHeight=0;queueViewport();}

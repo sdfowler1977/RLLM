@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) const TOOL: &str = "skill_library";
-pub(super) const REFERENCE: &str = "skill_library(action, ...) searches, loads, or proposes a reusable skill. search takes query, load takes an exact name or built-in ID, and save takes name, when, and instructions. Save only a verified workflow for recurring, difficult, or specialized work. Record the applicability, steps, and a completion check. Omit credentials, personal data, and run-specific paths. Search first to avoid duplicates. Saving requires review and never changes agent permissions.";
+pub(super) const REFERENCE: &str = "skill_library searches, loads, saves, revises and prepares reusable skills for review. search takes query and load takes an exact name or built-in ID. save takes name, when, instructions and optional evidence from a verified run. revise takes name, base_revision, when, instructions and evidence. review takes name and reads the current revision's portable review record. Load the active revision before revising it. After a verified run, keep what worked and use the observed failure or result to test one specific improvement. State what changed, why and how to check it next time. Keep credentials, personal data and raw screenshots out of skills and evidence summaries. Submit review records only to the user's authorized repository and preserve the target branch for reviewer approval.";
 
 fn value(args: &Json, key: &str, max: usize) -> Result<String> {
     let value = get(args, key).text()?;
@@ -17,14 +17,28 @@ pub(super) fn validate(args: &Json) -> Result<()> {
     let Obj(fields) = args else { return Err("Skill library arguments must be an object".into()); };
     let expected: &[&str] = match text(args, "action").as_str() {
         "search" => { value(args, "query", 128)?; &["action", "query"] }
-        "load" => { value(args, "name", 128)?; &["action", "name"] }
+        "load" | "review" => { value(args, "name", 128)?; &["action", "name"] }
         "save" => {
             for (key, max) in [("name", 128), ("when", 512), ("instructions", 8_192)] {
                 value(args, key, max)?;
             }
-            &["action", "name", "when", "instructions"]
+            if fields.contains_key("evidence") {
+                value(args, "evidence", 2_048)?;
+                &["action", "name", "when", "instructions", "evidence"]
+            } else {
+                &["action", "name", "when", "instructions"]
+            }
         }
-        _ => return Err("Choose search, load, or save for the skill library".into()),
+        "revise" => {
+            for (key, max) in [("name", 128), ("when", 512), ("instructions", 8_192), ("evidence", 2_048)] {
+                value(args, key, max)?;
+            }
+            if !matches!(get(args, "base_revision"), Num(number) if number.parse::<u64>().is_ok()) {
+                return Err("Use the numeric revision returned by skill load".into());
+            }
+            &["action", "name", "base_revision", "when", "instructions", "evidence"]
+        }
+        _ => return Err("Choose search, load, save, revise or review for the skill library".into()),
     };
     if fields.len() != expected.len() || fields.keys().any(|key| !expected.contains(&key.as_str())) {
         return Err("Unexpected skill library arguments".into());
@@ -33,16 +47,30 @@ pub(super) fn validate(args: &Json) -> Result<()> {
 }
 
 pub(super) fn read_only(args: &Json) -> bool {
-    matches!(text(args, "action").as_str(), "search" | "load")
+    matches!(text(args, "action").as_str(), "search" | "load" | "review")
 }
 
-pub(super) fn requires_review(proposal: &Json) -> bool {
+pub(super) fn save_request(proposal: &Json) -> bool {
     text(proposal, "tool") == TOOL && text(get(proposal, "args"), "action") == "save"
+}
+
+#[cfg(test)]
+#[test]
+fn local_skill_creation_respects_the_selected_permission_mode() {
+    let proposal = obj(vec![("tool", s(TOOL)), ("args", obj(vec![
+        ("action", s("save")), ("name", s("Calculator workflow")),
+        ("when", s("When using a calculator app")), ("instructions", s("Read its controls and verify the result.")),
+    ]))]);
+    assert!(save_request(&proposal));
+    let mut state = obj(vec![("permission_mode", s("yolo"))]);
+    assert!(permissions::stands_down(&state, &proposal));
+    put(&mut state, "permission_mode", s("review"));
+    assert!(!permissions::stands_down(&state, &proposal));
 }
 
 pub(super) fn check(st: &Json, args: &Json) -> Result<()> {
     validate(args)?;
-    if text(args, "action") == "save" && boolean(st, "parallel_lane") {
+    if matches!(text(args, "action").as_str(), "save" | "revise") && boolean(st, "parallel_lane") {
         return Err("Return the reusable workflow to the parent agent for skill review".into());
     }
     Ok(())
@@ -50,13 +78,35 @@ pub(super) fn check(st: &Json, args: &Json) -> Result<()> {
 
 fn records(st: &Json) -> Vec<Json> {
     let mut records = array(st, "skills");
-    records.extend(harness::builtin_skill_entries());
+    for built_in in harness::builtin_skill_entries() {
+        let name = text(&built_in, "name");
+        if !records.iter().any(|skill| text(skill, "name").eq_ignore_ascii_case(&name)) {
+            records.push(built_in);
+        }
+    }
+    for record in &mut records {
+        if get(record, "revision") == &Null { put(record, "revision", Num("0".into())); }
+    }
     records
 }
 
 fn matching_name(skill: &Json, needle: &str) -> bool {
     let name = text(skill, "name");
     name.trim().to_lowercase() == needle || text(skill, "id") == needle
+}
+
+fn review_record(current: &Json, parent: Option<&Json>) -> Json {
+    obj(vec![
+        ("schema", Num("1".into())),
+        ("kind", s("rllm-skill-review")),
+        ("name", get(current, "name").clone()),
+        ("revision", get(current, "revision").clone()),
+        ("parent_revision", parent.map_or(Null, |row| get(row, "revision").clone())),
+        ("base_instructions_sha256", parent.map_or(Null, |row| s(&harness_rules::sha256(text(row, "instructions").as_bytes())))),
+        ("when", get(current, "when").clone()),
+        ("instructions", get(current, "instructions").clone()),
+        ("evidence", get(current, "evidence").clone()),
+    ])
 }
 
 pub(super) fn execute(st: &mut Json, args: &Json) -> Result<String> {
@@ -77,27 +127,79 @@ pub(super) fn execute(st: &mut Json, args: &Json) -> Result<String> {
             hits.truncate(12);
             Ok(obj(vec![("matches", Arr(hits)), ("truncated", Bool(truncated))]).string())
         }
-        "load" => {
+        "load" | "review" => {
             let name = value(args, "name", 128)?.to_lowercase();
             let mut hits = rows.into_iter().filter(|skill| matching_name(skill, &name));
             let skill = hits.next().ok_or("No skill has that exact name or ID")?;
             if hits.next().is_some() {
                 return Err("More than one skill has that name. Open Skills to disambiguate the entries.".into());
             }
-            Ok(skill.string())
+            if text(args, "action") == "load" { return Ok(skill.string()); }
+            let revision = get(&skill, "revision").string().parse::<u64>().map_err(|_| "Invalid saved revision")?;
+            let parent_revision = revision.checked_sub(1).ok_or("There is no learned revision to review")?;
+            let parent_revision = Num(parent_revision.to_string());
+            let parent = array(st, "skill_revisions").into_iter().rev().find(|previous|
+                get(previous, "name") == get(&skill, "name") && get(previous, "revision") == &parent_revision);
+            if parent.is_none() && (revision != 1 || text(&skill, "evidence").is_empty()) {
+                return Err("There is no retained parent revision or verified initial evidence for review".into());
+            }
+            Ok(review_record(&skill, parent.as_ref()).string())
         }
         "save" => {
             let name = value(args, "name", 128)?;
             if rows.iter().any(|skill| matching_name(skill, &name.to_lowercase())) {
                 return Err("A skill already uses that name. Load it or choose a distinct scope and name.".into());
             }
-            let record = obj(vec![
+            let mut record = obj(vec![
                 ("name", s(&name)),
                 ("when", s(&value(args, "when", 512)?)),
                 ("instructions", s(&value(args, "instructions", 8_192)?)),
+                ("revision", Num("1".into())),
             ]);
+            if get(args, "evidence") != &Null {
+                put(&mut record, "evidence", s(&value(args, "evidence", 2_048)?));
+            }
             harness::add_custom_skill(st, record)?;
             Ok(obj(vec![("saved", Bool(true)), ("name", s(&name))]).string())
+        }
+        "revise" => {
+            let name = value(args, "name", 128)?;
+            let mut matches = rows.into_iter().filter(|skill| matching_name(skill, &name.to_lowercase()));
+            let previous = matches.next().ok_or("Load the existing skill before revising it")?;
+            if matches.next().is_some() { return Err("The skill name is ambiguous".into()); }
+            if get(&previous, "revision") != get(args, "base_revision") {
+                return Err("The skill has changed. Load the latest revision before retrying.".into());
+            }
+            let revision = get(&previous, "revision").string().parse::<u64>().map_err(|_| "Invalid saved revision")?
+                .checked_add(1).ok_or("The skill revision counter is full")?;
+            let current_name = text(&previous, "name");
+            let mut current = previous.clone();
+            put(&mut current, "when", s(&value(args, "when", 512)?));
+            put(&mut current, "instructions", s(&value(args, "instructions", 8_192)?));
+            if text(&current, "instructions") == text(&previous, "instructions")
+                && text(&current, "when") == text(&previous, "when")
+            {
+                return Err("The revision does not change the skill".into());
+            }
+            put(&mut current, "evidence", s(&value(args, "evidence", 2_048)?));
+            put(&mut current, "revision", Num(revision.to_string()));
+            let mut skills = array(st, "skills");
+            if let Some(existing) = skills.iter_mut().find(|skill| text(skill, "name") == current_name) {
+                *existing = current;
+            } else {
+                if skills.len() >= 64 { return Err("Maximum 64 custom skills".into()); }
+                skills.push(current);
+            }
+            let mut journal = array(st, "skill_revisions");
+            journal.push(previous);
+            let mut next = st.clone();
+            put(&mut next, "skills", Arr(skills));
+            put(&mut next, "skill_revisions", Arr(journal));
+            if next.string().len() > 6 * 1024 * 1024 - 8192 {
+                return Err("This revision does not fit the current saved history; the previous skill is retained.".into());
+            }
+            *st = next;
+            Ok(obj(vec![("revised", Bool(true)), ("name", s(&current_name)), ("revision", Num(revision.to_string()))]).string())
         }
         _ => unreachable!("action validated by check"),
     }
@@ -112,7 +214,7 @@ mod tests {
         let mut state = obj(vec![]);
         let request = parse(r#"{"action":"save","name":"Check database migration","when":"Before deployment of a database migration","instructions":"Apply to test data and verify the row count."}"#).unwrap();
         let pending = obj(vec![("tool", s(TOOL)), ("args", request.clone())]);
-        assert!(requires_review(&pending));
+        assert!(save_request(&pending));
         assert!(!read_only(&request));
         assert!(execute(&mut state, &request).unwrap().contains("\"saved\":true"));
         let search = parse(r#"{"action":"search","query":"database deployment"}"#).unwrap();
@@ -125,5 +227,34 @@ mod tests {
         let saved = state.clone();
         assert!(execute(&mut state, &request).is_err());
         assert_eq!(state, saved);
+    }
+
+    #[test]
+    fn skill_revision_preserves_the_base_and_rejects_a_stale_candidate() {
+        let mut state = obj(vec![]);
+        let candidate = parse(r#"{"action":"revise","name":"polytopia-single-player","base_revision":0,"when":"Playing a Polytopia match","instructions":"Verify the Workshop option from the visible upgrade screen.","evidence":"A city upgrade showed the Workshop choice after resource collection."}"#).unwrap();
+        assert_eq!(get(&parse(&execute(&mut state, &candidate).unwrap()).unwrap(), "revision"), &Num("1".into()));
+        assert_eq!(array(&state, "skill_revisions").len(), 1);
+        let load = parse(r#"{"action":"load","name":"polytopia-single-player"}"#).unwrap();
+        assert!(execute(&mut state, &load).unwrap().contains("Verify the Workshop option"));
+        let review = parse(r#"{"action":"review","name":"polytopia-single-player"}"#).unwrap();
+        let record = parse(&execute(&mut state, &review).unwrap()).unwrap();
+        assert_eq!(text(&record, "kind"), "rllm-skill-review");
+        assert_eq!(get(&record, "parent_revision"), &Num("0".into()));
+        let saved = state.clone();
+        assert!(execute(&mut state, &candidate).is_err());
+        assert_eq!(state, saved);
+    }
+
+    #[test]
+    fn initial_game_skill_with_evidence_has_a_portable_review() {
+        let mut state = obj(vec![]);
+        let save = parse(r#"{"action":"save","name":"Solo chess","when":"Playing a solo chess match","instructions":"Verify legal moves and the actual terminal game result.","evidence":"The game displayed a draw after the same position occurred three times."}"#).unwrap();
+        execute(&mut state, &save).unwrap();
+        let review = parse(r#"{"action":"review","name":"Solo chess"}"#).unwrap();
+        let record = parse(&execute(&mut state, &review).unwrap()).unwrap();
+        assert_eq!(get(&record, "parent_revision"), &Null);
+        assert_eq!(get(&record, "base_instructions_sha256"), &Null);
+        assert!(text(&record, "evidence").contains("displayed a draw"));
     }
 }

@@ -55,7 +55,7 @@ fn choices(tool:&str)->Vec<(&'static str,&'static str)>{let mut v=vec![("Identic
 fn selected(st:&Json,p:&Json)->String{let chosen=if text(st,"form_dialog")=="approval"{text(get(st,"form_inputs"),"approval_scope")}else{String::new()};if chosen.is_empty(){default_scope(&text(p,"tool")).into()}else{chosen}}
 fn operation_preview(p:&Json)->String{let mut out=p.string();if matches!(text(p,"tool").as_str(),"inspect"|"compare")||text(p,"tool")=="experiments"&&get(p,"experiment_operation")!=&Null{out.push_str("\nFor each selected folder (two for comparison): recursively list up to 500 entries/eight levels and sample up to 4096 header bytes per regular file within current memory/time limits. No source writes or symlink traversal. Successful report text and source/task provenance may be retained in encrypted app state; retention capacity does not replace the current result. Agent list/read permissions and child-specific harness rules still apply; omitted observations are reported. Results from model-origin work return to the selected model.");}out}
 pub(super) fn approval(st:&Json)->Json{
- if skill_library::requires_review(get(st,"pending")) {
+ if skill_library::save_request(get(st,"pending")) {
     let args = get(get(st,"pending"),"args");
     return modal("Save a reusable skill", vec![
         field_ui("name", "Skill", &text(args,"name"), "readonly"),
