@@ -3254,6 +3254,9 @@ fn complete_phone_gesture_has_an_explicit_end() {
     put(&mut turn, "phone_app_session", s("abc123"));
     put(&mut state, "answer_turn", turn);
     assert_eq!(phone_tagged_call(&state, call, true), Some(proposal));
+    let apps = "<tool_call>\n<function=device_phone>\n<parameter=tool>\ndevice_phone\n</parameter>\n<parameter=arguments_json>\n{\"action\":\"apps\",\"session\":\"abc123\"}\n</parameter>\n</function>\n</tool_call>";
+    let recovered=phone_tagged_call(&state,apps,false).expect("complete application listing");
+    assert_eq!(text(get(&recovered,"args"),"action"),"apps");
     assert!(phone_tagged_call(&state, &call.replace("abc123", "other_phone"), true).is_none());
     answer_mode::capture(&mut state, "Open my Calendar on this phone", &Null, false);
     let mut turn = get(&state, "answer_turn").clone();
@@ -5576,7 +5579,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             return Ok(());
                         }
                         if tool_format::proposal_phase(&st)&&tool_format::embedded(&reply){
-                            if desktop_task_feedback(&st) && !child_callback {
+                            if !child_callback && (desktop_task_feedback(&st)
+                                || harness::can_request_operations(&st) && answer_mode::take_phone_reply_recovery(&mut st)) {
                                 effect = return_task_format_error(&mut st, inputs, &reply)?;
                                 return Ok(());
                             }

@@ -47,8 +47,22 @@ fn names_phone(parts: &[&str]) -> bool {
         || parts.windows(2).any(|pair| matches!(pair, ["android", "device"] | ["wireless", "debugging"]))
 }
 
+fn requested_command<'a>(parts: &'a [&'a str]) -> &'a [&'a str] {
+    let mut parts = parts;
+    loop {
+        parts = match parts {
+            ["please" | "hey", rest @ ..] => rest,
+            ["i" | "we", "want" | "need", "you", "to", rest @ ..] |
+            ["want" | "need", "you", "to", rest @ ..] |
+            ["i", "would", "like", "you", "to", rest @ ..] |
+            ["can" | "could" | "would" | "will", "you", rest @ ..] => rest,
+            _ => return parts,
+        };
+    }
+}
+
 fn phone_game_request(parts: &[&str], on_android: bool) -> bool {
-    let command = parts.strip_prefix(&["please"]).unwrap_or(parts);
+    let command = requested_command(parts);
     if command.first().is_some_and(|word| matches!(*word, "how" | "what" | "why" | "when" | "where" | "who")) {
         return false;
     }
@@ -59,12 +73,17 @@ fn phone_game_request(parts: &[&str], on_android: bool) -> bool {
     let play = parts.contains(&"play") || turn_action
         || match_words && parts.iter().any(|word| matches!(*word, "resume" | "finish" | "win"));
     let audio_or_video = parts.iter().any(|word| matches!(*word, "song" | "music" | "playlist" | "podcast" | "video" | "movie"));
-    play && (names_phone(parts) || on_android && match_words) && (match_words || !audio_or_video)
+    let launch_and_play = matches!(command, ["open" | "launch" | "start", _, ..])
+        && command.windows(2).any(|part| part == ["and", "play"]);
+    let play_named = matches!(command, ["play", _, ..]);
+    let other_target = parts.iter().any(|word| matches!(*word, "desktop" | "computer" | "laptop" | "file" | "folder" | "url" | "link"));
+    play && (names_phone(parts) || on_android && !other_target && (match_words || launch_and_play || play_named))
+        && (match_words || !audio_or_video)
 }
 
 fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
     let target = names_phone(parts);
-    let command = parts.strip_prefix(&["please"]).unwrap_or(parts);
+    let command = requested_command(parts);
     let launch = matches!(command, ["open" | "launch", _, ..]);
     let on_phone = parts.windows(3).any(|phrase|
         matches!(phrase, ["on" | "in", "this" | "my" | "the", "phone" | "flip"]));
@@ -362,6 +381,13 @@ mod phone_request_tests {
         assert!(!phone_app_request(&words("look up a price for this gpu"), true));
         assert!(!phone_app_request(&words("test chrome on this computer"), false));
         assert!(!phone_app_request(&words("open the file"), true));
+        for prompt in ["want you to open and play brotato", "please could you launch and play quartz garden", "i want you to please open unfamiliar app"] {
+            assert!(phone_app_request(&words(prompt), true), "{prompt}");
+        }
+        assert!(phone_game_request(&words("want you to open and play brotato"), true));
+        assert!(phone_game_request(&words("play quartz garden"), true));
+        assert!(!phone_game_request(&words("please open and play a movie"), true));
+        assert!(!phone_app_request(&words("want you to open and play quartz garden on my computer"), true));
         assert!(!phone_app_request(&words("open the calendar on my computer"), true));
         assert!(!phone_app_request(&words("debug the android app build"), false));
         assert!(phone_game_request(&words("play chess on this phone"), true));
