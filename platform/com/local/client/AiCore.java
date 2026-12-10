@@ -284,9 +284,6 @@ final class AiCore {
             if (roles.length() == 0 || roles.length() != texts.length() || roles.length() > 2000) {
                 throw new IOException("AICore requires the complete ordered conversation; no turns were removed.");
             }
-            if (enableThinking && roles.length() > 1) {
-                throw new IOException("AICore thinking mode supports single-turn requests only; this request contains multiple turns. No conversation turns were removed.");
-            }
             if (imageTurns != null && imageTurns.length() != roles.length()) {
                 throw new IOException("AICore image rows must align with every conversation turn.");
             }
