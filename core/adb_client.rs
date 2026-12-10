@@ -1337,10 +1337,15 @@ impl Session {
         let dest = if extended { format!("shell,v2,raw:{command}") } else { format!("shell:{command}") };
         let (local, remote) = self.open_service(&dest)?;
         let mut raw = Vec::new();
-        if extended {
-            self.write_payload(local, remote, &[4, 0, 0, 0, 0], &mut raw)?;
-        }
-        self.collect_shell(local, remote, extended, raw, false, None)
+        let closed = if extended {
+            // The command can finish before Android acknowledges stdin EOF.
+            // Preserve its result if the peer closes this shell after sending it.
+            self.write_frame(A_WRTE, local, remote, &[4, 0, 0, 0, 0])?;
+            self.wait_ok(local, remote, &mut raw, true)?
+        } else {
+            false
+        };
+        self.collect_shell(local, remote, extended, raw, closed, None)
     }
 
     fn collect_shell(
@@ -1639,7 +1644,7 @@ impl Session {
             let end = (offset + max).min(data.len());
             self.check_deadline()?;
             self.write_frame(A_WRTE, local, remote, &data[offset..end])?;
-            self.wait_ok(local, remote, early)?;
+            self.wait_ok(local, remote, early, false)?;
             offset = end;
             if offset >= data.len() {
                 break;
@@ -1648,7 +1653,7 @@ impl Session {
         Ok(())
     }
 
-    fn wait_ok(&mut self, local: u32, remote: u32, early: &mut Vec<u8>) -> Result<(), String> {
+    fn wait_ok(&mut self, local: u32, remote: u32, early: &mut Vec<u8>, shell_eof: bool) -> Result<bool, String> {
         let mut steps = 0usize;
         let mut empty = 0usize;
         loop {
@@ -1658,7 +1663,7 @@ impl Session {
             }
             let frame = self.read_frame()?;
             match frame.cmd {
-                A_OKAY if frame.arg1 == local => return Ok(()),
+                A_OKAY if frame.arg1 == local => return Ok(false),
                 A_WRTE if frame.arg1 == local => {
                     self.write_frame(A_OKAY, local, frame.arg0, &[])?;
                     if frame.data.is_empty() {
@@ -1674,6 +1679,9 @@ impl Session {
                 A_CLSE => {
                     if !close_matches(frame.arg0, frame.arg1, local, remote) {
                         return Err("the device service closed a different stream".into());
+                    }
+                    if shell_eof {
+                        return Ok(true);
                     }
                     return Err("the device service closed the stream".into());
                 }
@@ -6275,3 +6283,51 @@ impl BrotliDecoder {
     }
 }
 
+
+#[cfg(test)]
+mod shell_eof_tests {
+    use super::*;
+
+    #[test]
+    fn shell_keeps_output_when_close_arrives_before_eof_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let timeout = Duration::from_secs(4);
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let peer = thread::spawn(move || {
+            let (mut device, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + timeout;
+            let open = read_socket_frame(&mut device, deadline).unwrap();
+            assert_eq!(open.cmd, A_OPEN);
+            assert_eq!(open.data, b"shell,v2,raw:echo ready\0");
+            let local = open.arg0;
+            let remote = 1;
+            let ack = frame_bytes(A_OKAY, remote, local, &[]).unwrap();
+            write_socket(&mut device, &ack, deadline).unwrap();
+            let eof = read_socket_frame(&mut device, deadline).unwrap();
+            assert_eq!(eof.cmd, A_WRTE);
+            assert_eq!(eof.data, [4, 0, 0, 0, 0]);
+
+            let result = [1, 5, 0, 0, 0, b'r', b'e', b'a', b'd', b'y', 3, 1, 0, 0, 0, 0];
+            let output = frame_bytes(A_WRTE, remote, local, &result).unwrap();
+            write_socket(&mut device, &output, deadline).unwrap();
+            let close = frame_bytes(A_CLSE, remote, local, &[]).unwrap();
+            write_socket(&mut device, &close, deadline).unwrap();
+            assert_eq!(read_socket_frame(&mut device, deadline).unwrap().cmd, A_OKAY);
+        });
+        let mut session = Session {
+            io: Io::Plain(socket), next_id: 1, peer_max: MAX_PAYLOAD as u32,
+            features: vec!["shell_v2".into()], banner: String::new(),
+            secure: false, connected: true, command_tier: "shell".into(),
+            identity_confirmed: true, root_wrap: false, root_note: String::new(),
+            key: adb_tls::PrivateKey::generate(512).unwrap(), public_line: String::new(),
+            sync_local: 0, sync_remote: 0, sync_buf: Vec::new(), io_timeout: timeout,
+            reconnect_options: None, deadline: Instant::now() + timeout,
+            shell_hold: None, read_hold: None, write_hold: None, install_hold: None, link: None,
+        };
+        let result = session.shell_raw("echo ready").unwrap();
+        assert_eq!(result.stdout, b"ready");
+        assert_eq!(result.exit_code, Some(0));
+        assert!(!result.partial);
+        peer.join().unwrap();
+    }
+}

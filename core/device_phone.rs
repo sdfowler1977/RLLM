@@ -36,6 +36,7 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
                     || first.as_ref().is_err_and(|error| {
                         error.starts_with("secure write failed") || error.starts_with("secure read failed")
                             || error.contains("not connected") || error.contains("did not answer in time")
+                            || error == "the device service closed the stream"
                     })
                 {
                     session.reconnect_phone()?;
