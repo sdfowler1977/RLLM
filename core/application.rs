@@ -1791,6 +1791,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         let mut turn = get(st, "answer_turn").clone();
         if answer_mode::uses_phone_app(st) {
             put(&mut turn, "phone_frame_coordinates", obj(vec![
+                ("session", get(&frame, "session").clone()),
                 ("width", get(&image, "width").clone()), ("height", get(&image, "height").clone()),
                 ("tap_width", Num(number(original, "tap_width").max(number(original, "width")).to_string())),
                 ("tap_height", Num(number(original, "tap_height").max(number(original, "height")).to_string())),
@@ -3205,7 +3206,7 @@ fn complete_phone_gesture_has_an_explicit_end() {
     assert!(phone_tagged_call(&state, bare_args.strip_suffix("</args>").unwrap(), false).is_none());
     assert!(phone_tagged_call(&state, &bare_args.replace("abc123", "foreign"), false).is_none());
     let mut turn = get(&state, "answer_turn").clone();
-    let geometry = parse(r#"{"width":415,"height":970,"tap_width":1080,"tap_height":2520}"#).unwrap();
+    let geometry = parse(r#"{"session":"abc123","width":415,"height":970,"tap_width":1080,"tap_height":2520}"#).unwrap();
     put(&mut turn, "phone_frame_coordinates", geometry);
     put(&mut state, "answer_turn", turn);
     let mut tap = parse(r#"{"tool":"device_phone","args":{"session":"abc123","action":"tap","coordinates":"image","x":207,"y":484}}"#).unwrap();
@@ -3474,8 +3475,8 @@ fn map_phone_image_coordinates(st: &Json, proposal: &mut Json) -> Result<()> {
     }
     let turn = get(st, "answer_turn");
     let frame = get(turn, "phone_frame_coordinates");
-    if !answer_mode::uses_phone_app(st) || frame == &Null
-        || get(args, "session") != get(turn, "phone_app_session")
+    if !answer_mode::uses_phone_app(st) || frame == &Null || text(args, "session").is_empty()
+        || get(args, "session") != get(frame, "session")
     {
         return Err("Read the current phone screen before using image coordinates.".into());
     }
@@ -6166,7 +6167,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     if text(phone, "action") == "screen" {
                         let image = parse(&raw_output)?;
                         let active = get(&st, "active").clone();
-                        put(&mut st, "phone_live_frame", obj(vec![("chat", active), ("image", image)]));
+                        put(&mut st, "phone_live_frame", obj(vec![
+                            ("chat", active), ("session", get(phone, "session").clone()), ("image", image),
+                        ]));
                         raw_output = "Android screen captured. The current image accompanies this tool result.".into();
                     }
                     let request = obj(vec![("tool", s("device_phone")), ("args", phone.clone())]);
@@ -6732,6 +6735,8 @@ fn device_service_call(v: &Json) -> Result<String> {
     crate::adb_client::call(&text(v, "tool"), &device_service_arguments(v)?)
 }
 
+const PHONE_FRAME_MAX_EDGE: usize = 1080;
+
 fn phone_frame_receipt(raw: &str) -> Result<Json> {
     let receipt = parse(raw)?;
     let limit = crate::attachments::MAX_IMAGE_BYTES;
@@ -6739,12 +6744,19 @@ fn phone_frame_receipt(raw: &str) -> Result<Json> {
         let data = network::unbase64(field(&receipt, "screen_png")?)?;
         return fit_phone_png(&data, limit);
     }
-    crate::attachments::image(&obj(vec![
+    let image = crate::attachments::image(&obj(vec![
         ("name", s("Current Android screen")),
         ("mime", s("image/png")),
         ("data", get(&receipt, "screen_png").clone()),
         ("bytes", get(&receipt, "bytes").clone()),
-    ]))
+    ]))?;
+    // Compressed size alone does not bound the work a vision model performs:
+    // a full 2520-pixel screen can fit under the attachment byte limit.
+    if number(&image, "width").max(number(&image, "height")) > PHONE_FRAME_MAX_EDGE {
+        let data = network::unbase64(field(&image, "data")?)?;
+        return fit_phone_png(&data, limit);
+    }
+    Ok(image)
 }
 
 fn fit_phone_png(data: &[u8], limit: usize) -> Result<Json> {
@@ -6754,7 +6766,7 @@ fn fit_phone_png(data: &[u8], limit: usize) -> Result<Json> {
     let (width, height) = (decoded.width as usize, decoded.height as usize);
     let source = decoded.rgba8().map_err(|error| error.to_string())?;
     let scale = (byte_budget as f64 / (4.0 * width as f64 * height as f64)).sqrt()
-        .min(4096.0 / width as f64).min(4096.0 / height as f64).min(1.0);
+        .min(PHONE_FRAME_MAX_EDGE as f64 / width.max(height) as f64).min(1.0);
     let w = (width as f64 * scale).floor().max(1.0) as usize;
     let h = (height as f64 * scale).floor().max(1.0) as usize;
     let mut surface = raster_surface::Surface::new(w as u32, h as u32, [0, 0, 0, 255])?;
@@ -6809,6 +6821,14 @@ fn phone_frame_fits_the_attachment_budget_and_retains_tap_dimensions() {
     assert!(number(&frame, "bytes") <= crate::attachments::MAX_IMAGE_BYTES);
     assert!(number(&frame, "width") < 720);
     assert!(description.contains("tap surface is 720×1440"));
+    let png = raster_surface::Surface::new(120, 1800, [0, 0, 0, 255]).unwrap().png().unwrap();
+    assert!(png.len() < crate::attachments::MAX_IMAGE_BYTES);
+    let compact = phone_frame_receipt(&obj(vec![
+        ("screen_png", s(&network::b64(&png))),
+        ("bytes", Num(png.len().to_string())),
+    ]).string()).unwrap();
+    assert_eq!(number(&compact, "height"), PHONE_FRAME_MAX_EDGE);
+    assert_eq!(number(&compact, "tap_height"), 1800);
 }
 
 fn show_phone_pairing(st: &mut Json, pending: &Json, steps: usize) -> Result<bool> {
