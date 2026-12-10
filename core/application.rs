@@ -1736,8 +1736,9 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     if phone_app && !evidence_only {
         if let Some(system) = messages.iter_mut().find(|message| text(message, "role") == "system") {
             let mut guidance = if answer_mode::plays_phone_game(st) {
-                format!("{}\n{}\nWhen a move or an observation remains, call the next available tool instead of describing the plan in prose. After the verified match outcome or a concrete blocker, give the report and end it with a line that is exactly TASK_COMPLETE.", harness::PHONE_TASK, harness::game_skill(st))
+                format!("{}\n{}", harness::PHONE_TASK, harness::game_skill(st))
             } else { format!("{}\n{}", harness::PHONE_TASK, harness::phone_assistance_skill()) };
+            guidance.push_str("\nWhen an action or observation remains, call the next tool. After verifying the requested outcome or identifying a concrete blocker, give the user the result and end with a line that is exactly TASK_COMPLETE.");
             if answer_mode::plays_polytopia(st) && !text(get(st, "answer_turn"), "phone_app_session").is_empty()
                 && text(get(st, "answer_turn"), "phone_app_package").is_empty()
             {
@@ -5540,18 +5541,18 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             return Ok(());
                         }
                         if !child_callback && prose_reply && !task_marked_complete(&reply)
-                            && answer_mode::plays_phone_game(&st) && harness::can_request_operations(&st)
+                            && answer_mode::uses_phone_app(&st) && harness::can_request_operations(&st)
                             && answer_mode::take_phone_reply_recovery(&mut st)
                         {
                             put(&mut st, "stream_text", Null);
                             append(&mut st, "assistant", &reply)?;
-                            append_operation_result(&mut st, "Continue playing from the latest confirmed board state. Call the next phone tool now. Only stop after the actual match outcome or a concrete blocker and end that report with TASK_COMPLETE.")?;
+                            append_operation_result(&mut st, "Continue from the latest confirmed phone state and call the next phone tool if work remains. After verifying the requested outcome or identifying a concrete blocker, give the result and end with TASK_COMPLETE.")?;
                             let index = number(&st, "request_index");
                             effect = match refresh_phone_task(&mut st)? {
                                 Some(observation) => observation,
                                 None => request_operation_feedback(&mut st, index)?,
                             };
-                            put(&mut st, "notice", s("Continuing the phone game."));
+                            put(&mut st, "notice", s("Continuing the phone task."));
                             return Ok(());
                         }
                         if desktop_task_feedback(&st) && !child_callback
@@ -5586,6 +5587,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         put(&mut st,"stream_text",Null);
                         if let Some(proposed) = &native_proposal {
                             append_proposal(&mut st, proposed)?;
+                        } else if answer_mode::uses_phone_app(&st) && task_marked_complete(&reply) {
+                            append(&mut st, "assistant", &task_final_text(&reply))?;
                         } else {
                             append(&mut st, "assistant", &reply)?;
                         }
