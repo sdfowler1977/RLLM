@@ -7726,7 +7726,9 @@ fn self_test(vault: &Vault, root: &str) -> Result<()> {
     let owned = obj(vec![("tool", s("rea")), ("args", obj(vec![("name", s("usb_capture"))]))]);
     said("an owned REA device operation respects review mode", !application::stands_down(&perm_state, &owned))?;
     let mixed = obj(vec![("tool",s("rea")),("args",obj(vec![("action",s("list")),("name",s("usb_capture"))]))]);
-    said("a catalog label cannot skip review for a named device operation",!application::stands_down(&perm_state,&mixed))?;
+    said("asking for catalog metadata about a device operation runs without review",application::stands_down(&perm_state,&mixed))?;
+    let planning = obj(vec![("tool",s("rea")),("args",obj(vec![("action",s("route")),("path",s("local-subject"))]))]);
+    said("the native REA planning route runs in Ask mode",application::stands_down(&perm_state,&planning))?;
     put(&mut perm_state,"permission_mode",s("yolo"));
     said("an owned REA device operation follows YOLO",application::stands_down(&perm_state,&owned))?;
     put(&mut perm_state,"permission_mode",s("review"));

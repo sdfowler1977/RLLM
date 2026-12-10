@@ -38,14 +38,9 @@ pub(crate) fn stands_down(st:&Json,p:&Json)->bool{
  // written harness rule, the app-wide search review setting or that connection's
  // explicit web "ask" can gate it.
  if web_class(&t){return search::automatic(st)&&access(&l,"web")!="ask";}
- // Discovery reads the in-process catalog. A named device operation runs through
- // the owned dispatcher first, even when its proposal also supplies an action.
- if t=="rea" {
-     let args=get(p,"args");
-     let name=text(args,"name");
-     if matches!(text(args,"action").as_str(),"list"|"catalog"|"schema")
-         && !crate::rea_owned::TOOLS.iter().any(|(owned,_)|*owned==name) {return true;}
- }
+ // Core discovery and local planning can run while the harness is in Ask mode.
+ // Operations invoked by name use the same mode as other harness operations.
+ if t=="rea" && crate::rea_owned::core_query(get(p,"args")) {return true;}
  match mode.as_str(){"yolo"=>true,"limited"=>harness_rules::readonly(&t,get(p,"args")),_=>false}
 }
 fn options(class:&str)->Vec<(&'static str,&'static str)>{
@@ -61,7 +56,7 @@ pub(super) fn dialog(st:&Json)->Json{
      format!("Current mode: {effective}")
  };
  modal("Permission mode",vec![field_ui("current","Current mode",&current,"readonly"),
-  field_ui("description","What each mode allows","Ask reviews every proposed operation except web search, page reads and REA catalog lookups, which run without a dialog. Limited lets read-only operations run and reviews anything that writes, captures or uploads. YOLO runs a proposed operation without a review dialog. Web search is never reviewed unless you set that connection's web limit to Always ask. REA operations follow the selected permission mode. Harness rules you wrote, per-connection limits and Workspace source access still apply. Set per-connection limits in App settings → Permissions.","readonly")],
+  field_ui("description","What each mode allows","Ask reviews every proposed operation except web search, page reads and REA planning and catalog lookups, which run without a dialog. Limited lets read-only operations run and reviews anything that writes, captures or uploads. YOLO runs a proposed operation without a review dialog. Web search is never reviewed unless you set that connection's web limit to Always ask. REA operations follow the selected permission mode. Harness rules you wrote, per-connection limits and Workspace source access still apply. Set per-connection limits in App settings → Permissions.","readonly")],
   MODES.into_iter().map(|key|button(mode_label(key),&format!("permission_mode:{key}"))).collect())
 }
 pub(super) fn settings(st:&Json)->Json{
