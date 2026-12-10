@@ -13,6 +13,7 @@ pub fn validate(arguments: &str) -> Result<(), String> {
 pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     let (id, action) = request(args)?;
     let screenshot = matches!(&action, Action::Screen { .. });
+    let zoom = matches!(&action, Action::Zoom { .. });
     let ui_tree = matches!(&action, Action::UiTree(_));
     let recent_app = matches!(&action, Action::RecentApp);
     let typing = matches!(&action, Action::TypeText(_));
@@ -20,6 +21,8 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
         (package.clone(), *protect_input)
     } else if let Action::UiTree(package) = &action {
         (package.clone(), false)
+    } else if let Action::Zoom { package, .. } = &action {
+        (Some(package.clone()), false)
     } else {
         (None, false)
     };
@@ -82,6 +85,10 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
             return Err("Android did not return a PNG screen image".into());
         }
         return Ok(format!("{{\"screen_png\":\"{}\",\"bytes\":{}}}", adb_tls::b64(&output.stdout), output.stdout.len()));
+    }
+    if zoom && !String::from_utf8_lossy(&output.stdout).contains("rllm-zoom") {
+        let detail: String = String::from_utf8_lossy(&output.stderr).trim().chars().take(256).collect();
+        return Err(format!("Android did not confirm the two-finger gesture. {detail}"));
     }
     let clipped = output.stdout.len() > UI_BYTES;
     let body = String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(UI_BYTES)]);
@@ -199,6 +206,7 @@ enum Action {
     UiTree(Option<String>),
     Screen { package: Option<String>, settle_ms: u64, protect_input: bool },
     OpenApp(String),
+    Zoom { package: String, inward: bool },
     BrowserSearch { package: String, query: String },
     Tap(u64, u64),
     Swipe(u64, u64, u64, u64, u64),
@@ -215,6 +223,7 @@ impl Action {
             Self::RecentApp => format!("dumpsys activity activities | head -c {}", UI_BYTES + 1),
             Self::Screen { settle_ms: 0, .. } => "screencap -p".into(),
             Self::Screen { settle_ms, .. } => format!("sleep {}.{:03}; screencap -p", settle_ms / 1000, settle_ms % 1000),
+            Self::Zoom { inward, .. } => zoom_command(inward),
             Self::UiTree(_) => {
                 let suffix = hex_bytes(&adb_tls::random_bytes(12)?);
                 let path = format!("/data/local/tmp/rllm-ui-{suffix}.xml");
@@ -260,6 +269,16 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
             };
             (&["package", "settle_ms", "protect_input"], Action::Screen { package, settle_ms, protect_input })
         }
+        "zoom" => {
+            let package = required_str(args, "package")?;
+            validate_package(&package)?;
+            let inward = match required_str(args, "direction")?.as_str() {
+                "out" => true,
+                "in" => false,
+                _ => return Err("Use direction in or out for zoom".into()),
+            };
+            (&["package", "direction"], Action::Zoom { package, inward })
+        }
         "open_app" => {
             let package = required_str(args, "package")?;
             validate_package(&package)?;
@@ -279,6 +298,12 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
             (&["package", "query"], Action::BrowserSearch { package, query: query.to_owned() })
         }
         "tap" => (&["x", "y"], Action::Tap(coordinate(args, "x")?, coordinate(args, "y")?)),
+        "long_press" => {
+            let x = coordinate(args, "x")?;
+            let y = coordinate(args, "y")?;
+            let duration = if args.contains_key("duration_ms") { number(args, "duration_ms", 500, 5_000)? } else { 750 };
+            (&["x", "y", "duration_ms"], Action::Swipe(x, y, x, y, duration))
+        }
         "swipe" => (&["x", "y", "to_x", "to_y", "duration_ms"], Action::Swipe(
             coordinate(args, "x")?, coordinate(args, "y")?,
             coordinate(args, "to_x")?, coordinate(args, "to_y")?,
@@ -327,6 +352,34 @@ fn validate_package(package: &str) -> Result<(), String> {
     }
 }
 
+// Android's built-in input tool registers a temporary two-contact touch screen.
+// It accepts Linux input events in slot order. Coordinates use a normalized
+// square, so a pinch stays centered without assuming physical display pixels.
+fn zoom_command(inward: bool) -> String {
+    use std::fmt::Write;
+    const REGISTER: &str = r#"{"id":1,"command":"register","name":"RLLM Touch","vid":0,"pid":0,"bus":"usb","configuration":[{"type":100,"data":[1,3]},{"type":101,"data":[330]},{"type":103,"data":[47,53,54,57]},{"type":110,"data":[1]}],"abs_info":[{"code":47,"info":{"value":0,"minimum":0,"maximum":1,"fuzz":0,"flat":0,"resolution":0}},{"code":53,"info":{"value":0,"minimum":0,"maximum":999,"fuzz":0,"flat":0,"resolution":0}},{"code":54,"info":{"value":0,"minimum":0,"maximum":999,"fuzz":0,"flat":0,"resolution":0}},{"code":57,"info":{"value":0,"minimum":0,"maximum":65535,"fuzz":0,"flat":0,"resolution":0}}]}"#;
+    const RELEASE: &str = r#"{"id":1,"command":"inject","events":[3,47,0,3,57,-1,3,47,1,3,57,-1,1,330,0,0,0,0]}"#;
+    const SYNC: &str = r#"{"id":1,"command":"sync","syncToken":"rllm-zoom"}"#;
+    let (start, end) = if inward { (270, 75) } else { (75, 270) };
+    let mut command = format!("printf '%s\\n' '{REGISTER}\n");
+    writeln!(command, r#"{{"id":1,"command":"delay","duration":350}}"#).unwrap();
+    writeln!(command,
+        r#"{{"id":1,"command":"inject","events":[1,330,1,3,47,0,3,57,1,3,53,{},3,54,500,3,47,1,3,57,2,3,53,{},3,54,500,0,0,0]}}"#,
+        500 - start, 500 + start,
+    ).unwrap();
+    for step in 1..=12 {
+        let distance = start + (end - start) * step / 12;
+        writeln!(command, r#"{{"id":1,"command":"delay","duration":30}}"#).unwrap();
+        writeln!(command,
+            r#"{{"id":1,"command":"inject","events":[3,47,0,3,53,{},3,47,1,3,53,{},0,0,0]}}"#,
+            500 - distance, 500 + distance,
+        ).unwrap();
+    }
+    writeln!(command, r#"{{"id":1,"command":"delay","duration":45}}"#).unwrap();
+    write!(command, "{RELEASE}\n{SYNC}' | uinput -").unwrap();
+    command
+}
+
 fn encode_search_query(query: &str) -> String {
     use std::fmt::Write;
     let mut encoded = String::with_capacity(query.len());
@@ -361,6 +414,7 @@ mod tests {
     fn generates_fixed_commands_from_typed_arguments() {
         for (input, command) in [
             (r#"{"session":"phone","action":"tap","x":0,"y":1080}"#, "input tap 0 1080"),
+            (r#"{"session":"phone","action":"long_press","x":12,"y":34}"#, "input swipe 12 34 12 34 750"),
             (r#"{"session":"phone","action":"press","key":"back"}"#, "input keyevent KEYCODE_BACK"),
             (r#"{"session":"phone","action":"type_text","text":"one two's; $HOME"}"#, "input text 'one%stwo'\\''s;%s$HOME'"),
             (r#"{"session":"phone","action":"browser_search","query":"My café's GPU & price"}"#, "am start -W -a android.intent.action.VIEW -d 'https://www.google.com/search?q=My+caf%C3%A9%27s+GPU+%26+price' -p com.android.chrome"),
@@ -369,6 +423,25 @@ mod tests {
             let args = parse_object(input).unwrap();
             assert_eq!(request(&args).unwrap().1.command().unwrap(), command);
         }
+    }
+
+    #[test]
+    fn zoom_uses_a_scoped_two_contact_pinch() {
+        let out = parse_object(r#"{"session":"phone","action":"zoom","package":"com.example.game","direction":"out"}"#).unwrap();
+        let input = parse_object(r#"{"session":"phone","action":"zoom","package":"com.example.game","direction":"in"}"#).unwrap();
+        let (_, out) = request(&out).unwrap();
+        let (_, input) = request(&input).unwrap();
+        let out = out.command().unwrap();
+        let input = input.command().unwrap();
+        assert!(out.contains("3,53,230,3,54,500,3,47,1,3,57,2,3,53,770"));
+        assert!(out.contains("3,53,425,3,47,1,3,53,575"));
+        assert!(input.contains("3,53,425,3,54,500,3,47,1,3,57,2,3,53,575"));
+        for command in [&out, &input] {
+            assert!(command.contains("3,57,-1,3,47,1,3,57,-1"));
+            assert!(command.ends_with("' | uinput -"));
+        }
+        assert!(validate(r#"{"session":"phone","action":"zoom","direction":"out"}"#).is_err());
+        assert!(validate(r#"{"session":"phone","action":"zoom","package":"com.example.game","direction":"left"}"#).is_err());
     }
 
     #[test]

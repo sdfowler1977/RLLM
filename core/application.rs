@@ -2628,7 +2628,7 @@ fn completed_tool_with_source(st:&mut Json,output:&str,index:Option<usize>,sourc
 fn record_phone_observation(turn: &mut Json, action: &str) {
     let count = match action {
         "screen" | "ui_tree" => number(turn, "phone_observations_since_input").saturating_add(1),
-        "open_app" | "tap" | "swipe" | "type_text" | "press" => 0,
+        "open_app" | "tap" | "swipe" | "long_press" | "zoom" | "type_text" | "press" => 0,
         _ => return,
     };
     put(turn, "phone_observations_since_input", Num(count.to_string()));
@@ -2677,7 +2677,7 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
         "device_phone" if text(args, "action") == "open_app"
             && get(args, "session") == get(&turn, "phone_app_session") =>
             (text(args, "session"), observation, text(args, "package")),
-        "device_phone" if matches!(text(args, "action").as_str(), "tap" | "swipe" | "type_text")
+        "device_phone" if matches!(text(args, "action").as_str(), "tap" | "swipe" | "long_press" | "zoom" | "type_text")
             && get(args, "session") == get(&turn, "phone_app_session")
             && !text(&turn, "phone_app_package").is_empty() =>
             (text(args, "session"), observation, text(&turn, "phone_app_package")),
@@ -2685,7 +2685,7 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
     };
     let mut next_args = obj(vec![("session", s(&session)), ("action", s(action))]);
     if !package.is_empty() { put(&mut next_args, "package", s(&package)); }
-    if action == "screen" && matches!(text(args, "action").as_str(), "tap" | "swipe") {
+    if action == "screen" && matches!(text(args, "action").as_str(), "tap" | "swipe" | "long_press" | "zoom") {
         put(&mut next_args, "settle_ms", Num("950".into()));
     }
     let proposal = obj(vec![
@@ -3209,7 +3209,7 @@ fn phone_capture_session(st: &Json, args: &Json) -> bool {
 }
 
 fn phone_capture_action(action: &str) -> bool {
-    matches!(action, "tap" | "swipe" | "screen" | "ui_tree" | "foreground" | "recent_app" | "apps" | "info" | "open_app")
+    matches!(action, "tap" | "swipe" | "long_press" | "zoom" | "screen" | "ui_tree" | "foreground" | "recent_app" | "apps" | "info" | "open_app")
 }
 
 #[cfg(test)]
@@ -3555,10 +3555,10 @@ fn map_phone_image_coordinates(st: &Json, proposal: &mut Json) -> Result<()> {
         return Err("Use coordinates:image for pixels in the attached screen. Omit coordinates for Android display pixels.".into());
     }
     let keys: &[(&str, &str, &str)] = match text(args, "action").as_str() {
-        "tap" => &[("x", "width", "tap_width"), ("y", "height", "tap_height")],
+        "tap" | "long_press" => &[("x", "width", "tap_width"), ("y", "height", "tap_height")],
         "swipe" => &[("x", "width", "tap_width"), ("y", "height", "tap_height"),
                     ("to_x", "width", "tap_width"), ("to_y", "height", "tap_height")],
-        _ => return Err("Image coordinates apply to tap and swipe actions.".into()),
+        _ => return Err("Image coordinates apply to taps, long presses, and swipes.".into()),
     };
     let mut mapped = args.clone();
     for &(axis, image_size, display_size) in keys {
