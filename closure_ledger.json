@@ -1,7 +1,7 @@
 {
-  "updated_at": "2026-12-07T22:50:25-05:00",
+  "updated_at": "2026-12-09T00:00:00-05:00",
   "timezone": "America/New_York",
-  "main": "10bff0ebb39793b7e1bea7515614a93c094d4391",
+  "main": "f8a75fe",
   "note": "Build-file form of closure_ledger.json for RLLM. An entry is removed only after its code is merged into main and pushed. An audit pass alone does not close an item. Any audit that finds a missing file or tool is added here. Closed entries below keep their resolving SHAs from the 2026-12-06 push (f7e7157..10bff0e).",
   "rule": "An entry is removed only after its code is merged into main and pushed. An audit pass alone does not close an item. Any audit that finds a missing file or tool is added here.",
   "entries": [
@@ -119,45 +119,45 @@
       "id": "linux_tls_clienthello_group_prefix",
       "item": "core tls_client encoded the ClientHello NamedGroupList with a uint8 length prefix; strict servers (GitHub, Google, Cloudflare, example.com) answered fatal decode_error (50) on the first record, so every product HTTPS call on Linux failed",
       "kind": "build",
-      "state": "open",
+      "state": "closed",
       "sent_to": "",
       "working_on": "",
       "branch": "linux-tls-and-host-command",
-      "sha": "",
-      "evidence": "Fixed on branch linux-tls-and-host-command: NamedGroupList now carries the uint16 length (00 04) required by RFC 8446. Verified live: handshakes complete and return HTTP 200 against api.github.com, www.google.com, one.one.one.one and example.com."
+      "sha": "fb8bfef602bda721ce5614cc47467792124ab359",
+      "evidence": "Fixed on branch linux-tls-and-host-command: NamedGroupList now carries the uint16 length (00 04) required by RFC 8446. Verified live: handshakes complete and return HTTP 200 against api.github.com, www.google.com, one.one.one.one and example.com. Closed: merged to main as fb8bfef (PR 5)."
     },
     {
       "id": "linux_tls_p384_chain_verification",
       "item": "core tls_client verified certificate chains on P-256 only; the release feed chain anchors at a secp384r1 root (USERTrust ECC), so verification stopped at 'Certificate uses an unsupported curve'",
       "kind": "build",
-      "state": "open",
+      "state": "closed",
       "sent_to": "",
       "working_on": "",
       "branch": "linux-tls-and-host-command",
-      "sha": "",
-      "evidence": "Fixed on branch linux-tls-and-host-command: secp384r1 constants, affine point arithmetic, scalar multiplication and ECDSA verification added to core tls_client; constants checked against the curve equation. The live chain verifies end to end."
+      "sha": "fb8bfef602bda721ce5614cc47467792124ab359",
+      "evidence": "Fixed on branch linux-tls-and-host-command: secp384r1 constants, affine point arithmetic, scalar multiplication and ECDSA verification added to core tls_client; constants checked against the curve equation. The live chain verifies end to end. Closed: merged to main as fb8bfef (PR 5)."
     },
     {
       "id": "host_command_json_object_comma",
       "item": "the host command's JSON parser never consumed commas between object entries, so the GitHub release feed parsed as 'not readable JSON'",
       "kind": "build",
-      "state": "open",
+      "state": "closed",
       "sent_to": "",
       "working_on": "",
       "branch": "linux-tls-and-host-command",
-      "sha": "",
-      "evidence": "Fixed on branch linux-tls-and-host-command: the object loop consumes the separator; the live feed parses and tag_name is read from it."
+      "sha": "fb8bfef602bda721ce5614cc47467792124ab359",
+      "evidence": "Fixed on branch linux-tls-and-host-command: the object loop consumes the separator; the live feed parses and tag_name is read from it. Closed: merged to main as fb8bfef (PR 5)."
     },
     {
       "id": "host_command_missing_from_repo",
       "item": "the Linux host command (launcher, desktop entry, icon set) lived only in the working tree and could drift from the repository",
       "kind": "build",
-      "state": "open",
+      "state": "closed",
       "sent_to": "",
       "working_on": "",
       "branch": "linux-tls-and-host-command",
-      "sha": "",
-      "evidence": "Added on branch linux-tls-and-host-command: launcher/ holds main.rs, a byte-identical vendored core/tls_client.rs gated by a diff in build.sh, the trimmed state_crypto.rs, probe.rs, rllm.desktop and the hicolor icon set; build.sh builds ~/.local/bin/RLLM and installs the desktop integration."
+      "sha": "fb8bfef602bda721ce5614cc47467792124ab359",
+      "evidence": "Added on branch linux-tls-and-host-command: launcher/ holds main.rs, a byte-identical vendored core/tls_client.rs gated by a diff in build.sh, the trimmed state_crypto.rs, probe.rs, rllm.desktop and the hicolor icon set; build.sh builds ~/.local/bin/RLLM and installs the desktop integration. Closed: merged to main as fb8bfef (PR 5)."
     }
   ]
 }
