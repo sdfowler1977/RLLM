@@ -2638,7 +2638,10 @@ fn completed_tool_with_source(st:&mut Json,output:&str,index:Option<usize>,sourc
 fn record_phone_observation(turn: &mut Json, action: &str) {
     let count = match action {
         "screen" | "ui_tree" => number(turn, "phone_observations_since_input").saturating_add(1),
-        "open_app" | "tap" | "swipe" | "long_press" | "zoom" | "type_text" | "press" => 0,
+        "open_app" | "tap" | "swipe" | "long_press" | "zoom" | "type_text" | "press" => {
+            put(turn, "phone_action_nudges", Null);
+            0
+        }
         _ => return,
     };
     put(turn, "phone_observations_since_input", Num(count.to_string()));
@@ -3394,6 +3397,30 @@ fn text_tool_proposal(reply: &str) -> Option<Result<Json>> {
 pub(super) const TASK_COMPLETE_LINE: &str = "TASK_COMPLETE";
 pub(super) const DESKTOP_TASK_UNFINISHED: &str = "desktop_task_unfinished";
 const NARRATION_NUDGES: usize = 3;
+
+// Some providers stream a progress caption as their entire final message.
+// Keep a declared next action with its turn until the model sends a real call.
+fn phone_action_caption(raw: &str) -> bool {
+    let visible = task_final_text(raw);
+    if task_narration(&visible) { return true; }
+    let Some(line) = visible.lines().last() else { return false; };
+    let line = line.trim().to_lowercase();
+    let line = line.strip_prefix("i'm ").or_else(|| line.strip_prefix("i am ")).unwrap_or(&line);
+    let word = line.split_whitespace().next().unwrap_or("");
+    matches!(word, "tapping" | "swiping" | "pressing" | "selecting" | "clicking" |
+        "opening" | "scrolling" | "dragging" | "typing" | "launching" | "zooming")
+        && !line.ends_with('?')
+        && !line.contains(" failed") && !line.contains(" didn't") && !line.contains(" did not")
+}
+
+#[cfg(test)]
+#[test]
+fn progress_caption_is_not_a_completed_phone_action() {
+    assert!(phone_action_caption("Tapping Next to proceed to the run setup."));
+    assert!(phone_action_caption("I'm selecting the event.\nTASK_COMPLETE"));
+    assert!(!phone_action_caption("I selected the event and verified its date.\nTASK_COMPLETE"));
+    assert!(!phone_action_caption("Tapping the sign-in button failed. The app requires a passkey."));
+}
 const TOOL_RESULT_VIEW: usize = 64 * 1024;
 
 pub(super) const TASK_NARRATION_FEEDBACK: &str = "The previous reply made no tool call and did not finish the task. If work remains, call the appropriate tool now and wait for its result. If the work is finished or you have a concrete blocker, give the final report and end it with a line that is exactly TASK_COMPLETE.";
@@ -5643,6 +5670,23 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             tool_penalty(&mut st,"tool_misuse","tool_misuse_count","tool_misuse_score_tenths",TOOL_MISUSE_TENTHS,"The reply claimed a tool result that no operation in this turn produced. Nothing was executed on the device.");
                         }
                         harness::finish_attempt(&mut st,inputs,"success");
+                        if !child_callback && prose_reply && answer_mode::uses_phone_app(&st)
+                            && harness::can_request_operations(&st) && phone_action_caption(&reply)
+                        {
+                            let mut turn = get(&st, "answer_turn").clone();
+                            let attempts = number(&turn, "phone_action_nudges");
+                            if attempts >= NARRATION_NUDGES {
+                                return Err("The model repeatedly described the next phone action without issuing it. The phone task is unfinished.".into());
+                            }
+                            put(&mut turn, "phone_action_nudges", Num((attempts + 1).to_string()));
+                            put(&mut st, "answer_turn", turn);
+                            put(&mut st, "stream_text", Null);
+                            append_operation_result(&mut st, &format!("Your last response described this next action: {}. The device received no action from that response. Use the latest screen and send the actual device_phone tool call now, in the configured tool format. If a concrete obstacle prevents it, report the obstacle.", investigation::byte_limit(&task_final_text(&reply), 400)))?;
+                            let index = number(&st, "request_index");
+                            effect = request_operation_feedback(&mut st, index)?;
+                            put(&mut st, "notice", s("Continuing the requested phone action."));
+                            return Ok(());
+                        }
                         if !child_callback && prose_reply && !task_marked_complete(&reply)
                             && web_operation::needs_replan(&st) && harness::can_request_operations(&st)
                             && get(&st,"task_run")==&Null && get(&st,"pending")==&Null
