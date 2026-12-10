@@ -2666,6 +2666,33 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
     Ok(Some(model_proposal(st, proposal)?))
 }
 
+fn refresh_phone_task(st: &mut Json) -> Result<Option<Json>> {
+    let mut turn = get(st, "answer_turn").clone();
+    let session = text(&turn, "phone_app_session");
+    let package = text(&turn, "phone_app_package");
+    if session.is_empty() || package.is_empty() {
+        return Ok(None);
+    }
+    let action = if answer_mode::plays_phone_game(st) { "screen" } else { "ui_tree" };
+    let observation = obj(vec![("tool", s("device_phone")), ("args", obj(vec![
+        ("session", s(&session)), ("action", s(action)), ("package", s(&package)),
+    ]))]);
+    if allowed_proposal(st, &observation).is_err() {
+        return Ok(None);
+    }
+    // Reading the same screen does not restart the retry allowance.
+    put(&mut turn, "phone_recovery_step", Num(number(st, "steps").saturating_add(1).to_string()));
+    put(st, "answer_turn", turn);
+    model_proposal(st, observation).map(Some)
+}
+
+fn interrupted_phone_transport(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    ["timed out", "timeout", "did not finish within", "connection reset",
+        "socket closed", "broken pipe", "unexpected eof", "connection closed"]
+        .iter().any(|reason| lower.contains(reason))
+}
+
 // Core journal operations settle through the same owned command flow as workers.
 fn synchronous_result(st:&mut Json,mut next:Json,tool:&str,result:Result<String>,steps:usize)->Result<Json>{
  let model=boolean(st,"agent_pending");
@@ -3128,6 +3155,9 @@ fn phone_capture_action(action: &str) -> bool {
 #[cfg(test)]
 #[test]
 fn complete_phone_gesture_has_an_explicit_end() {
+    assert!(interrupted_phone_transport("Read timed out"));
+    assert!(interrupted_phone_transport("Connection reset by peer"));
+    assert!(!interrupted_phone_transport("HTTP 401 Unauthorized"));
     let mut body = obj(vec![]);
     let catalog = ["device_phone", "skill_library", "web_search"].map(str::to_owned);
     super::provider_calls::declare_phone_chat(&mut body, "chat", &catalog).unwrap();
@@ -4659,6 +4689,21 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 if text(inputs,"purpose")=="model"{if let Some(next)=aicore_capability_fallback(&mut st,&callback_original,inputs,&text(inputs,"error"))?{effect=next;return Ok(());}}
                 if text(inputs,"purpose")=="model"{let error=text(inputs,"error");if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}}
+                if text(inputs, "purpose") == "model" && interrupted_phone_transport(&text(inputs, "error"))
+                    && get(&st, "pending") == &Null && harness::can_request_operations(&st)
+                    && answer_mode::take_phone_reply_recovery(&mut st)
+                {
+                    harness::finish_attempt(&mut st, inputs, "error");
+                    put(&mut st, "stream_text", Null);
+                    put(&mut st, "model_expected", Null);
+                    append_operation_result(&mut st, "The model connection stopped before a complete reply. Continue from the latest confirmed phone state; the previous phone action will not be repeated.")?;
+                    effect = match refresh_phone_task(&mut st)? {
+                        Some(observation) => observation,
+                        None => request_operation_feedback(&mut st, number(&callback_original, "request_index"))?,
+                    };
+                    put(&mut st, "notice", s("Rechecking the phone after an interrupted model reply."));
+                    return Ok(());
+                }
                 if crate::verifier::expects_failure(&st, inputs) {
                     put(&mut st, "busy", Bool(false));
                     put(&mut st, "model_expected", Null);
@@ -5501,25 +5546,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             append(&mut st, "assistant", &reply)?;
                             append_operation_result(&mut st, "Continue playing from the latest confirmed board state. Call the next phone tool now. Only stop after the actual match outcome or a concrete blocker and end that report with TASK_COMPLETE.")?;
                             let index = number(&st, "request_index");
-                            let mut turn = get(&st, "answer_turn").clone();
-                            let session = text(&turn, "phone_app_session");
-                            let package = text(&turn, "phone_app_package");
-                            let screen = obj(vec![
-                                ("tool", s("device_phone")),
-                                ("args", obj(vec![
-                                    ("session", s(&session)),
-                                    ("action", s("screen")),
-                                    ("package", s(&package)),
-                                ])),
-                            ]);
-                            if !session.is_empty() && !package.is_empty() && allowed_proposal(&st, &screen).is_ok() {
-                                // Refreshing the same board does not earn another prose retry.
-                                put(&mut turn, "phone_recovery_step", Num(number(&st, "steps").saturating_add(1).to_string()));
-                                put(&mut st, "answer_turn", turn);
-                                effect = model_proposal(&mut st, screen)?;
-                            } else {
-                                effect = request_operation_feedback(&mut st, index)?;
-                            }
+                            effect = match refresh_phone_task(&mut st)? {
+                                Some(observation) => observation,
+                                None => request_operation_feedback(&mut st, index)?,
+                            };
                             put(&mut st, "notice", s("Continuing the phone game."));
                             return Ok(());
                         }
