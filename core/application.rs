@@ -1311,8 +1311,17 @@ fn recorded_request_path(st: &Json) -> String {
     let endpoint = text(get(st, "request_record"), "endpoint");
     endpoint.split_once("://").and_then(|(_, rest)| rest.find('/').map(|index| rest[index..].to_string())).unwrap_or_default()
 }
+fn grok_permission_notice(st: &Json, index: usize, error: &str, operation: &str) -> Option<String> {
+    if network::http_error_status(error) != Some(403)
+        || !error.contains("User does not have Grok Code CLI permission") { return None; }
+    let profiles = get(st,"profiles").array().ok()?;
+    let profile = profiles.get(index)?;
+    if !oauth::is_grok(profile) || !boolean(profile,"oauth_enabled") { return None; }
+    Some(format!("HTTP 403. Grok sign-in succeeded. xAI denied the {operation} because this grant lacks Grok Code CLI permission. Use an account and client authorized for Grok Build, or configure a separate xAI API-key connection."))
+}
 fn named_model_status(st: &Json, error: &str) -> String {
-    network::name_not_found(error, "POST", &recorded_request_path(st))
+    grok_permission_notice(st, number(st,"request_index"), error, "model request")
+        .unwrap_or_else(||network::name_not_found(error, "POST", &recorded_request_path(st)))
 }
 /// One retry when a 404 names the single model the server is actually serving.
 /// The saved connection keeps that id, so the next request uses it directly.
@@ -4658,6 +4667,11 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 let (status, body) = decoded.map_err(|error| {
                     if web_callback&&text(&web_context,"tool")!="web_read"{web_failure_kind=Some("response");}
+                    let purpose=text(inputs,"purpose");
+                    if purpose=="connection_test" || purpose=="model" {
+                        let (index,operation)=if purpose=="connection_test"{(number(inputs,"connection_index"),"model list request")}else{(number(&st,"request_index"),"model request")};
+                        if let Some(message)=grok_permission_notice(&st,index,&error,operation){return message;}
+                    }
                     if ["drive_update_write", "drive_update_confirm"].contains(&text(inputs, "purpose").as_str()) {
                         format!("{error} Previous contents were saved at {}. The requested update is not confirmed.", text(get(&st, "drive_revision"), "backup"))
                     } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.", named_model_status(&st,&error))} else if text(inputs,"purpose").starts_with("mcp_client_") {harness::mcp_client_http_error(&st,&bytes,&error)} else { error }

@@ -459,9 +459,7 @@ fn model_version(id:&str)->Option<Vec<u64>> {
 /// The model a connection keeps and offers when the server names no usable
 /// model. It is the offline fallback: saved, offered and sent.
 pub(crate) const OFFLINE_FALLBACK:&str = "grok-4.7";
-/// A model id the server rejects. As a model it is only ever compared and
-/// removed. The one place it travels is the authorization request, which sends
-/// it as the client `referrer`, a field that names the client and not a model.
+/// This legacy client name is not a model identifier.
 pub(crate) const REJECTED_MODEL:&str = "grok-build";
 pub(crate) fn mini_model(id:&str)->bool { id.as_bytes().windows(4).any(|part|part.eq_ignore_ascii_case(b"mini")) }
 /// The rejected id, matched so it can be removed and never written to a request.

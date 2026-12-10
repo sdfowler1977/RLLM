@@ -1,6 +1,6 @@
 # Connection authorization
 
-Open App settings → Network services → LLM connections → Connection authorization. This optional flow supports a server-registered public client using an authorization code, S256 proof and bearer access tokens. Existing API-key connections continue working without these settings. No provider-specific key slot, SDK, client secret or hosted broker is required.
+For an existing OAuth connection, open LLM connections, then Current connection and Authorization. This optional flow supports a server-registered public client using an authorization code, S256 proof and bearer access tokens. Existing API-key connections continue working without these settings. No provider-specific key slot, SDK, client secret or hosted broker is required.
 
 Configure the complete authorization endpoint, token endpoint, public client identifier and requested scopes. An optional expected issuer requires that exact issuer in the authorization return. Register the redirect URI shown in the form with your authorization server. The app derives it from its installed application identity: `com.local.client.lab.oauth:/callback` for the current Lab package, or `com.local.client.oauth:/callback` for the main package. Your authorization server must permit this native-app public client and support S256 proof. An account key alone does not register a public OAuth client.
 
@@ -19,6 +19,12 @@ Use existing API-key settings switches that connection back to its retained key.
 Cancel authorization retires only its pending flow and retains existing credentials. Browser flows expire after ten minutes, including time outside the app. Process recovery can restore only an unexpired browser flow from encrypted state, with the same saved connection, workspace and application redirect. It does not reopen the browser or submit anything until the exact matching return arrives. Expired, future-dated, changed or invalid proof is retired and usable authorization settings are shown. The saved proof is retired before exchanging the code. Recovery never replays a code exchange, rotating refresh, model request or microphone session. Signing in must start when the current operation is idle, and leaving the pending authorization flow retires its browser return. Errors remain local to authorization; local work, other connections and retained API-key mode remain available.
 
 The protocol/security design follows [native-app authorization](https://www.rfc-editor.org/rfc/rfc8252.html), [proof-key exchange](https://www.rfc-editor.org/rfc/rfc7636.html), [bearer tokens](https://www.rfc-editor.org/rfc/rfc6750.html) and [current authorization security practice](https://www.rfc-editor.org/rfc/rfc9700.html). Actual local HTTP tests exercise S256 code verification, token exchange, rotation, destination binding and model requests. Installed Android browser return, Keystore persistence and live authorization-server acceptance require device execution. Confidential-client secrets and proof-of-possession token methods are not advertised by this public-client flow.
+
+## Provider sign-in availability
+
+Default builds offer manual API connections and installed model providers. The Grok preset is retained in source. Its previous client identifier belongs to Grok Build. An xAI grant issued for that identifier does not establish a registration for RLLM. An account can complete sign-in while the model service returns HTTP 403 for missing Grok Code CLI permission.
+
+After xAI authorizes RLLM, a build can supply the issued public identifier through `RLLM_XAI_OAUTH_CLIENT_ID`. Validate model discovery and an actual model response with that registration before publishing. The preset requests the `grok-cli:access` model-proxy scope with the existing identity, offline and API scopes. Saved connections retain their credentials and access to authorization settings.
 
 ## Device authorization
 

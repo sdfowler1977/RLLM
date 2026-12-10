@@ -1,10 +1,14 @@
 //! Shared connection navigation for the desktop and Android UI documents.
 use super::*;
 
-pub(super) struct OAuthProvider { pub label:&'static str, pub event:&'static str }
-pub(super) const OAUTH_PROVIDERS:&[OAuthProvider]=&[
-    OAuthProvider{label:"Grok Build",event:"oauth_grok"},
-];
+fn add_connection() -> Json {
+    let mut buttons = vec![button("Configure","connection_configure")];
+    if oauth::grok_client().is_some() {
+        buttons.push(button("OAuth","connection_oauth"));
+    }
+    buttons.push(button("Built-in","connection_builtin"));
+    menu("Add a new LLM",buttons)
+}
 // Only installed, system-managed providers belong here. Bundled runtimes can
 // join this table when implemented, without entering the configurable API list.
 const BUILT_INS:&[(&str,&str)]=&[("AICore / Gemini Nano","builtin:aicore")];
@@ -20,10 +24,20 @@ pub(super) fn modal_for(st:&Json)->Json {
             buttons.insert(at,add);put(&mut value,"buttons",Arr(buttons));
             put(&mut value,"title",s("Choose or add an LLM"));put(&mut value,"presentation",s("pills"));value
         },
-        "connection_current"=>menu("Current connection",vec![button("Edit","profile_edit"),button("Authorization","oauth_settings"),button("Model list","connection_test"),button("Details","configuration")]),
+        "connection_current"=>{
+            let mut buttons=vec![button("Edit","profile_edit")];
+            let profiles=array(st,"profiles");
+            let profile=harness::route(st,"primary").ok().and_then(|index|profiles.get(index));
+            if oauth::grok_client().is_some() || profile.is_some_and(|p| !text(get(p,"oauth"),"client_id").is_empty()) {
+                buttons.push(button("Authorization","oauth_settings"));
+            }
+            buttons.extend([button("Model list","connection_test"),button("Details","configuration")]);
+            menu("Current connection",buttons)
+        },
         "connection_tools"=>{let mut buttons=vec![button("Export configuration","configuration_export"),button("Check AICore device status","aicore_check")];if !cfg!(target_os="android"){buttons.push(button("Export connections","connections_export"));buttons.push(button("Import connections","connections_import"));}menu("Connection tools",buttons)},
-        "profile_new"=>menu("Add a new LLM",vec![button("Configure","connection_configure"),button("OAuth","connection_oauth"),button("Built-in","connection_builtin")]),
-        "connection_oauth"=>menu("OAuth",OAUTH_PROVIDERS.iter().map(|p|button(p.label,p.event)).collect()),
+        "profile_new"=>add_connection(),
+        "connection_oauth" if oauth::grok_client().is_some()=>menu("OAuth",vec![button("Grok","oauth_grok")]),
+        "connection_oauth"=>add_connection(),
         "connection_builtin"=>menu("Built-in",BUILT_INS.iter().map(|(label,event)|button(label,event)).collect()),
         _=>Null,
     }
