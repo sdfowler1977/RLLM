@@ -30,7 +30,10 @@ build_target() {
   # A target-specific link directory can supply X11 and any sysroot libraries.
   local linklibs=()
   if [[ -d "$link_root/$arch" ]]; then
-    linklibs=(-L "native=$link_root/$arch")
+    # -L covers -l search only; a vendored library's own DT_NEEDED entries
+    # resolve through -rpath-link, so transitive deps (libX11 -> libxcb -> ...)
+    # are found at link time without embedding a runtime path.
+    linklibs=(-L "native=$link_root/$arch" -C "link-arg=-Wl,-rpath-link,$link_root/$arch")
   fi
   # Stable rejects linker-features on aarch64-unknown-linux-gnu, so that target
   # keeps the toolchain default. Other targets still opt out of the self-contained linker.
