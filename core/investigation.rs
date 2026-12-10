@@ -331,7 +331,20 @@ pub(super) fn validate_remote(v:&Json)->Result<bool>{
     let args=get(v,"args");match text(v,"tool").as_str(){
         "web_read"=>{page_program::enabled(args)?;let u=text(args,"url");if u.len()>2048{return Err("Web URL exceeds 2048 bytes".into());}network::url(&u,u.starts_with("http://"))?;let c=get(args,"capture");if c!=&Null{let Obj(fields)=c else{return Err("Page capture settings must be an object".into());};if c.string().len()>4096||fields.keys().any(|k|!["font","output","width","height","resources"].contains(&k.as_str())){return Err("Unsupported or oversized page capture settings".into());}capture_file::validate(c)?;}},
         "web_search"=>{let q=text(args,"query");if q.trim().is_empty()||q.len()>2048||q.chars().any(char::is_control){return Err("Enter a search query of at most 2048 bytes".into());}search::alternative(v)?;},
-        "mcp"=>{if get(args,"discover")==&Bool(true){if args!=&obj(vec![("discover",Bool(true))]){return Err("Discovery accepts only discover:true".into());}return Ok(true);}let n=text(args,"name");if n.is_empty()||n.len()>256||!matches!(get(args,"arguments"),Obj(_))||args.string().len()>65536{return Err("MCP requires a tool name and bounded JSON object arguments".into());}},
+        "mcp"=>{
+            if let Ok(server)=args.get("server"){
+                let id=server.text()?.strip_prefix("server-").ok_or("Use a saved MCP server ID")?;
+                if id.len()!=16||!id.bytes().all(|byte|byte.is_ascii_hexdigit()){return Err("Use a saved MCP server ID".into());}
+            }
+            if get(args,"discover")==&Bool(true){
+                if !matches!(args,Obj(fields) if fields.keys().all(|key|matches!(key.as_str(),"discover"|"server"))){
+                    return Err("Discovery accepts discover:true and an optional server ID".into());
+                }
+                return Ok(true);
+            }
+            let n=text(args,"name");
+            if n.is_empty()||n.len()>256||!matches!(get(args,"arguments"),Obj(_))||args.string().len()>65536{return Err("MCP requires a tool name and bounded JSON object arguments".into());}
+        },
         _=>return Ok(false)
     }Ok(true)
 }

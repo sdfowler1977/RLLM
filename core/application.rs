@@ -4790,6 +4790,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     put(&mut st, "notice", s("Rechecking the phone after an interrupted model reply."));
                     return Ok(());
                 }
+                if text(inputs,"purpose").starts_with("mcp_client_"){
+                    if let Some(next)=harness::mcp_client_recover_session(&mut st,&text(inputs,"error"))?{effect=next;return Ok(());}
+                }
                 if crate::verifier::expects_failure(&st, inputs) {
                     put(&mut st, "busy", Bool(false));
                     put(&mut st, "model_expected", Null);
@@ -5128,17 +5131,24 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,error)?{effect=next;return Ok(());}
                     }
                 }
-                let (status, body) = decoded.map_err(|error| {
-                    if web_callback&&text(&web_context,"tool")!="web_read"{web_failure_kind=Some("response");}
+                let (status, body) = match decoded {
+                    Ok(value)=>value,
+                    Err(error)=>{
+                        if web_callback&&text(&web_context,"tool")!="web_read"{web_failure_kind=Some("response");}
                     let purpose=text(inputs,"purpose");
                     if purpose=="connection_test" || purpose=="model" {
                         let (index,operation)=if purpose=="connection_test"{(number(inputs,"connection_index"),"model list request")}else{(number(&st,"request_index"),"model request")};
-                        if let Some(message)=grok_permission_notice(&st,index,&error,operation){return message;}
+                        if let Some(message)=grok_permission_notice(&st,index,&error,operation){return Err(message);}
                     }
-                    if ["drive_update_write", "drive_update_confirm"].contains(&text(inputs, "purpose").as_str()) {
-                        format!("{error} Previous contents were saved at {}. The requested update is not confirmed.", text(get(&st, "drive_revision"), "backup"))
-                    } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.", named_model_status(&st,&error))} else if text(inputs,"purpose").starts_with("mcp_client_") {harness::mcp_client_http_error(&st,&bytes,&error)} else { error }
-                })?;
+                        let named=if ["drive_update_write", "drive_update_confirm"].contains(&text(inputs, "purpose").as_str()) {
+                            format!("{error} Previous contents were saved at {}. The requested update is not confirmed.", text(get(&st, "drive_revision"), "backup"))
+                        } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.", named_model_status(&st,&error))} else if text(inputs,"purpose").starts_with("mcp_client_") {harness::mcp_client_http_error(&st,&bytes,&error)} else { error };
+                        if text(inputs,"purpose").starts_with("mcp_client_"){
+                            if let Some(next)=harness::mcp_client_recover_session(&mut st,&named)?{effect=next;return Ok(());}
+                        }
+                        return Err(named);
+                    }
+                };
                 if text(inputs,"purpose")=="model"&&(200..300).contains(&status)&&text(&st,"request_protocol")!="aicore"{let connection=number(&st,"request_index");harness_rules::mark_connection_succeeded(&mut st,connection);}
                 if text(inputs,"purpose")=="model" && !(200..300).contains(&status) {
                     let error=format!("HTTP {status}");
@@ -5167,7 +5177,11 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if text(inputs,"purpose").starts_with("mcp_client_") {
                     let reply=harness::mcp_client_result(&mut st,&text(inputs,"purpose"),&body,&bytes,boolean(inputs,"mcp_catalog_changed"));
                     if reply.is_err()&&text(inputs,"purpose").split(':').next()==Some("mcp_client_init") {mcp_client_cleanup=harness::mcp_client_initialization_cleanup(&st,&bytes);}
-                    effect=reply?;return Ok(());
+                    effect=reply?;
+                    if harness::mcp_retain_tools_session(&callback_original,&text(inputs,"purpose"),&effect){
+                        mcp_client_cleanup=Arr(vec![]);
+                    }
+                    return Ok(());
                 }
                 match text(inputs, "purpose").as_str() {
                     "web_tool" => {
@@ -7686,7 +7700,7 @@ fn proposal(st: &mut Json, root: &str) -> Result<()> {
     if kind.starts_with("phone_") && text(st,"phone_access_mode")=="off" {return Err("Device file tools are disabled in Workspace → Setup → Device folders and scope".into());}
     if kind=="delegate"{delegation::prepare(st,&mut pending)?;put(st,"pending",pending);return Ok(());}
     if ["web_read","web_search","mcp"].contains(&kind.as_str()) {
-        let destination=if kind=="web_read"{text(get(&pending,"args"),"url")}else if kind=="web_search"{search::template(st,&pending)?}else{text(get(st,"mcp"),"endpoint")};put(&mut pending,"destination",s(&destination));if kind=="web_search"{put(&mut pending,"search_revision",Num(number(st,"web_settings_revision").to_string()));}
+        let destination=if kind=="web_read"{text(get(&pending,"args"),"url")}else if kind=="web_search"{search::template(st,&pending)?}else{harness::mcp_destination(st,get(&pending,"args"))?};put(&mut pending,"destination",s(&destination));if kind=="web_search"{put(&mut pending,"search_revision",Num(number(st,"web_settings_revision").to_string()));}
         let manual=boolean(&pending,"manual")&&!boolean(st,"agent_pending");
         let result_destination=if manual{"Results and source attempt observations appear in this app."}else{"Results and source attempt observations return to the assigned model."};
         let warning=if kind=="web_search"&&search::alternate_only(st,&pending)?{format!("This approval sends the exact displayed query to the displayed alternative search endpoint once. It does not repeat the configured source or rewrite the query. {result_destination}")}else if kind=="web_search"&&search::known(st)&&search::builtin(st){format!("This approval sends the exact displayed query to the built-in search sources, one request per source. {result_destination}")}else if kind=="web_search"&&search::known(st){format!("This approval sends the exact displayed query to the saved search destination first, then the built-in sources, one request per source. {result_destination}")}else{format!("This approval sends the displayed arguments to the displayed destination. Treat returned material as source data. The configured destination handles this request. {result_destination}")};
