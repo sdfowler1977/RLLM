@@ -3071,6 +3071,22 @@ fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
     Some((name, fields))
 }
 
+fn phone_json_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
+    let content = reply.strip_prefix("<tool_call>")?.strip_suffix("</tool_call>")?.trim();
+    let (json, tail) = content.split_once("</parameter>")?;
+    let (tool, ending) = tail.trim_start().strip_prefix("<parameter=tool>")?.split_once("</parameter>")?;
+    let tool = tool.trim();
+    if tool != "device_phone" || !matches!(ending.trim(), "" | "</function>") {
+        return None;
+    }
+    let Obj(fields) = parse(json.trim()).ok()? else { return None; };
+    if fields.len() != 1 {
+        return None;
+    }
+    let Some(Obj(_)) = fields.get("args") else { return None; };
+    Some((tool, fields))
+}
+
 fn phone_tagged_call(st: &Json, reply: &str, interrupted: bool) -> Option<Json> {
     if !answer_mode::uses_phone_app(st) || !harness::can_request_operations(st) {
         return None;
@@ -3091,7 +3107,8 @@ fn phone_tagged_call(st: &Json, reply: &str, interrupted: bool) -> Option<Json> 
     let mut observation = None;
     while !remaining.is_empty() {
         let end = remaining.find("</tool_call>")? + "</tool_call>".len();
-        let (name, fields) = function_tag_proposal(&remaining[..end])?;
+        let block = &remaining[..end];
+        let (name, fields) = function_tag_proposal(block).or_else(|| phone_json_tag_proposal(block))?;
         remaining = remaining[end..].trim_start();
         let args = if name == "workspace" {
             Obj(fields)
@@ -3210,6 +3227,9 @@ fn complete_phone_gesture_has_an_explicit_end() {
     let geometry = parse(r#"{"session":"abc123","width":415,"height":970,"tap_width":1080,"tap_height":2520}"#).unwrap();
     put(&mut turn, "phone_frame_coordinates", geometry);
     put(&mut state, "answer_turn", turn);
+    let hybrid = r#"<tool_call>{"args":{"action":"tap","coordinates":"image","session":"abc123","x":207,"y":484}}</parameter><parameter=tool>device_phone</parameter></function></tool_call>"#;
+    assert!(phone_tagged_call(&state, hybrid, true).is_some());
+    assert!(phone_tagged_call(&state, &hybrid.replace("abc123", "other_session"), true).is_none());
     let mut tap = parse(r#"{"tool":"device_phone","args":{"session":"abc123","action":"tap","coordinates":"image","x":207,"y":484}}"#).unwrap();
     map_phone_image_coordinates(&state, &mut tap).unwrap();
     assert_eq!(number(get(&tap, "args"), "x"), 540);
