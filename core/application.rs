@@ -1742,7 +1742,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
             let observations = number(get(st, "answer_turn"), "phone_observations_since_input");
             if observations > 1 {
                 guidance.push_str(&format!(
-                    "\nThe phone has returned {observations} observations since the last app input. Compare the latest observation with the change you expected. If waiting has not revealed that change, choose a different available action based on the latest state. If a visual target is unclear, use an available accessibility observation, pan to inspect a different part of the app, or choose a clearly visible alternative that advances the task."
+                    "\nThe phone has returned {observations} observations since the last app input. Compare the latest observation with the change you expected. If the current evidence verifies the requested result, report it and finish. If waiting has not revealed the needed change, choose a different available action based on the latest state. If a visual target is unclear, use an available accessibility observation, pan to inspect a different part of the app, or choose a clearly visible alternative that advances the task."
                 ));
             }
             if answer_mode::plays_polytopia(st) && !text(get(st, "answer_turn"), "phone_app_session").is_empty()
