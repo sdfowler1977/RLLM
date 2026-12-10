@@ -1,5 +1,33 @@
 //! Explicit per-connection generation controls; defaults never add provider flags.
 use super::*;
+
+const CHAT_TEMPLATE_ON: &str = "template_on";
+const CHAT_TEMPLATE_OFF: &str = "template_off";
+
+fn ollama_gpt_oss(p: &Json) -> bool {
+    if text(p, "protocol") != "local" {
+        return false;
+    }
+    let model = text(p, "model").to_ascii_lowercase();
+    let name = model.rsplit('/').next().unwrap_or_default();
+    name.split(':').next() == Some("gpt-oss")
+}
+
+fn thinking_mode(p: &Json) -> String {
+    let mode = text(p, "thinking");
+    if ollama_gpt_oss(p) && matches!(mode.as_str(), "off" | "on" | "max") {
+        return "default".to_string();
+    }
+    mode
+}
+
+fn chat_thinking_toggle(mode: &str) -> Option<bool> {
+    match mode {
+        CHAT_TEMPLATE_ON => Some(true),
+        CHAT_TEMPLATE_OFF => Some(false),
+        _ => None,
+    }
+}
 pub(super) fn migrated(p:&Json)->Json {
  let mut out=p.clone();
  if get(p,"thinking")==&Null {let old=text(p,"reasoning");let value=old.strip_prefix("chat_").or_else(||old.strip_prefix("local_")).or_else(||old.strip_prefix("messages_")).or_else(||old.strip_prefix("content_")).unwrap_or("");put(&mut out,"thinking",s(value));}
@@ -9,8 +37,8 @@ pub(super) fn migrated(p:&Json)->Json {
  out
 }
 fn canonical(p:&Json)->Json {
- let mut out=p.clone();let mode=text(p,"thinking");let protocol=text(p,"protocol");
-  let reason=match protocol.as_str(){"chat" if !["","default"].contains(&mode.as_str())=>format!("chat_{mode}"),"local" if ["on","off"].contains(&mode.as_str())=>format!("local_{mode}"),"messages" if mode.starts_with("adaptive")=>format!("messages_{mode}"),"content" if ["low","high"].contains(&mode.as_str())=>format!("content_{mode}"),"aicore" if mode=="thinking"=>"aicore_thinking".into(),_=>String::new()};
+ let mut out=p.clone();let mode=thinking_mode(p);let protocol=text(p,"protocol");
+  let reason=match protocol.as_str(){"chat" if !["","default"].contains(&mode.as_str()) && chat_thinking_toggle(&mode).is_none()=>format!("chat_{mode}"),"local" if ["on","off"].contains(&mode.as_str())=>format!("local_{mode}"),"messages" if mode.starts_with("adaptive")=>format!("messages_{mode}"),"content" if ["low","high"].contains(&mode.as_str())=>format!("content_{mode}"),"aicore" if mode=="thinking"=>"aicore_thinking".into(),_=>String::new()};
  put(&mut out,"reasoning",s(&reason));put(&mut out,"output_parameter",s(if protocol=="chat"{get(p,"output_field").text().unwrap_or("")}else{""}));
  put(&mut out,"local_context_tokens",if protocol=="local"{get(p,"context_tokens").clone()}else{Null});out
 }
@@ -20,8 +48,8 @@ pub(crate) fn validate(p:&Json)->Result<()> {
     match get(p,"tool_format"){Null=>{},Str(v) if ["","json","structured"].contains(&v.as_str())=>{},_=>return Err("Choose JSON text or structured tool proposals".into())}
     if get(p,"thinking")==&Null {crate::generation::validate(p,&text(p,"protocol"))?;}
     let migrated=migrated(p);let p=&migrated;validate_bytes(p)?;
-    let mode=text(p,"thinking");let protocol=text(p,"protocol");
-    let allowed=match protocol.as_str(){"chat"=>vec!["","default","none","minimal","low","medium","high","xhigh","max"],"local"=>vec!["","default","off","on","low","medium","high","max"],"messages"=>vec!["","default","off","adaptive","adaptive_low","adaptive_medium","adaptive_high","budget"],"content"=>vec!["","default","low","high","budget"],"aicore"=>vec!["","default","off","thinking"],_=>vec![""]};
+    let mode=thinking_mode(p);let protocol=text(p,"protocol");
+    let allowed=match protocol.as_str(){"chat"=>vec!["","default","none","minimal","low","medium","high","xhigh","max",CHAT_TEMPLATE_ON,CHAT_TEMPLATE_OFF],"local"=>vec!["","default","off","on","low","medium","high","max"],"messages"=>vec!["","default","off","adaptive","adaptive_low","adaptive_medium","adaptive_high","budget"],"content"=>vec!["","default","low","high","budget"],"aicore"=>vec!["","default","off","thinking"],_=>vec![""]};
     if !allowed.contains(&mode.as_str()){return Err("Thinking setting does not match this API type; select Server default".into());}
     let output=integer(p,"output_tokens",crate::generation::output_ceiling(&protocol))?;let context=integer(p,"context_tokens",i32::MAX as usize)?;let budget=integer(p,"thinking_tokens",1_000_000)?;
     if protocol!="local" && protocol!="aicore" && context>0 && (context<256 || output>=context){return Err("Context must be at least 256 and larger than the output limit".into());}
@@ -30,12 +58,16 @@ pub(crate) fn validate(p:&Json)->Result<()> {
 }
 pub(super) fn apply(p:&Json,body:&mut Json,messages:&[Json])->Result<()> {
     validate(p)?;let migrated=migrated(p);let p=&migrated;crate::generation::apply(body,&canonical(p),&text(p,"protocol"),messages)?;
-    validate(p)?;let mode=text(p,"thinking");let protocol=text(p,"protocol");let output=integer(p,"output_tokens",i32::MAX as usize)?;let context=integer(p,"context_tokens",i32::MAX as usize)?;let budget=integer(p,"thinking_tokens",1_000_000)?;
+    let mode=thinking_mode(p);let protocol=text(p,"protocol");let output=integer(p,"output_tokens",i32::MAX as usize)?;let context=integer(p,"context_tokens",i32::MAX as usize)?;let budget=integer(p,"thinking_tokens",1_000_000)?;
     // Advisory user budget, not an assertion about a remote tokenizer or capacity.
     let estimated=(body.string().len()+3)/4;
     if protocol!="local" && protocol!="aicore" && context>0 && estimated+output>context{return Err(format!("Estimated context budget exceeded ({estimated} input + {output} reserved output). Compact this conversation or adjust this connection's context budget."));}
     match protocol.as_str(){
-        "chat"=>{if output>0{let key=if text(p,"output_field")=="max_tokens"{"max_tokens"}else{"max_completion_tokens"};put(body,key,Num(output.to_string()));}if !mode.is_empty()&&mode!="default"{put(body,"reasoning_effort",s(&mode));}},
+        "chat" => {
+            if let Some(enabled) = chat_thinking_toggle(&mode) {
+                put(body, "chat_template_kwargs", obj(vec![("enable_thinking", Bool(enabled))]));
+            }
+        }
         "local"=>{let mut options=obj(vec![]);if context>0{put(&mut options,"num_ctx",Num(context.to_string()));}if output>0{put(&mut options,"num_predict",Num(output.to_string()));}if context>0||output>0{put(body,"options",options);}match mode.as_str(){"on"=>put(body,"think",Bool(true)),"off"=>put(body,"think",Bool(false)),""|"default"=>{},_=>put(body,"think",s(&mode))}},
         "messages"=>{if output>0{put(body,"max_tokens",Num(output.to_string()));}if mode=="budget"{put(body,"thinking",obj(vec![("type",s("enabled")),("budget_tokens",Num(budget.to_string()))]));}else if let Some(effort)=mode.strip_prefix("adaptive_"){put(body,"thinking",obj(vec![("type",s("adaptive"))]));put(body,"output_config",obj(vec![("effort",s(effort))]));}else if mode=="off"{put(body,"thinking",obj(vec![("type",s("disabled"))]));}},
         "content"=>{let mut config=obj(vec![]);if output>0{put(&mut config,"maxOutputTokens",Num(output.to_string()));}if mode=="budget"{put(&mut config,"thinkingConfig",obj(vec![("thinkingBudget",Num(budget.to_string()))]));}else if ["low","high"].contains(&mode.as_str()){put(&mut config,"thinkingConfig",obj(vec![("thinkingLevel",s(&mode))]));}if output>0||(!mode.is_empty()&&mode!="default"){put(body,"generationConfig",config);}},
@@ -44,10 +76,13 @@ pub(super) fn apply(p:&Json,body:&mut Json,messages:&[Json])->Result<()> {
     }Ok(())
 }
 pub(super) fn modal_for(st:&Json)->Json {
-    let migrated=migrated(get(st,"edit"));let p=&migrated;let protocol=text(p,"protocol");let mode=text(p,"thinking");let mut options=vec![("Server default","default")];
-    match protocol.as_str(){"chat"=>options.extend([("None","none"),("Minimal","minimal"),("Low","low"),("Medium","medium"),("High","high"),("Extra high","xhigh"),("Maximum","max")]),"local"=>options.extend([("Off","off"),("On","on"),("Low","low"),("Medium","medium"),("High","high"),("Maximum","max")]),"messages"=>options.extend([("Off","off"),("Adaptive","adaptive"),("Adaptive · low","adaptive_low"),("Adaptive · medium","adaptive_medium"),("Adaptive · high","adaptive_high"),("Manual token budget","budget")]),"content"=>options.extend([("Low","low"),("High","high"),("Token budget","budget")]),"aicore"=>{options[0]=("Off (default)","off");options.push(("On","thinking"));},_=>{}}
+    let migrated=migrated(get(st,"edit"));let p=&migrated;let protocol=text(p,"protocol");let mode=thinking_mode(p);let mut options=vec![("Server default","default")];
+    match protocol.as_str(){"chat"=>options.extend([("None","none"),("Minimal","minimal"),("Low","low"),("Medium","medium"),("High","high"),("Extra high","xhigh"),("Maximum","max"),
+        ("On (compatible chat template)",CHAT_TEMPLATE_ON),("Off (compatible chat template)",CHAT_TEMPLATE_OFF)]),
+        "local" if ollama_gpt_oss(p) => options.extend([("Low","low"),("Medium","medium"),("High","high")]),
+        "local"=>options.extend([("Off","off"),("On","on"),("Low","low"),("Medium","medium"),("High","high"),("Maximum","max")]),"messages"=>options.extend([("Off","off"),("Adaptive","adaptive"),("Adaptive · low","adaptive_low"),("Adaptive · medium","adaptive_medium"),("Adaptive · high","adaptive_high"),("Manual token budget","budget")]),"content"=>options.extend([("Low","low"),("High","high"),("Token budget","budget")]),"aicore"=>{options[0]=("Off (default)","off");options.push(("On","thinking"));},_=>{}}
     let output_label=if protocol=="aicore"{format!("Maximum output tokens (1–{}; blank = 512)",crate::generation::output_ceiling(&protocol))}else{"Maximum output tokens (blank = default)".to_string()};
-    let mut fields=vec![interaction::choice("thinking","Thinking level",if mode.is_empty(){if protocol=="aicore"{"off"}else{"default"}}else{&mode},&options)];
+    let mut fields=vec![interaction::choice("thinking","Thinking",if mode.is_empty(){if protocol=="aicore"{"off"}else{"default"}}else{&mode},&options)];
     if protocol!="aicore" {fields.push(field_ui("context_tokens",if protocol=="local"{"Context size (tokens; blank = server default)"}else{"Context budget (estimated tokens; blank = no app limit)"},&text(p,"context_tokens"),"text"));}
     fields.push(field_ui("output_tokens",&output_label,&text(p,"output_tokens"),"text"));
     if protocol=="aicore"{fields.push(field_ui("temperature","Temperature (0–1; blank = device default)",&text(p,"temperature"),"text"));fields.push(field_ui("top_k","Top K (1–64; blank = device default)",&text(p,"top_k"),"text"));}
@@ -57,10 +92,49 @@ pub(super) fn modal_for(st:&Json)->Json {
     fields.push(field_ui("compaction_bytes","Compaction reminder (text + encoded image bytes; optional)",&text(p,"compaction_bytes"),"text"));
     fields.push(interaction::choice("tool_format","Tool proposal format",if text(p,"tool_format")=="structured"{"structured"}else{"json"},&[("JSON text","json"),("Structured function","structured")]));
     fields.push(field_ui("tool_support","Tool format support","Structured function declares one workspace operation when this agent permits tools. Enable it only on models and servers that support function calling. All proposals still use the existing user review, rules and tool-result conversation; provider call objects are not replayed. Provider-hosted search uses its separate configured workflow.","readonly"));
-    fields.push(field_ui("support","Provider support","Choose only settings supported by this model/server. Server default sends no thinking override. Estimated token budgets are approximate. Byte budgets count exact UTF-8 message content. Neither increases server capacity.","readonly"));
+    fields.push(field_ui("support","Provider support","Choose controls supported by this model and server. Chat template On/Off requires server support for enable_thinking. Ollama GPT-OSS uses effort levels and always thinks. Server default uses the provider default when available. Estimated token budgets are approximate. Byte budgets count exact UTF-8 message content. Neither increases server capacity.","readonly"));
     fields.push(field_ui("model_metadata","Model-reported capabilities",&model_metadata::display(st),"readonly"));
     let mut buttons=vec![button("Apply to connection","generation_apply"),button("Reset overrides","profile_generation_reset")];
     if ["content","local"].contains(&protocol.as_str()) {buttons.insert(0,button("Read model capabilities","model_metadata"));}
     if protocol=="local" {buttons.insert(1,button("Read server version","model_metadata_version"));}
     modal("Thinking and context",fields,buttons)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(protocol: &str, model: &str, setting: &str) -> Json {
+        let profile = obj(vec![
+            ("protocol", s(protocol)),
+            ("model", s(model)),
+            ("thinking", s(setting)),
+        ]);
+        let mut body = obj(vec![]);
+        apply(&profile, &mut body, &[]).unwrap();
+        body
+    }
+
+    #[test]
+    fn chat_template_toggle_is_distinct_from_reasoning_effort() {
+        for (mode, enabled) in [(CHAT_TEMPLATE_ON, true), (CHAT_TEMPLATE_OFF, false)] {
+            let body = request("chat", "Qwen/Qwen3-8B", mode);
+            assert_eq!(get(get(&body, "chat_template_kwargs"), "enable_thinking"), &Bool(enabled));
+            assert_eq!(get(&body, "reasoning_effort"), &Null);
+        }
+        let body = request("chat", "gpt-5", "high");
+        assert_eq!(get(&body, "reasoning_effort"), &s("high"));
+        assert_eq!(get(&body, "chat_template_kwargs"), &Null);
+    }
+
+    #[test]
+    fn ollama_gpt_oss_uses_effort_levels() {
+        for effort in ["low", "medium", "high"] {
+            assert_eq!(get(&request("local", "gpt-oss:20b", effort), "think"), &s(effort));
+        }
+        for legacy_setting in ["on", "off", "max"] {
+            assert_eq!(get(&request("local", "gpt-oss:120b", legacy_setting), "think"), &Null);
+        }
+        assert_eq!(get(&request("local", "qwen3:8b", "off"), "think"), &Bool(false));
+    }
 }
