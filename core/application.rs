@@ -4318,6 +4318,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if text(inputs,"purpose")=="model" { release_model_route_seat(&mut st); }
                 if text(inputs,"purpose")=="model"{if let Some(next)=aicore_capability_fallback(&mut st,&callback_original,inputs,&text(inputs,"error"))?{effect=next;return Ok(());}}
                 if text(inputs,"purpose")=="model"{let error=text(inputs,"error");if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}}
+                if text(inputs,"purpose").starts_with("mcp_client_"){
+                    if let Some(next)=harness::mcp_client_recover_session(&mut st,&text(inputs,"error"))?{effect=next;return Ok(());}
+                }
                 if crate::verifier::expects_failure(&st, inputs) {
                     put(&mut st, "busy", Bool(false));
                     put(&mut st, "model_expected", Null);
@@ -4656,12 +4659,19 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,error)?{effect=next;return Ok(());}
                     }
                 }
-                let (status, body) = decoded.map_err(|error| {
-                    if web_callback&&text(&web_context,"tool")!="web_read"{web_failure_kind=Some("response");}
-                    if ["drive_update_write", "drive_update_confirm"].contains(&text(inputs, "purpose").as_str()) {
-                        format!("{error} Previous contents were saved at {}. The requested update is not confirmed.", text(get(&st, "drive_revision"), "backup"))
-                    } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.", named_model_status(&st,&error))} else if text(inputs,"purpose").starts_with("mcp_client_") {harness::mcp_client_http_error(&st,&bytes,&error)} else { error }
-                })?;
+                let (status, body) = match decoded {
+                    Ok(value)=>value,
+                    Err(error)=>{
+                        if web_callback&&text(&web_context,"tool")!="web_read"{web_failure_kind=Some("response");}
+                        let named=if ["drive_update_write", "drive_update_confirm"].contains(&text(inputs, "purpose").as_str()) {
+                            format!("{error} Previous contents were saved at {}. The requested update is not confirmed.", text(get(&st, "drive_revision"), "backup"))
+                        } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.", named_model_status(&st,&error))} else if text(inputs,"purpose").starts_with("mcp_client_") {harness::mcp_client_http_error(&st,&bytes,&error)} else { error };
+                        if text(inputs,"purpose").starts_with("mcp_client_"){
+                            if let Some(next)=harness::mcp_client_recover_session(&mut st,&named)?{effect=next;return Ok(());}
+                        }
+                        return Err(named);
+                    }
+                };
                 if text(inputs,"purpose")=="model"&&(200..300).contains(&status)&&text(&st,"request_protocol")!="aicore"{let connection=number(&st,"request_index");harness_rules::mark_connection_succeeded(&mut st,connection);}
                 if text(inputs,"purpose")=="model" && !(200..300).contains(&status) {
                     let error=format!("HTTP {status}");

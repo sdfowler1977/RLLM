@@ -2505,11 +2505,22 @@ struct McpToolsSession {
  session: Json,
  protocol: Json,
  list_changed: Json,
+ order: u64,
 }
 
 fn mcp_tools_sessions()->&'static std::sync::Mutex<std::collections::BTreeMap<String,McpToolsSession>>{
  static SESSIONS:std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<String,McpToolsSession>>>=std::sync::OnceLock::new();
  SESSIONS.get_or_init(Default::default)
+}
+
+fn mcp_tools_session_order()->u64{
+ static ORDER:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+ ORDER.fetch_add(1,std::sync::atomic::Ordering::Relaxed)
+}
+
+fn mcp_session_recovery_keys()->&'static std::sync::Mutex<std::collections::BTreeSet<String>>{
+ static KEYS:std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>>=std::sync::OnceLock::new();
+ KEYS.get_or_init(Default::default)
 }
 
 fn mcp_tools_session_key(st:&Json,config:&Json)->String{
@@ -2520,6 +2531,11 @@ fn mcp_tools_session_key(st:&Json,config:&Json)->String{
  ]))
 }
 
+fn mcp_evict_tools_session(st:&Json,config:&Json){
+ let key=mcp_tools_session_key(st,config);
+ if let Ok(mut sessions)=mcp_tools_sessions().lock(){sessions.remove(&key);}
+}
+
 pub(super) fn mcp_retain_tools_session(st:&Json,purpose:&str,next:&Json)->bool{
  let phase=purpose.split(':').next().unwrap_or("");
  if !matches!(phase,"mcp_client_tools"|"mcp_client_result")||text(next,"purpose").starts_with("mcp_client_"){return false;}
@@ -2527,13 +2543,52 @@ pub(super) fn mcp_retain_tools_session(st:&Json,purpose:&str,next:&Json)->bool{
  if config==&Null||text(st,"mcp_client_session").is_empty(){return false;}
  let Ok(mut sessions)=mcp_tools_sessions().lock() else{return false;};
  let key=mcp_tools_session_key(st,config);
- if sessions.len()>=64||sessions.contains_key(&key){return false;}
- sessions.insert(key,McpToolsSession{
+ // Replace an existing key in place. At capacity, drop the oldest other entry
+ // so a new server can still retain a session.
+ if !sessions.contains_key(&key)&&sessions.len()>=64{
+  if let Some(oldest)=sessions.iter().min_by_key(|(_,session)|session.order).map(|(k,_)|k.clone()){
+   sessions.remove(&oldest);
+  }
+ }
+ sessions.insert(key.clone(),McpToolsSession{
   session:get(st,"mcp_client_session").clone(),
   protocol:get(st,"mcp_client_protocol").clone(),
   list_changed:get(st,"mcp_client_list_changed").clone(),
+  order:mcp_tools_session_order(),
  });
+ if let Ok(mut recovering)=mcp_session_recovery_keys().lock(){recovering.remove(&key);}
  true
+}
+
+/// After a cached-session HTTP refusal, drop the dead session and retry once
+/// with a fresh `initialize`, keeping the pending list/call intent.
+pub(super) fn mcp_client_recover_session(st:&mut Json,error:&str)->Result<Option<Json>>{
+ let config=get(st,"mcp_client_connection");
+ if !matches!(config,Obj(_)){return Ok(None);}
+ let http_refusal=error.contains("MCP HTTP ")||error.contains("MCP request returned HTTP ")||error.starts_with("HTTP ")
+  ||error.contains("Streaming result requires HTTP");
+ if !http_refusal{return Ok(None);}
+ let key=mcp_tools_session_key(st,config);
+ {
+  let Ok(mut recovering)=mcp_session_recovery_keys().lock() else{return Ok(None);};
+  if !recovering.insert(key.clone()){return Ok(None);}
+ }
+ mcp_evict_tools_session(st,config);
+ if text(st,"mcp_client_next").is_empty(){put(st,"mcp_client_next",s("list"));}
+ put(st,"mcp_client_session",Null);
+ put(st,"mcp_client_protocol",Null);
+ put(st,"mcp_client_tools_capability",Bool(false));
+ put(st,"mcp_client_list_changed",Null);
+ put(st,"mcp_client_expected",Null);
+ put(st,"mcp_client_request_id",Null);
+ put(st,"busy",Bool(false));
+ match mcp_client_initialize(st){
+  Ok(effect)=>Ok(Some(effect)),
+  Err(reason)=>{
+   if let Ok(mut recovering)=mcp_session_recovery_keys().lock(){recovering.remove(&key);}
+   Err(reason)
+  }
+ }
 }
 pub(super) fn mcp_client_resume_interrupt(st:&Json)->Json{
  let owner=text(st,"mcp_client_expected");if !owner.starts_with("mcp_client_server:"){return Arr(vec![]);}
@@ -2635,7 +2690,10 @@ fn mcp_client_initialize_with(st:&mut Json,config:Json)->Result<Json>{
  match result{
   Ok(effect)=>{*st=next;Ok(effect)}
   Err(error)=>{
-   if let Some(session)=cached.take(){if let Ok(mut sessions)=mcp_tools_sessions().lock(){sessions.entry(key).or_insert(session);}}
+   // Leave the key evicted. Re-inserting a failed cached session stuck that
+   // server until process restart because retain is replace-averse.
+   let _=cached.take();
+   let _=key;
    Err(error)
   }
  }
@@ -2842,7 +2900,14 @@ pub(super) fn mcp_client_result(st:&mut Json,purpose:&str,body:&str,raw:&[u8],ca
 }
 fn mcp_client_result_inner(st:&mut Json,purpose:&str,body:&str,raw:&[u8],catalog_changed:bool,image:&mut Option<String>)->Result<Json>{
  let callback_owner=purpose;let purpose=purpose.split(':').next().unwrap_or("");
- let(status,_)=network::decoded(raw)?;
+ let(status,_)=match network::decoded(raw){
+  Ok(value)=>value,
+  Err(error)=>{
+   let named=mcp_client_http_error(st,raw,&error);
+   if let Some(effect)=mcp_client_recover_session(st,&named)?{return Ok(effect);}
+   return Err(named);
+  }
+ };
  if purpose!="mcp_client_init" {
   super::super::mcp_identity::session_binding(purpose,&text(st,"mcp_client_session"),mcp_client_session(raw)?.as_deref())?;
  }
@@ -2851,7 +2916,11 @@ fn mcp_client_result_inner(st:&mut Json,purpose:&str,body:&str,raw:&[u8],catalog
   if text(st,"mcp_client_next")=="listen"{return mcp_client_server_stream(st);}
   return mcp_send_tools_request(st);
  }
- if status!=200{return Err(format!("MCP request returned HTTP {status}; no automatic replay"));}
+ if status!=200{
+  let error=format!("MCP request returned HTTP {status}; no automatic replay");
+  if let Some(effect)=mcp_client_recover_session(st,&error)?{return Ok(effect);}
+  return Err(error);
+ }
  if purpose=="mcp_client_server"{
   let summary=parse(body)?;if summary.get("stream_schema")!=Ok(&Num("1".into())){return Err("Invalid MCP server stream summary".into());}
   let mut observation=mcp_client_counts(&summary).ok_or("Invalid MCP server stream counts")?;
