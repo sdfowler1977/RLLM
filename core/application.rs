@@ -3132,13 +3132,14 @@ fn phone_json_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
 }
 
 fn phone_tagged_call(st: &Json, reply: &str, interrupted: bool) -> Option<Json> {
-    if !answer_mode::uses_phone_app(st) || !harness::can_request_operations(st) {
+    let phone_task = answer_mode::uses_phone_app(st);
+    if !harness::can_request_operations(st) || interrupted && !phone_task {
         return None;
     }
     let mut remaining = task_visible_reply(reply).trim();
     if let Some(args) = remaining.strip_prefix("<args=").and_then(|body| body.strip_suffix("</args>")) {
         let args = parse(args.trim().trim_end_matches('>').trim_end()).ok()?;
-        if !phone_capture_session(st, &args) || !phone_capture_action(&text(&args, "action")) {
+        if !phone_task || !phone_capture_session(st, &args) || !phone_capture_action(&text(&args, "action")) {
             return None;
         }
         let proposal = super::provider_calls::canonical("device_phone", &args).ok()?;
@@ -3184,6 +3185,12 @@ fn phone_tagged_call(st: &Json, reply: &str, interrupted: bool) -> Option<Json> 
         let name = field(&proposal, "tool").ok()?;
         let args = get(&proposal, "args");
         let action = text(args, "action");
+        // A complete named device function goes through the ordinary harness
+        // even when the user's wording did not select special phone guidance.
+        if !phone_task && (name != "device_phone" || !remaining.is_empty()
+            || !answer_mode::permits(st, name, args) || harness::allowed_tool(st, &proposal).is_err()) {
+            return None;
+        }
         let observing = name == "device_phone"
             && matches!(action.as_str(), "screen" | "ui_tree" | "foreground" | "recent_app" | "apps" | "info");
         let scoped = phone_capture_session(st, args);
