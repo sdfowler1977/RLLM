@@ -53,7 +53,11 @@ fn phone_game_request(parts: &[&str], on_android: bool) -> bool {
         return false;
     }
     let match_words = parts.iter().any(|word| matches!(*word, "game" | "match" | "polytopia" | "singleplayer"));
-    let play = parts.contains(&"play") || match_words && parts.iter().any(|word| matches!(*word, "resume" | "finish" | "win"));
+    let turn_action = match_words
+        && (parts.contains(&"polytopia") || parts.iter().any(|word| matches!(*word, "saved" | "current")))
+        && parts.iter().any(|word| matches!(*word, "continue" | "train" | "recruit" | "upgrade" | "spend" | "zoom" | "move" | "build"));
+    let play = parts.contains(&"play") || turn_action
+        || match_words && parts.iter().any(|word| matches!(*word, "resume" | "finish" | "win"));
     let audio_or_video = parts.iter().any(|word| matches!(*word, "song" | "music" | "playlist" | "podcast" | "video" | "movie"));
     play && (names_phone(parts) || on_android && match_words) && (match_words || !audio_or_video)
 }
@@ -363,6 +367,12 @@ mod phone_request_tests {
         assert!(phone_game_request(&words("play chess on this phone"), true));
         assert!(phone_game_request(&words("finish the settlers game on my flip7"), false));
         assert!(!phone_game_request(&words("how do you play polytopia on this phone"), true));
+        let economy = words("in my saved polytopia match train one useful unit and build one improvement");
+        assert!(phone_game_request(&economy, true));
+        assert!(phone_app_request(&economy, true));
+        assert!(!phone_app_request(&economy, false));
+        assert!(!phone_game_request(&words("build a new game on my phone"), true));
+        assert!(!phone_game_request(&words("how do i train soldiers in polytopia"), true));
         assert!(!phone_game_request(&words("play a jazz playlist on this phone"), true));
 
         let mut state = obj(vec![
