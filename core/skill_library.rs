@@ -214,7 +214,7 @@ mod tests {
         let mut state = obj(vec![]);
         let request = parse(r#"{"action":"save","name":"Check database migration","when":"Before deployment of a database migration","instructions":"Apply to test data and verify the row count."}"#).unwrap();
         let pending = obj(vec![("tool", s(TOOL)), ("args", request.clone())]);
-        assert!(requires_review(&pending));
+        assert!(save_request(&pending));
         assert!(!read_only(&request));
         assert!(execute(&mut state, &request).unwrap().contains("\"saved\":true"));
         let search = parse(r#"{"action":"search","query":"database deployment"}"#).unwrap();

@@ -3115,17 +3115,24 @@ fn phone_tagged_call(st: &Json, reply: &str, interrupted: bool) -> Option<Json> 
         } else if let Some((wrapper, value)) = ["args", "arguments_json"].into_iter()
             .find_map(|key| fields.get(key).map(|value| (key, value)))
         {
-            if !fields.keys().all(|key| key == wrapper
-                || matches!(key.as_str(), "tool" | "tool_name" | "name")
-                    && fields.get(key).and_then(|value| value.text().ok()) == Some(name))
-            {
-                return None;
-            }
-            match value {
+            let mut merged = match value {
                 Obj(_) => value.clone(),
                 Str(json) => parse(json).ok()?,
                 _ => return None,
+            };
+            if !matches!(merged, Obj(_)) { return None; }
+            for key in fields.keys().filter(|key| key.as_str() != wrapper) {
+                let field = fields.get(key)?;
+                if matches!(key.as_str(), "tool" | "tool_name") || key == "name" && field.text() == Ok(name) {
+                    if field.text() != Ok(name) { return None; }
+                } else {
+                    // Some providers place fields such as session alongside
+                    // the encoded arguments. An inconsistent pair is ambiguous.
+                    if merged.get(key).is_ok_and(|previous| previous != field) { return None; }
+                    put(&mut merged, key, field.clone());
+                }
             }
+            merged
         } else {
             Obj(fields)
         };
@@ -3219,6 +3226,10 @@ fn complete_phone_gesture_has_an_explicit_end() {
     let library = r#"<tool_call><function=skill_library><parameter=tool>skill_library</parameter><parameter=arguments_json>{"query":"Polytopia strategy"}</parameter></function></tool_call>"#;
     let recovered = phone_tagged_call(&state, library, true).unwrap();
     assert_eq!(text(get(&recovered, "args"), "action"), "search");
+    let split = r#"<tool_call><function=device_phone><parameter=args>{"action":"open_app","package":"com.samsung.android.calendar"}</parameter><parameter=session>abc123</parameter></function></tool_call>"#;
+    assert!(phone_tagged_call(&state, split, true).is_some());
+    let conflict = split.replace(r#""action":"open_app""#, r#""session":"different","action":"open_app""#);
+    assert!(phone_tagged_call(&state, &conflict, true).is_none());
     let bare_args = "<args={\"action\":\"tap\",\"session\":\"abc123\",\"x\":540,\"y\":1200}\n</args>";
     assert!(phone_tagged_call(&state, bare_args, false).is_some());
     assert!(phone_tagged_call(&state, bare_args.strip_suffix("</args>").unwrap(), false).is_none());
