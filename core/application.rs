@@ -3144,7 +3144,7 @@ fn phone_tagged_call(st: &Json, reply: &str, interrupted: bool) -> Option<Json> 
             && matches!(action.as_str(), "screen" | "ui_tree" | "foreground" | "recent_app" | "apps" | "info");
         let scoped = phone_capture_session(st, args);
         let allowed = if interrupted {
-            (name == "device_phone" && scoped && phone_capture_action(&action))
+            scoped && (name == "device_shell_status" || name == "device_phone" && phone_capture_action(&action))
                 || name == "skill_library" && skill_library::read_only(args)
         } else {
             matches!(name, "device_phone" | "device_shell_connect" | "device_shell_status"
@@ -3217,6 +3217,11 @@ fn complete_phone_gesture_has_an_explicit_end() {
     put(&mut state, "answer_turn", turn);
     let screen = "<tool_call>\n<function=device_phone>\n<parameter=session>abc123</parameter>\n<parameter=action>screen</parameter>\n<parameter=package>com.samsung.android.calendar</parameter>\n</function>\n</tool_call>";
     assert!(phone_tagged_call(&state, screen, true).is_some());
+    let status = "<tool_call>\n<function=device_shell_status>\n<parameter=session>\nabc123\n</parameter>\n</function>\n</tool_call>";
+    let recovered = phone_tagged_call(&state, status, true).unwrap();
+    assert_eq!(text(&recovered, "tool"), "device_shell_status");
+    assert!(phone_tagged_call(&state, &status.replace("abc123", "another_session"), true).is_none());
+    assert!(phone_tagged_call(&state, status.strip_suffix("</tool_call>").unwrap(), true).is_none());
     assert!(phone_tagged_call(&state, screen.strip_suffix("</tool_call>").unwrap(), true).is_none());
     let repeated = r#"<tool_call><function=skill_library><parameter=args>{"action":"search","query":"Calendar"}</parameter></function></tool_call>"#;
     let wrapped = r#"<tool_call><function=device_phone><parameter=args>{"action":"screen","session":"abc123"}</parameter><parameter=tool>device_phone</parameter></function></tool_call>"#;
