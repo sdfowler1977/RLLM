@@ -29,7 +29,7 @@ mod hosted_search;
 mod attachments;
 mod generation;
 mod aicore_wire;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod aicore;
 mod resources;
 mod stream;

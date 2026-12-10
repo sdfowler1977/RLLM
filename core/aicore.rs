@@ -510,9 +510,6 @@ fn preflight(body: &mut Json, minimum_level: usize) -> Result<()> {
     if has_calls && calls.len() != roles.len() {
         return Err("AICore function rows must align with every conversation turn".into());
     }
-    if roles.len() > 1 && matches!(generation.get("enable_thinking"), Ok(Bool(true))) {
-        return Err("AICore thinking mode supports single-turn requests only; this request contains multiple turns. No conversation turns were removed".into());
-    }
     let mut estimate = roles.len().checked_mul(4).ok_or("AICore context estimate overflow")?;
     let mut image_bytes = 0usize;
     let mut image_count = 0usize;
@@ -789,4 +786,23 @@ unsafe extern "C" {
     fn bridge_aicore_download(handle: i64) -> i32;
     fn bridge_aicore_warmup(handle: i64) -> i32;
     fn bridge_aicore_cancel(handle: i64);
+}
+
+#[cfg(test)]
+#[test]
+fn thinking_keeps_multiturn_aicore_history() {
+    let roles = Arr(vec![s("user"), s("assistant"), s("user")]);
+    let texts = Arr(vec![s("Earlier question"), s("Earlier answer"), s("Follow-up")]);
+    for enabled in [false, true] {
+        let mut body = obj(vec![
+            ("roles", roles.clone()),
+            ("texts", texts.clone()),
+            ("system_instruction", s("Keep context.")),
+            ("generation", obj(vec![("enable_thinking", Bool(enabled))])),
+        ]);
+        project(&mut body, 0).unwrap();
+        assert_eq!(body.get("roles"), Ok(&roles));
+        assert_eq!(body.get("texts"), Ok(&texts));
+        assert_eq!(body.get("generation").unwrap().get("enable_thinking"), Ok(&Bool(enabled)));
+    }
 }
