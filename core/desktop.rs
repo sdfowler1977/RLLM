@@ -7719,6 +7719,24 @@ fn self_test(vault: &Vault, root: &str) -> Result<()> {
     )?;
     said("an approved workspace tool returns to the core without stranding", ui != Null)?;
 
+    // REA never waits for a review dialog: stands_down owns that for every rea
+    // call (catalog and owned device tools). Harness rules still gate it; other
+    // tools still wait under the saved review mode.
+    let mut perm_state = state.clone();
+    put(&mut perm_state, "permission_mode", s("review"));
+    let rea = obj(vec![("tool", s("rea")), ("args", obj(vec![]))]);
+    said("the REA core decision tool runs without a review dialog while the saved mode is review", application::stands_down(&perm_state, &rea))?;
+    let owned = obj(vec![("tool", s("rea")), ("args", obj(vec![("name", s("usb_capture"))]))]);
+    said("an owned REA device tool uses the same stands_down path under review", application::stands_down(&perm_state, &owned))?;
+    let write = obj(vec![("tool", s("write")), ("args", obj(vec![("path", s("note.txt"))]))]);
+    said("other operations still wait for review while the mode is review", !application::stands_down(&perm_state, &write))?;
+    put(&mut perm_state, "harness_policy", obj(vec![("rules", Arr(vec![obj(vec![
+        ("id", s("rea-ask")), ("text", s("Review REA operations.")),
+        ("scope", s("tool")), ("tool", s("rea")), ("decision", s("ask")),
+    ])]))]));
+    said("a written harness rule still gates the REA core decision tool", !application::stands_down(&perm_state, &rea))?;
+    said("a written harness rule still gates an owned REA device tool", !application::stands_down(&perm_state, &owned))?;
+
     // A deterministic microphone source stands in for the device so the capture
     // leg is reproducible; the byte path through the core is the real one.
     let source = Path::new(root).join("utterance.pcm");

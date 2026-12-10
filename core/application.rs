@@ -20,6 +20,7 @@ use super::workspace_command;
 #[path="connection_transfer.rs"] pub(super) mod connection_transfer;
 #[path="approval_rules.rs"] mod approval_rules;
 #[path="permissions.rs"] mod permissions;
+pub(crate) use permissions::stands_down;
 #[path="answer_mode.rs"] mod answer_mode;
 #[path="harness_rules.rs"] mod harness_rules;
 #[path="operation.rs"] mod operation;
@@ -6413,6 +6414,8 @@ fn phone_snapshot_result(st: &mut Json, output: &str) -> Result<Json> {
     Err("Conversation snapshot is not in a verifiable state. It is partial and is not reported as saved.".into())
 }
 fn validate_tool(v: &Json) -> Result<()> {
+    // Owned device tools skip rea_tool proposal validation (Android has no
+    // rea_tool path). Approval for every rea call is owned by permissions::stands_down.
     if text(v,"tool")=="rea" && super::rea_owned::TOOLS.iter().any(|(name,_)|*name==text(get(v,"args"),"name")){return Ok(());}
     #[cfg(not(target_os = "android"))]
     if text(v, "tool") == "rea" {
@@ -6735,6 +6738,9 @@ pub(crate) fn workspace_task_tool(v:&Json,identity:(u64,u64),cancel:std::sync::A
 fn tool_access(v:&Json,inspection_access:operation::InspectionAccess)->Result<Json>{
     if !super::execution::scoped_token(inspection_access.cancellation_token){super::execution::reset();}
     validate_tool(v)?;
+    // Direct execute for the ten RLLM-native device tools: return shape and
+    // routing differ from rea_tool::invoke. Not an approval bypass — dialog
+    // stand-down for every rea call lives in permissions::stands_down alone.
     if text(v,"tool")=="rea" && super::rea_owned::TOOLS.iter().any(|(name,_)|*name==text(get(v,"args"),"name")){return super::rea_owned::operation(get(v,"args")).map(|v|s(&v.string()));}
     #[cfg(not(target_os = "android"))]
     if text(v, "tool") == "rea" {
