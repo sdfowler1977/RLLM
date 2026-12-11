@@ -68,18 +68,8 @@ pub(crate) fn publish(state: &Json, ui: &Json) {
             body: String::new(),
         };
         for message in rows(chat, "messages") {
-            let role = match text(message, "role").as_str() {
-                "user" => "You",
-                "assistant" => "Agent",
-                _ => continue,
-            };
-            let Ok(content) = get(message, "content").text() else {
-                continue;
-            };
-            if !content.is_empty() {
-                c.body.push_str(role);
-                c.body.push_str("\n");
-                c.body.push_str(content);
+            if let Some(line) = application::linked_line(message) {
+                c.body.push_str(&line);
                 c.body.push_str("\n\n");
             }
         }
@@ -356,6 +346,18 @@ mod tests {
                 Arr(vec![
                     obj(vec![("role", s("user")), ("content", s("hello"))]),
                     obj(vec![("role", s("system")), ("content", s("internal"))]),
+                    obj(vec![
+                        ("role", s("assistant")),
+                        (
+                            "content",
+                            s(r#"{"tool":"write","args":{"content":"internal"}}"#),
+                        ),
+                    ]),
+                    obj(vec![
+                        ("role", s("user")),
+                        ("operation_result", Bool(true)),
+                        ("content", s("internal")),
+                    ]),
                     obj(vec![("role", s("assistant")), ("content", s("answer"))]),
                 ]),
             ),
@@ -379,6 +381,7 @@ mod tests {
         let view = respond(&status, obj(vec![]), None).unwrap();
         let body = text(&view, "transcript");
         assert!(body.contains("hello") && body.contains("answer") && !body.contains("internal"));
+        assert!(body.contains("Tool request · write") && body.contains("Tool result received"));
         assert_eq!(text(&view, "approval"), "Review");
         let mut approve = obj(vec![
             ("command", s("approve")),
