@@ -121,7 +121,34 @@ fn call_named(args: &Json) -> Result<String> {
         return result.map(|v| obj(vec![("content", Json::Arr(vec![obj(vec![("type",s("text")),("text",s(&v.string()))])])),("isError",Json::Bool(false))]).string());
     }
     let params = obj(vec![("name", s(&name)), ("arguments", arguments)]);
-    offload::route(&name, &text_of(args, "execution"), &data_dir(), params, |params| rpc("tools/call", params))
+    let result = offload::route(&name, &text_of(args, "execution"), &data_dir(), params, |params| rpc("tools/call", params))?;
+    match tool_failure(&result) {
+        Some(failed) => Err(failed),
+        None => Ok(result),
+    }
+}
+
+/// REA core reports a failed tool call as isError inside the result string.
+/// Without this conversion the envelope says success while the tool failed,
+/// so the failure text becomes the error the caller sees.
+fn tool_failure(result: &str) -> Option<String> {
+    let parsed = parse(result).ok()?;
+    if jget(&parsed, "isError") != &Json::Bool(true) { return None; }
+    let mut detail = String::new();
+    if let Ok(items) = jget(&parsed, "content").array() {
+        for item in items {
+            let t = text_of(item, "text");
+            if !t.is_empty() {
+                if !detail.is_empty() { detail.push('\n'); }
+                detail.push_str(&t);
+            }
+        }
+    }
+    let mut message = if detail.is_empty() { "REA tool call reported failure".to_string() } else { detail };
+    if jget(&parsed, "rllm_execution") != &Json::Null {
+        message.push_str(&format!("\nExecuted via {}", jget(&parsed, "rllm_execution").string()));
+    }
+    Some(message)
 }
 
 fn call_arguments(args: &Json) -> Result<Json> {

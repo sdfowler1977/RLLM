@@ -249,7 +249,15 @@ fn project(hint: &str, evidence: &str, view: Json) -> Result<Json> {
 }
 
 fn call(hint: &str, name: &str, arguments: Json) -> Result<Json> {
-    let raw = crate::rea_tool::invoke(hint, &obj(vec![("name", s(name)), ("arguments", arguments)]))?;
+    let raw = match crate::rea_tool::invoke(hint, &obj(vec![("name", s(name)), ("arguments", arguments)])) {
+        Ok(raw) => raw,
+        // A failed tool call now arrives as Err; re-shape it into the isError
+        // form so the graceful stop flow in investigate keeps working.
+        Err(error) => return Ok(obj(vec![
+            ("isError", Bool(true)),
+            ("content", Json::Arr(vec![obj(vec![("type", s("text")), ("text", s(&error))])])),
+        ])),
+    };
     parse(&raw).map_err(|error| format!("REA {name} result was not JSON: {error}"))
 }
 
@@ -384,6 +392,18 @@ fn subject_path(draft: &str) -> Option<String> {
             continue;
         }
         index += 1;
+    }
+    // A POSIX absolute path is the subject here exactly where a drive-letter
+    // path is the subject on Windows: a whitespace-delimited token naming an
+    // existing file, with sentence punctuation trimmed from its end.
+    for token in draft.split_whitespace() {
+        let token = token.trim_start_matches(['(', '[', '<', '"', '\'']);
+        if !token.starts_with('/') { continue; }
+        let mut raw = token;
+        while raw.len() > 1 && matches!(raw.as_bytes().last(), Some(b'.' | b',' | b';' | b')' | b']' | b'"' | b'\'')) {
+            raw = &raw[..raw.len() - 1];
+        }
+        if Path::new(raw).is_file() { return Some(raw.to_string()); }
     }
     None
 }
