@@ -8,8 +8,8 @@ use std::path::Path;
 pub(super) fn prepare(st: &mut Json, draft: &str) -> Result<Option<String>> {
     let hint = state_text(st, "rea_binary");
     let configured = crate::rea_tool::configured(&hint);
-    if let Some(path) = subject_path(draft) {
-        if wants_investigation(draft) {
+    if wants_investigation(draft) {
+        if let Some(path) = subject_path(draft) {
             if !configured {
                 return Err("REA core binary is not configured".into());
             }
@@ -396,11 +396,12 @@ fn subject_path(draft: &str) -> Option<String> {
     // A POSIX absolute path is the subject here exactly where a drive-letter
     // path is the subject on Windows: a whitespace-delimited token naming an
     // existing file, with sentence punctuation trimmed from its end.
+    #[cfg(unix)]
     for token in draft.split_whitespace() {
         let token = token.trim_start_matches(['(', '[', '<', '"', '\'']);
         if !token.starts_with('/') { continue; }
         let mut raw = token;
-        while raw.len() > 1 && matches!(raw.as_bytes().last(), Some(b'.' | b',' | b';' | b')' | b']' | b'"' | b'\'')) {
+        while !Path::new(raw).is_file() && raw.len() > 1 && matches!(raw.as_bytes().last(), Some(b'.' | b',' | b';' | b')' | b']' | b'>' | b'"' | b'\'')) {
             raw = &raw[..raw.len() - 1];
         }
         if Path::new(raw).is_file() { return Some(raw.to_string()); }
