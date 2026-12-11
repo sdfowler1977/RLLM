@@ -4424,6 +4424,18 @@ fn trust_anchors() -> Result<Vec<Certificate>, String> {
             }
         }
     }
+    #[cfg(target_os="android")]
+    for ca_dir in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {
+        if let Ok(files) = std::fs::read_dir(ca_dir) {
+            for file in files.flatten() {
+                if bytes.len() >= 8*1024*1024 {break}
+                if let Ok(cert) = std::fs::read(file.path()) {
+                    if cert.starts_with(b"-----BEGIN CERTIFICATE-----") {bytes.extend(cert);bytes.push(b'\n');}
+                }
+            }
+            if !bytes.is_empty() {break}
+        }
+    }
     let text = String::from_utf8_lossy(&bytes);
     let mut anchors = Vec::new();
     for part in text.split("-----END CERTIFICATE-----") {

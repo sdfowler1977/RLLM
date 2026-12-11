@@ -607,8 +607,13 @@ fn menu(title: &str, buttons: Vec<Json>) -> Json {
     let mut value=modal(title,vec![],buttons);
     put(&mut value,"presentation",s("pills"));value
 }
-fn app_settings_menu() -> Json {
-    menu("App settings",vec![button("Harness rules","harness_settings"),button("Permissions","permissions"),button("LLM connections","connections"),button("Files and storage","storage_settings"),button("Voice and microphone","voice_settings"),button("Appearance","appearance"),button("Resources","resources_edit"),button("Network services","services"),button("Diagnostics","observability")])
+fn app_settings_menu(st:&Json) -> Json {
+    let mut settings=menu("App settings",vec![button("Harness rules","harness_settings"),button("Permissions","permissions"),button("LLM connections","connections"),button("Files and storage","storage_settings"),button("Voice and microphone","voice_settings"),button("Appearance","appearance"),button("Resources","resources_edit"),button("Network services","services"),button("Diagnostics","observability"),button(if boolean(st,"auto_updates") {"Automatic updates · On"}else{"Automatic updates · Off"},"toggle_auto_updates")]);
+    let status=text(st,"update_status");
+    if boolean(st,"auto_updates") && !status.is_empty(){
+        put(&mut settings,"fields",Arr(vec![field_ui("release_update_status","Update status",&status,"readonly")]));
+    }
+    settings
 }
 fn agent_settings_menu() -> Json {
     menu("Agent settings",vec![button("Default main agent","default_main_agent"),button("Harness rules","harness_settings"),button("Agent profiles","agents"),button("Default models","routing"),button("Instructions and preferences","instruction_settings"),button("Skills","skills"),button("Tool access","tools")])
@@ -732,7 +737,7 @@ fn ui(st: &Json) -> Json {
     let mut rows = vec![];
     match page.as_str() {
         "history" => { rows=history_view::rows(st); }
-        "settings" | "config" => {rows.extend(array(&app_settings_menu(),"buttons"));}
+        "settings" | "config" => {rows.extend(array(&app_settings_menu(st),"buttons"));}
         "workspace" => { rows=workspace::rows(); }
         _ => {}
     }
@@ -748,7 +753,7 @@ fn ui(st: &Json) -> Json {
         ("rows_layout",if page=="workspace" {obj(vec![("kind",s("list")),("minimum_height",Num("48".into())),("horizontal_padding",Num("12".into())),("vertical_padding",Num("4".into())),("gap",Num("2".into()))])}else{Null}),
         ("can_navigate_back",Bool(page!="chat")),
         ("conversation_id",s(&text(&current,"id"))),
-        ("server",s(&endpoint_summary(&text(&p,"endpoint")))),
+        ("server",s("")),
         ("model",s(&text(&p,"model"))),
         ("connection_label",s(&interaction::connection_label(&p))),
         ("agent_name",s(&text(&harness::active_agent(st),"name"))),
@@ -839,7 +844,7 @@ fn ui(st: &Json) -> Json {
  "permissions"=>permissions::settings(st),
  "chat_models"=>model_picker(st),
  "navigation"=>menu("RLLM",vec![button("Chat","chat"),button("History","history"),button("Workspace","workspace"),button("App settings","config"),button("Agent settings","agent_settings")]),
- "app_settings"=>app_settings_menu(),
+ "app_settings"=>app_settings_menu(st),
  "apps"=>app_observation::modal_for(st),
  "phone_access"=>modal(if cfg!(windows){"Local folders"}else{"Device folders and scope"},vec![field_ui("access","Allow device storage access",if workspace::allowed(st,"phone"){"true"}else{"false"},"check"),field_ui("scope","Browsing scope",if cfg!(windows){if text(st,"phone_access_mode")=="off"{"Off"}else if crate::host_fs::windows_folder_path(&text(st,"phone_uri")){"Selected folder"}else{"Choose a folder"}}else if text(st,"phone_access_mode")=="limited"{"Selected device folder"}else if text(st,"phone_access_mode")=="off"{"Off"}else{"Primary shared storage"},"readonly"),field_ui("folder","Selected folder",&text(st,"phone_uri"),"readonly"),field_ui("grant",if cfg!(windows){"Folder"}else{"Broad file permission"},if cfg!(windows){if crate::host_fs::windows_folder_path(&text(st,"phone_uri")){"Selected"}else{"Choose a folder"}}else if boolean(st,"phone_access_granted"){"Granted"}else{"Choose broad file permission to grant access"},"readonly")],vec![button("Apply access","workspace_source_access:phone"),button(if cfg!(windows){"Choose a folder"}else{"Broad file permission"},if cfg!(windows){"phone_folder"}else{"phone_access_full"}),button("Selected-folder browsing","phone_access_limited"),button(if cfg!(windows){"Change folder"}else{"Choose or change device folder"},"phone_folder")]),
  "agent_settings"=>agent_settings_menu(),
@@ -4589,7 +4594,15 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 put(&mut st,"model_probe_queue",Arr(resume_models));
                 effect=connection_menu::resume_probe(&mut st);
             }
+            "toggle_auto_updates" => {
+                let enabled = !boolean(&st,"auto_updates");
+                put(&mut st,"auto_updates",Bool(enabled));
+                put(&mut st,"update_status",s(if enabled {"Checking for updates…"}else{""}));
+                put(&mut st,"dialog",s("app_settings"));
+                put(&mut st,"notice",s(if enabled {"Automatic updates on. New releases download in the background for the next opening."}else{"Automatic updates off."}));
+            }
             "settings" | "config" => {
+                if let Ok(status)=inputs.get("release_update_status").and_then(Json::text) {put(&mut st,"update_status",s(status));}
                 if ["settings","config"].contains(&text(&st,"page").as_str()){put(&mut st,"page",s("chat"));}
                 put(&mut st,"dialog",s("app_settings"));
             }

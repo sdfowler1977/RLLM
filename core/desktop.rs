@@ -3684,6 +3684,10 @@ fn advance(state: &mut Json, root: &str, action: &str, inputs: Json) -> Result<J
 fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown: &mut dyn FnMut(&Json)) -> Result<Json> {
     let mut action = action.to_string();
     let mut inputs = inputs;
+    if matches!(action.as_str(),"settings"|"config"){
+        if inputs==Null{inputs=obj(vec![]);}
+        if let Obj(fields)=&mut inputs{fields.insert("release_update_status".into(),s(&desktop_update::status()));}
+    }
     let mut provider_bytes = None::<Vec<u8>>;
     for _ in 0..EFFECT_HOPS {
         let mut reply = if let Some(bytes) = provider_bytes.take() {
@@ -3696,6 +3700,9 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
         let Obj(fields) = &mut reply else { return Err("Invalid application reply".into()); };
         *state = fields.remove("state").ok_or("Missing state")?;
         let effect = fields.remove("effect").ok_or("Missing effect")?;
+        if action=="toggle_auto_updates" {
+            desktop_update::enabled(boolean(state,"auto_updates"));
+        }
         if effect == Null {
             // Connection submenus and editable model choices come from the
             // shared core UI, exactly as on Android. Preserve their presentation
@@ -7491,6 +7498,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         return window::open(root, move |root| {
             let vault = desktop_vault(state_path, &key_path)?;
             let state = vault.load()?.unwrap_or(Null);
+            if boolean(&state,"auto_updates") { desktop_update::opening(); }
             // Show the resume surface without settling network or cleanup effects.
             let reply = core_event(&state, root, "resume", &Null)?;
             Ok((reply.get("state")?.clone(), reply.get("ui")?.clone(), vault))
@@ -8313,3 +8321,5 @@ mod window;
 #[cfg(windows)]
 mod secure;
 mod tls_client;
+mod release_https;
+mod desktop_update;

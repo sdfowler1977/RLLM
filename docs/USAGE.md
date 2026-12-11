@@ -2,6 +2,12 @@
 
 The current complete source contains135 build inputs/96 Rust modules. `core/inquiry.rs` is owned by the existing engine; application dispatch, the existing hypotheses operation and task/provider lifecycle use it directly. All four existing provider formats share process guidance and owned tool completions. Without a model, use Investigation → Question and design process. No added runtime dependency. See [process guide](QUESTION-PROCESS.md), [current scope](STATUS.md) and [release notes](../release/NOTES.md). Earlier instructions below remain preserved; latest release facts govern this version.
 
+## App updates and conversation navigation
+
+Turn on **App settings → Automatic updates** to check the RLLM GitHub releases in the background. A newer stable release for your platform downloads into private application storage. RLLM verifies its SHA-256 digest and checks it again on the next opening. Windows opens the RLLM installer, Linux updates the desktop executable in its installation directory, and Android submits the APK to its package installer. Android may ask you to allow RLLM as an installation source or confirm an update. You can see the last update status in App settings. Turning the setting off stops automatic installation.
+
+In a desktop conversation, click the up or down arrow to scroll, click above or below the thumb to move a page, or drag the thumb. Page Up, Page Down, Home and End work while reading. While typing, use Ctrl+Page Up or Ctrl+Page Down to scroll the conversation without moving the caret. The chat header shows the connection label. Its address is available in connection settings.
+
 ## Native local page capture
 
 Use ordinary requests or the existing File investigation form. See [Static capture](STATIC-CAPTURE.md) for actual inputs, output and scope.
