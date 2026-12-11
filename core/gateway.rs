@@ -10,7 +10,7 @@ fn value<'a>(j: &'a Json, key: &str) -> &'a Json {
 fn text(j: &Json, key: &str) -> String {
     value(j, key).text().unwrap_or("").into()
 }
-fn reply(code: u16, body: Json) -> Json {
+pub(crate) fn reply(code: u16, body: Json) -> Json {
     let body = body.string();
     let challenge=if code==401 {"WWW-Authenticate: Bearer realm=\"RLLM\"\r\n"}else{""};
     s(&format!("HTTP/1.1 {code} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{challenge}\r\n{}",match code{200=>"OK",400=>"Bad Request",401=>"Unauthorized",404=>"Not Found",417=>"Expectation Failed",429=>"Too Many Requests",_=>"Bad Gateway"},body.len(),body))

@@ -262,10 +262,7 @@ fn inflate_deflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
     if let Some(plain) = inflate_fixed_blocks(data, expected) {
         return Ok(plain);
     }
-    #[cfg(not(test))]
-    {
-        return crate::compression::inflate(data, expected).map_err(|error| error.to_string());
-    }
+    crate::compression::inflate(data, expected).map_err(|error| error.to_string())
 }
 
 struct InflateBits<'a> {
