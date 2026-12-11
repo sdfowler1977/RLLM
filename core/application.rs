@@ -2806,6 +2806,13 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
                 put(st,"answer_turn",turn);
                 return completed_tool_with_source(st,output,None,None,Some("Android found several email apps and opened its app chooser. Select the account’s mail app to continue.")).map(Some);
             }
+            if boolean(&turn,"blank_email") && !pkg.is_empty() &&
+                (text(args,"package").is_empty() || text(args,"package")==pkg) {
+                let label=text(&turn,"launch_label");
+                let answer=if label.is_empty(){"Opened the phone’s email composer.".into()}else{format!("Opened the email composer in {label}.")};
+                put(st,"answer_turn",turn);
+                return completed_tool_with_source(st,output,None,None,Some(&answer)).map(Some);
+            }
             (text(args,"session"),"ui_tree",if pkg.is_empty(){text(args,"package")}else{pkg})
         }
         "device_phone" if text(args,"action")=="ui_tree" && boolean(&turn,"blank_email") && phone_capture_session(st,args) => {
