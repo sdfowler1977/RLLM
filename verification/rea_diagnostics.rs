@@ -1,4 +1,3 @@
-//! Standalone Rust fixture. Only the native RPC peer is synthetic.
 #![allow(dead_code, unused_imports)]
 extern crate self as rea_native;
 include!("../core/lib.rs");
@@ -17,6 +16,10 @@ pub fn exchange(_: &std::path::Path, line: &str) -> String {
             CALLS.fetch_add(1, AtomicOrdering::Relaxed);
             match text(get(&request, "params"), "name") {
                 "success" => r#"{"isError":false,"content":[{"text":"ok"}]}"#,
+                "legacy" => {
+                    assert_eq!(get(get(&request, "params"), "arguments"), &Json::Arr(vec![]));
+                    r#"{"isError":false}"#
+                }
                 "blank" => r#"{"isError":true,"content":[{"type":"image"}]}"#,
                 "workflow" => r#"{"workflow":{},"tool_result":{"isError":true,"content":[{"text":"nested failure"}]}}"#,
                 "open_binary" | "failure" => r#"{"isError":true,"content":[{"text":"first"},{"type":"image"},{"text":"second"}],"rllm_execution":{"path":"local"}}"#,
@@ -55,9 +58,11 @@ fn main() {
     ])).unwrap_err();
     assert!(missing.contains("path"));
     assert!(owner_software::inspect(&obj(vec![])).unwrap_err().contains("dump directory"));
-    let bad = envelope(r#"{"op":"rea","name":"success","arguments":"[]"}"#);
-    assert!(bad.contains("must be an object"));
+    let bad = envelope(r#"{"op":"rea","name":"success","arguments":"{"}"#);
+    assert!(bad.contains("error") && bad.contains("REA arguments"));
     assert_eq!(CALLS.load(AtomicOrdering::Relaxed), 0);
+    let legacy = envelope(r#"{"op":"rea","name":"legacy","arguments":"[]"}"#);
+    assert!(legacy.contains("value"));
     let call = |name| parse(&envelope(&obj(vec![("op", s("rea")), ("name", s(name))]).string())).unwrap();
     assert!(text(&call("success"), "value").contains("ok"));
     assert!(text(&call("blank"), "error").contains("reported failure"));
@@ -69,7 +74,7 @@ fn main() {
     let request = format!("Diagnose {}", input.display());
     let answer = rea_investigation::prepare(&mut state, &request).unwrap().unwrap();
     assert!(answer.contains("stopped at open_binary") && answer.contains("second"));
-    assert_eq!(CALLS.load(AtomicOrdering::Relaxed), 5);
+    assert_eq!(CALLS.load(AtomicOrdering::Relaxed), 6);
     fs::remove_dir_all(root).unwrap();
     println!("Passed REA schemas, paths, error envelopes, investigation stop and ordinary prompts");
 }
