@@ -600,6 +600,36 @@ fn field_ui(key: &str, label: &str, value: &str, kind: &str) -> Json {
 fn button(label: &str, event: &str) -> Json {
     obj(vec![("label", s(label)), ("event", s(event))])
 }
+const NAVIGATION: &[(&str, &str, &str)] = &[
+    ("Chat", "chat", "conversation"),
+    ("History", "history", "history"),
+    ("Workspace", "workspace", "directory"),
+    ("Remote", "link_home", "remote"),
+    ("App settings", "config", "settings"),
+    ("Agent settings", "agent_settings", "settings"),
+];
+
+#[test]
+fn remote_navigation() {
+    let mut st = blank();
+    put(&mut st, "linked_hosts", Arr(vec![obj(vec![("name", s("Laptop"))])]));
+    put(&mut st, "dialog", s("navigation"));
+    let view = ui(&st);
+    let tabs = array(&view, "tabs");
+    let buttons = array(get(&view, "modal"), "buttons");
+    for items in [&tabs, &buttons] {
+        assert_eq!(items.iter().map(|item| text(item, "label")).collect::<Vec<_>>(),
+            ["Chat", "History", "Workspace", "Remote", "App settings", "Agent settings"]);
+        assert_eq!(text(&items[3], "event"), "link_home");
+    }
+    task_link::action(&mut st, &text(&buttons[3], "event"), &Null).unwrap();
+    let peers = array(get(&ui(&st), "modal"), "buttons");
+    assert_eq!(text(&peers[0], "label"), "Laptop");
+    assert_eq!(text(&peers[0], "event"), "link_peer:0");
+    assert!(peers.iter().any(|b| text(b, "event") == "link_add"));
+    assert_eq!(peers.iter().any(|b| text(b, "event") == "link_share"), !cfg!(target_os = "android"));
+}
+
 fn tab(label: &str, event: &str, icon: &str) -> Json {
     obj(vec![("label",s(label)),("event",s(event)),("icon",s(icon))])
 }
@@ -748,7 +778,7 @@ fn ui(st: &Json) -> Json {
     if get(st,"project_transfer")!=&Null {rows.insert(0,button("Review pending project snapshot","project_transfer"));}
     if get(st,"remote_save")!=&Null {rows.insert(0,button("Review pending remote save","remote_save_review"));}
     let mut out = obj(vec![
-        ("tabs", Arr(vec![tab("Chat","chat","conversation"),tab("History","history","history"),tab("Workspace","workspace","directory"),tab("App settings","config","settings"),tab("Agent settings","agent_settings","settings")])),
+        ("tabs", Arr(NAVIGATION.iter().map(|&(label, event, icon)| tab(label, event, icon)).collect())),
         ("config_status",s(if busy {"Working"} else if p == Null {"Local ready"} else {"Ready"})),
         ("resource_mode",s(&text(get(st,"policy"),"mode"))),
         ("compact_status",s(&format!("{}/{}",if text(get(st,"policy"),"mode")=="Performance" {"Perf"}else{"Std"},if busy{"run"}else if p==Null{"CPU"}else{"idle"}))),
@@ -846,7 +876,7 @@ fn ui(st: &Json) -> Json {
  "permission_modes"=>permissions::dialog(st),
  "permissions"=>permissions::settings(st),
  "chat_models"=>model_picker(st),
- "navigation"=>menu("RLLM",vec![button("Chat","chat"),button("History","history"),button("Workspace","workspace"),button("App settings","config"),button("Agent settings","agent_settings")]),
+ "navigation" => menu("RLLM", NAVIGATION.iter().map(|&(label, event, _)| button(label, event)).collect()),
  "app_settings"=>app_settings_menu(st),
  "apps"=>app_observation::modal_for(st),
  "phone_access"=>modal(if cfg!(windows){"Local folders"}else{"Device folders and scope"},vec![field_ui("access","Allow device storage access",if workspace::allowed(st,"phone"){"true"}else{"false"},"check"),field_ui("scope","Browsing scope",if cfg!(windows){if text(st,"phone_access_mode")=="off"{"Off"}else if crate::host_fs::windows_folder_path(&text(st,"phone_uri")){"Selected folder"}else{"Choose a folder"}}else if text(st,"phone_access_mode")=="limited"{"Selected device folder"}else if text(st,"phone_access_mode")=="off"{"Off"}else{"Primary shared storage"},"readonly"),field_ui("folder","Selected folder",&text(st,"phone_uri"),"readonly"),field_ui("grant",if cfg!(windows){"Folder"}else{"Broad file permission"},if cfg!(windows){if crate::host_fs::windows_folder_path(&text(st,"phone_uri")){"Selected"}else{"Choose a folder"}}else if boolean(st,"phone_access_granted"){"Granted"}else{"Choose broad file permission to grant access"},"readonly")],vec![button("Apply access","workspace_source_access:phone"),button(if cfg!(windows){"Choose a folder"}else{"Broad file permission"},if cfg!(windows){"phone_folder"}else{"phone_access_full"}),button("Selected-folder browsing","phone_access_limited"),button(if cfg!(windows){"Change folder"}else{"Choose or change device folder"},"phone_folder")]),
@@ -4598,7 +4628,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         // Match the exact monitor request before generic network completion can
         // reset another operation. Late callbacks are a scoped no-op.
         if matches!(action,"network_result"|"failure") && text(inputs,"purpose").starts_with("task_link:") {
-            task_link::callback(&mut st,inputs);
+            effect=task_link::callback(&mut st,inputs,action=="failure")?;
             return Ok(());
         }
         if matches!(action,"cancel"|"resume") && get(&st,"link_pending")!=&Null {

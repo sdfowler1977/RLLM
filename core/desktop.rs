@@ -844,7 +844,11 @@ fn exchange_once(effect: &Json, heard: &mut dyn FnMut(ExchangeProgress<'_>), pro
     }
     let connect = host.replace('%', "");
     let display = if connect.contains(':') { format!("[{connect}]") } else { connect.clone() };
-    let deadline = silence_deadline();
+    let deadline = if text(effect, "purpose").starts_with("task_link:") {
+        Instant::now() + Duration::from_millis(capture_remaining_ms(effect) as u64)
+    } else {
+        silence_deadline()
+    };
     let mut raw = if provider {
         connect_provider(display, port as u16, deadline)
     } else {

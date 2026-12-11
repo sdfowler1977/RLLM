@@ -5,6 +5,8 @@
 use super::raster::{color, flatten, with_alpha};
 use crate::{boolean, get, number, text, Arr, Json, Null};
 
+pub const REMOTE_ICON: &str = r##"<vector android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#00000000" android:strokeColor="#00696E" android:strokeWidth="2" android:pathData="M13,16 L2,16 L2,4 L20,4 L20,7 M9,16 L9,20 M5,20 L13,20 M16,10 L22,10 L22,21 L16,21 Z"/></vector>"##;
+
 pub const BODY: usize = 0;
 pub const SMALL: usize = 1;
 pub const LABEL: usize = 2;
