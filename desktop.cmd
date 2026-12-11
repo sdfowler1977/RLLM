@@ -1,5 +1,6 @@
 @echo off
 setlocal
+if not defined RLLM_BUILD_UTC for /f %%T in ('powershell -NoProfile -Command "[DateTime]::UtcNow.ToString('yyyy-MM-dd__HH-mm-ssZ')"') do set "RLLM_BUILD_UTC=%%T"
 set "project_dir=%~dp0"
 if "%project_dir:~-1%"=="\" set "project_dir=%project_dir:~0,-1%"
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
