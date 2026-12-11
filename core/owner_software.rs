@@ -2,41 +2,71 @@
 use super::{Json,Json::*,Result,obj,s};
 use super::rea_owned::*;
 use std::{collections::BTreeMap,path::{Path,PathBuf},process::Command};
+use std::time::{Duration, Instant};
+
+fn command_receipt(program: &str, args: &[&str], code: i32, out: &[u8], err: &[u8]) -> Json {
+    obj(vec![("program",s(program)),("argv",Arr(args.iter().map(|v|s(v)).collect())),
+        ("exit_code",n(code)),("stderr",s(&String::from_utf8_lossy(err))),("stdout_sha256",s(&digest(out)))])
+}
 
 fn command(program:&str,args:&[&str])->Result<(Vec<u8>,Json)>{
     let out=Command::new(program).args(args).output().map_err(|e|format!("{program}: {e}"))?;
-    let receipt=obj(vec![("program",s(program)),("argv",Arr(args.iter().map(|v|s(v)).collect())),("exit_code",n(out.status.code().unwrap_or(-1))),("stderr",s(&String::from_utf8_lossy(&out.stderr))),("stdout_sha256",s(&digest(&out.stdout)))]);
+    let receipt=command_receipt(program,args,out.status.code().unwrap_or(-1),&out.stdout,&out.stderr);
     Ok((out.stdout,receipt))
 }
+// Reserve a directory atomically. A retry must never scan files left by an earlier attempt.
+fn fresh_collection(requested: &Path) -> Result<PathBuf> {
+    use std::{fs, io::ErrorKind, sync::atomic::{AtomicU64, Ordering}};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    fs::create_dir_all(requested).map_err(|err| format!("{}: {err}", requested.display()))?;
+    loop {
+        let candidate = requested.join(format!("collection-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("{}: {err}", candidate.display())),
+        }
+    }
+}
+
 fn collect(a:&Json)->Result<(PathBuf,Vec<Json>)>{
-    let root=PathBuf::from(text(a,"path"));std::fs::create_dir_all(&root).map_err(|e|format!("collection root {}: {e}",root.display()))?;
+    let root=fresh_collection(Path::new(text(a,"path")))?;
+    let deadline = Instant::now() + Duration::from_secs(super::workspace_command::DEFAULT_TIMEOUT);
+    let mut remaining = (super::archive::project_budget() / 8).min(32 * 1024 * 1024) as usize;
+    let mut capture = |program: &str, args: &[&str]| -> Result<(Vec<u8>, Json)> {
+        let mut child = Command::new(program);
+        child.args(args);
+        let (out, err) = super::workspace_command::checked_output(child, deadline, &mut remaining)?;
+        let receipt = command_receipt(program, args, 0, &out, &err);
+        Ok((out, receipt))
+    };
     let mut receipts=Vec::new();
     let transport=text(a,"transport");
     if transport=="adb" {
         let serial=text(a,"serial");
         let mut adb_args=Vec::new();if !serial.is_empty(){adb_args.extend(["-s",serial]);}
         for (name,query) in [("firmware.txt","getprop"),("packages.txt","pm list packages -f -U -i"),("package-details.txt","dumpsys package"),("processes.txt","ps -A"),("listeners.txt","ss -lntup"),("settings.txt","settings list global; settings list secure; settings list system"),("services.txt","dumpsys activity services"),("device-policy.txt","dumpsys device_policy"),("appops.txt","dumpsys appops"),("persistence.txt","ls -la /system/etc/init /vendor/etc/init /product/etc/init /data/local/tmp; cat /system/etc/init/*.rc /vendor/etc/init/*.rc /product/etc/init/*.rc"),("network.txt","dumpsys connectivity; dumpsys netstats")]{
-            let mut args=adb_args.clone();args.extend(["shell",query]);let (out,receipt)=command("adb",&args)?;write(root.join(name),out)?;receipts.push(receipt);
+            let mut args=adb_args.clone();args.extend(["shell",query]);let (out,receipt)=capture("adb",&args)?;write(root.join(name),out)?;receipts.push(receipt);
         }
         // Pull every discovered package, including preinstalled television software.
         let packages=String::from_utf8_lossy(&read(root.join("packages.txt"))?).to_string();
         let apk_root=root.join("apks");std::fs::create_dir_all(&apk_root).map_err(|e|e.to_string())?;
         for line in packages.lines(){let Some(after)=line.strip_prefix("package:")else{continue;};let pair=after.split_whitespace().next().unwrap_or("");let Some((remote,package))=pair.rsplit_once('=')else{continue;};
             if !package.chars().all(|c|c.is_ascii_alphanumeric()||c=='.'||c=='_'){continue;}
-            let destination=apk_root.join(format!("{package}.apk"));let dest=destination.to_string_lossy();let mut args=adb_args.clone();args.extend(["pull",remote,&dest]);let (_,receipt)=command("adb",&args)?;receipts.push(receipt);
+            let destination=apk_root.join(format!("{package}.apk"));let dest=destination.to_string_lossy();let mut args=adb_args.clone();args.extend(["pull",remote,&dest]);let (_,receipt)=capture("adb",&args)?;receipts.push(receipt);
         }
     } else if transport=="ssh" {
         let target=text(a,"target");if target.is_empty(){return Err("SSH target is required".into());}
-        for (name,query) in [("firmware.txt","uname -a; cat /etc/os-release"),("packages.txt","command -v dpkg-query >/dev/null && dpkg-query -W; command -v rpm >/dev/null && rpm -qa; command -v opkg >/dev/null && opkg list-installed"),("processes.txt","ps auxww"),("listeners.txt","ss -lntup || netstat -lntup"),("persistence.txt","systemctl list-unit-files --no-pager; cat /etc/crontab /etc/cron.d/* /etc/init.d/* /etc/systemd/system/*.service /etc/rc.local /etc/ld.so.preload; find /etc -name authorized_keys -exec cat {} \\;"),("network.txt","ip address; ip route; cat /etc/resolv.conf")]{let (out,receipt)=command("ssh",&["--",target,query])?;write(root.join(name),out)?;receipts.push(receipt);}
+        for (name,query) in [("firmware.txt","uname -a; cat /etc/os-release"),("packages.txt","command -v dpkg-query >/dev/null && dpkg-query -W; command -v rpm >/dev/null && rpm -qa; command -v opkg >/dev/null && opkg list-installed"),("processes.txt","ps auxww"),("listeners.txt","ss -lntup || netstat -lntup"),("persistence.txt","systemctl list-unit-files --no-pager; cat /etc/crontab /etc/cron.d/* /etc/init.d/* /etc/systemd/system/*.service /etc/rc.local /etc/ld.so.preload; find /etc -name authorized_keys -exec cat {} \\;"),("network.txt","ip address; ip route; cat /etc/resolv.conf")]{let (out,receipt)=capture("ssh",&["--",target,query])?;write(root.join(name),out)?;receipts.push(receipt);}
         let query="find /etc/systemd/system /etc/init.d /etc/cron.d /etc/profile.d -type f 2>/dev/null; for f in /etc/crontab /etc/rc.local /etc/ld.so.preload; do test ! -f \"$f\" || printf '%s\\n' \"$f\"; done";
-        let (list,receipt)=command("ssh",&["--",target,query])?;receipts.push(receipt);
-        for remote in String::from_utf8_lossy(&list).lines(){if !remote.starts_with('/') {continue;}let query=format!("cat -- {}",shell_quote(remote));let (bytes,receipt)=command("ssh",&["--",target,&query])?;receipts.push(receipt);let local=root.join("filesystem").join(remote.trim_start_matches('/'));if let Some(parent)=local.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}write(local,bytes)?;}
+        let (list,receipt)=capture("ssh",&["--",target,query])?;receipts.push(receipt);
+        for remote in String::from_utf8_lossy(&list).lines(){if !remote.starts_with('/') {continue;}let query=format!("cat -- {}",shell_quote(remote));let (bytes,receipt)=capture("ssh",&["--",target,&query])?;receipts.push(receipt);let local=root.join("filesystem").join(remote.trim_start_matches('/'));if let Some(parent)=local.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}write(local,bytes)?;}
     } else if transport=="local" {
         #[cfg(windows)] {
-            for (name,query) in [("firmware.txt","Get-CimInstance Win32_OperatingSystem | Format-List *"),("packages.txt","Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*,HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*,HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* | Select-Object DisplayName,DisplayVersion,Publisher,InstallLocation,UninstallString | ConvertTo-Json -Depth 4"),("processes.txt","Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json"),("listeners.txt","Get-NetTCPConnection | Select-Object LocalAddress,LocalPort,RemoteAddress,RemotePort,State,OwningProcess | ConvertTo-Json"),("persistence.txt","Get-CimInstance Win32_StartupCommand | Format-List *; Get-CimInstance Win32_Service | Select-Object Name,State,StartMode,PathName | Format-List; Get-ScheduledTask | Select-Object TaskName,TaskPath,Actions | Format-List")]{let (out,receipt)=command("powershell",&["-NoProfile","-Command",query])?;write(root.join(name),out)?;receipts.push(receipt);}
+            for (name,query) in [("firmware.txt","Get-CimInstance Win32_OperatingSystem | Format-List *"),("packages.txt","Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*,HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*,HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* | Select-Object DisplayName,DisplayVersion,Publisher,InstallLocation,UninstallString | ConvertTo-Json -Depth 4"),("processes.txt","Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json"),("listeners.txt","Get-NetTCPConnection | Select-Object LocalAddress,LocalPort,RemoteAddress,RemotePort,State,OwningProcess | ConvertTo-Json"),("persistence.txt","Get-CimInstance Win32_StartupCommand | Format-List *; Get-CimInstance Win32_Service | Select-Object Name,State,StartMode,PathName | Format-List; Get-ScheduledTask | Select-Object TaskName,TaskPath,Actions | Format-List")]{let (out,receipt)=capture("powershell",&["-NoProfile","-Command",query])?;write(root.join(name),out)?;receipts.push(receipt);}
         }
         #[cfg(not(windows))] {
-            for (name,query) in [("firmware.txt","uname -a; cat /etc/os-release"),("packages.txt","dpkg-query -W 2>/dev/null; rpm -qa 2>/dev/null; opkg list-installed 2>/dev/null"),("processes.txt","ps auxww"),("listeners.txt","ss -lntup"),("persistence.txt","cat /etc/crontab /etc/cron.d/* /etc/init.d/* /etc/systemd/system/*.service /etc/rc.local /etc/ld.so.preload")]{let (out,receipt)=command("sh",&["-c",query])?;write(root.join(name),out)?;receipts.push(receipt);}
+            for (name,query) in [("firmware.txt","uname -a; cat /etc/os-release"),("packages.txt","found=0; for manager in dpkg-query rpm opkg; do command -v $manager >/dev/null || continue; case $manager in dpkg-query) dpkg-query -W;; rpm) rpm -qa;; opkg) opkg list-installed;; esac || exit $?; found=1; done; test $found = 1"),("processes.txt","ps auxww"),("listeners.txt","ss -lntup"),("persistence.txt",r#"for f in /etc/crontab /etc/cron.d/* /etc/init.d/* /etc/systemd/system/*.service /etc/rc.local /etc/ld.so.preload; do if test -f "$f"; then cat -- "$f" || exit $?; fi; done"#)]{let (out,receipt)=capture("sh",&["-c",query])?;write(root.join(name),out)?;receipts.push(receipt);}
         }
     } else {return Err("transport must be local, adb or ssh for live collection".into());}
     write(root.join("collection.json"),Arr(receipts.clone()).string())?;Ok((root,receipts))
