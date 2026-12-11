@@ -32,6 +32,7 @@ mod ondevice;
 mod litert;
 mod hosted_search;
 mod attachments;
+mod file_attachment;
 mod generation;
 mod aicore_wire;
 #[cfg(any(target_os = "android", test))]
@@ -1168,6 +1169,8 @@ fn operation(input: &str) -> Result<Json> {
         "archive_preview" => archive::preview(&v),
         "archive_import" => archive::import(&v),
         "calendar_destination" => calendar_destination(&v),
+        #[cfg(target_os="android")]
+        "attachment_preview" => file_attachment::android_preview(&v),
         "public_web_address" => network::public_web_address(&v),
         "network_frame_open"|"network_frame_feed"|"network_frame_finish"|"network_frame_close"=>network::frame(&v),
         "network_binary" => {

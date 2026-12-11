@@ -351,7 +351,7 @@ pub fn choose(title: &str, files: Files) -> Result<Option<String>> {
     let filter = match files {
         Files::Picture => "Images (PNG, JPEG, WebP, BMP)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All files\0*.*\0\0",
         Files::Backup => "RLLM backup (JSON)\0*.json\0All files\0*.*\0\0",
-        Files::Attachment => "Images and text\0*.png;*.jpg;*.jpeg;*.txt;*.md;*.json;*.csv;*.log;*.xml;*.yaml;*.yml;*.toml;*.rs;*.py;*.java;*.c;*.h;*.cpp;*.js;*.ts;*.html;*.css;*.sql;*.ini;*.cfg\0Images (PNG, JPEG)\0*.png;*.jpg;*.jpeg\0All files\0*.*\0\0",
+        Files::Attachment => "All files\0*.*\0Images (PNG, JPEG)\0*.png;*.jpg;*.jpeg\0\0",
     };
     file_dialog(title, filter, "", false)
 }
@@ -1464,9 +1464,11 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
     let typing = editing(app);
     let before = (text(&app.ui, "page"), text(&app.ui, "conversation_id"), elements(&app.ui, "messages").len(), identity(&app.ui));
     let draft = text(&ui, "draft");
+    let changed_chat = before.1 != text(&ui, "conversation_id");
     app.ui = ui;
-    replace_edit(app.draft, &draft);
-    if unsafe { GetFocus() } != app.draft || window_text(app.draft) == draft {
+    let live = window_text(app.draft);
+    if changed_chat || live == app.synced_draft || live == draft {
+        if live != draft { set_text(app.draft, &draft); }
         app.synced_draft = draft;
     }
     let page = text(&app.ui, "page");

@@ -1495,9 +1495,10 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
     let typing = editing(app);
     let before = (text(&app.ui, "page"), text(&app.ui, "conversation_id"), rows(&app.ui, "messages").len(), identity(&app.ui));
     let draft = text(&ui, "draft");
+    let changed_chat = before.1 != text(&ui, "conversation_id");
     app.ui = ui;
-    if app.focus != Focus::Draft || app.draft.text == draft {
-        app.draft = Edit::new(&draft);
+    if changed_chat || app.draft.text == app.synced_draft || app.draft.text == draft {
+        if app.draft.text != draft { app.draft = Edit::new(&draft); }
         app.synced_draft = draft;
     }
     let page = text(&app.ui, "page");
@@ -2083,7 +2084,7 @@ pub fn choose(title: &str, files: Files) -> Result<Option<String>> {
     let filter = match files {
         Files::Picture => "picture",
         Files::Backup => "backup",
-        Files::Attachment => "text",
+        Files::Attachment => "all",
     };
     request(title, PickKind::Open(filter.into()), "")
 }
