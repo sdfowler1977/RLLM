@@ -53,6 +53,38 @@ fn main() {
     let fields = get(&schema, "inputSchema");
     assert_eq!(arr(get(fields, "required")), &[s("vid"), s("pid"), s("path")]);
     assert_eq!(get(get(fields, "properties"), "frame"), &Json::Null);
+    // Every owned tool carries a focused input schema with an explicit required list.
+    // The five tools that previously fell through to the shared 31-property schema are
+    // listed here with the fields their own run() branch refuses to proceed without.
+    for (name, expected, absent) in [
+        ("usb_mark", &["path", "action"][..], "hex"),
+        ("usb_hid", &[][..], "poll_ms"),
+        ("usb_driver_lookup", &["vid", "pid", "path"][..], "frame"),
+        ("usb_analyze", &["path"][..], "subscribe"),
+        ("inspect_web_network_capture", &["path"][..], "seconds"),
+        ("usb_capture", &["path", "source", "seconds"][..], "poll_ms"),
+        ("usb_replay", &["driver_binary"][..], "subscribe"),
+        ("inspect_owned_software", &["path"][..], "hex"),
+        ("discover_device_services", &["target"][..], "hex"),
+        ("evaluate_device", &["target"][..], "hex"),
+    ] {
+        let query = obj(vec![("action", s("schema")), ("name", s(name))]);
+        let schema_value = rea_owned::operation(&query).unwrap();
+        let schema_fields = get(&schema_value, "inputSchema");
+        let actual: Vec<Json> = arr(get(schema_fields, "required")).to_vec();
+        let wanted: Vec<Json> = expected.iter().map(|key| s(key)).collect();
+        assert_eq!(actual, wanted, "required list for {name}");
+        assert_eq!(
+            get(get(schema_fields, "properties"), absent),
+            &Json::Null,
+            "{name} must not advertise the unrelated property {absent}"
+        );
+    }
+    // evaluate_device exposes the census output directory its restored executor reads.
+    let evaluate_query = obj(vec![("action", s("schema")), ("name", s("evaluate_device"))]);
+    let evaluate_value = rea_owned::operation(&evaluate_query).unwrap();
+    let evaluate_schema = get(&evaluate_value, "inputSchema");
+    assert_ne!(get(get(evaluate_schema, "properties"), "path"), &Json::Null);
     let missing = rea_tool::invoke("", &obj(vec![
         ("name", s("usb_driver_lookup")), ("vid", s("1234")), ("pid", s("5678")),
     ])).unwrap_err();
