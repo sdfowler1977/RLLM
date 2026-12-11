@@ -1,6 +1,14 @@
 //! Exercise the update cache with synthetic release feeds and private temporary files.
 #![allow(dead_code, unused_imports)]
+extern crate self as rea_native;
 include!("../core/lib.rs");
+
+/// `core/rea_tool.rs` reaches the REA core through `rea_native::exchange`. This
+/// fixture exercises the update cache and the local walk diagnostic, and it never
+/// drives an REA RPC peer, so the core is linked against a stub that returns no result.
+/// Any RPC reached from here fails loudly through `take_result` ("REA core returned
+/// no result") instead of fabricating a reply.
+pub fn exchange(_: &std::path::Path, _: &str) -> String { String::new() }
 
 fn main() {
     use release_update::{Cache, FEED};

@@ -94,6 +94,16 @@ fn input_schema(name: &str, shared: &Json) -> Json {
         "usb_driver_lookup" => (&["vid", "pid", "path", "source_origin"], &["vid", "pid", "path"]),
         "usb_analyze" => (&["path", "marks", "report", "driver"], &["path"]),
         "inspect_web_network_capture" => (&["path", "source_root", "trace"], &["path"]),
+        // usb_capture refuses an empty path or source and a zero seconds duration.
+        "usb_capture" => (&["path", "source", "backend", "seconds"], &["path", "source", "seconds"]),
+        // usb_replay launches driver_binary; an empty program cannot be executed. The
+        // remaining arguments are forwarded to that driver, which decides what it needs.
+        "usb_replay" => (&["driver_binary", "action", "values", "counter", "transport", "vid_pid", "target", "expect_hex", "read_endpoint", "interface"], &["driver_binary"]),
+        // inspect_owned_software refuses an empty path for every transport.
+        "inspect_owned_software" => (&["path", "transport", "target", "serial", "action", "select"], &["path"]),
+        "discover_device_services" => (&["target", "ports", "timeout_ms"], &["target"]),
+        // evaluate_device refuses an empty target. path selects the census output directory.
+        "evaluate_device" => (&["target", "ports", "timeout_ms", "poll_ms", "subscribe", "location", "path"], &["target"]),
         _ => return shared.clone(),
     };
     let properties = get(shared, "properties");
