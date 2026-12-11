@@ -215,6 +215,7 @@ pub struct Session {
     sync_buf: Vec<u8>,
     io_timeout: Duration,
     reconnect_options: Option<ConnectOptions>,
+    discover_local_on_reconnect: bool,
     deadline: Instant,
     shell_hold: Option<ShellHold>,
     read_hold: Option<ReadHold>,
@@ -333,7 +334,8 @@ pub fn call(tool: &str, arguments: &str) -> Result<String, String> {
                 _ => hex_bytes(&adb_tls::random_bytes(8)?),
             };
             ensure_session_slot(&id)?;
-            let session = connect(&options)?;
+            let mut session = connect(&options)?;
+            session.discover_local_on_reconnect = cfg!(target_os = "android") && is_loopback_host(&options.host) && !args.contains_key("port");
             let status = session.status();
             insert_session(id.clone(), session)?;
             Ok(format!("{{\"session\":\"{}\",\"status\":{}}}", esc(&id), status_json(&status)))
@@ -589,6 +591,7 @@ pub fn connect(options: &ConnectOptions) -> Result<Session, String> {
         sync_remote: 0,
         sync_buf: Vec::new(),
         io_timeout: timeout,
+        discover_local_on_reconnect: false,
         reconnect_options: (secure && paired && !options.opt_in_root).then(|| options.clone()),
         deadline,
         shell_hold: None,
@@ -731,7 +734,7 @@ fn local_debug_port(service: &str) -> Result<u16, String> {
     Err(if service.starts_with("_adb-tls-pairing") {
         "Open Pair device with pairing code on this phone and try again."
     } else {
-        "This phone did not advertise Wireless debugging. Verify that Android Wireless debugging is on and Wi-Fi is connected."
+        "This phone did not advertise Wireless debugging. For control on this phone without Wi-Fi, enable RLLM on-device phone control in Android Accessibility settings. For a remote ADB connection, enable Android Wireless debugging on Wi-Fi."
     }.into())
 }
 
@@ -838,7 +841,17 @@ impl Session {
 
     fn reconnect_phone(&mut self) -> Result<(), String> {
         let options = self.reconnect_options.as_ref().ok_or("No saved paired phone connection to reopen")?;
-        let next = connect(options)?;
+        let mut next = match connect(options) {
+            Ok(session) => session,
+            Err(error) if self.discover_local_on_reconnect => {
+                let mut discovered = options.clone();
+                discovered.port = local_debug_port("_adb-tls-connect._tcp.local")?;
+                if discovered.port == options.port { return Err(error); }
+                connect(&discovered)?
+            }
+            Err(error) => return Err(error),
+        };
+        next.discover_local_on_reconnect = self.discover_local_on_reconnect;
         if !next.secure || !next.identity_confirmed || next.command_tier != "shell" {
             return Err("The phone could not be reopened as the paired, root-disabled device".into());
         }
@@ -2477,6 +2490,9 @@ fn unix_seconds() -> Result<u32, String> {
 fn load_or_create_identity(dir: &Path, seal: Option<&[u8]>) -> Result<(adb_tls::PrivateKey, String), String> {
     let key_bytes = seal_key(seal)?;
     std::fs::create_dir_all(dir).map_err(|err| format!("the identity directory is not usable ({err})"))?;
+    let identity_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(dir.join("identity.lock")).map_err(|error| error.to_string())?;
+    identity_lock.lock().map_err(|error| format!("Could not lock the phone identity: {error}"))?;
     let path = dir.join("identity.bin");
     if path.exists() {
         let stored = read_capped(&path, MAX_STORED_RECORD, "stored identity")?;
@@ -2552,15 +2568,21 @@ fn open_blob(key: &[u8; 32], stored: &[u8]) -> Result<Vec<u8>, String> {
     adb_tls::aes_gcm_open(key, &nonce, b"", &stored[12..]).map_err(|_| "the stored identity could not be opened".to_string())
 }
 
+fn is_loopback_host(host: &str) -> bool { matches!(host, "127.0.0.1" | "localhost" | "::1") }
+
 fn pin_path(dir: &Path, host: &str) -> PathBuf {
     dir.join("peers").join(hex_bytes(host.as_bytes()))
 }
 
 fn load_pin(dir: &Path, host: &str, seal: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
     let path = pin_path(dir, host);
-    if !path.exists() {
-        return Ok(None);
-    }
+    let path = if path.exists() { path }
+        else if cfg!(target_os = "android") && is_loopback_host(host) {
+            // Older versions used the exact spelling supplied during pairing.
+            let Some(saved) = ["127.0.0.1", "localhost", "::1"].iter()
+                .map(|name| pin_path(dir, name)).find(|p| p.is_file()) else { return Ok(None) };
+            saved
+        } else { return Ok(None) };
     let key = seal_key(seal)?;
     let stored = read_capped(&path, MAX_STORED_RECORD, "paired identity")?;
     Ok(Some(open_blob(&key, &stored)?))
@@ -6321,7 +6343,7 @@ mod shell_eof_tests {
             identity_confirmed: true, root_wrap: false, root_note: String::new(),
             key: adb_tls::PrivateKey::generate(512).unwrap(), public_line: String::new(),
             sync_local: 0, sync_remote: 0, sync_buf: Vec::new(), io_timeout: timeout,
-            reconnect_options: None, deadline: Instant::now() + timeout,
+            discover_local_on_reconnect: false, reconnect_options: None, deadline: Instant::now() + timeout,
             shell_hold: None, read_hold: None, write_hold: None, install_hold: None, link: None,
         };
         let result = session.shell_raw("echo ready").unwrap();

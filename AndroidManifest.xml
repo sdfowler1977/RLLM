@@ -24,6 +24,10 @@
   <application android:requestLegacyExternalStorage="true" android:label="RLLM" android:icon="@drawable/icon" android:allowBackup="false" android:usesCleartextTraffic="true" android:networkSecurityConfig="@xml/network" android:supportsRtl="true" android:theme="@style/AppTheme" android:extractNativeLibs="true">
     <receiver android:name=".PackageInstall$ResultReceiver" android:exported="false" />
     <service android:name=".VoiceSession" android:exported="false" android:foregroundServiceType="microphone|mediaPlayback" />
+    <service android:name=".OnDeviceControl" android:exported="true" android:label="@string/direct_control_name" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+      <meta-data android:name="android.accessibilityservice" android:resource="@xml/direct_control" />
+    </service>
     <service android:name=".TurnService" android:exported="false" android:foregroundServiceType="dataSync" />
     <service android:name=".Execution" android:exported="false" android:isolatedProcess="true" android:process=":execution" />
     <service android:name=".Gateway" android:exported="false" android:foregroundServiceType="specialUse"><property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-started local model API gateway for authorized device and LAN clients" /></service>

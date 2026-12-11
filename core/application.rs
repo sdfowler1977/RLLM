@@ -2707,7 +2707,8 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
             let upstream = parse(output).unwrap_or(Null);
             let status = get(&upstream, "status");
             let session = text(&upstream, "session");
-            if session.is_empty() || !boolean(status, "secure") || !boolean(status, "identity_confirmed") {
+            let direct = text(status,"transport") == "android_accessibility" && session == text(st,"local_ui_session");
+            if session.is_empty() || !(direct || boolean(status, "secure") && boolean(status, "identity_confirmed")) {
                 return Ok(None);
             }
             // Start the model while RLLM is still visible. On Android, the
@@ -3251,6 +3252,11 @@ fn phone_tagged_call(st: &Json, reply: &str, interrupted: bool) -> Option<Json> 
         return observation.or(next);
     }
     next
+}
+
+fn local_ui_session(st: &Json, args: &Json) -> bool {
+    let session = text(args, "session");
+    !session.is_empty() && session == text(st, "local_ui_session")
 }
 
 fn phone_capture_session(st: &Json, args: &Json) -> bool {
@@ -6232,6 +6238,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     s("Proposed operation rejected; nothing executed"),
                 );
             }
+            "direct_ui_settings" if cfg!(target_os = "android") => {
+                effect = obj(vec![("kind",s("direct_ui_settings"))]);
+            }
             "phone_pairing_manual" if cfg!(target_os = "android") => {
                 if boolean(&st,"busy") { return Err("Finish the active turn before opening the pairing panel.".into()); }
                 let mut connect = obj(vec![("tool",s("device_shell_connect")),("args",obj(vec![]))]);
@@ -6331,7 +6340,29 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if active_tool=="observations"{
                     let output=observation_records::query(&st,get(&pending,"args"),boolean(&st,"agent_pending"));synchronous_tool_failed=output.is_err();synchronous_tool_completed=!synchronous_tool_failed;if synchronous_tool_failed{put(&mut st,"approval_rules",previous_rules.clone());}let next=st.clone();effect=synchronous_result(&mut st,next,"observations",output,steps)?;return Ok(());
                 }
-                let phone_worker = active_tool == "device_phone" && boolean(&st, "agent_pending");
+                let args = get(&pending, "args");
+                let direct_connect = active_tool == "device_shell_connect" && cfg!(target_os = "android")
+                    && answer_mode::uses_this_phone_app(&st) && text(args,"host").is_empty()
+                    && get(args,"port") == &Null && !boolean(args,"opt_in_root")
+                    && crate::direct_ui_bound();
+                let direct_session = local_ui_session(&st,args);
+                if direct_connect || direct_session && matches!(active_tool.as_str(),"device_shell_status" | "device_shell_close") {
+                    let mut next = st.clone();
+                    let status = obj(vec![("transport",s("android_accessibility")),("connected",Bool(crate::direct_ui_bound())),
+                        ("command_tier",s("ui")),("file_tier",s("unavailable")),("identity_confirmed",Bool(true))]);
+                    let receipt = if direct_connect {
+                        let mut session = text(&st,"local_ui_session");
+                        if session.is_empty() { session=format!("android-ui-{}",now()); }
+                        put(&mut next,"local_ui_session",s(&session));
+                        obj(vec![("session",s(&session)),("status",status)])
+                    } else if active_tool == "device_shell_close" {
+                        put(&mut next,"local_ui_session",Null);
+                        obj(vec![("closed",Bool(true))])
+                    } else { status };
+                    effect=synchronous_result(&mut st,next,&active_tool,Ok(receipt.string()),steps)?;
+                    return Ok(());
+                }
+                let phone_worker = active_tool == "device_phone" && (boolean(&st, "agent_pending") || direct_session);
                 if crate::adb_client::TOOLS.contains(&active_tool.as_str()) && !phone_worker {
                     let output=device_service_call(&pending);
                     if active_tool == "device_shell_connect" && output.as_ref().is_err_and(|error| error == crate::adb_client::PAIRING_REQUIRED)
@@ -6348,6 +6379,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     return Ok(());
                 }
                 effect = pending;
+                if active_tool == "device_phone" && direct_session {
+                    put(&mut effect, "android_ui", Bool(true));
+                }
                 put(&mut effect, "kind", s("tool"));
                 if active_tool=="rea" {
                     put(&mut effect, "rea_binary", s(&text(&st,"rea_binary")));

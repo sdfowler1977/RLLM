@@ -1158,6 +1158,10 @@ fn operation(input: &str) -> Result<Json> {
         "media_verify"=>application::media_verification(&v),
         "scene_open"|"scene_frame"|"scene_close"=>application::scene_operation(&v),
         "capture_document" => application::capture_document(&v),
+        "android_ui_binding" if cfg!(target_os = "android") => {
+            DIRECT_UI.store(matches!(v.get("connected"), Ok(Json::Bool(true))), std::sync::atomic::Ordering::Release);
+            Ok(Json::Null)
+        }
         "check_phone_pairing" => application::check_phone_pairing(&v),
         "capture_document_cancel" => application::capture_document_cancel(&v),
         "request" => request(&v),
@@ -1300,3 +1304,7 @@ pub unsafe extern "C" fn client_litert_on_token(handle: i64, utf16: *const u16, 
         }
     });
 }
+
+
+static DIRECT_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn direct_ui_bound() -> bool { DIRECT_UI.load(std::sync::atomic::Ordering::Acquire) }

@@ -2241,6 +2241,12 @@ public final class Activity extends android.app.Activity {
     private void effect(JSONObject e) throws Exception {
         if(media.handle(e))return;
         String kind=e.getString("kind");
+        if(kind.equals("direct_ui_settings")){
+            Intent settings=new Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
+                .putExtra(Intent.EXTRA_COMPONENT_NAME,new android.content.ComponentName(this,OnDeviceControl.class).flattenToString());
+            if(settings.resolveActivity(getPackageManager())==null)settings=new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            startActivity(settings);return;
+        }
         if(kind.equals("phone_pairing_settings")){pairingReply.open(e.getString("id"));return;}
         if(kind.equals("phone_pairing_run")){runPairing(e);return;}
         if(kind.equals("aicore")){startAiCoreEffect(e);return;}
@@ -2380,7 +2386,10 @@ public final class Activity extends android.app.Activity {
             }else if(operation.equals("project_phone")){result=projectPhone(command,token);if(chunkedSnapshot)snapshotHandle=0;result.put("purpose",command.getString("purpose"));callback="project_phone_result";
             }else if(operation.equals("phone_revision")){result=phoneRevision(command,token);result.put("phase",command.getString("phase")).put("ticket",command.getString("ticket"));callback="phone_revision_result";
             }else if(operation.equals("capture_document")){long until=command.getLong("transport_deadline_ms");JSONObject request=new JSONObject().put("op","capture_document").put("root",root()).put("ticket",command.getString("capture_token")).put("remaining_ms",networkActive(token,until));Object output=Core.call(request);networkActive(token,until);result.put("output",output.toString()).put("purpose","web_tool").put("web_ticket",command.getString("web_ticket"));callback="tool_result";
-            }else if(operation.equals("tool")){JSONObject request=new JSONObject(command.toString()).put("op","tool").put("root",root());Object output;if(command.optString("tool").startsWith("phone_")){Core.call(new JSONObject(request.toString()).put("op","local_tool_start"));output=phoneReadOrDocument(command,token);}else output=Core.call(request);if(output instanceof JSONObject && ((JSONObject)output).has("source")){JSONObject program=localResult(command,(JSONObject)output);runOnUiThread(()->{if(token==generation&&!closed)startExecution(program,token);});return;}localResult(command,result).put("output",output.toString());result.put("editor",command.optBoolean("editor"));result.put("editor_dialog",command.optString("editor_dialog"));callback="tool_result";}
+            }else if(operation.equals("tool")){JSONObject request=new JSONObject(command.toString()).put("op","tool").put("root",root());Object output;if(command.optBoolean("android_ui") && command.optString("tool").equals("device_phone")){
+                Core.call(new JSONObject(request.toString()).put("op","local_tool_start"));
+                output=OnDeviceControl.perform(command.getJSONObject("args"));
+            }else if(command.optString("tool").startsWith("phone_")){Core.call(new JSONObject(request.toString()).put("op","local_tool_start"));output=phoneReadOrDocument(command,token);}else output=Core.call(request);if(output instanceof JSONObject && ((JSONObject)output).has("source")){JSONObject program=localResult(command,(JSONObject)output);runOnUiThread(()->{if(token==generation&&!closed)startExecution(program,token);});return;}localResult(command,result).put("output",output.toString());result.put("editor",command.optBoolean("editor"));result.put("editor_dialog",command.optString("editor_dialog"));callback="tool_result";}
             else throw new IOException("Unknown platform operation");
             if(snapshotHandle!=0){JSONObject checked=new JSONObject().put("op","project_readback").put("handle",snapshotHandle);if(result.has("found"))checked.put("found",result.get("found"));if(result.has("data"))checked.put("data",result.get("data"));result=(JSONObject)Core.call(checked);snapshotHandle=0;}
             final JSONObject delivered=result;runOnUiThread(()->{if(model){TurnService.deliver(token,callback,delivered);return;}if(token==generation&&!closed){if(command.has("transport_deadline_ms"))try{networkActive(token,command.getLong("transport_deadline_ms"));}catch(Exception expired){try{dispatch("failure",new JSONObject().put("purpose",command.optString("purpose")).put("web_ticket",command.optString("web_ticket")).put("child_ticket",command.optString("child_ticket")).put("drive_ticket",command.optString("drive_ticket")).put("error",safe(expired)).put("sent",sending[0]));}catch(JSONException ignored){}return;}dispatch(callback,delivered);}else if(callback.equals("network_result"))mcpDiscardedSuccess(command,token);});
