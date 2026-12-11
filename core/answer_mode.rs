@@ -105,6 +105,7 @@ fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
         "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch" | "play" |
         "read" | "explain" | "understand" | "see" | "say" | "help" | "access" | "sign" | "log"));
     phone_game_request(parts, on_android)
+        || (on_android || target) && !desktop_target && !named_app_target(parts).is_empty()
         || launch && (on_phone || (target || on_android) && !desktop_target)
         || on_android && visible_screen && matches!(command.first().copied(), Some("what" | "read" | "explain" | "help" | "tell"))
         || action && (on_phone || (target && app) || (target && parts.iter().any(|word|
@@ -224,6 +225,20 @@ fn launch_name(parts: &[&str]) -> String {
  name = name.strip_suffix(&["app"]).unwrap_or(name);
  name.join(" ")
 }
+fn named_app_target(parts: &[&str]) -> String {
+ let command = requested_command(parts);
+ if !matches!(command.first(),Some(&("add"|"create"|"schedule"|"set"|"put"|"write"|"enter"|"record"|"save"|"play"|"send"|"post"|"read"|"edit"|"update"|"move"|"show"))) { return String::new(); }
+ for (i,word) in command.iter().enumerate().rev() {
+     if !matches!(*word,"in"|"on"|"using"|"into"|"to") { continue; }
+     let tail = &command[i+1..];
+     let tail = tail.strip_prefix(&["my"]).or_else(||tail.strip_prefix(&["the"])).unwrap_or(tail);
+     let end = tail.iter().position(|w| matches!(*w,"for"|"at"|"on"|"in"|"and"|"tomorrow"|"today"|"with")).unwrap_or(tail.len());
+     let name = &tail[..end];
+     if (1..=6).contains(&name.len()) && name.iter().all(|w| w.chars().any(char::is_alphabetic))
+         && !matches!(name[0],"this"|"another"|"phone"|"device"|"web"|"internet"|"morning"|"evening") { return name.join(" "); }
+ }
+ String::new()
+}
 fn only_launch_or_identify(parts: &[&str]) -> bool {
  let rest = requested_command(parts);
  let Some(i) = rest.iter().position(|w| matches!(*w,"and"|"then")) else { return true; };
@@ -237,6 +252,11 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  let parts=words(&lower);
  let phone=matches!(selected,Mode::Adaptive|Mode::Investigate)
      && phone_app_request(&parts,cfg!(target_os="android"));
+ let launch = launch_name(&parts);
+ let named = if launch.is_empty() { named_app_target(&parts) } else { launch.clone() };
+ let event = if phone && named.split_whitespace().any(|w| w=="calendar") {
+     super::phone_calendar::draft(prompt, &named, |days| local_day(offset(inputs),-days).0)
+ } else { Null };
  let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
  else if selected==Mode::Adaptive&&!phone{classify(prompt,attachments)}else{selected};
  let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&rea_question(&parts);
@@ -244,7 +264,7 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
   ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
   ("polytopia",Bool(parts.contains(&"polytopia"))),
-  ("launch_name",s(&launch_name(&parts))),("launch_only",Bool(only_launch_or_identify(&parts))),("this_phone",Bool(local_phone_ui_target(&parts)))]));
+  ("launch_name",s(&named)),("calendar_draft",event),("launch_only",Bool(!launch.is_empty() && only_launch_or_identify(&parts))),("this_phone",Bool(local_phone_ui_target(&parts)))]));
 }
 pub(super) fn uses_phone_app(st:&Json)->bool{
  boolean(bound_turn(st),"phone_app")
@@ -414,6 +434,15 @@ mod phone_request_tests {
         let compound = words("launch clock and set a timer");
         assert_eq!(launch_name(&compound), "clock");
         assert!(!only_launch_or_identify(&compound));
+    }
+
+    #[test]
+    fn an_action_in_a_named_app_uses_phone_tools_without_a_phone_keyword() {
+        let command = words("add the entry appointment at 1 pm on google calendar for tomorrow");
+        assert!(phone_app_request(&command,true));
+        assert_eq!(named_app_target(&command),"google calendar");
+        assert_eq!(named_app_target(&words("write the address in samsung notes")),"samsung notes");
+        assert!(named_app_target(&words("how do i add an event on google calendar")).is_empty());
     }
 
     #[test]

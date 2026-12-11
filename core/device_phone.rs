@@ -19,7 +19,7 @@ pub(super) fn call(args: &HashMap<String, Json>) -> Result<String, String> {
     let typing = matches!(&action, Action::TypeText(_));
     let (scope, protect_input) = if let Action::Screen { package, protect_input, .. } = &action {
         (package.clone(), *protect_input)
-    } else if let Action::UiTree(package) = &action {
+    } else if let Action::UiTree(package) | Action::Tap(_,_,package) = &action {
         (package.clone(), false)
     } else if let Action::Zoom { package, .. } = &action {
         (Some(package.clone()), false)
@@ -206,9 +206,10 @@ enum Action {
     UiTree(Option<String>),
     Screen { package: Option<String>, settle_ms: u64, protect_input: bool },
     OpenApp(String),
+    CalendarDraft { package: String, title: String, local_start: String },
     Zoom { package: String, inward: bool },
     BrowserSearch { package: String, query: String },
-    Tap(u64, u64),
+    Tap(u64, u64, Option<String>),
     Swipe(u64, u64, u64, u64, u64),
     Press(&'static str),
     TypeText(String),
@@ -219,7 +220,7 @@ impl Action {
         Ok(match self {
             Self::Info => "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; wm size".into(),
             Self::Foreground => "dumpsys window | grep -m 4 -E 'mCurrentFocus|mFocusedApp'".into(),
-            Self::Apps => "pm list packages -3".into(),
+            Self::Apps => r"{ pm list packages -3; cmd package query-activities --components -a android.intent.action.MAIN -c android.intent.category.LAUNCHER | sed -n 's|^\([A-Za-z0-9_.]*\)/.*|package:\1|p'; } | sort -u".into(),
             Self::RecentApp => format!("dumpsys activity activities | head -c {}", UI_BYTES + 1),
             Self::Screen { settle_ms: 0, .. } => "screencap -p".into(),
             Self::Screen { settle_ms, .. } => format!("sleep {}.{:03}; screencap -p", settle_ms / 1000, settle_ms % 1000),
@@ -230,11 +231,16 @@ impl Action {
                 format!("trap 'rm -f {path}' EXIT; uiautomator dump {path} >/dev/null && head -c {UI_CAPTURE_BYTES} {path}")
             }
             Self::OpenApp(package) => format!("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package}"),
+            Self::CalendarDraft { package, title, local_start } => {
+                let date = local_start.replace('T'," ");
+                let escaped = title.replace('\'', "'\\''");
+                format!("t=$(date -d '{date}:00' +%s) && am start -W -a android.intent.action.INSERT -t vnd.android.cursor.dir/event -p {package} --es title '{escaped}' --el beginTime \"${{t}}000\"")
+            }
             Self::BrowserSearch { package, query } => {
                 let query = encode_search_query(&query);
                 format!("am start -W -a android.intent.action.VIEW -d 'https://www.google.com/search?q={query}' -p {package}")
             }
-            Self::Tap(x, y) => format!("input tap {x} {y}"),
+            Self::Tap(x, y, _) => format!("input tap {x} {y}"),
             Self::Swipe(x, y, to_x, to_y, ms) => format!("input swipe {x} {y} {to_x} {to_y} {ms}"),
             Self::Press(key) => format!("input keyevent {key}"),
             Self::TypeText(value) => format!("input text '{}'", value.replace(' ', "%s").replace('\'', "'\\''")),
@@ -284,6 +290,18 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
             validate_package(&package)?;
             (&["package"], Action::OpenApp(package))
         }
+        "calendar_draft" => {
+            let package=required_str(args,"package")?;
+            validate_package(&package)?;
+            let title=required_str(args,"title")?;
+            let local_start=required_str(args,"local_start")?;
+            let template=b"0000-00-00T00:00";
+            if title.is_empty() || title.len()>256 || title.chars().any(char::is_control) ||
+                local_start.len()!=template.len() || !local_start.bytes().zip(template).all(|(b,t)|if *t==b'0'{b.is_ascii_digit()}else{b==*t}) {
+                return Err("Give an event title and a local start in YYYY-MM-DDTHH:MM format.".into());
+            }
+            (&["package","title","local_start"],Action::CalendarDraft {package,title,local_start})
+        }
         "browser_search" => {
             let query = required_str(args, "query")?;
             let query = query.trim();
@@ -297,7 +315,11 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
             validate_package(&package)?;
             (&["package", "query"], Action::BrowserSearch { package, query: query.to_owned() })
         }
-        "tap" => (&["x", "y"], Action::Tap(coordinate(args, "x")?, coordinate(args, "y")?)),
+        "tap" => {
+            let pkg=args.get("package").map(|_|required_str(args,"package")).transpose()?;
+            if let Some(pkg)=&pkg { validate_package(pkg)?; }
+            (&["x","y","package"],Action::Tap(coordinate(args,"x")?,coordinate(args,"y")?,pkg))
+        }
         "long_press" => {
             let x = coordinate(args, "x")?;
             let y = coordinate(args, "y")?;

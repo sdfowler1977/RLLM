@@ -71,7 +71,7 @@ public final class OnDeviceControl extends AccessibilityService {
         long until=android.os.SystemClock.elapsedRealtime()+2000;
         while(true) {
             try{return root(expected);}catch(IllegalStateException transientWindow){
-                if(expected.isEmpty() || android.os.SystemClock.elapsedRealtime()>=until)throw transientWindow;
+                if(android.os.SystemClock.elapsedRealtime()>=until)throw transientWindow;
                 Thread.sleep(50);
             }
         }
@@ -142,6 +142,19 @@ public final class OnDeviceControl extends AccessibilityService {
                 startActivity(app.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 out.put("foreground",String.valueOf(awaitWindow(pkg).getPackageName()));break;
             }
+            case "calendar_draft": {
+                java.time.LocalDateTime start=java.time.LocalDateTime.parse(a.getString("local_start"));
+                java.time.ZoneId zone=java.time.ZoneId.systemDefault();
+                java.util.List<java.time.ZoneOffset> offsets=zone.getRules().getValidOffsets(start);
+                if(offsets.size()!=1)throw new IllegalStateException("The requested local time is ambiguous or missing at the daylight-saving transition.");
+                long millis=start.toInstant(offsets.get(0)).toEpochMilli();
+                Intent edit=new Intent(Intent.ACTION_INSERT).setType("vnd.android.cursor.dir/event").setPackage(pkg)
+                    .putExtra(android.provider.CalendarContract.Events.TITLE,a.getString("title"))
+                    .putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME,millis);
+                startActivity(edit.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                out.put("foreground",String.valueOf(awaitWindow(pkg).getPackageName()));
+                return out.put("editor_opened",true).put("local_start",a.getString("local_start")).put("time_zone",zone.getId());
+            }
             case "browser_search": {
                 Uri uri=Uri.parse("https://www.google.com/search").buildUpon().appendQueryParameter("q",a.getString("query")).build();
                 Intent search=new Intent(Intent.ACTION_VIEW,uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -188,6 +201,7 @@ public final class OnDeviceControl extends AccessibilityService {
         return new GestureDescription.StrokeDescription(path,0,duration);
     }
     private void gesture(String action,JSONObject a) throws Exception {
+        if(!a.optString("package").isEmpty())root(a.getString("package"));
         GestureDescription.Builder b=new GestureDescription.Builder();
         if(action.equals("zoom")) {
             Rect bounds=new Rect();root(a.getString("package")).getBoundsInScreen(bounds);
