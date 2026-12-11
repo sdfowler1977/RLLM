@@ -42,7 +42,7 @@ static CONSENTS:OnceLock<Mutex<BTreeMap<String,(String,Instant)>>>=OnceLock::new
 static PLAYBACKS:OnceLock<Mutex<BTreeMap<String,(String,Instant)>>>=OnceLock::new();
 fn playbacks()->&'static Mutex<BTreeMap<String,(String,Instant)>>{PLAYBACKS.get_or_init(||Mutex::new(BTreeMap::new()))}
 pub(super) fn token_live(ticket:&str)->bool{consents().lock().ok().is_some_and(|held|held.get(ticket).is_some_and(|(_,t)|t.elapsed()<Duration::from_secs(600)))}
-fn settings(st:&Json)->Json{if get(st,"voice_settings")!=&Null{return get(st,"voice_settings").clone();}obj(vec![("silence_ms",Num("800".into())),("threshold",Num("500".into())),("max_seconds",Num("20".into()))])}
+pub(super) fn settings(st:&Json)->Json{if get(st,"voice_settings")!=&Null{return get(st,"voice_settings").clone();}obj(vec![("silence_ms",Num("800".into())),("threshold",Num("500".into())),("max_seconds",Num("20".into()))])}
 fn settings_input(st:&Json)->Result<Json>{
  let mut config=settings(st);let edit=get(st,"edit");
  for key in ["silence_ms","threshold","max_seconds"]{let field=format!("voice_{key}");let value=match get(edit,&field){Null=>continue,Str(v)|Num(v)=>v,_=>return Err("Voice settings require whole numbers".into())};let n=value.parse::<usize>().map_err(|_|"Voice settings require whole numbers")?;put(&mut config,key,Num(n.to_string()));}

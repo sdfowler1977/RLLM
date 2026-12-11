@@ -1,5 +1,7 @@
 use super::*;
 use application::task_link as link;
+#[path = "linked_session.rs"]
+pub(crate) mod session;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
@@ -25,6 +27,7 @@ pub(super) fn suggest() -> String {
 pub(super) fn stop() {
     stop_service(&TAIL);
     stop_service(&LAN);
+    session::reset();
 }
 
 pub(super) fn apply(state: &mut Json) {
@@ -152,14 +155,18 @@ fn answer(request: &Json) -> Result<Json> {
     let command = field(request, "command")?;
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(r) = active.as_mut() else {
-        return Ok(obj(vec![
-            ("response", s(id)),
-            ("state", s("Idle")),
-            ("report", s("Connected · No task running")),
-        ]));
+        return session::respond(
+            request,
+            obj(vec![
+                ("response", s(id)),
+                ("state", s("Idle")),
+                ("report", s("Connected · No task running")),
+            ]),
+            None,
+        );
     };
     let mut prefix = "";
-    if command != "status" {
+    if matches!(command, "pause" | "resume" | "cancel") {
         if field(request, "revision")? != r.revision || r.cancelling {
             prefix = "Task changed. Command skipped.\n";
         } else {
@@ -193,12 +200,16 @@ fn answer(request: &Json) -> Result<Json> {
         r.steps,
         r.started.elapsed().as_secs()
     );
-    Ok(obj(vec![
-        ("response", s(id)),
-        ("state", s(state)),
-        ("report", s(&report)),
-        ("revision", s(&r.revision)),
-    ]))
+    session::respond(
+        request,
+        obj(vec![
+            ("response", s(id)),
+            ("state", s(state)),
+            ("report", s(&report)),
+            ("revision", s(&r.revision)),
+        ]),
+        Some(r),
+    )
 }
 
 pub(super) fn exchange(stream: &mut TcpStream, config: &Json, header: &str) -> Result<()> {
@@ -209,7 +220,7 @@ pub(super) fn exchange(stream: &mut TcpStream, config: &Json, header: &str) -> R
     };
     let count = size.parse::<usize>().map_err(|_| "Invalid length")?;
     let response = if header.lines().next() != Some(&format!("POST {} HTTP/1.1", link::PATH))
-        || !(1..=4096).contains(&count)
+        || !(1..=196608).contains(&count)
     {
         gateway::reply(400, Null)
     } else {
@@ -222,8 +233,24 @@ pub(super) fn exchange(stream: &mut TcpStream, config: &Json, header: &str) -> R
             std::str::from_utf8(&body).map_err(|_| "Invalid packet")?,
             &key,
         )
-        .and_then(|r| answer(&r))
-        {
+        .and_then(|r| {
+            let info = answer(&r)?;
+            if boolean(&info, "accepted") && boolean(&info, "queued") {
+                for _ in 0..15 {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    if session::delivered(&text(&info, "revision")) {
+                        let mut update = answer(&obj(vec![
+                            ("request", get(&r, "request").clone()),
+                            ("session", Bool(true)),
+                            ("command", s("status")),
+                        ]))?;
+                        put(&mut update, "accepted", Bool(true));
+                        return Ok(update);
+                    }
+                }
+            }
+            Ok(info)
+        }) {
             Ok(info) => gateway::reply(200, s(&link::seal(&info, &key)?)),
             Err(_) => gateway::reply(401, Null),
         }

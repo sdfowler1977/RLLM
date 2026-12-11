@@ -3706,6 +3706,30 @@ fn advance(state: &mut Json, root: &str, action: &str, inputs: Json) -> Result<J
 /// The same, showing every surface the core renders on the way: the turn as it
 /// is sent, and the reply as it arrives.
 fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown: &mut dyn FnMut(&Json)) -> Result<Json> {
+    let mut result=if action=="__linked" {
+        task_host::session::run(state,root,inputs,shown)
+    }else{
+        advance_inner(state,root,action,inputs,shown)
+    };
+    if get(state,"task_host")!=&Null{
+        while result.is_ok(){
+            task_host::session::collect(state);
+            let msg=text(state,"linked_instructions");
+            if msg.is_empty() || get(state,"pending")!=&Null || get(state,"task_run")!=&Null || boolean(state,"busy"){break;}
+            put(state,"linked_instructions",Null);
+            let draft=text(state,"draft");
+            result=advance_inner(state,root,"send",obj(vec![("draft",s(&msg))]),shown);
+            if !draft.is_empty(){
+                put(state,"draft",s(&draft));
+                if let Ok(ui)=&mut result{put(ui,"draft",s(&draft));}
+            }
+        }
+        if let Ok(ui)=&result{task_host::session::publish(state,ui);}
+    }
+    result
+}
+
+fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&mut dyn FnMut(&Json))->Result<Json>{
     let mut action = action.to_string();
     let mut inputs = inputs;
     if matches!(action.as_str(),"settings"|"config"){
@@ -3723,6 +3747,10 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
             provider_bytes=None;
             action="cancel".into();
             inputs=obj(vec![]);
+        }
+        if get(state,"task_host")!=&Null {
+            task_host::session::collect(state);
+            if action=="cancel"{put(state,"linked_instructions",Null);}
         }
         let mut reply = if let Some(bytes) = provider_bytes.take() {
             application::provider_completion(state, root, std::mem::replace(&mut inputs, Null), &bytes)?
@@ -3744,6 +3772,7 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
             return fields.remove("ui").ok_or_else(|| "Missing ui".into());
         }
         shown(reply.get("ui")?);
+        if get(state,"task_host")!=&Null {task_host::session::publish(state,reply.get("ui")?);}
         if action!="cancel" && !task.step(state,&effect) {
             action="cancel".into();
             inputs=obj(vec![]);
@@ -7547,7 +7576,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let state_path = option_path(args, "--state")?.unwrap_or_else(|| directory.join("state.bin"));
     let key_path = option_path(args, "--key")?.unwrap_or_else(|| directory.join("key"));
     #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
-    if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") && !has_flag(args, "--check") {
+    if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") && !has_flag(args, "--check") && !has_flag(args,"--linked") {
         #[cfg(windows)]
         hide_console();
         return window::open(root, move |root| {
@@ -7557,6 +7586,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
             desktop_update::opening(boolean(&state,"auto_updates"));
             // Show the resume surface without settling network or cleanup effects.
             let reply = core_event(&state, root, "resume", &Null)?;
+            task_host::session::publish(reply.get("state")?,reply.get("ui")?);
             Ok((reply.get("state")?.clone(), reply.get("ui")?.clone(), vault))
         });
     }
@@ -7575,14 +7605,49 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     if has_flag(args, "--mcp") {
         return harness_mcp::serve(&mut state, &vault, &root);
     }
-    if get(&state,"task_host")!=&Null {task_host::apply(&mut state);}
+    if get(&state,"task_host")!=&Null {
+        task_host::apply(&mut state);
+        task_host::session::publish(&state,&ui);
+    }
+    if has_flag(args,"--linked"){
+        if !text(&state,"link_status").contains("Listening on "){return Err("Configure task sharing with link_start before starting --linked".into());}
+        loop{
+            if task_host::session::waiting(){
+                CANCEL.store(false,std::sync::atomic::Ordering::Relaxed);
+                let draft=text(&state,"draft");
+                advance(&mut state,&root,"__linked",obj(vec![("draft",s(&draft))]))?;
+                vault.save(&state)?;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
     println!("{}", ui.string());
     // The text surface drives the runtime one action at a time; the sealed
     // vault is rewritten after every settled action so a crash cannot lose a turn.
     let limit = host_byte_budget().min(isize::MAX as u64) as usize;
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
-    while let Some(line) = next_line_bounded(&mut reader, limit)? {
+    let (sender,reader)=std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move ||{
+        let stdin=std::io::stdin();
+        let mut input=stdin.lock();
+        loop{
+            let line=next_line_bounded(&mut input,limit);
+            let done=!matches!(&line,Ok(Some(_)));
+            if sender.send(line).is_err() || done{break;}
+        }
+    });
+    loop {
+        if task_host::session::waiting(){
+            CANCEL.store(false,std::sync::atomic::Ordering::Relaxed);
+            let draft=text(&state,"draft");
+            advance(&mut state,&root,"__linked",obj(vec![("draft",s(&draft))]))?;
+            vault.save(&state)?;
+        }
+        let line=match reader.recv_timeout(Duration::from_millis(120)){
+            Ok(Ok(Some(line)))=>line,
+            Ok(Err(e))=>return Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>continue,
+            _=>break
+        };
         if line.trim().is_empty() {
             continue;
         }
