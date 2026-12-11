@@ -70,6 +70,31 @@ public final class OnDeviceControl extends AccessibilityService {
         if(service==null)throw new IllegalStateException("Android has not connected the on-device control service. Check its session status and the RLLM switch under Accessibility.");
         return service.action(args).toString();
     }
+    /** Read only Calendar's own account selector when several provider accounts are writable. */
+    static String calendarAccountLabel() throws InterruptedException {
+        OnDeviceControl service=bound;
+        if(service==null)return "";
+        String pkg="com.google.android.calendar";
+        Intent mainIntent=service.getPackageManager().getLaunchIntentForPackage(pkg);
+        if(mainIntent==null)return "";
+        service.startActivity(mainIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        long deadline=android.os.SystemClock.elapsedRealtime()+3000;
+        do{
+            AccessibilityNodeInfo root=service.getRootInActiveWindow();
+            if(root!=null && pkg.contentEquals(String.valueOf(root.getPackageName()))){
+                for(AccessibilityNodeInfo item:root.findAccessibilityNodeInfosByViewId(pkg+":id/selected_account_disc")){
+                    if(!item.isVisibleToUser())continue;
+                    boolean accessible=true;
+                    for(AccessibilityNodeInfo parent=item;parent!=null;parent=parent.getParent()){
+                        if(secret(parent)){accessible=false;break;}
+                    }
+                    if(accessible && item.getContentDescription()!=null)return limited(item.getContentDescription());
+                }
+            }
+            Thread.sleep(100);
+        }while(android.os.SystemClock.elapsedRealtime()<deadline);
+        return "";
+    }
     private AccessibilityNodeInfo root(String expected) {
         AccessibilityNodeInfo node=getRootInActiveWindow();
         if(node==null)throw new IllegalStateException("Android has no accessible foreground window.");

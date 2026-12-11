@@ -31,22 +31,24 @@ final class CalendarProvider {
             c.checkSelfPermission(Manifest.permission.WRITE_CALENDAR)==PackageManager.PERMISSION_GRANTED;
     }
 
-    private static long calendar(ContentResolver resolver) {
-        String[] columns={Calendars._ID,Calendars.IS_PRIMARY,Calendars.OWNER_ACCOUNT,Calendars.ACCOUNT_NAME};
+    private static long calendar(ContentResolver resolver) throws Exception {
+        String[] columns={Calendars._ID,Calendars.IS_PRIMARY,Calendars.ACCOUNT_NAME};
         String filter=Calendars.ACCOUNT_TYPE+"=? AND "+Calendars.CALENDAR_ACCESS_LEVEL+">=? AND "+Calendars.VISIBLE+"=1";
-        try(Cursor c=resolver.query(Calendars.CONTENT_URI,columns,filter,
+        org.json.JSONArray rows=new org.json.JSONArray();
+        try(Cursor cursor=resolver.query(Calendars.CONTENT_URI,columns,filter,
                 new String[]{"com.google",String.valueOf(Calendars.CAL_ACCESS_CONTRIBUTOR)},null)) {
-            if(c==null || !c.moveToFirst())return -1;
-            long only=c.getLong(0),primary=-1;int count=0,primaries=0;
-            do{
-                count++;
-                String account=c.getString(3);
-                if(c.getInt(1)==1 || (account!=null && account.equalsIgnoreCase(c.getString(2)))){
-                    primary=c.getLong(0);primaries++;
-                }
-            }while(c.moveToNext());
-            return primaries==1?primary:count==1?only:-1;
+            while(cursor!=null && cursor.moveToNext()){
+                rows.put(new JSONObject().put("id",cursor.getLong(0)).put("primary",cursor.getInt(1)==1)
+                    .put("account",cursor.getString(2)));
+            }
         }
+        JSONObject query=new JSONObject().put("op","calendar_destination").put("calendars",rows).put("account_label","");
+        Object selected=Core.call(query);
+        if(selected==JSONObject.NULL && rows.length()>1){
+            String label=OnDeviceControl.calendarAccountLabel();
+            if(!label.isEmpty())selected=Core.call(query.put("account_label",label));
+        }
+        return selected instanceof Number?((Number)selected).longValue():-1;
     }
 
     private static Uri existing(ContentResolver resolver,String[] args) {
