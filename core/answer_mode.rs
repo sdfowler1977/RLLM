@@ -105,7 +105,7 @@ fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
         "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch" | "play" |
         "read" | "explain" | "understand" | "see" | "say" | "help" | "access" | "sign" | "log"));
     phone_game_request(parts, on_android)
-        || (on_android || target) && !desktop_target && !named_app_target(parts).is_empty()
+        || (on_android || target) && !desktop_target && (!named_app_target(parts).is_empty() || email_request(parts))
         || launch && (on_phone || (target || on_android) && !desktop_target)
         || on_android && visible_screen && matches!(command.first().copied(), Some("what" | "read" | "explain" | "help" | "tell"))
         || action && (on_phone || (target && app) || (target && parts.iter().any(|word|
@@ -227,9 +227,10 @@ fn launch_name(parts: &[&str]) -> String {
 }
 fn named_app_target(parts: &[&str]) -> String {
  let command = requested_command(parts);
- if !matches!(command.first(),Some(&("add"|"create"|"schedule"|"set"|"put"|"write"|"enter"|"record"|"save"|"play"|"send"|"post"|"read"|"edit"|"update"|"move"|"show"))) { return String::new(); }
+ if !matches!(command.first(),Some(&("add"|"create"|"compose"|"draft"|"schedule"|"set"|"put"|"write"|"enter"|"record"|"save"|"play"|"send"|"post"|"read"|"edit"|"update"|"move"|"show"))) { return String::new(); }
  for (i,word) in command.iter().enumerate().rev() {
      if !matches!(*word,"in"|"on"|"using"|"into"|"to") { continue; }
+     if *word=="to" && email_request(parts) {continue;}
      let tail = &command[i+1..];
      let tail = tail.strip_prefix(&["my"]).or_else(||tail.strip_prefix(&["the"])).unwrap_or(tail);
      let end = tail.iter().position(|w| matches!(*w,"for"|"at"|"on"|"in"|"and"|"tomorrow"|"today"|"with")).unwrap_or(tail.len());
@@ -238,6 +239,11 @@ fn named_app_target(parts: &[&str]) -> String {
          && !matches!(name[0],"this"|"another"|"phone"|"device"|"web"|"internet"|"morning"|"evening") { return name.join(" "); }
  }
  String::new()
+}
+fn email_request(parts:&[&str])->bool {
+ let cmd=requested_command(parts);
+ matches!(cmd.first(),Some(&("send"|"compose"|"draft"|"write"|"create"|"email"))) &&
+    (cmd.contains(&"email") || cmd.windows(2).any(|w|w==["e","mail"]))
 }
 fn only_launch_or_identify(parts: &[&str]) -> bool {
  let rest = requested_command(parts);
@@ -264,7 +270,9 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
   ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
   ("polytopia",Bool(parts.contains(&"polytopia"))),
-  ("launch_name",s(&named)),("calendar_draft",event),("launch_only",Bool(!launch.is_empty() && only_launch_or_identify(&parts))),("this_phone",Bool(local_phone_ui_target(&parts)))]));
+  ("launch_name",s(&named)),("calendar_draft",event),("email_compose",Bool(email_request(&parts))),
+  ("blank_email",Bool(email_request(&parts) && parts.contains(&"blank"))),
+  ("launch_only",Bool(!launch.is_empty() && only_launch_or_identify(&parts))),("this_phone",Bool(local_phone_ui_target(&parts)))]));
 }
 pub(super) fn uses_phone_app(st:&Json)->bool{
  boolean(bound_turn(st),"phone_app")

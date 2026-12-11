@@ -29,12 +29,13 @@ import java.util.concurrent.TimeUnit;
 /** Android's system-bound UI bridge. The Rust harness owns task routing and authorization. */
 public final class OnDeviceControl extends AccessibilityService {
     private static volatile OnDeviceControl bound;
+    private static final Object bindingChanged = new Object();
     private volatile String lastApp = "";
     private final Handler main = new Handler(Looper.getMainLooper());
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
-        bound = this;
+        synchronized(bindingChanged){bound=this;bindingChanged.notifyAll();}
         binding(true);
     }
     @Override public boolean onUnbind(Intent intent) {
@@ -56,8 +57,17 @@ public final class OnDeviceControl extends AccessibilityService {
     }
 
     static String perform(JSONObject args) throws Exception {
-        OnDeviceControl service=bound;
-        if(service==null)throw new IllegalStateException("On-device control is disconnected. Open Android Accessibility settings and enable RLLM on-device phone control.");
+        OnDeviceControl service;
+        synchronized(bindingChanged) {
+            long until=android.os.SystemClock.elapsedRealtime()+2000;
+            while(bound==null) {
+                long remaining=until-android.os.SystemClock.elapsedRealtime();
+                if(remaining<=0)break;
+                bindingChanged.wait(remaining);
+            }
+            service=bound;
+        }
+        if(service==null)throw new IllegalStateException("Android has not connected the on-device control service. Check its session status and the RLLM switch under Accessibility.");
         return service.action(args).toString();
     }
     private AccessibilityNodeInfo root(String expected) {
@@ -154,6 +164,15 @@ public final class OnDeviceControl extends AccessibilityService {
                 startActivity(edit.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 out.put("foreground",String.valueOf(awaitWindow(pkg).getPackageName()));
                 return out.put("editor_opened",true).put("local_start",a.getString("local_start")).put("time_zone",zone.getId());
+            }
+            case "email_compose": {
+                Intent mail=new Intent(Intent.ACTION_SENDTO,Uri.parse("mailto:")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                if(!pkg.isEmpty())mail.setPackage(pkg);
+                android.content.ComponentName handler=mail.resolveActivity(getPackageManager());
+                if(handler==null)throw new IllegalStateException("Android could not find an installed app for composing email.");
+                startActivity(mail);
+                String target=handler.getPackageName();
+                return out.put("foreground",String.valueOf(awaitWindow(target).getPackageName())).put("choose_app","android".equals(target));
             }
             case "browser_search": {
                 Uri uri=Uri.parse("https://www.google.com/search").buildUpon().appendQueryParameter("q",a.getString("query")).build();
