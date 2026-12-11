@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export RLLM_BUILD_UTC="${RLLM_BUILD_UTC:-$(date -u +%Y-%m-%d__%H-%M-%SZ)}"
 project_dir=$(cd "$(dirname "$0")" && pwd)
 if [[ -z "${REA_CORE:-}" ]]; then
   if [[ -f "$HOME/REA/core/service.rs" ]]; then

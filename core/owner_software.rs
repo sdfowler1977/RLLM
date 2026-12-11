@@ -121,18 +121,21 @@ fn inspect_file(file:&str,bytes:&[u8],package:&str,inventory:&mut Vec<Json>,find
     }
 }
 pub fn inspect(a:&Json)->Result<Json>{
-    let transport=text(a,"transport");let supplied=text(a,"path");
-    if supplied.is_empty(){
-        let need=match &*transport{
-            "" | "dump" => "the existing dump directory to scan",
-            "local" => "an output directory for the files collected from this device",
-            "adb" => "an output directory for the files collected from the device, and serial when more than one device is attached",
-            "ssh" => "an output directory for the files collected from the device, and target naming the device host",
-            other => return Err(format!("inspect_owned_software: unknown transport {other}; use dump, local, adb or ssh")),
+    let transport = text(a, "transport");
+    let supplied = text(a, "path");
+    if supplied.is_empty() {
+        let need = match transport {
+            "" | "dump" => "an existing dump directory",
+            "local" => "an output directory for local diagnostics",
+            "adb" | "ssh" => "an output directory for the selected device",
+            other => return Err(format!("inspect_owned_software: unknown transport {other}")),
         };
         return Err(format!("inspect_owned_software: set path to {need}"));
     }
-    let (root,receipts)=if transport.is_empty()||transport=="dump"{(PathBuf::from(supplied),vec![])}else{collect(a)?};
+    let (root, receipts) = match transport {
+        "" | "dump" => (PathBuf::from(supplied), vec![]),
+        _ => collect(a)?,
+    };
     let mut findings=Vec::new();let mut diagnostics=Vec::new();
     let paths=files(&root)?;
     // Every artifact of the collection is inventoried. The scan runs on several cores and the

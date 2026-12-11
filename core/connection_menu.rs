@@ -34,7 +34,7 @@ pub(super) fn modal_for(st:&Json)->Json {
             buttons.extend([button("Model list","connection_test"),button("Details","configuration")]);
             menu("Current connection",buttons)
         },
-        "connection_tools"=>{let mut buttons=vec![button("Export configuration","configuration_export"),button("Check AICore device status","aicore_check")];if !cfg!(target_os="android"){buttons.push(button("Export connections","connections_export"));buttons.push(button("Import connections","connections_import"));}menu("Connection tools",buttons)},
+        "connection_tools"=>{let mut buttons=vec![button("Export configuration","configuration_export"),button("Check AICore device status","aicore_check")];if cfg!(target_os="android"){buttons.push(button("On-device phone control","direct_ui_settings"));buttons.push(button("Pair this phone","phone_pairing_manual"));}else{buttons.push(button("Export connections","connections_export"));buttons.push(button("Import connections","connections_import"));}menu("Connection tools",buttons)},
         "profile_new"=>add_connection(),
         "connection_oauth" if oauth::grok_client().is_some()=>menu("OAuth",vec![button("Grok","oauth_grok")]),
         "connection_oauth"=>add_connection(),

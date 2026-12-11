@@ -7,10 +7,16 @@
 //! refusing.
 use super::*;
 
+#[path = "optical.rs"]
+mod optical;
+
 pub(super) fn validate(a: &Json) -> Result<()> {
     let Obj(f) = a else { return Err("Device observation requires an object".into()); };
     if f.keys().any(|k| !["mode", "output", "note"].contains(&k.as_str())) {
         return Err("Device observation accepts mode, output and note".into());
+    }
+    if text(a, "mode") == "media" && f.len() == 1 {
+        return Ok(());
     }
     if text(a, "mode") != "list" {
         return Err("Choose mode list to enumerate connected devices".into());
@@ -25,6 +31,9 @@ pub(super) fn validate(a: &Json) -> Result<()> {
 
 pub(super) fn run(root: &Path, args: &Json, access: &operation::InspectionAccess) -> Result<String> {
     validate(args)?;
+    if text(args, "mode") == "media" {
+        return optical::inventory();
+    }
     let cancelled = || access.cancelled();
     let report = enumerate(&cancelled);
     let name = text(args, "output");

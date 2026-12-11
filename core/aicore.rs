@@ -239,13 +239,15 @@ pub fn declare_phone_tools(body: &mut Json, available: &[String]) -> Result<()> 
         ]);
         tools.push(obj(vec![("type", s("function")), ("function", function)]));
     };
-    declare("device_shell_connect", "Connect over Android Wireless debugging. For this phone call with no arguments. Wait for the returned session.",
+    declare("device_shell_connect", "Connect to the phone. For this phone call with no arguments. App tasks can use on-device control without a network. Remote phones use Wireless debugging. Use the returned session.",
         &[("host", "string", "Address of a different phone supplied by the user"),
           ("port", "integer", "Wireless debugging port of that different phone")], &[]);
     declare("device_phone", "Operate the connected phone. For a search in Chrome use browser_search and query. Use the phone UI for installed apps.",
         &[
             ("session", "string", "Session returned by device_shell_connect"),
-            ("action", "string", "Choose browser_search, open_app, apps, info, foreground, recent_app, ui_tree, screen, tap, swipe, press, or type_text"),
+            ("action", "string", "Choose email_compose, calendar_draft, browser_search, open_app, apps, info, foreground, recent_app, ui_tree, screen, tap, swipe, press, or type_text"),
+            ("title", "string", "Event title for calendar_draft. Inspect the editor before saving."),
+            ("local_start", "string", "Event start on the phone in YYYY-MM-DDTHH:MM format"),
             ("query", "string", "Plain search terms for browser_search"),
             ("package", "string", "Android package for open_app, ui_tree, screen, or browser_search. Browser search defaults to Chrome."),
             ("text", "string", "Text for type_text"),

@@ -47,6 +47,15 @@ fn names_phone(parts: &[&str]) -> bool {
         || parts.windows(2).any(|pair| matches!(pair, ["android", "device"] | ["wireless", "debugging"]))
 }
 
+fn local_phone_ui_target(parts: &[&str]) -> bool {
+    if parts.iter().any(|word| matches!(*word, "adb" | "tailscale" | "remote" | "shell" | "usb"))
+        || parts.windows(2).any(|pair| matches!(pair,
+            ["wireless", "debugging"] | ["other" | "another", "phone" | "flip" | "device"])) {
+        return false;
+    }
+    parts.windows(2).any(|pair| matches!(pair, ["this" | "my", "phone"])) || !names_phone(parts)
+}
+
 fn requested_command<'a>(parts: &'a [&'a str]) -> &'a [&'a str] {
     let mut parts = parts;
     loop {
@@ -96,6 +105,7 @@ fn phone_app_request(parts: &[&str], on_android: bool) -> bool {
         "search" | "look" | "find" | "write" | "save" | "add" | "enter" | "schedule" | "launch" | "play" |
         "read" | "explain" | "understand" | "see" | "say" | "help" | "access" | "sign" | "log"));
     phone_game_request(parts, on_android)
+        || (on_android || target) && !desktop_target && (!named_app_target(parts).is_empty() || email_request(parts))
         || launch && (on_phone || (target || on_android) && !desktop_target)
         || on_android && visible_screen && matches!(command.first().copied(), Some("what" | "read" | "explain" | "help" | "tell"))
         || action && (on_phone || (target && app) || (target && parts.iter().any(|word|
@@ -138,6 +148,22 @@ fn rea_question(parts:&[&str])->bool{
   ||matches!(command,["how","does"|"do"|"to",..]|["what","does",..])
   ||parts.iter().any(|v|matches!(*v,"disassemble"|"decompile")))
 }
+pub(super) fn local_media_request(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    let parts = words(&lower);
+    let disc = parts.iter().any(|w| matches!(*w, "disc" | "disk" | "dvd" | "cd" | "cdrom"));
+    let optical = parts.iter().any(|w| matches!(*w, "dvd" | "cd" | "cdrom" | "optical" | "dicom" | "mri" | "disc"));
+    let local = parts.iter().any(|w| matches!(*w, "my" | "our" | "this" | "inserted" | "mounted" | "drive"));
+    let cmd = requested_command(&parts);
+    let action = matches!(cmd.first(), Some(&("find" | "locate" | "list" | "inspect" | "evaluate" | "review" | "read" | "open" | "look" | "check" | "scan" | "analyze" | "analyse" | "examine")))
+        || matches!(cmd, ["what", "is" | "s", "on", ..] | ["what", "files", "are", "on", ..] | ["did", "you", "evaluate" | "inspect" | "find" | "review", ..]);
+    if parts.windows(2).any(|pair| matches!(pair, ["how", "to"] | ["do", "not"] | ["don", "t"])) { return false; }
+    let external = parts.windows(2).any(|pair| matches!(pair,
+        ["external" | "usb" | "removable" | "flash" | "thumb", "drive" | "disk" | "stick" | "storage"]));
+    let explicit = !parts.iter().any(|word| matches!(*word, "online" | "buy" | "recommend" | "recommendations"));
+    explicit && action && ((disc && optical && local) || external && local)
+}
+
 fn classify(prompt:&str,attachments:bool)->Mode{
  let lower=prompt.to_lowercase();let parts=words(&lower);
  if attachments{return if rea_question(&parts){Mode::Investigate}else{Mode::Adaptive};}
@@ -186,12 +212,57 @@ pub(super) fn current(st:&Json)->Mode{
  if get(st,"task_run")!=&Null{return Mode::Investigate;}
  Mode::from_key(&text(bound_turn(st),"mode")).unwrap_or(Mode::Adaptive)
 }
+// Resolve the name in the opening instruction. The model still decides which
+// action to take and handles the rest of a compound request.
+fn launch_name(parts: &[&str]) -> String {
+ let [ "open" | "launch" | "start", rest @ .. ] = requested_command(parts) else { return String::new() };
+ let clause = rest.iter().position(|w| matches!(*w,"and"|"then")).unwrap_or(rest.len());
+ let mut name = &rest[..clause];
+ for suffix in [&["on","this","phone"][..], &["on","my","phone"]] {
+     name = name.strip_suffix(suffix).unwrap_or(name);
+ }
+ name = name.strip_prefix(&["the"]).unwrap_or(name);
+ name = name.strip_suffix(&["app"]).unwrap_or(name);
+ name.join(" ")
+}
+fn named_app_target(parts: &[&str]) -> String {
+ let command = requested_command(parts);
+ if !matches!(command.first(),Some(&("add"|"create"|"compose"|"draft"|"schedule"|"set"|"put"|"write"|"enter"|"record"|"save"|"play"|"send"|"post"|"read"|"edit"|"update"|"move"|"show"))) { return String::new(); }
+ for (i,word) in command.iter().enumerate().rev() {
+     if !matches!(*word,"in"|"on"|"using"|"into"|"to") { continue; }
+     if *word=="to" && email_request(parts) {continue;}
+     let tail = &command[i+1..];
+     let tail = tail.strip_prefix(&["my"]).or_else(||tail.strip_prefix(&["the"])).unwrap_or(tail);
+     let end = tail.iter().position(|w| matches!(*w,"for"|"at"|"on"|"in"|"and"|"tomorrow"|"today"|"with")).unwrap_or(tail.len());
+     let name = &tail[..end];
+     if (1..=6).contains(&name.len()) && name.iter().all(|w| w.chars().any(char::is_alphabetic))
+         && !matches!(name[0],"this"|"another"|"phone"|"device"|"web"|"internet"|"morning"|"evening") { return name.join(" "); }
+ }
+ String::new()
+}
+fn email_request(parts:&[&str])->bool {
+ let cmd=requested_command(parts);
+ matches!(cmd.first(),Some(&("send"|"compose"|"draft"|"write"|"create"|"email"))) &&
+    (cmd.contains(&"email") || cmd.windows(2).any(|w|w==["e","mail"]))
+}
+fn only_launch_or_identify(parts: &[&str]) -> bool {
+ let rest = requested_command(parts);
+ let Some(i) = rest.iter().position(|w| matches!(*w,"and"|"then")) else { return true; };
+ let report = &rest[i+1..];
+ report.contains(&"foreground") && report.iter().all(|w| matches!(*w,
+     "tell"|"me"|"which"|"what"|"app"|"application"|"is"|"in"|"the"|"foreground"|"confirm"|"report"|"its"|"name"|"now"|"currently"))
+}
 pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  let selected=preference(st);
  let lower=prompt.to_lowercase();
  let parts=words(&lower);
  let phone=matches!(selected,Mode::Adaptive|Mode::Investigate)
      && phone_app_request(&parts,cfg!(target_os="android"));
+ let launch = launch_name(&parts);
+ let named = if launch.is_empty() { named_app_target(&parts) } else { launch.clone() };
+ let event = if phone && named.split_whitespace().any(|w| w=="calendar") {
+     super::phone_calendar::draft(prompt, &named, |days| local_day(offset(inputs),-days).0)
+ } else { Null };
  let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
  else if selected==Mode::Adaptive&&!phone{classify(prompt,attachments)}else{selected};
  let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&rea_question(&parts);
@@ -199,7 +270,9 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
   ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
   ("polytopia",Bool(parts.contains(&"polytopia"))),
-  ("this_phone",Bool(parts.windows(3).any(|phrase|phrase==["on","this","phone"]) || !names_phone(&parts)))]));
+  ("launch_name",s(&named)),("calendar_draft",event),("email_compose",Bool(email_request(&parts))),
+  ("blank_email",Bool(email_request(&parts) && parts.contains(&"blank"))),
+  ("launch_only",Bool(!launch.is_empty() && only_launch_or_identify(&parts))),("this_phone",Bool(local_phone_ui_target(&parts)))]));
 }
 pub(super) fn uses_phone_app(st:&Json)->bool{
  boolean(bound_turn(st),"phone_app")
@@ -357,6 +430,51 @@ pub(super) fn permits(st:&Json,tool:&str,args:&Json)->bool{
 #[cfg(test)]
 mod phone_request_tests {
     use super::*;
+
+    #[test]
+    fn launch_lookup_uses_the_user_requested_name() {
+        assert_eq!(launch_name(&words("open the calculator app on this phone and tell me which app is in the foreground")), "calculator");
+        assert_eq!(launch_name(&words("please launch samsung notes on my phone")), "samsung notes");
+        assert_eq!(launch_name(&words("how do i open calculator")), "");
+        assert_ne!(launch_name(&words("open calculator if maps is closed")), "calculator");
+        let report = words("open the clock app and tell me which app is in the foreground");
+        assert!(only_launch_or_identify(&report));
+        let compound = words("launch clock and set a timer");
+        assert_eq!(launch_name(&compound), "clock");
+        assert!(!only_launch_or_identify(&compound));
+    }
+
+    #[test]
+    fn an_action_in_a_named_app_uses_phone_tools_without_a_phone_keyword() {
+        let command = words("add the entry appointment at 1 pm on google calendar for tomorrow");
+        assert!(phone_app_request(&command,true));
+        assert_eq!(named_app_target(&command),"google calendar");
+        assert_eq!(named_app_target(&words("write the address in samsung notes")),"samsung notes");
+        assert!(named_app_target(&words("how do i add an event on google calendar")).is_empty());
+    }
+
+    #[test]
+    fn local_media_discovery_recognizes_requests_without_a_path() {
+        for prompt in ["Can you evaluate my MRI DVD?", "Look for my external USB drive",
+                       "Find the inserted disc", "Did you inspect my DVD?"] {
+            assert!(local_media_request(prompt), "{prompt}");
+        }
+        for prompt in ["What is a DVD?", "Find a DVD for me to buy online",
+                       "How do I read my disc?", "Do not open my USB drive"] {
+            assert!(!local_media_request(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn local_ui_respects_explicit_debugging_or_remote_targets() {
+        for prompt in ["open my calendar", "read the screen on my phone", "open calculator on this phone"] {
+            assert!(local_phone_ui_target(&words(prompt)), "{prompt}");
+        }
+        for prompt in ["open the app on my other phone", "connect to my phone over tailscale",
+                       "open a shell on this phone", "connect with wireless debugging"] {
+            assert!(!local_phone_ui_target(&words(prompt)), "{prompt}");
+        }
+    }
 
     #[test]
     fn natural_app_requests_keep_phone_tools_available() {

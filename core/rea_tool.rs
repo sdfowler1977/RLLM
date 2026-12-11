@@ -113,10 +113,7 @@ fn call_named(args: &Json) -> Result<String> {
     if name.is_empty() {
         return Ok("REA call needs a tool name. action list returns every live name. action schema with name returns one input schema. action catalog returns the raw tools list.".into());
     }
-    let arguments = match call_arguments(args) {
-        Ok(value) => value,
-        Err(error) => return Ok(error),
-    };
+    let arguments = call_arguments(args)?;
     if let Some(result) = super::rea_owned::run(&name, &arguments) {
         return result.map(|v| obj(vec![("content", Json::Arr(vec![obj(vec![("type",s("text")),("text",s(&v.string()))])])),("isError",Json::Bool(false))]).string());
     }
@@ -133,20 +130,24 @@ fn call_named(args: &Json) -> Result<String> {
 /// so the failure text becomes the error the caller sees.
 fn tool_failure(result: &str) -> Option<String> {
     let parsed = parse(result).ok()?;
-    if jget(&parsed, "isError") != &Json::Bool(true) { return None; }
-    let mut detail = String::new();
-    if let Ok(items) = jget(&parsed, "content").array() {
-        for item in items {
-            let t = text_of(item, "text");
-            if !t.is_empty() {
-                if !detail.is_empty() { detail.push('\n'); }
-                detail.push_str(&t);
-            }
-        }
+    let failed = if jget(&parsed, "isError") == &Json::Bool(true) {
+        &parsed
+    } else if jget(&parsed, "workflow") != &Null
+        && jget(jget(&parsed, "tool_result"), "isError") == &Json::Bool(true) {
+        jget(&parsed, "tool_result")
+    } else {
+        return None;
+    };
+    let mut message = super::rea_owned::arr(jget(failed, "content")).iter()
+        .filter_map(|item| jget(item, "text").text().ok())
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>().join("\n");
+    if message.is_empty() {
+        message.push_str("REA tool call reported failure");
     }
-    let mut message = if detail.is_empty() { "REA tool call reported failure".to_string() } else { detail };
-    if jget(&parsed, "rllm_execution") != &Json::Null {
-        message.push_str(&format!("\nExecuted via {}", jget(&parsed, "rllm_execution").string()));
+    let execution = jget(&parsed, "rllm_execution");
+    if execution != &Null {
+        message.push_str(&format!("\nExecuted via {}", execution.string()));
     }
     Some(message)
 }
@@ -154,13 +155,14 @@ fn tool_failure(result: &str) -> Option<String> {
 fn call_arguments(args: &Json) -> Result<Json> {
     let supplied = jget(args, "arguments");
     if supplied != &Null {
-        if let Str(text) = supplied {
-            return parse(text).map_err(|error| format!("REA arguments must be one JSON object: {error}"));
-        }
-        if !matches!(supplied, Obj(_)) {
+        let arguments = match supplied {
+            Str(text) => parse(text).map_err(|error| format!("REA arguments must be one JSON object: {error}"))?,
+            value => value.clone(),
+        };
+        if !matches!(arguments, Obj(_)) {
             return Err("REA arguments must be an object".into());
         }
-        return Ok(supplied.clone());
+        return Ok(arguments);
     }
     let Obj(fields) = args else { return Err("REA arguments must be an object".into()); };
     let mut rest = Obj(JsonObject::new());

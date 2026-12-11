@@ -44,6 +44,7 @@ import org.json.*;
 public final class Activity extends android.app.Activity {
     private static final int PICK_APK = 57;
     private String apkPickerChat = "";
+    private String pendingCalendarEffect;
     private String documentTicket="";
     private int documentGeneration;
     private Uri pendingDeviceProviderDocument;
@@ -51,6 +52,7 @@ public final class Activity extends android.app.Activity {
     private boolean pendingDeviceProviderGrant;
     private boolean pendingDeviceProviderPicker;
     private boolean pendingBrowserTreePicker;
+    private final SelfUpdate selfUpdate=new SelfUpdate(this);
     private JSONObject state;
     private final Handler rateHandler=new Handler(Looper.getMainLooper());
     private boolean loopArmed;
@@ -181,6 +183,7 @@ public final class Activity extends android.app.Activity {
         exportStore=new ExportStore(getFilesDir());
         transferStore=new TransferStore(getFilesDir());
         pendingExportTicket=bundle==null?null:bundle.getString("export_ticket");
+        pendingCalendarEffect=bundle==null?null:bundle.getString("calendar_effect");
         documentJobs.execute(()->{try{JSONObject loaded=load();String selected=loaded==null?"":loaded.optString("workspace_selected");if(!selected.isEmpty()&&!selected.matches("[0-9]{1,24}-[0-9]{1,2}"))throw new IllegalStateException("Invalid workspace selection");File selectedWorkspace=new File(getFilesDir(),selected.isEmpty()?"workspace":"workspace-"+selected);if(!selectedWorkspace.isDirectory()&&!selectedWorkspace.mkdirs())throw new IOException("Workspace directory could not be opened");JSONObject recovered=new JSONObject();try{JSONObject record=exportStore.load(key());recovered.put("export_record",record==null?new JSONObject():ExportStore.metadata(record)).put("export_empty",record==null);}catch(Exception problem){try{recovered.put("export_error",safe(problem));}catch(JSONException ignored){}}try{transferRecovery(recovered);}catch(Exception problem){try{recovered.put("project_error",safe(problem));}catch(JSONException ignored){}}runOnUiThread(()->{if(!closed){state=loaded;storageAccess();dispatch("resume",recovered);rebindTurn();deliverPendingAnnouncement();authorizationReturn(getIntent());requestConversation(getIntent());openRequestedConversation();}});}catch(Throwable e){runOnUiThread(()->{if(!closed)fatal("Saved state could not be opened. It has not been overwritten.\n"+safe(e));});}});
     }
     private void prepareWindow(){
@@ -418,7 +421,13 @@ public final class Activity extends android.app.Activity {
         else{refreshDeviceRoot();dispatch("phone_access_status");}
         if(ratePaused)skipNextDeviceRootResumeRefresh=true;
     }
-    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){super.onRequestPermissionsResult(code,permissions,grants);media.permission(code,grants);if(code==48)finishPhoneAccessRequest();if(code==56)deliverPendingAnnouncement();}
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){super.onRequestPermissionsResult(code,permissions,grants);media.permission(code,grants);if(code==48)finishPhoneAccessRequest();if(code==56)deliverPendingAnnouncement();if(code==57)pairingReply.permission(grants);
+        if(code==58 && pendingCalendarEffect!=null){
+            String pending=pendingCalendarEffect;pendingCalendarEffect=null;
+            try{effect(new JSONObject(pending).put("calendar_permission_returned",true));}
+            catch(Exception failure){android.util.Log.e("RLLM","Could not resume calendar operation",failure);}
+        }
+    }
     private Object phoneReadOrDocument(JSONObject command,int token)throws Exception {
         if(!phoneStorageAccess)throw new IOException("Device storage access is off in Setup");
         JSONObject requested=command.getJSONObject("args");
@@ -1160,7 +1169,48 @@ public final class Activity extends android.app.Activity {
         throw new IOException("The selected image could not be reduced below 2 MiB");
     }
 
+    private String attachmentContent(byte[] bytes,String name,String mime,String workspace) throws Exception {
+        boolean pdf=bytes.length>=5 && bytes[0]=='%' && bytes[1]=='P' && bytes[2]=='D' && bytes[3]=='F' && bytes[4]=='-';
+        boolean archive=bytes.length>=4 && bytes[0]=='P' && bytes[1]=='K' && (bytes[2]==3||bytes[2]==5);
+        if(!pdf && !archive && bytes.length<=1024*1024){
+            try{
+                String text=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
+                if(text.chars().noneMatch(c->Character.isISOControl(c)&&!Character.isWhitespace(c)))return text;
+            }catch(CharacterCodingException binary){/* Preserve the original bytes below. */}
+        }
+        int dot=name.lastIndexOf('.');
+        String suffix=dot>=0?name.substring(dot):".bin";
+        if(!suffix.matches("\\.[A-Za-z0-9]{1,12}"))suffix=".bin";
+        File file=File.createTempFile("rllm-attachment-",suffix,new File(workspace));
+        try{
+            try(FileOutputStream output=new FileOutputStream(file)){output.write(bytes);}
+            String pageText="";
+            if(pdf && android.os.Build.VERSION.SDK_INT>=35){
+                try{pageText=pdfPageText(file);}catch(IOException|RuntimeException unsupported){/* The Rust preview also handles PDF streams. */}
+            }
+            return (String)Core.call(new JSONObject().put("op","attachment_preview").put("root",workspace)
+                .put("stored",file.getName()).put("name",name).put("page_text",pageText));
+        }catch(Exception failure){file.delete();throw failure;}
+    }
+    @android.annotation.TargetApi(35)
+    private static String pdfPageText(File file) throws IOException {
+        StringBuilder text=new StringBuilder();
+        try(android.os.ParcelFileDescriptor fd=android.os.ParcelFileDescriptor.open(file,android.os.ParcelFileDescriptor.MODE_READ_ONLY);
+                android.graphics.pdf.PdfRenderer reader=new android.graphics.pdf.PdfRenderer(fd)){
+            for(int i=0;i<Math.min(reader.getPageCount(),64) && text.length()<16384;i++){
+                try(android.graphics.pdf.PdfRenderer.Page page=reader.openPage(i)){
+                    for(android.graphics.pdf.content.PdfPageTextContent item:page.getTextContents()){
+                        String part=item.getText();
+                        if(!part.isEmpty())text.append(part,0,Math.min(part.length(),16384-text.length())).append('\n');
+                        if(text.length()>=16384)break;
+                    }
+                }
+            }
+        }
+        return text.toString();
+    }
     private void readPickedAttachment(Uri uri,String ticket,int token,int limit,boolean releaseGrant){
+        final String workspace=root();
         try{workers.execute(()->{
             try{
                 selectedDocumentAccess(uri);
@@ -1186,9 +1236,7 @@ public final class Activity extends android.app.Activity {
                         .put("bytes",selectedImage.bytes.length).put("data",Base64.encodeToString(selectedImage.bytes,Base64.NO_WRAP));
                     deliverPickedDocument(token,()->{documentTicket="";dispatch("image_result",result);});
                 }else{
-                    if(bytes.length>1024*1024)throw new IOException("Text document exceeds 1 MiB");
-                    String text=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
-                    if(text.indexOf('\0')>=0)throw new IOException("Select a PNG/JPEG image or UTF-8 text document");
+                    String text=attachmentContent(bytes,selectedName,contentType,workspace);
                     JSONObject result=new JSONObject().put("document_ticket",ticket).put("content",text);
                     deliverPickedDocument(token,()->{documentTicket="";dispatch("document_result",result);});
                 }
@@ -1468,17 +1516,28 @@ public final class Activity extends android.app.Activity {
     private volatile String mcpPauseOwner="";
     private JSONObject eventInputs()throws Exception{return ratePaused||uiStale?new JSONObject():inputs();}
     private void dispatch(String action){dispatch(action,new JSONObject());}
-    private void dispatch(String action,JSONObject extra){if(closed||(state==null&&!action.equals("resume")))return;if(action.equals("send")){if(sendDispatchInFlight)return;sendDispatchInFlight=true;}JSONObject plannedEffect=null;boolean stateCommitted=false,effectStarted=false;String sendDraft=null;
-        try{JSONObject in=eventInputs();if(action.equals("send")){sendDraft=in.optString("draft","");if(draft!=null)draft.setText("");}if(action.equals("send")||action.equals("retry")||action.equals("regenerate")||extra.optString("purpose").startsWith("service_request:"))in.put("offset_minutes",java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis())/60000);if(action.equals("apps_usage_day")||action.equals("apps_usage_week"))in.put("usage_now_ms",Long.toString(System.currentTimeMillis()));android.app.ActivityManager.MemoryInfo memory=new android.app.ActivityManager.MemoryInfo();((android.app.ActivityManager)getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(memory);in.put("device",new JSONObject().put("memory_bytes",memory.totalMem).put("heap_bytes",Runtime.getRuntime().maxMemory()).put("cores",Runtime.getRuntime().availableProcessors()).put("abi",android.os.Build.SUPPORTED_ABIS[0]).put("application_id",getPackageName()).put("microphone_granted",checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED).put("all_files_access",phoneAccessGranted()).put("device_root_status",deviceRootStatus).put("device_root_enabled",deviceRootEnabled));in.put("phone_access_granted",phoneAccessGranted());in.put("gateway_status",Gateway.status);if(action.equals("gateway_edit")){byte[] entropy=new byte[32];new java.security.SecureRandom().nextBytes(entropy);in.put("generated_token",Base64.encodeToString(entropy,Base64.NO_WRAP));}if(action.equals("cancel")&&!rateTicket.isEmpty()&&rateTicket.equals(state.optString("model_expected")))in.put("elapsed_ms",android.os.SystemClock.elapsedRealtime()-rateStarted);Iterator<String> keys=extra.keys();while(keys.hasNext()){String k=keys.next();in.put(k,extra.get(k));}
+    private void dispatch(String action,JSONObject extra){if(closed||(state==null&&!action.equals("resume")))return;if(action.equals("settings")||action.equals("config"))try{extra.put("release_update_status",selfUpdate.status());}catch(JSONException ignored){}if(action.equals("send")){if(sendDispatchInFlight)return;sendDispatchInFlight=true;}JSONObject plannedEffect=null;boolean stateCommitted=false,effectStarted=false;
+        try{JSONObject in=eventInputs();if(action.equals("send")||action.equals("retry")||action.equals("regenerate")||extra.optString("purpose").startsWith("service_request:"))in.put("offset_minutes",java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis())/60000);if(action.equals("apps_usage_day")||action.equals("apps_usage_week"))in.put("usage_now_ms",Long.toString(System.currentTimeMillis()));android.app.ActivityManager.MemoryInfo memory=new android.app.ActivityManager.MemoryInfo();((android.app.ActivityManager)getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(memory);in.put("device",new JSONObject().put("memory_bytes",memory.totalMem).put("heap_bytes",Runtime.getRuntime().maxMemory()).put("cores",Runtime.getRuntime().availableProcessors()).put("abi",android.os.Build.SUPPORTED_ABIS[0]).put("application_id",getPackageName()).put("microphone_granted",checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED).put("all_files_access",phoneAccessGranted()).put("device_root_status",deviceRootStatus).put("device_root_enabled",deviceRootEnabled));in.put("phone_access_granted",phoneAccessGranted());in.put("gateway_status",Gateway.status);if(action.equals("gateway_edit")){byte[] entropy=new byte[32];new java.security.SecureRandom().nextBytes(entropy);in.put("generated_token",Base64.encodeToString(entropy,Base64.NO_WRAP));}if(action.equals("cancel")&&!rateTicket.isEmpty()&&rateTicket.equals(state.optString("model_expected")))in.put("elapsed_ms",android.os.SystemClock.elapsedRealtime()-rateStarted);Iterator<String> keys=extra.keys();while(keys.hasNext()){String k=keys.next();in.put(k,extra.get(k));}
             JSONObject request=new JSONObject().put("op","event").put("defer_policy_commit",true).put("action",action).put("state",state==null?JSONObject.NULL:state).put("inputs",in).put("root",root());
             JSONObject result=(JSONObject)Core.call(request);JSONObject next=result.getJSONObject("state");plannedEffect=result.optJSONObject("effect");long plannedAt=android.os.SystemClock.elapsedRealtime();
-            boolean progress=action.equals("model_progress")||action.equals("rate_tick")||action.equals("mcp_client_server_progress");if(!progress)save(next);state=next;media.context(next.optString("approval_root_identity")+"/"+next.optString("active"));media.state(next);storageAccess();appOwner=appOwnerFor(next);stateCommitted=true;if(action.equals("send"))sendDispatchInFlight=!stateText(next,"model_expected").isEmpty();String activeModelTicket=stateText(next,"model_expected");if(!activeModelTicket.isEmpty()&&!activeModelTicket.equals(sendWatchdogTicket))armSendWatchdog(next);else if(activeModelTicket.isEmpty())cancelSendWatchdog();if(!progress)Core.call(new JSONObject().put("op","harness_policy_commit").put("state",next));if(plannedEffect!=null&&!plannedEffect.optString("web_session").isEmpty())plannedEffect.put("transport_deadline_ms",pageDeadline.begin(plannedEffect.getString("web_session"),plannedEffect.getString("web_ticket"),plannedEffect.optString("web_parent_ticket"),plannedAt));JSONObject voiceUi=result.getJSONObject("ui").optJSONObject("voice_status");VoiceSession.reconcile(this,next,voiceUi==null?"Voice conversation active":voiceUi.optString("label"));if(!ratePaused){if(uiStale){render(result.getJSONObject("ui"));uiStale=false;}else if(progress){if(action.equals("rate_tick"))renderRate(result.getJSONObject("ui"));else if(action.equals("mcp_client_server_progress"))renderMcpProgress(result.getJSONObject("ui"));else renderProgress(result.getJSONObject("ui"));}else if(!(ratePaused&&(action.startsWith("media_input_")||action.startsWith("voice_")||action.startsWith("oauth_")||in.optString("purpose").startsWith("oauth_token:"))))render(result.getJSONObject("ui"));}
+            boolean progress=action.equals("model_progress")||action.equals("rate_tick")||action.equals("mcp_client_server_progress");if(!progress)save(next);state=next;if(!next.optString("dialog").equals("phone_pairing"))pairingReply.close();media.context(next.optString("approval_root_identity")+"/"+next.optString("active"));media.state(next);storageAccess();appOwner=appOwnerFor(next);stateCommitted=true;if(stateText(next,"model_expected").isEmpty())sendDispatchInFlight=false;
+            if((action.equals("send")||action.equals("document_result")) && !ratePaused && !uiStale && draft!=null && in.has("draft")){
+                String captured=in.optString("draft"),accepted=stateText(next,"draft");
+                if(draft.getText().toString().equals(captured) && !accepted.equals(captured)){
+                    android.view.inputmethod.BaseInputConnection.removeComposingSpans(draft.getText());
+                    draft.setText(accepted);draft.setSelection(accepted.length());
+                    if(action.equals("send") && draft.hasFocus())((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).restartInput(draft);
+                }
+            }
+            String activeModelTicket=stateText(next,"model_expected");if(!activeModelTicket.isEmpty()&&!activeModelTicket.equals(sendWatchdogTicket))armSendWatchdog(next);else if(activeModelTicket.isEmpty())cancelSendWatchdog();if(!progress)Core.call(new JSONObject().put("op","harness_policy_commit").put("state",next));if(plannedEffect!=null&&!plannedEffect.optString("web_session").isEmpty())plannedEffect.put("transport_deadline_ms",pageDeadline.begin(plannedEffect.getString("web_session"),plannedEffect.getString("web_ticket"),plannedEffect.optString("web_parent_ticket"),plannedAt));JSONObject voiceUi=result.getJSONObject("ui").optJSONObject("voice_status");VoiceSession.reconcile(this,next,voiceUi==null?"Voice conversation active":voiceUi.optString("label"));if(!ratePaused){if(uiStale){render(result.getJSONObject("ui"));uiStale=false;}else if(progress){if(action.equals("rate_tick"))renderRate(result.getJSONObject("ui"));else if(action.equals("mcp_client_server_progress"))renderMcpProgress(result.getJSONObject("ui"));else renderProgress(result.getJSONObject("ui"));}else if(!(ratePaused&&(action.startsWith("media_input_")||action.startsWith("voice_")||action.startsWith("oauth_")||in.optString("purpose").startsWith("oauth_token:"))))render(result.getJSONObject("ui"));}
             turnSettled(next,action,extra,plannedEffect);
             JSONObject effect=plannedEffect;if(effect!=null){effect(effect);effectStarted=true;}
             // A conversation asked for by a reply notification is opened as soon as the app
             // is idle, so a tap that arrived while a turn was still running is not lost.
             openRequestedConversation();
             if(action.equals("resume"))PackageInstall.deliver(this);
+            if(action.equals("resume") || action.equals("toggle_auto_updates"))
+                selfUpdate.update(state.optBoolean("auto_updates"),action.equals("resume"));
         }catch(Throwable e){if(!effectStarted&&plannedEffect!=null){if(plannedEffect.optString("kind").equals("tool")){
                 try{Core.call(new JSONObject(plannedEffect.toString()).put("op","local_tool_cancel").put("root",root()));}catch(Exception ignored){}
                 if(stateCommitted&&!closed)try{dispatch("failure",localResult(plannedEffect,new JSONObject()).put("error","Local operation could not finish starting: "+safe(e)));}catch(Exception ignored){}
@@ -1488,7 +1547,7 @@ public final class Activity extends android.app.Activity {
             // that no longer runs.
             boolean terminalModel=(action.equals("network_result")||action.equals("failure"))&&extra.optString("purpose").equals("model");String terminalTicket=extra.optString("model_ticket");if(terminalModel&&!terminalTicket.isEmpty()&&terminalTicket.equals(turnTicket)){sendDispatchInFlight=false;cancelSendWatchdog();}
             if(turnActive&&((!effectStarted&&plannedEffect!=null&&plannedEffect.optString("kind").equals("network")&&plannedEffect.optString("purpose").equals("model"))||(terminalModel&&terminalTicket.equals(turnTicket)))){turnActive=false;finishTurn();}
-            if(action.equals("send")&&!stateCommitted){sendDispatchInFlight=false;cancelSendWatchdog();if(draft!=null&&!sendDraft.isEmpty())draft.setText(sendDraft);}if(ratePaused){String voiceOwner=state==null?"":state.optString("voice_consent");media.pause();VoiceSession.release(this);if(!action.equals("voice_session_stop")&&!voiceOwner.isEmpty())voiceSessionStopped(voiceOwner);Toast.makeText(this,"Operation not completed: "+safe(e),Toast.LENGTH_LONG).show();}else if(!quiet)showNotice(new AlertDialog.Builder(this).setTitle("Operation not completed").setMessage(safe(e)).setPositiveButton("Close",null));}
+            if(action.equals("send")&&!stateCommitted){sendDispatchInFlight=false;cancelSendWatchdog();}if(ratePaused){String voiceOwner=state==null?"":state.optString("voice_consent");media.pause();VoiceSession.release(this);if(!action.equals("voice_session_stop")&&!voiceOwner.isEmpty())voiceSessionStopped(voiceOwner);Toast.makeText(this,"Operation not completed: "+safe(e),Toast.LENGTH_LONG).show();}else if(!quiet)showNotice(new AlertDialog.Builder(this).setTitle("Operation not completed").setMessage(safe(e)).setPositiveButton("Close",null));}
     }
     private boolean abortMcpOpening(JSONObject effect,boolean committed){
         boolean mcpEffect=effect.optString("kind").equals("network")&&effect.optString("purpose").startsWith("mcp_client_");JSONArray aborted=effect.optJSONArray("mcp_abort_cleanup");effect.remove("mcp_abort_cleanup");if(!committed&&aborted!=null&&!closed)queueMcpCleanup(aborted,android.os.SystemClock.elapsedRealtime()+2000);
@@ -2206,9 +2265,54 @@ public final class Activity extends android.app.Activity {
         }
     }
 
+    private final PairingReply pairingReply = new PairingReply(this);
+    private String pairingJob;
+    void submitPairingCode(String id,String code) {
+        if(state==null || !state.optString("dialog").equals("phone_pairing"))return;
+        JSONObject pairing=state.optJSONObject("phone_pairing");
+        if(pairing==null || !id.equals(pairing.optString("id")))return;
+        try{dispatch("phone_pairing_apply",new JSONObject().put("phone_pairing_code",code));}
+        catch(JSONException error){throw new IllegalStateException(error);}
+    }
+    private void runPairing(JSONObject effect) throws Exception {
+        String id=effect.getString("id");
+        if(id.equals(pairingJob))return;
+        JSONObject request=new JSONObject().put("op","check_phone_pairing").put("state",state)
+            .put("id",id).put("phone_pairing_code",effect.getString("phone_pairing_code"));
+        pairingJob=id;
+        workers.execute(()->{
+            JSONObject result=new JSONObject();
+            try{
+                result.put("id",id);
+                result.put("answer",Core.call(request));
+            }catch(Exception error){
+                try{result.put("error",String.valueOf(error.getMessage()));}catch(JSONException ignored){}
+            }
+            runOnUiThread(()->{
+                if(closed || !id.equals(pairingJob))return;
+                pairingJob=null;
+                dispatch("phone_pairing_result",result);
+                if(result.has("error"))pairingReply.retry(id,result.optString("error"));else pairingReply.close();
+            });
+        });
+    }
+
     private void effect(JSONObject e) throws Exception {
         if(media.handle(e))return;
         String kind=e.getString("kind");
+        JSONObject calendarArgs=e.optJSONObject("args");
+        if(kind.equals("tool") && e.optBoolean("android_ui") && "device_phone".equals(e.optString("tool")) &&
+            calendarArgs!=null && "calendar_save".equals(calendarArgs.optString("action")) &&
+            !CalendarProvider.granted(this) && !e.optBoolean("calendar_permission_returned")){
+            pendingCalendarEffect=e.toString();
+            requestPermissions(new String[]{android.Manifest.permission.READ_CALENDAR,android.Manifest.permission.WRITE_CALENDAR},58);
+            return;
+        }
+        if(kind.equals("direct_ui_settings")){
+            startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));return;
+        }
+        if(kind.equals("phone_pairing_settings")){pairingReply.open(e.getString("id"));return;}
+        if(kind.equals("phone_pairing_run")){runPairing(e);return;}
         if(kind.equals("aicore")){startAiCoreEffect(e);return;}
         if(kind.equals("apk_install")){
             String chat=e.getString("chat");
@@ -2346,7 +2450,11 @@ public final class Activity extends android.app.Activity {
             }else if(operation.equals("project_phone")){result=projectPhone(command,token);if(chunkedSnapshot)snapshotHandle=0;result.put("purpose",command.getString("purpose"));callback="project_phone_result";
             }else if(operation.equals("phone_revision")){result=phoneRevision(command,token);result.put("phase",command.getString("phase")).put("ticket",command.getString("ticket"));callback="phone_revision_result";
             }else if(operation.equals("capture_document")){long until=command.getLong("transport_deadline_ms");JSONObject request=new JSONObject().put("op","capture_document").put("root",root()).put("ticket",command.getString("capture_token")).put("remaining_ms",networkActive(token,until));Object output=Core.call(request);networkActive(token,until);result.put("output",output.toString()).put("purpose","web_tool").put("web_ticket",command.getString("web_ticket"));callback="tool_result";
-            }else if(operation.equals("tool")){JSONObject request=new JSONObject(command.toString()).put("op","tool").put("root",root());Object output;if(command.optString("tool").startsWith("phone_")){Core.call(new JSONObject(request.toString()).put("op","local_tool_start"));output=phoneReadOrDocument(command,token);}else output=Core.call(request);if(output instanceof JSONObject && ((JSONObject)output).has("source")){JSONObject program=localResult(command,(JSONObject)output);runOnUiThread(()->{if(token==generation&&!closed)startExecution(program,token);});return;}localResult(command,result).put("output",output.toString());result.put("editor",command.optBoolean("editor"));result.put("editor_dialog",command.optString("editor_dialog"));callback="tool_result";}
+            }else if(operation.equals("tool")){JSONObject request=new JSONObject(command.toString()).put("op","tool").put("root",root());Object output;if(command.optBoolean("android_ui") && command.optString("tool").equals("device_phone")){
+                Core.call(new JSONObject(request.toString()).put("op","local_tool_start"));
+                JSONObject phoneArgs=command.getJSONObject("args");
+                output="calendar_save".equals(phoneArgs.optString("action")) ? CalendarProvider.save(this,phoneArgs) : OnDeviceControl.perform(phoneArgs);
+            }else if(command.optString("tool").startsWith("phone_")){Core.call(new JSONObject(request.toString()).put("op","local_tool_start"));output=phoneReadOrDocument(command,token);}else output=Core.call(request);if(output instanceof JSONObject && ((JSONObject)output).has("source")){JSONObject program=localResult(command,(JSONObject)output);runOnUiThread(()->{if(token==generation&&!closed)startExecution(program,token);});return;}localResult(command,result).put("output",output.toString());result.put("editor",command.optBoolean("editor"));result.put("editor_dialog",command.optString("editor_dialog"));callback="tool_result";}
             else throw new IOException("Unknown platform operation");
             if(snapshotHandle!=0){JSONObject checked=new JSONObject().put("op","project_readback").put("handle",snapshotHandle);if(result.has("found"))checked.put("found",result.get("found"));if(result.has("data"))checked.put("data",result.get("data"));result=(JSONObject)Core.call(checked);snapshotHandle=0;}
             final JSONObject delivered=result;runOnUiThread(()->{if(model){TurnService.deliver(token,callback,delivered);return;}if(token==generation&&!closed){if(command.has("transport_deadline_ms"))try{networkActive(token,command.getLong("transport_deadline_ms"));}catch(Exception expired){try{dispatch("failure",new JSONObject().put("purpose",command.optString("purpose")).put("web_ticket",command.optString("web_ticket")).put("child_ticket",command.optString("child_ticket")).put("drive_ticket",command.optString("drive_ticket")).put("error",safe(expired)).put("sent",sending[0]));}catch(JSONException ignored){}return;}dispatch(callback,delivered);}else if(callback.equals("network_result"))mcpDiscardedSuccess(command,token);});
@@ -3029,34 +3137,19 @@ public final class Activity extends android.app.Activity {
         if(!"content".equals(uri.getScheme())||uri.getAuthority()==null){if(request==41){String failedTicket=documentTicket;documentTicket="";try{dispatch("document_failure",new JSONObject().put("document_ticket",failedTicket).put("error","Choose a document on the device storage; this URI is unsupported"));}catch(JSONException ignored){}}else Toast.makeText(this,"Choose a document on the device storage; this URI is unsupported",Toast.LENGTH_LONG).show();return;}
         if(request==47){try{getContentResolver().takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);dispatch("wallpaper_result",new JSONObject().put("uri",uri.toString()));}catch(Exception e){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}return;}
         if(request==43){try{if(DocumentAccess.provider(uri)&&DocumentsContract.isTreeUri(uri)){DocumentAccess.ProviderShare.acceptProviderTree(getContentResolver(),uri,data.getFlags());}else{DocumentAccess.requireLocalTree(uri);getContentResolver().takePersistableUriPermission(uri,data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION));}dispatch("folder_result",new JSONObject().put("uri",uri.toString()));}catch(Exception e){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}return;}
-        if(request!=41&&request!=45&&request!=46)return;
-        final int token=request==41?documentGeneration:generation;final String pickedTicket=request==41?documentTicket:"";if(request==41)documentTicket="";
+        if(request==41){readPickedAttachment(uri,documentTicket,documentGeneration,32*1024*1024,false);return;}
+        if(request!=45&&request!=46)return;
+        final int token=generation;
         workers.execute(()->{try{
-            byte[] bytes=pickedDocumentBytes(uri,request==45?5*1024*1024:request==41?2*1024*1024:1024*1024,token);
+            byte[] bytes=pickedDocumentBytes(uri,request==45?5*1024*1024:1024*1024,token);
             if(request==46){
                 String content=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
                 deliverPickedDocument(token,()->{try{dispatch("conversation_review",new JSONObject().put("content",content));}catch(JSONException e){fatal(safe(e));}});
             }else if(request==45){
                 JSONObject preview=(JSONObject)Core.call(new JSONObject().put("op","archive_preview").put("archive",Base64.encodeToString(bytes,Base64.NO_WRAP)));
                 deliverPickedDocument(token,()->{pendingImport=bytes;try{dispatch("archive_review",new JSONObject().put("names",preview.getJSONArray("names")).put("bytes",preview.getInt("bytes")));}catch(JSONException e){pendingImport=null;fatal(safe(e));}});
-            }else{
-                String mime=getContentResolver().getType(uri);String name="Selected file";
-                try(android.database.Cursor cursor=getContentResolver().query(uri,new String[]{android.provider.OpenableColumns.DISPLAY_NAME},null,null,null)){if(cursor!=null&&cursor.moveToFirst())name=cursor.getString(0);}
-                if(name==null||name.isEmpty())name="Selected file";if(name.length()>128)name=name.substring(0,128);
-                boolean png=bytes.length>=8&&bytes[0]==(byte)137&&bytes[1]==80&&bytes[2]==78&&bytes[3]==71;
-                boolean jpeg=bytes.length>=2&&bytes[0]==(byte)255&&bytes[1]==(byte)216;
-                if(png||jpeg){
-                    JSONObject image=new JSONObject().put("document_ticket",pickedTicket).put("name",name).put("mime",png?"image/png":"image/jpeg").put("bytes",bytes.length).put("data",Base64.encodeToString(bytes,Base64.NO_WRAP));
-                    deliverPickedDocument(token,()->dispatch("image_result",image));
-                }else{
-                    if(mime!=null&&mime.startsWith("image/"))throw new IOException("Select a PNG or JPEG image");
-                    if(bytes.length>1024*1024)throw new IOException("Text document exceeds 1 MiB");
-                    String content=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();if(content.indexOf('\0')>=0)throw new IOException("Select a PNG/JPEG image or UTF-8 text document");
-                    JSONObject document=new JSONObject().put("document_ticket",pickedTicket).put("content",content);
-                    deliverPickedDocument(token,()->dispatch("document_result",document));
-                }
             }
-        }catch(Exception e){deliverPickedDocument(token,()->{if(request==45||request==46){if(request==45)pendingImport=null;try{dispatch("failure",new JSONObject().put("error",safe(e)));}catch(JSONException ignored){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}}else{try{dispatch("document_failure",new JSONObject().put("document_ticket",pickedTicket).put("error",safe(e)));}catch(JSONException ignored){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}}});}});
+        }catch(Exception e){deliverPickedDocument(token,()->{if(request==45)pendingImport=null;try{dispatch("failure",new JSONObject().put("error",safe(e)));}catch(JSONException ignored){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}});}});
     }
     private void exportActive(String ticket,android.os.CancellationSignal signal)throws IOException{if(closed||cancelledExports.contains(ticket))throw new IOException("Export cancelled or interrupted; inspect destination before retrying");if(signal!=null)signal.throwIfCanceled();}
     private void writeDocument(Uri uri,byte[] bytes,String ticket)throws IOException{
@@ -3070,7 +3163,7 @@ public final class Activity extends android.app.Activity {
             exportActive(ticket,signal);
         }catch(Exception error){throw new IOException("Selected document may remain incomplete or unverified. "+safe(error),error);}finally{exportSignals.remove(signal);}
     }
-    @Override protected void onSaveInstanceState(Bundle bundle){super.onSaveInstanceState(bundle);if(pendingExportTicket!=null)bundle.putString("export_ticket",pendingExportTicket);if(!apkPickerChat.isEmpty())bundle.putString("apk_picker_chat",apkPickerChat);}
+    @Override protected void onSaveInstanceState(Bundle bundle){super.onSaveInstanceState(bundle);if(pendingExportTicket!=null)bundle.putString("export_ticket",pendingExportTicket);if(!apkPickerChat.isEmpty())bundle.putString("apk_picker_chat",apkPickerChat);if(pendingCalendarEffect!=null)bundle.putString("calendar_effect",pendingCalendarEffect);}
     @Override protected void onRestoreInstanceState(Bundle bundle){
         super.onRestoreInstanceState(bundle);
         apkPickerChat=bundle.getString("apk_picker_chat","");
@@ -3428,9 +3521,9 @@ public final class Activity extends android.app.Activity {
     @Override public void onBackPressed(){handleBack();}
     @Override protected void onPause(){PackageInstall.pause(this);ratePaused=true;if(activeAiCoreHandle!=0&&!activeAiCorePhoneTask)try{dispatch("cancel");}catch(Throwable ignored){cancelAiCore();}boolean background=state!=null&&VoiceSession.owns(this,state.optString("voice_consent"));if(state!=null&&state.optBoolean("voice_open")&&!background&&!media.permissionPending())dispatch("voice_suspend");media.pause(background);preserveInputs();flushPendingSave();uiStale=true;super.onPause();}
     @Override protected void onStop(){flushPendingSave();super.onStop();}
-    @Override protected void onResume(){boolean skipRootRefresh=skipNextDeviceRootResumeRefresh;skipNextDeviceRootResumeRefresh=false;ratePaused=false;media.resume();super.onResume();if(!loopArmed){loopArmed=true;rateHandler.postDelayed(loopTick,15000);}if(state!=null&&!closed){if(state.optString("model_expected").isEmpty()){sendDispatchInFlight=false;turnActive=false;cancelSendWatchdog();}if(!skipRootRefresh)refreshDeviceRoot();deliverPendingAnnouncement();announcePendingProtectionLoss();dispatch("phone_access_status");refreshRateClock();openRequestedConversation();}}
+    @Override protected void onResume(){boolean skipRootRefresh=skipNextDeviceRootResumeRefresh;skipNextDeviceRootResumeRefresh=false;ratePaused=false;media.resume();super.onResume();selfUpdate.resumed();if(!loopArmed){loopArmed=true;rateHandler.postDelayed(loopTick,15000);}if(state!=null&&!closed){if(state.optString("model_expected").isEmpty()){sendDispatchInFlight=false;turnActive=false;cancelSendWatchdog();}if(!skipRootRefresh)refreshDeviceRoot();deliverPendingAnnouncement();announcePendingProtectionLoss();dispatch("phone_access_status");refreshRateClock();openRequestedConversation();}}
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){super.onConfigurationChanged(configuration);viewportWidth=0;viewportHeight=0;queueViewport();}
-    @Override protected void onDestroy(){cancelSendWatchdog();releasePlatformBack();VoiceSession.release(this);TurnService.detach(this);media.close();cancelAiCore();closed=true;pageDeadline.clear();resolution.close();try{JSONObject expected=state==null?null:state.optJSONObject("web_expected");if(expected!=null&&!expected.optString("capture_token").isEmpty())Core.call(new JSONObject().put("op","capture_document_cancel").put("ticket",expected.getString("capture_token")));}catch(Exception ignored){}try{if(state!=null){Core.call(new JSONObject().put("op","stream_owner_cancel").put("owner",state.optString("mcp_client_expected")));}}catch(Exception ignored){}try{if(state!=null&&state.has("mcp_client_resume_token")&&!state.isNull("mcp_client_resume_token"))Core.call(new JSONObject().put("op","stream_resume_close").put("token",state.get("mcp_client_resume_token")));}catch(Exception ignored){}cleanupWorkers.shutdownNow();for(Socket socket:cleanupConnections)try{socket.close();}catch(IOException ignored){}rateHandler.removeCallbacksAndMessages(null);stopExecution();generation++;cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}try{Core.call(new JSONObject().put("op","cancel_tool"));}catch(Throwable ignored){}deadlines.shutdownNow();workers.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){pairingReply.close();cancelSendWatchdog();releasePlatformBack();VoiceSession.release(this);TurnService.detach(this);media.close();cancelAiCore();closed=true;pageDeadline.clear();resolution.close();try{JSONObject expected=state==null?null:state.optJSONObject("web_expected");if(expected!=null&&!expected.optString("capture_token").isEmpty())Core.call(new JSONObject().put("op","capture_document_cancel").put("ticket",expected.getString("capture_token")));}catch(Exception ignored){}try{if(state!=null){Core.call(new JSONObject().put("op","stream_owner_cancel").put("owner",state.optString("mcp_client_expected")));}}catch(Exception ignored){}try{if(state!=null&&state.has("mcp_client_resume_token")&&!state.isNull("mcp_client_resume_token"))Core.call(new JSONObject().put("op","stream_resume_close").put("token",state.get("mcp_client_resume_token")));}catch(Exception ignored){}cleanupWorkers.shutdownNow();for(Socket socket:cleanupConnections)try{socket.close();}catch(IOException ignored){}rateHandler.removeCallbacksAndMessages(null);stopExecution();generation++;cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}try{Core.call(new JSONObject().put("op","cancel_tool"));}catch(Throwable ignored){}deadlines.shutdownNow();workers.shutdownNow();super.onDestroy();}
 
     /** Scroll view that restores a saved offset after layout and does not jump to the first field while that restore is in progress. */
     private final class StableScroll extends ScrollView {

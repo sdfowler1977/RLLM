@@ -351,7 +351,7 @@ pub fn choose(title: &str, files: Files) -> Result<Option<String>> {
     let filter = match files {
         Files::Picture => "Images (PNG, JPEG, WebP, BMP)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All files\0*.*\0\0",
         Files::Backup => "RLLM backup (JSON)\0*.json\0All files\0*.*\0\0",
-        Files::Attachment => "Images and text\0*.png;*.jpg;*.jpeg;*.txt;*.md;*.json;*.csv;*.log;*.xml;*.yaml;*.yml;*.toml;*.rs;*.py;*.java;*.c;*.h;*.cpp;*.js;*.ts;*.html;*.css;*.sql;*.ini;*.cfg\0Images (PNG, JPEG)\0*.png;*.jpg;*.jpeg\0All files\0*.*\0\0",
+        Files::Attachment => "All files\0*.*\0Images (PNG, JPEG)\0*.png;*.jpg;*.jpeg\0\0",
     };
     file_dialog(title, filter, "", false)
 }
@@ -454,6 +454,7 @@ struct App {
     scene: Scene,
     pointer: (i32, i32),
     hover: Option<usize>,
+    thumb_drag: Option<(i32,i32)>,
     pressed: Option<usize>,
     /// Where the button went down, so a press survives the page being laid out
     /// again underneath it (a reply streaming in while Cancel is clicked).
@@ -1463,9 +1464,11 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
     let typing = editing(app);
     let before = (text(&app.ui, "page"), text(&app.ui, "conversation_id"), elements(&app.ui, "messages").len(), identity(&app.ui));
     let draft = text(&ui, "draft");
+    let changed_chat = before.1 != text(&ui, "conversation_id");
     app.ui = ui;
-    replace_edit(app.draft, &draft);
-    if unsafe { GetFocus() } != app.draft || window_text(app.draft) == draft {
+    let live = window_text(app.draft);
+    if changed_chat || live == app.synced_draft || live == draft {
+        if live != draft { set_text(app.draft, &draft); }
         app.synced_draft = draft;
     }
     let page = text(&app.ui, "page");
@@ -1627,7 +1630,7 @@ fn activate(action: String) {
     if action.is_empty() {
         return;
     }
-    let own = matches!(action.as_str(), "menu:open" | "menu:close" | "latest" | "page:prev" | "page:next") || action.starts_with("check:") || action.starts_with("choice:") || action.starts_with("verify_toggle:");
+    let own = action.starts_with("scroll:") || matches!(action.as_str(), "menu:open" | "menu:close" | "latest" | "page:prev" | "page:next") || action.starts_with("check:") || action.starts_with("choice:") || action.starts_with("verify_toggle:");
     if !own {
         launch(action);
         return;
@@ -1640,6 +1643,12 @@ fn activate(action: String) {
             return;
         }
         match action.as_str() {
+            a if a.starts_with("scroll:") => {
+                if let Some(offset) = app.scene.chat_offset(a, px(32,app.dpi)) {
+                    app.scroll = offset;
+                    app.stick = offset == app.scene.content;
+                }
+            }
             "menu:open" => app.menu = !app.menu,
             "menu:close" => app.menu = false,
             "latest" => app.stick = true,
@@ -1747,6 +1756,13 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
         WM_MOUSEMOVE => {
             with_app(|app| {
                 app.pointer = point;
+                if let Some((start,initial)) = app.thumb_drag {
+                    if let Some(offset) = app.scene.drag_offset(initial, point.1 - start) {
+                        app.scroll = offset;
+                        app.stick = offset == app.scene.content;
+                        place(app); invalidate(app.frame);
+                    }
+                }
                 let now = hit_at(app, point.0, point.1);
                 if now != app.hover {
                     invalidate_hit(app, app.hover);
@@ -1780,6 +1796,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             with_app(|app| {
                 app.press_at = Some(point);
                 app.pressed = hit_at(app, point.0, point.1);
+                app.thumb_drag = app.pressed.filter(|&i| app.scene.hits[i].action == "scroll:thumb").map(|_| (point.1,app.scroll));
                 invalidate_hit(app, app.pressed);
             });
             unsafe { SetCapture(hwnd); }
@@ -1787,6 +1804,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
         }
         WM_LBUTTONUP => {
             unsafe { ReleaseCapture(); }
+            if with_app(|app| {let dragged=app.thumb_drag.take().is_some();if dragged{app.pressed=None;app.press_at=None;}dragged}).unwrap_or(false){return 0;}
             let action = with_app(|app| {
                 let now = hit_at(app, point.0, point.1);
                 let fire = if now.is_some() && now == app.pressed { now.and_then(|index| app.scene.hits.get(index)).map(|hit| hit.action.clone()) } else { None };
@@ -1940,6 +1958,17 @@ fn key(message: &Msg) -> bool {
         return false;
     };
     let field = fields.iter().find(|(_, hwnd, _)| *hwnd == message.hwnd);
+    if !dialog && !menu && field.is_none() && !shift {
+        let editing = message.hwnd == draft && unsafe { GetWindowTextLengthW(draft) } > 0;
+        let action = match message.wparam {
+            0x21 => "scroll:prev", 0x22 => "scroll:next",
+            0x26 if !editing => "scroll:up", 0x28 if !editing => "scroll:down",
+            0x24 if !editing => "scroll:first", 0x23 if !editing => "scroll:last", _ => "",
+        };
+        if !action.is_empty() && (!editing || control) && with_app(|app| app.scene.thumb_travel.is_some()).unwrap_or(false) {
+            activate(action.into()); return true;
+        }
+    }
     match message.wparam {
         0x0D => {
             if message.hwnd == draft && !shift && !control {
@@ -2386,6 +2415,7 @@ fn session(frame: isize, state: Json, ui: Json, vault: Vault, root: String) -> A
         scene: Scene::default(),
         pointer: (-1, -1),
         hover: None,
+        thumb_drag: None,
         pressed: None,
         press_at: None,
         tracking: false,

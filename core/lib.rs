@@ -1,4 +1,9 @@
 mod application;
+mod release_update;
+#[cfg(target_os="android")]
+mod release_https;
+#[cfg(target_os="android")]
+mod tls_client;
 mod verifier;
 mod host_fs;
 #[path = "adb_client.rs"]
@@ -27,6 +32,7 @@ mod ondevice;
 mod litert;
 mod hosted_search;
 mod attachments;
+mod file_attachment;
 mod generation;
 mod aicore_wire;
 #[cfg(any(target_os = "android", test))]
@@ -245,6 +251,42 @@ impl<'a> IntoIterator for &'a mut JsonObject {
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter_mut().map(|(key, value)| (&*key, value))
     }
+}
+
+/// Match Google Calendar's displayed account to a writable primary calendar.
+/// Never select a provider row by query order when several accounts are present.
+fn calendar_destination(v: &Json) -> Result<Json> {
+    let rows = v.get("calendars")?.array()?;
+    let active = v.get("account_label")?.text()?;
+    let addresses: Vec<_> = active.split(|c: char| c.is_whitespace() || "<>(),;:".contains(c))
+        .filter(|word| word.contains('@')).collect();
+    let mut eligible = Vec::new();
+    let mut accounts = std::collections::BTreeSet::new();
+    for row in rows {
+        let account = row.get("account")?.text()?;
+        if !active.is_empty() && !addresses.iter().any(|address| address.eq_ignore_ascii_case(account)) {
+            continue;
+        }
+        accounts.insert(account.to_ascii_lowercase());
+        eligible.push(row);
+    }
+    if accounts.len() != 1 { return Ok(Null); }
+    let primary: Vec<_> = eligible.iter().copied().filter(|row| row.get("primary") == Ok(&Bool(true))).collect();
+    let choices = if primary.is_empty() { &eligible } else { &primary };
+    match choices.as_slice() {
+        [row] => Ok(row.get("id")?.clone()),
+        _ => Ok(Null),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn calendar_resolves_the_visible_account_across_writable_primaries() {
+    let rows = parse(r#"[{"id":1,"account":"one@example.org","primary":true},{"id":2,"account":"two@example.org","primary":true},{"id":3,"account":"two@example.org","primary":false}]"#).unwrap();
+    let select = |label: &str| calendar_destination(&obj(vec![("calendars",rows.clone()),("account_label",s(label))])).unwrap();
+    assert_eq!(select(""), Null);
+    assert_eq!(select("Signed in as Tester TWO@example.org\nAccount and settings."), Num("2".into()));
+    assert_eq!(select("another-two@example.org"), Null);
 }
 
 impl Json {
@@ -1126,6 +1168,9 @@ fn operation(input: &str) -> Result<Json> {
         "project_close" => application::project_close(&v),
         "archive_preview" => archive::preview(&v),
         "archive_import" => archive::import(&v),
+        "calendar_destination" => calendar_destination(&v),
+        #[cfg(target_os="android")]
+        "attachment_preview" => file_attachment::android_preview(&v),
         "public_web_address" => network::public_web_address(&v),
         "network_frame_open"|"network_frame_feed"|"network_frame_finish"|"network_frame_close"=>network::frame(&v),
         "network_binary" => {
@@ -1158,6 +1203,13 @@ fn operation(input: &str) -> Result<Json> {
         "media_verify"=>application::media_verification(&v),
         "scene_open"|"scene_frame"|"scene_close"=>application::scene_operation(&v),
         "capture_document" => application::capture_document(&v),
+        #[cfg(target_os="android")]
+        "android_self_update" => release_update::android(&v),
+        "android_ui_binding" if cfg!(target_os = "android") => {
+            DIRECT_UI.store(matches!(v.get("connected"), Ok(Json::Bool(true))), std::sync::atomic::Ordering::Release);
+            Ok(Json::Null)
+        }
+        "check_phone_pairing" => application::check_phone_pairing(&v),
         "capture_document_cancel" => application::capture_document_cancel(&v),
         "request" => request(&v),
         "response" => response(&v),
@@ -1299,3 +1351,7 @@ pub unsafe extern "C" fn client_litert_on_token(handle: i64, utf16: *const u16, 
         }
     });
 }
+
+
+static DIRECT_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn direct_ui_bound() -> bool { DIRECT_UI.load(std::sync::atomic::Ordering::Acquire) }

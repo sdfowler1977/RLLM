@@ -5005,6 +5005,12 @@ pub(crate) fn unpack_checked(bytes: &[u8], stop: ArchiveStop) -> Result<Vec<(Str
     unpack_resident(bytes, 0)
 }
 fn unpack_resident(bytes: &[u8], outside: u64) -> Result<Vec<(String, Vec<u8>)>> {
+    unpack_with_budget(bytes, outside, project_budget())
+}
+pub(crate) fn unpack_for_attachment(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    unpack_with_budget(bytes, 0, (bytes.len() as u64 + 16 * 1024 * 1024).min(project_budget()))
+}
+fn unpack_with_budget(bytes: &[u8], outside: u64, budget: u64) -> Result<Vec<(String, Vec<u8>)>> {
     stop_unless_running()?;
     if bytes.len() < 22 {
         return Err("ZIP footer is missing or truncated".into());
@@ -5058,6 +5064,7 @@ fn unpack_resident(bytes: &[u8], outside: u64) -> Result<Vec<(String, Vec<u8>)>>
         }
         // The input ZIP and every expanded copy are live together.
         charge(&mut resident, expanded as u64)?;
+        if resident > budget { return Err("Archive contents exceed the preview memory budget".into()); }
         let attrs = read_u32(bytes, idx(cursor, 38)?)?;
         let filetype = (attrs >> 16) & 0xf000;
         if !matches!(filetype,0|0x8000|0x4000) {

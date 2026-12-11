@@ -394,6 +394,7 @@ struct App {
     scene: Scene,
     pointer: (i32, i32),
     hover: Option<usize>,
+    thumb_drag: Option<(i32,i32)>,
     pressed: Option<usize>,
     press_at: Option<(i32, i32)>,
     backdrop: Vec<u32>,
@@ -1494,9 +1495,10 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
     let typing = editing(app);
     let before = (text(&app.ui, "page"), text(&app.ui, "conversation_id"), rows(&app.ui, "messages").len(), identity(&app.ui));
     let draft = text(&ui, "draft");
+    let changed_chat = before.1 != text(&ui, "conversation_id");
     app.ui = ui;
-    if app.focus != Focus::Draft || app.draft.text == draft {
-        app.draft = Edit::new(&draft);
+    if changed_chat || app.draft.text == app.synced_draft || app.draft.text == draft {
+        if app.draft.text != draft { app.draft = Edit::new(&draft); }
         app.synced_draft = draft;
     }
     let page = text(&app.ui, "page");
@@ -1689,7 +1691,7 @@ fn activate(app: &mut App, action: String) {
     if action.is_empty() {
         return;
     }
-    let own = matches!(action.as_str(), "menu:open" | "menu:close" | "latest" | "page:prev" | "page:next") || action.starts_with("check:") || action.starts_with("choice:") || action.starts_with("verify_toggle:");
+    let own = action.starts_with("scroll:") || matches!(action.as_str(), "menu:open" | "menu:close" | "latest" | "page:prev" | "page:next") || action.starts_with("check:") || action.starts_with("choice:") || action.starts_with("verify_toggle:");
     if !own {
         launch(app, action);
         return;
@@ -1701,7 +1703,13 @@ fn activate(app: &mut App, action: String) {
         return;
     }
     match action.as_str() {
-        "menu:open" => app.menu = !app.menu,
+        a if a.starts_with("scroll:") => {
+                if let Some(offset) = app.scene.chat_offset(a, px(32,app.dpi)) {
+                    app.scroll = offset;
+                    app.stick = offset == app.scene.content;
+                }
+            }
+            "menu:open" => app.menu = !app.menu,
         "menu:close" => app.menu = false,
         "latest" => app.stick = true,
         "page:prev" | "page:next" => {
@@ -1751,6 +1759,15 @@ fn dismiss_one(app: &mut App) {
 fn key(app: &mut App, keysym: u32, control: bool, shift: bool, alt: bool) -> bool {
     if app.pick.is_some() {
         return pick_key(app, keysym, control, shift);
+    }
+    if !alt && !shift && !app.menu && get(&app.ui,"modal")==&Null && app.scene.thumb_travel.is_some() {
+        let editing = app.focus == Focus::Draft && !app.draft.text.is_empty();
+        let action = match keysym {
+            0xff55 => "scroll:prev", 0xff56 => "scroll:next",
+            0xff52 if !editing => "scroll:up", 0xff54 if !editing => "scroll:down",
+            0xff50 if !editing => "scroll:first", 0xff57 if !editing => "scroll:last", _ => "",
+        };
+        if !action.is_empty() && (!editing || control) { activate(app,action.into()); return true; }
     }
     let back = alt && keysym == KEY_LEFT;
     if back {
@@ -2067,7 +2084,7 @@ pub fn choose(title: &str, files: Files) -> Result<Option<String>> {
     let filter = match files {
         Files::Picture => "picture",
         Files::Backup => "backup",
-        Files::Attachment => "text",
+        Files::Attachment => "all",
     };
     request(title, PickKind::Open(filter.into()), "")
 }
@@ -2128,6 +2145,7 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
         scene: Scene::default(),
         pointer: (-1, -1),
         hover: None,
+        thumb_drag: None,
         pressed: None,
         press_at: None,
         backdrop: Vec::new(),
@@ -2175,6 +2193,13 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
                 }
                 Event::Move { x, y } => {
                     app.pointer = (x, y);
+                    if let Some((start,initial)) = app.thumb_drag {
+                    if let Some(offset) = app.scene.drag_offset(initial, y - start) {
+                        app.scroll = offset;
+                        app.stick = offset == app.scene.content;
+                        place(&mut app); app.dirty = true;
+                    }
+                }
                     if let Some((ox, oy)) = app.title_drag {
                         if (x - ox).abs() > 4 || (y - oy).abs() > 4 {
                             surface.moveresize(x, y);
@@ -2207,6 +2232,7 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
                     if button == 1 {
                         app.press_at = Some((x, y));
                         app.pressed = hit_at(&app, x, y);
+                app.thumb_drag = app.pressed.filter(|&i| app.scene.hits[i].action == "scroll:thumb").map(|_| (y,app.scroll));
                         if app.pressed.is_none() {
                             // Clicking a text box gives it focus, the way the
                             // Windows edit controls take focus on click.
@@ -2218,6 +2244,7 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
                     }
                 }
                 Event::Release { button, x, y } => {
+                    if button==1 && app.thumb_drag.take().is_some(){app.pressed=None;app.press_at=None;app.dirty=true;continue;}
                     if app.pick.is_some() {
                         continue;
                     }

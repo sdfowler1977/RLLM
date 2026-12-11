@@ -95,6 +95,12 @@ fn tables(bits: &mut Bits<'_>) -> Result<(Codes, Codes)> {
 // RFC 1951 raw blocks. The caller supplies the already bounded directory size;
 // output never grows past it, including overlapping back-references.
 pub fn inflate(bytes: &[u8], expected: usize) -> Result<Vec<u8>> {
+    inflate_inner(bytes, expected, true)
+}
+pub fn inflate_bounded(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
+    inflate_inner(bytes, limit, false)
+}
+fn inflate_inner(bytes: &[u8], expected: usize, exact: bool) -> Result<Vec<u8>> {
     // The expansion is the memory this operation adds. It is refused only when
     // the member cannot fit in this machine's resident budget, which is half of
     // the installed memory (R16). That is a current condition of this machine,
@@ -108,7 +114,7 @@ pub fn inflate(bytes: &[u8], expected: usize) -> Result<Vec<u8>> {
     }
     let mut bits = Bits { bytes, at: 0 };
     let mut out = Vec::new();
-    out.try_reserve_exact(expected).map_err(|_| "Compressed member allocation failed")?;
+    out.try_reserve_exact(if exact {expected} else {expected.min(8192)}).map_err(|_| "Compressed member allocation failed")?;
     let mut lengths = [8; 288];
     lengths[144..256].fill(9);
     lengths[256..280].fill(7);
@@ -162,7 +168,7 @@ pub fn inflate(bytes: &[u8], expected: usize) -> Result<Vec<u8>> {
         }
         if final_block { break; }
     }
-    if out.len() != expected || (bits.at + 7) / 8 != bytes.len() {
+    if (exact && out.len() != expected) || (bits.at + 7) / 8 != bytes.len() {
         return Err("Compressed member size or trailing data mismatch".into());
     }
     Ok(out)

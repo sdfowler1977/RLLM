@@ -45,99 +45,86 @@ pub const TOOLS: &[(&str,&str)] = &[
     ("discover_device_services","Discover network device ports, software banners and SSDP descriptions. Accept hostname, IP or IPv4 CIDR and a ports list/range."),
     ("evaluate_device","Evaluate a device on the network and actually connect, hook, track and control it: SSDP/UPnP description and SCPD read, SOAP action invocation, GENA event subscription, HTTP session, ADB-over-TCP and SSH hooks, plus state tracking. No schematic or device table required."),
 ];
-fn prop<'a>(name:&'a str,kind:&str,description:&str)->(&'a str,Json){
-    let mut fields=Vec::new();
-    if !kind.is_empty(){fields.push(("type",s(kind)));}
-    fields.push(("description",s(description)));
-    (name,obj(fields))
+fn shared_schema() -> Json {
+    obj(vec![
+        ("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(vec![
+            ("path",obj(vec![("type",s("string")),("description",s("Capture, HAR, dump or collection output path"))])),
+            ("action",obj(vec![("type",s("string"))])),
+            ("select",obj(vec![("type",s("string")),("description",s("Change only findings whose reported evidence path contains this string"))])),
+            ("source",obj(vec![("type",s("string")),("description",s("USB capture interface, e.g. usbmon1 or USBPcap1"))])),
+            ("backend",obj(vec![("type",s("string")),("description",s("dumpcap or USBPcapCMD installed backend"))])),
+            ("seconds",obj(vec![("type",s("integer"))])),
+            ("marks",obj(vec![("type",s("string"))])),
+            ("frame",obj(vec![("type",s("integer"))])),
+            ("timestamp",obj(vec![("type",s("number"))])),
+            ("values",obj(vec![("description",s("Numeric observation array for marks; CSV string for replay"))])),
+            ("report",obj(vec![("type",s("string"))])),
+            ("driver",obj(vec![("type",s("string")),("description",s("Output standalone Rust source path"))])),
+            ("hex",obj(vec![("type",s("string"))])),
+            ("vid",obj(vec![("type",s("string"))])),
+            ("pid",obj(vec![("type",s("string"))])),
+            ("source_origin",obj(vec![("type",s("string"))])),
+            ("driver_binary",obj(vec![("type",s("string"))])),
+            ("transport",obj(vec![("type",s("string")),("description",s("Replay: usb or fixture. Owner collection: dump, local, adb or ssh"))])),
+            ("target",obj(vec![("type",s("string"))])),
+            ("serial",obj(vec![("type",s("string")),("description",s("Optional ADB serial; empty selects adb's default device"))])),
+            ("ports",obj(vec![("type",s("string")),("description",s("Comma-separated TCP ports/ranges, e.g. 1-65535"))])),
+            ("timeout_ms",obj(vec![("type",s("integer"))])),
+            ("expect_hex",obj(vec![("type",s("string"))])),
+            ("read_endpoint",obj(vec![("type",s("integer"))])),
+            ("vid_pid",obj(vec![("type",s("string"))])),
+            ("interface",obj(vec![("type",s("integer"))])),
+            ("counter",obj(vec![("type",s("integer"))])),
+            ("source_root",obj(vec![("type",s("string"))])),
+            ("trace",obj(vec![("type",s("string")),("description",s("HTTP send-boundary events JSON with request bytes and source stack"))])),
+            ("location",obj(vec![("type",s("string")),("description",s("UPnP description URL to evaluate directly"))])),
+            ("poll_ms",obj(vec![("type",s("integer")),("description",s("Gap between the two control calls used for tracking, and how long a GENA subscription listens"))])),
+            ("subscribe",obj(vec![("type",s("boolean")),("description",s("Set false to skip the GENA event subscription probe"))])),
+        ]))])
 }
-fn required(names:&[&str])->Json{Arr(names.iter().map(|name|s(name)).collect())}
-/// Each tool's own argument contract: the properties it actually reads, their
-/// types, and the arguments it refuses to run without. Validation stays in the
-/// tools themselves; the schemas exist so an autonomous caller can see what
-/// each tool needs without reading the Rust.
-fn input_schema(name:&str)->Json{
-    let (properties,required_list): (Vec<(&str,Json)>,Vec<&str>)=match name{
-        "usb_capture"=>(vec![
-            prop("path","string","Output capture file the backend writes (for example /tmp/capture.pcapng)."),
-            prop("source","string","Capture interface: a USBPcap interface (USBPcap1) or a usbmon interface (usbmon1)."),
-            prop("seconds","integer","Capture duration in seconds; must be positive."),
-            prop("backend","string","Capture backend program; default dumpcap, or a USBPcap backend when the name contains usbpcap."),
-        ],vec!["path","source","seconds"]),
-        "usb_mark"=>(vec![
-            prop("path","string","Marks JSON file appended to; created when absent."),
-            prop("action","string","Action label for the observation; required."),
-            prop("values","","Numeric observation array recorded with the mark."),
-            prop("frame","integer","USB frame the observation is anchored to."),
-            prop("timestamp","number","Seconds since the epoch; defaults to now when absent."),
-        ],vec!["path","action"]),
-        "usb_analyze"=>(vec![
-            prop("path","string","Existing USBPcap/usbmon capture file (pcap or pcapng) to decode."),
-            prop("marks","string","Optional marks JSON file or array anchoring observations to frames."),
-            prop("report","string","Optional path the markdown evidence report is written to."),
-            prop("driver","string","Optional path the standalone Rust driver source is written to."),
-        ],vec!["path"]),
-        "usb_hid"=>(vec![
-            prop("hex","string","HID report descriptor as hex."),
-            prop("path","string","Or a capture file whose transfers carry the descriptor; supply hex or path."),
-        ],vec![]),
-        "usb_driver_lookup"=>(vec![
-            prop("vid","string","USB vendor ID: four hex digits, 0x prefix allowed."),
-            prop("pid","string","USB product ID: four hex digits, 0x prefix allowed."),
-            prop("path","string","Existing driver checkout directory searched for the ID pair."),
-            prop("source_origin","string","Label recorded with each match describing where the checkout came from."),
-        ],vec!["vid","pid","path"]),
-        "usb_replay"=>(vec![
-            prop("driver_binary","string","Compiled standalone Rust driver binary generated from the capture."),
-            prop("action","string","Action label passed to the driver."),
-            prop("values","string","Values passed to the driver."),
-            prop("counter","integer","Counter byte passed to the driver."),
-            prop("transport","string","usb or fixture; inferred from vid_pid when absent."),
-            prop("vid_pid","string","VID:PID for usb transport, e.g. 1234:abcd."),
-            prop("target","string","Fixture target for fixture transport."),
-            prop("interface","integer","Interface number for usb transport."),
-            prop("expect_hex","string","Optional expected reply hex compared by the driver."),
-            prop("read_endpoint","integer","Endpoint the driver reads the reply from."),
-        ],vec!["driver_binary","action"]),
-        "inspect_web_network_capture"=>(vec![
-            prop("path","string","Existing HAR file whose requests are attributed to sending code."),
-            prop("source_root","string","Optional source root; HAR stacks and URL leads are resolved against it."),
-            prop("trace","string","Optional HTTP send-boundary events JSON (array or {events:[...]})."),
-        ],vec!["path"]),
-        "inspect_owned_software"=>(vec![
-            prop("transport","string","dump (or empty) scans a dump directory; local, adb or ssh collect live."),
-            prop("path","string","Dump directory to scan, or the output directory live collection writes into."),
-            prop("target","string","Device host for ssh transport."),
-            prop("serial","string","ADB serial; empty selects adb's default device."),
-            prop("action","string","remove, disable, quarantine or enable; executes changes derived from discoveries."),
-            prop("select","string","Narrows the change to findings whose evidence path contains this string."),
-        ],vec!["path"]),
-        "discover_device_services"=>(vec![
-            prop("target","string","Hostname, IPv4 address or IPv4 CIDR; empty runs the SSDP multicast query only."),
-            prop("ports","string","Comma-separated TCP ports or ranges, e.g. 1-1024; defaults to the well-known service list."),
-            prop("timeout_ms","integer","Per-probe timeout in milliseconds; default 400."),
-            prop("ssdp","boolean","Force the SSDP multicast query; by default it follows answered peers."),
-        ],vec![]),
-        "evaluate_device"=>(vec![
-            prop("target","string","Hostname, IPv4 address or IPv4 CIDR to evaluate."),
-            prop("ports","string","Comma-separated TCP ports or ranges to probe; defaults to the well-known service list."),
-            prop("timeout_ms","integer","Per-probe timeout in milliseconds."),
-            prop("poll_ms","integer","Gap between the two control calls used for state tracking."),
-            prop("subscribe","boolean","Set false to skip the GENA event subscription probe."),
-            prop("location","string","UPnP description URL to evaluate directly."),
-            prop("action","string","SOAP action override for control attempts."),
-            prop("path","string","Output root for the software census run on ssh and confirmed adb hooks; defaults to a temporary directory."),
-        ],vec!["target"]),
-        _=>(Vec::new(),Vec::new()),
+
+fn required(keys: &[&str]) -> Json {
+    Arr(keys.iter().map(|key| s(key)).collect())
+}
+
+fn input_schema(name: &str, shared: &Json) -> Json {
+    let (fields, mandatory): (&[&str], &[&str]) = match name {
+        "usb_mark" => (&["path", "action", "values", "frame", "timestamp"], &["path", "action"]),
+        "usb_hid" => (&["hex", "path"], &[]),
+        "usb_driver_lookup" => (&["vid", "pid", "path", "source_origin"], &["vid", "pid", "path"]),
+        "usb_analyze" => (&["path", "marks", "report", "driver"], &["path"]),
+        "inspect_web_network_capture" => (&["path", "source_root", "trace"], &["path"]),
+        _ => return shared.clone(),
     };
-    let mut schema=obj(vec![("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(properties)),("required",required(&required_list))]);
-    if name=="usb_hid"{
-        if let Json::Obj(fields)=&mut schema{fields.insert("anyOf".into(),Arr(vec![obj(vec![("required",required(&["hex"]))]),obj(vec![("required",required(&["path"]))])]));}
+    let properties = get(shared, "properties");
+    let selected = fields.iter().map(|&key| {
+        let property = match (name, key) {
+            ("usb_driver_lookup", "path") => obj(vec![("type", s("string")), ("description", s("Existing driver checkout directory"))]),
+            ("usb_mark", "values") => obj(vec![("type", s("array")), ("items", obj(vec![("type", s("number"))]))]),
+            _ => get(properties, key).clone(),
+        };
+        (key, property)
+    }).collect();
+    let mut schema = vec![
+        ("type", s("object")),
+        ("additionalProperties", Bool(true)),
+        ("properties", obj(selected)),
+        ("required", required(mandatory)),
+    ];
+    if name == "usb_hid" {
+        schema.push(("anyOf", Arr(vec![
+            obj(vec![("required", required(&["hex"]))]),
+            obj(vec![("required", required(&["path"]))]),
+        ])));
     }
-    schema
+    obj(schema)
 }
+
 pub fn definitions() -> Vec<Json> {
-    TOOLS.iter().map(|(name,description)|obj(vec![("name",s(name)),("description",s(description)),("inputSchema",input_schema(name))])).collect()
+    let shared = shared_schema();
+    TOOLS.iter().map(|(name, description)| obj(vec![
+        ("name", s(name)), ("description", s(description)), ("inputSchema", input_schema(name, &shared)),
+    ])).collect()
 }
 pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
     Some(match name {
