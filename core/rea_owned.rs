@@ -21,11 +21,11 @@ pub fn digest(b: &[u8]) -> String { super::self_build::sha256(b) }
 pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut pending=vec![root.to_path_buf()]; let mut out=Vec::new();
     while let Some(p)=pending.pop() {
-        let m=std::fs::symlink_metadata(&p).map_err(|e|e.to_string())?;
+        let m=std::fs::symlink_metadata(&p).map_err(|e|format!("{}: {e}",p.display()))?;
         if m.file_type().is_symlink() { continue; }
         if m.is_dir() {
-            for entry in std::fs::read_dir(&p).map_err(|e|e.to_string())? {
-                let entry=entry.map_err(|e|e.to_string())?;
+            for entry in std::fs::read_dir(&p).map_err(|e|format!("{}: {e}",p.display()))? {
+                let entry=entry.map_err(|e|format!("{}: {e}",p.display()))?;
                 if matches!(entry.file_name().to_str(),Some(".git"|"node_modules"|"target")) { continue; }
                 pending.push(entry.path());
             }
