@@ -38,6 +38,14 @@ public final class PackageInstall {
     }
 
     static int install(Context context, InputStream apk, String packageName, String chat) throws Exception {
+        return install(context, apk, packageName, chat, false);
+    }
+
+    static int selfUpdate(com.local.client.Activity activity,InputStream apk) throws Exception {
+        return install(activity,apk,activity.getPackageName(),"@self-update",true);
+    }
+
+    private static int install(Context context,InputStream apk,String packageName,String chat,boolean selfUpdate) throws Exception {
         if (context == null || apk == null) {
             throw new IllegalArgumentException("An activity and APK stream are required");
         }
@@ -48,6 +56,9 @@ public final class PackageInstall {
         PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         if (packageName != null && packageName.length() > 0) {
             params.setAppPackageName(packageName);
+        }
+        if (selfUpdate && Build.VERSION.SDK_INT >= 31) {
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
         }
         int sessionId = installer.createSession(params);
         try {
@@ -102,8 +113,12 @@ public final class PackageInstall {
         for (String result : sessions.getAll().keySet()) {
             if (!result.startsWith(RESULT_PREFIX)) continue;
             String key = result.substring(RESULT_PREFIX.length());
-            activity.apkInstallResult(sessions.getString(key, ""), sessions.getString(result, ""),
-                sessions.getBoolean(key + ".failed", false));
+            if ("@self-update".equals(sessions.getString(key,""))) {
+                activity.getSharedPreferences("release-updates",0).edit().putString("status",sessions.getString(result,"")).apply();
+            } else {
+                activity.apkInstallResult(sessions.getString(key, ""), sessions.getString(result, ""),
+                    sessions.getBoolean(key + ".failed", false));
+            }
             forget(activity, Integer.parseInt(key));
         }
         // A confirmation may have reached the receiver before the activity was

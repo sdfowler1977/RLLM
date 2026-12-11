@@ -71,9 +71,27 @@ pub struct Scene {
     pub view: Option<[i32; 4]>,
     pub content: i32,
     pub scroll: i32,
+    pub thumb_travel: Option<i32>,
     pub modal_span: i32,
     pub page_size: usize,
     pub primary: String,
+}
+
+impl Scene {
+    pub fn chat_offset(&self, action: &str, line: i32) -> Option<i32> {
+        self.thumb_travel?;
+        let page = (self.view?[3] - line).max(line);
+        let delta = match action {
+            "scroll:up" => -line, "scroll:down" => line, "scroll:prev" => -page,
+            "scroll:next" => page, "scroll:first" => -self.content, "scroll:last" => self.content, _ => return None,
+        };
+        Some(self.scroll.saturating_add(delta).clamp(0,self.content))
+    }
+    pub fn drag_offset(&self, initial: i32, delta: i32) -> Option<i32> {
+        let travel = self.thumb_travel?;
+        if travel <= 0 { return None; }
+        Some((i64::from(initial) + i64::from(delta)*i64::from(self.content)/i64::from(travel)).clamp(0,i64::from(self.content)) as i32)
+    }
 }
 
 pub struct View<'a> {
@@ -800,7 +818,7 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
         return;
     }
     let pad = pen.d(14);
-    let wide = cw - pen.d(10);
+    let wide = (cw - pen.d(28)).max(1);
     let inner = wide - pad * 2;
     let role = pen.ruler.line(LABEL);
     let small = pen.ruler.line(SMALL);
@@ -877,7 +895,26 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
         y += pen.d(44) + gap;
     }
     pen.clip(None);
-    thumb(pen, window, total, scroll);
+    if span > 0 {
+        let edge = pen.d(22).min(window[3] / 3);
+        let x = window[0] + window[2] - edge;
+        let top = window[1] + edge;
+        let track = window[3] - 2 * edge;
+        let size = ((i64::from(track) * i64::from(window[3]) / i64::from(total)) as i32).clamp(edge.min(track), track);
+        let travel = track - size;
+        let offset = (i64::from(travel) * i64::from(scroll) / i64::from(span)) as i32;
+        for (y, glyph, action) in [(window[1],"↑","scroll:up"), (top+track,"↓","scroll:down")] {
+            let arrow=[x,y,edge,edge];
+            pen.hit(arrow,action,4,true);
+            pen.text(arrow,BUTTON,pal.ink,glyph,CENTER);
+        }
+        pen.fill([x,top,edge,track], 5, pal.field);
+        pen.hit([x,top,edge,offset], "scroll:prev", 0, true);
+        pen.hit([x,top+offset+size,edge,travel-offset], "scroll:next", 0, true);
+        pen.fill([x+pen.d(3),top+offset,(edge-pen.d(6)).max(1),size], 5, pal.muted);
+        pen.hit([x,top+offset,edge,size], "scroll:thumb", 5, false);
+        scene.thumb_travel = Some(travel);
+    }
     if scroll < span - pen.d(4) {
         let area = [cx + wide - pen.d(104), window[1] + window[3] - pen.d(48), pen.d(96), pen.d(38)];
         pen.fill(area, 10, pal.raised);

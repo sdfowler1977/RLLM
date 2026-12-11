@@ -1,0 +1,4 @@
+<resources>
+    <string name="direct_control_name">RLLM on-device phone control</string>
+    <string name="direct_control_description">Lets RLLM read the current screen, take screenshots, and perform taps and typing for phone tasks you request. Works on this phone without a network or debugging connection.</string>
+</resources>

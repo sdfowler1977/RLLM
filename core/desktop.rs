@@ -3684,6 +3684,10 @@ fn advance(state: &mut Json, root: &str, action: &str, inputs: Json) -> Result<J
 fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown: &mut dyn FnMut(&Json)) -> Result<Json> {
     let mut action = action.to_string();
     let mut inputs = inputs;
+    if matches!(action.as_str(),"settings"|"config"){
+        if inputs==Null{inputs=obj(vec![]);}
+        if let Obj(fields)=&mut inputs{fields.insert("release_update_status".into(),s(&desktop_update::status()));}
+    }
     let mut provider_bytes = None::<Vec<u8>>;
     for _ in 0..EFFECT_HOPS {
         let mut reply = if let Some(bytes) = provider_bytes.take() {
@@ -3696,6 +3700,9 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
         let Obj(fields) = &mut reply else { return Err("Invalid application reply".into()); };
         *state = fields.remove("state").ok_or("Missing state")?;
         let effect = fields.remove("effect").ok_or("Missing effect")?;
+        if action=="toggle_auto_updates" {
+            desktop_update::enabled(boolean(state,"auto_updates"));
+        }
         if effect == Null {
             // Connection submenus and editable model choices come from the
             // shared core UI, exactly as on Android. Preserve their presentation
@@ -3872,7 +3879,7 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
                 return Ok(reply.get("ui")?.clone());
             }
             "document" if picker() => {
-                let (next, callback) = attachment(get(&effect, "document_ticket"));
+                let (next, callback) = attachment(root, get(&effect, "document_ticket"));
                 action = next.into();
                 inputs = callback;
             }
@@ -7015,10 +7022,8 @@ fn export_clear(ticket: &str) -> Result<()> {
         Err(error) => Err(error),
     }
 }
-/// The file the person attaches, as the action and inputs the core expects:
-/// a PNG or JPEG becomes an image attachment, anything else must be UTF-8 text
-/// and is added to the draft. Limits match the phone: 2 MiB read, 1 MiB text.
-fn attachment(ticket: &Json) -> (&'static str, Json) {
+/// Prepare the selected file for the same conversation callback used on Android.
+fn attachment(root: &str, ticket: &Json) -> (&'static str, Json) {
     let failed = |error: String| ("document_failure", obj(vec![("document_ticket", ticket.clone()), ("error", s(&error))]));
     let path = match choose_file("Attach image or file", Files::Attachment) {
         Ok(Some(path)) => path,
@@ -7030,10 +7035,10 @@ fn attachment(ticket: &Json) -> (&'static str, Json) {
         Ok(_) => return failed("Select a file, not a folder".into()),
         Err(error) => return failed(format!("The file could not be opened: {error}")),
     };
-    if size > 2 * 1024 * 1024 {
-        return failed("The selected file exceeds 2 MiB".into());
+    if size > file_attachment::FILE_LIMIT as u64 {
+        return failed("The selected file exceeds 32 MiB".into());
     }
-    let bytes = match read_path_limited(Path::new(&path), 2 * 1024 * 1024) {
+    let bytes = match read_path_limited(Path::new(&path), file_attachment::FILE_LIMIT as u64) {
         Ok(bytes) => bytes,
         Err(error) => return failed(error),
     };
@@ -7055,17 +7060,30 @@ fn attachment(ticket: &Json) -> (&'static str, Json) {
             ]),
         );
     }
-    let lower = name.to_lowercase();
-    if [".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".avif", ".ico"].iter().any(|ending| lower.ends_with(ending)) {
-        return failed("Select a PNG or JPEG image".into());
-    }
-    if bytes.len() > 1024 * 1024 {
-        return failed("Text document exceeds 1 MiB".into());
-    }
-    match String::from_utf8(bytes) {
-        Ok(content) if !content.contains('\0') => ("document_result", obj(vec![("document_ticket", ticket.clone()), ("content", s(&content))])),
-        _ => failed("Select a PNG/JPEG image or UTF-8 text document".into()),
-    }
+    let content = match file_attachment::inline(&bytes) {
+        Some(text) => text.to_owned(),
+        None => {
+            let extension = Path::new(&name).extension().and_then(|s| s.to_str())
+                .filter(|s| s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or("bin");
+            let suffix = match state_crypto::random_bytes(12) {
+                Ok(bytes) => bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                Err(error) => return failed(error),
+            };
+            let stored = format!("rllm-attachment-{suffix}.{extension}");
+            let destination = Path::new(root).join(&stored);
+            let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&destination) {
+                Ok(file) => file,
+                Err(error) => return failed(format!("Could not stage attachment: {error}")),
+            };
+            if let Err(error) = std::io::Write::write_all(&mut file, &bytes).and_then(|_| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(destination);
+                return failed(format!("Could not save the complete attachment: {error}"));
+            }
+            file_attachment::preview(&name, &stored, &bytes, "")
+        }
+    };
+    ("document_result", obj(vec![("document_ticket", ticket.clone()), ("content", s(&content))]))
 }
 
 fn prove(root: &str, tool: &str, args: Json) -> Result<String> {
@@ -7491,6 +7509,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         return window::open(root, move |root| {
             let vault = desktop_vault(state_path, &key_path)?;
             let state = vault.load()?.unwrap_or(Null);
+            if boolean(&state,"auto_updates") { desktop_update::opening(); }
             // Show the resume surface without settling network or cleanup effects.
             let reply = core_event(&state, root, "resume", &Null)?;
             Ok((reply.get("state")?.clone(), reply.get("ui")?.clone(), vault))
@@ -8313,3 +8332,5 @@ mod window;
 #[cfg(windows)]
 mod secure;
 mod tls_client;
+mod release_https;
+mod desktop_update;
