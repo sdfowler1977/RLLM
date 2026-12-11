@@ -1745,6 +1745,9 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
                     invalidate(app.frame);
                 }
             });
+            if wparam==4 && super::task_host::session::waiting() && with_app(|app|!app.busy).unwrap_or(false) {
+                launch("__linked".into());
+            }
             if wparam == 3 {
                 let fire = with_app(|app| !app.busy && super::application::routines::due(&app.state)).unwrap_or(false);
                 if fire {
@@ -2486,6 +2489,7 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
                     SetWindowTextW(frame, title.as_ptr());
                     SetFocus(draft);
                     SetTimer(frame, 3, 15000, 0);
+                    SetTimer(frame, 4, 180, 0);
                 }
                 invalidate(frame);
             }

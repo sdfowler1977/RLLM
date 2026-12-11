@@ -731,6 +731,7 @@ fn ondevice_capability_fields(provider:&str)->Vec<Json>{
         field_ui("note","Note",&record.note,"readonly"),
     ]
 }
+pub(crate) fn linked_ui(st:&Json)->Json {ui(st)}
 fn ui(st: &Json) -> Json {
     let page = text(st, "page");
     let current = chat(st);
@@ -875,7 +876,7 @@ fn ui(st: &Json) -> Json {
  "drive"=>{let d=get(st,"drive");let header=text(d,"auth_header");let prefix=if get(d,"auth_prefix")==&Null{"Bearer".to_string()}else{text(d,"auth_prefix")};modal("Network drive connection",vec![field_ui("url","WebDAV folder URL, port and share path",&text(d,"url"),"uri"),field_ui("tls_name","Certificate DNS hostname",&text(d,"tls_name"),"text"),field_ui("user","Username",&text(d,"user"),"text"),field_ui("password","Password",&text(d,"password"),"secret"),field_ui("key","Access key/token (optional; overrides username/password)",&text(d,"key"),"secret"),field_ui("auth_header","Key/token header name",if header.is_empty(){"Authorization"}else{&header},"text"),field_ui("auth_prefix","Header value prefix (empty sends the raw key)",&prefix,"text"),field_ui("auth_status","Current saved method",&if boolean(d,"oauth_enabled"){network::storage_authorization(d).map(|_|"Storage authorization active; manual credentials retained".to_string()).unwrap_or_else(|e|e)}else if !text(d,"key").is_empty(){"Key/token header active; username/password retained".into()}else if !text(d,"user").is_empty(){"Username/password credentials active".into()}else{"No network credentials configured".into()},"readonly"),field_ui("plain","Allow HTTP on this LAN or VPN",if boolean(d,"plain"){"true"}else{"false"},"check"),field_ui("access","Allow network storage access",if workspace::allowed(st,"network"){"true"}else{"false"},"check")],vec![button("Save network connection","drive_save"),button("Connection authorization","storage_oauth_settings")])},
  "remote_save_review"=>{let r=get(st,"remote_save");modal("Pending remote save",vec![field_ui("target","Destination",&endpoint_summary(&text(r,"target")),"readonly"),field_ui("phase","Verification state",&text(r,"phase"),"readonly"),field_ui("warning","Status","Not reported as saved until an exact GET readback matches the encrypted pending snapshot.","readonly")],vec![button("Verify existing destination","remote_save_verify"),button("Retry save (verify before creating)","remote_save_retry"),button("Discard pending snapshot","remote_save_discard")])},
  "resources"=>{let r=get(st,"resources");let percent=text(r,"percent");modal("Resources and mode",vec![field_ui("performance","Performance mode",if boolean(r,"performance"){"true"}else{"false"},"check"),field_ui("percent","Performance memory limit: 50–95% of measured heap",if percent.is_empty(){"75"}else{&percent},"text"),field_ui("local","Pause remote model requests (keep file tools available)",if text(st,"capability_mode")=="local"{"true"}else{"false"},"check"),field_ui("fallback","Use next compatible profile if connection fails before sending",if boolean(r,"fallback"){"true"}else{"false"},"check"),field_ui("measurement","Current policy",&get(st,"policy").string(),"readonly")],vec![button("Apply and stop gateway","resources_save")])},
- "link_home"|"link_share"|"link_codes"|"link_add"|"link_view"=>task_link::dialog(st),
+ "link_home"|"link_share"|"link_codes"|"link_add"|"link_view"|"link_settings"=>task_link::dialog(st),
  "gateway"=>{let g=get(st,"gateway");modal("Device API gateway",vec![field_ui("listen","Listen address: 127.0.0.1 or 0.0.0.0",&text(g,"listen"),"text"),field_ui("port","TCP port",&text(g,"port"),"text"),field_ui("token","Client bearer token",&text(g,"token"),"secret"),field_ui("lan","Allow unencrypted traffic from LAN clients",if boolean(g,"lan"){"true"}else{"false"},"check"),field_ui("a2a","Enable read-only A2A for this workspace (127.0.0.1 only)",if boolean(g,"a2a"){"true"}else{"false"},"check"),field_ui("workspace","A2A scope: the currently selected workspace; inspect and compare only",&text(st,"approval_root"),"readonly"),field_ui("status","Current service status",&text(st,"gateway_status"),"readonly")],vec![button("Start gateway","gateway_start"),button("Stop gateway","gateway_stop")])},
  "instructions"=>modal("Agent instructions",vec![field_ui("instructions","Instructions included with each request",&text(st,"instructions"),"multiline")],vec![button("Save instructions","instructions_save")]),
  "phone_update_editor"=>modal("Device text update",vec![field_ui("path","Existing path relative to selected device folder",&text(edit,"path"),"text"),field_ui("content","Replacement UTF-8 text",&text(edit,"content"),"multiline")],vec![button("Load existing device text","phone_update_load"),button("Review device revision and update","phone_update_review")]),
@@ -1041,6 +1042,10 @@ fn capture(st: &mut Json, inputs: &Json) {
             }
         }
         put(st, "edit", edit)
+    } else if matches!(dialog.as_str(),"link_view"|"link_settings") {
+        for key in ["link_message","voice_silence_ms","voice_threshold","voice_max_seconds"]{
+            if let Str(v)|Num(v)=get(inputs,key){put(st,&format!("linked_{key}"),s(v));}
+        }
     } else if matches!(dialog.as_str(),"link_add"|"link_share") {
         let mut form=if text(st,"form_dialog")==dialog {get(st,"form_inputs").clone()} else {obj(vec![])};
         let keys=if dialog=="link_add" {["link_name","link_code"]} else {["tail","lan_ip"]};
@@ -1379,6 +1384,7 @@ fn adopt_loaded_model(st: &mut Json, error: &str) -> Result<Option<Json>> {
     Ok(Some(model_request_at(st, index, true)?))
 }
 fn model_effect_at(st: &mut Json, index: usize) -> Result<Json> {
+    task_link::steer(st)?;
     if boolean(st, "agent_running") && get(st, "pending") == &Null {
         let owner = proposal_batch_owner(st);
         let mut batches = array(st, "proposal_batches");

@@ -2352,6 +2352,9 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
             break;
         }
         let now = Instant::now();
+        if !app.busy && super::task_host::session::waiting() {
+            launch(&mut app,"__linked".into());
+        }
         if app.busy && now >= app.tick_at {
             app.tick_at = now + Duration::from_millis(40);
             app.tick += 1;

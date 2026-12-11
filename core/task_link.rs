@@ -30,7 +30,7 @@ pub(crate) fn seal(data: &Json, key: &[u8; 32]) -> Result<String> {
 }
 
 pub(crate) fn open(data: &str, key: &[u8; 32]) -> Result<Json> {
-    if data.len() > 4096 {
+    if data.len() > 196608 {
         return Err("Invalid linked message".into());
     }
     let bytes = crate::state_crypto::open(&network::unbase64(data)?, key)?;
@@ -86,7 +86,7 @@ pub(super) fn dialog(st: &Json) -> Json {
             }
         }
         "link_codes" => {
-            let mut fields=vec![field_ui("link_help","Copy a code to your device","Anyone with a code and network access can control the active task. Keep it private.","readonly")];
+            let mut fields=vec![field_ui("link_help","Copy a code to your device","A linked device can read chats, send instructions, approve actions and change voice preferences. Keep codes private.","readonly")];
             for (field, label) in [("tail", "Tailscale code"), ("lan_ip", "LAN code")] {
                 let ip = text(host, field);
                 if !ip.is_empty() {
@@ -117,29 +117,140 @@ pub(super) fn dialog(st: &Json) -> Json {
             ],
             vec![button("Connect", "link_connect")],
         ),
+        "link_settings" => {
+            let mut fields = Vec::new();
+            for (i, (key, label)) in VOICE.iter().enumerate() {
+                let value = text(st, &format!("linked_{key}"));
+                let fallback = array(get(st, "link_info"), "voice")
+                    .get(i)
+                    .and_then(|v| v.text().ok())
+                    .unwrap_or("")
+                    .to_string();
+                fields.push(field_ui(
+                    key,
+                    label,
+                    if value.is_empty() { &fallback } else { &value },
+                    "number",
+                ));
+            }
+            modal(
+                "Desktop voice settings",
+                fields,
+                vec![
+                    button("Save on desktop", "link_settings_save"),
+                    button("Back", "link_back"),
+                ],
+            )
+        }
         "link_view" => {
             let name = text(get(st, "link_peer"), "name");
             let info = get(st, "link_info");
+            let state = text(info, "state");
+            let live = matches!(state.as_str(), "Running" | "Paused" | "Pausing");
+            let session = boolean(info, "session");
+            let history = text(st, "link_panel") == "history";
+            let viewing = !text(st, "link_chat").is_empty();
+            let queued = boolean(info, "queued");
+            let approval = text(info, "approval");
+            let report = format!("{}\n{}", text(st, "link_report"), text(info, "note"));
+            let mut fields = vec![field_ui(
+                "link_report",
+                "Desktop task",
+                report.trim(),
+                "readonly",
+            )];
             let mut buttons = vec![button("Refresh", "link_refresh")];
-            match text(info, "state").as_str() {
-                "Running" => buttons.push(button("Pause after step", "link_pause")),
-                "Paused" | "Pausing" => buttons.push(button("Resume", "link_resume")),
-                _ => {}
+            if session {
+                if history {
+                    for (i, c) in array(info, "list").iter().enumerate() {
+                        buttons.push(button(&text(c, "title"), &format!("link_read:{i}")));
+                    }
+                } else {
+                    let title = text(info, "title");
+                    let transcript = text(info, "transcript");
+                    if !transcript.is_empty() {
+                        fields.push(field_ui(
+                            "link_log",
+                            if title.is_empty() {
+                                "Conversation"
+                            } else {
+                                &title
+                            },
+                            &transcript,
+                            "readonly",
+                        ));
+                    }
+                    if viewing {
+                        if !live && !queued && approval.is_empty() {
+                            buttons.push(button("Continue on desktop", "link_open"));
+                        }
+                    } else if !approval.is_empty() {
+                        fields.push(field_ui(
+                            "link_review",
+                            "Desktop approval",
+                            &approval,
+                            "readonly",
+                        ));
+                        if !queued {
+                            if get(info, "review_older") != &Null {
+                                buttons.push(button("Earlier details", "link_review_older"));
+                            }
+                            if get(info, "review_newer") != &Null {
+                                buttons.push(button("Later details", "link_review_newer"));
+                            }
+                            buttons.push(button("Approve once", "link_approve"));
+                            buttons.push(button("Reject", "link_reject"));
+                        }
+                    } else if !queued && state != "Cancelling" {
+                        fields.push(field_ui(
+                            "link_message",
+                            if live {
+                                "Additional instructions"
+                            } else {
+                                "Message the main agent"
+                            },
+                            &text(st, "linked_link_message"),
+                            "multiline",
+                        ));
+                        buttons.push(button(
+                            if live {
+                                "Send instructions"
+                            } else {
+                                "Send message"
+                            },
+                            "link_send",
+                        ));
+                        if !live {
+                            buttons.push(button("Start new task", "link_new"));
+                        }
+                    }
+                }
+                if get(info, "older") != &Null {
+                    buttons.push(button("Older", "link_older"));
+                }
+                if get(info, "newer") != &Null {
+                    buttons.push(button("Newer", "link_newer"));
+                }
+                if history || viewing {
+                    buttons.push(button("Active chat", "link_back"));
+                }
+                if !history {
+                    buttons.push(button("Chat history", "link_history"));
+                }
             }
-            if buttons.len() > 1 {
+            if !history && !viewing && live {
+                buttons.push(if state == "Running" {
+                    button("Pause after step", "link_pause")
+                } else {
+                    button("Resume", "link_resume")
+                });
                 buttons.push(button("Cancel task", "link_cancel"));
             }
+            if session && !live && !queued && approval.is_empty() && !history && !viewing {
+                buttons.push(button("Voice settings", "link_preferences"));
+            }
             buttons.push(button("Forget desktop", "link_forget"));
-            modal(
-                &name,
-                vec![field_ui(
-                    "link_report",
-                    "Desktop task",
-                    &text(st, "link_report"),
-                    "readonly",
-                )],
-                buttons,
-            )
+            modal(&name, fields, buttons)
         }
         _ => {
             let mut buttons = hosts(st)
@@ -156,17 +267,105 @@ pub(super) fn dialog(st: &Json) -> Json {
     }
 }
 
+pub(crate) fn remember_draft(st: &mut Json, draft: &str) {
+    let mut current = chat(st);
+    if current != Null {
+        put(&mut current, "draft", s(draft));
+        replace_chat(st, current);
+    }
+}
+
+const VOICE: [(&str, &str); 3] = [
+    (
+        "voice_silence_ms",
+        "Pause before sending speech (300–3000 ms)",
+    ),
+    (
+        "voice_threshold",
+        "Microphone sensitivity threshold (100–5000)",
+    ),
+    ("voice_max_seconds", "Maximum utterance (5–30 seconds)"),
+];
+
+pub(crate) fn voice_values(state: &Json) -> [String; 3] {
+    let cfg = voice::settings(state);
+    VOICE.map(|(key, _)| number(&cfg, &key[6..]).to_string())
+}
+
+pub(crate) fn voice_inputs(req: &Json) -> Result<Json> {
+    let mut inputs = obj(vec![]);
+    for (key, _) in VOICE {
+        let value = field(req, key)?;
+        value.parse::<usize>().map_err(|_| "Use whole numbers")?;
+        put(&mut inputs, key, s(value));
+    }
+    Ok(inputs)
+}
+
+pub(super) fn steer(st: &mut Json) -> Result<()> {
+    let msg = text(st, "linked_instructions");
+    if msg.is_empty() || !array(st, "delegation_stack").is_empty() || get(st, "pending") != &Null {
+        return Ok(());
+    }
+    append(st, "user", &msg)?;
+    if get(st, "task_run") != &Null {
+        let mut run = get(st, "task_run").clone();
+        let task = format!(
+            "{}\nAdditional user instructions:\n{msg}",
+            text(&run, "task")
+        );
+        put(&mut run, "task", s(&task));
+        put(st, "task_run", run);
+    }
+    put(st, "linked_instructions", Null);
+    Ok(())
+}
+
+fn reset_view(st: &mut Json) {
+    for key in [
+        "link_panel",
+        "link_chat",
+        "link_offset",
+        "link_review_offset",
+    ] {
+        put(st, key, Null);
+    }
+}
+
 fn request(st: &mut Json, command: &str) -> Result<Json> {
     let peer = get(st, "link_peer");
     let ip = address(&text(peer, "ip"))?;
     let key = key(&text(peer, "key"))?;
     let id = network::b64(&crate::state_crypto::random_bytes(16)?);
     let rev = text(get(st, "link_info"), "revision");
-    let payload = obj(vec![
+    let mut payload = obj(vec![
         ("request", s(&id)),
         ("command", s(command)),
         ("revision", s(&rev)),
     ]);
+    put(&mut payload, "session", Bool(true));
+    put(&mut payload, "view", s(&text(st, "link_panel")));
+    put(&mut payload, "chat", s(&text(st, "link_chat")));
+    put(&mut payload, "offset", get(st, "link_offset").clone());
+    put(
+        &mut payload,
+        "review_offset",
+        get(st, "link_review_offset").clone(),
+    );
+    if matches!(command, "send" | "new") {
+        let message = text(st, "linked_link_message");
+        if message.trim().is_empty() || message.len() > 16384 {
+            return Err("Enter a message of up to 16 KiB".into());
+        }
+        put(&mut payload, "message", s(&message));
+    }
+    if command == "settings" {
+        for (key, _) in VOICE {
+            put(&mut payload, key, s(&text(st, &format!("linked_{key}"))));
+        }
+        voice_inputs(&payload)?;
+    }
+    put(st, "link_command", s(command));
     let body = seal(&payload, &key)?;
     let mut effect = network::wire(
         &format!("http://{ip}:{PORT}{PATH}"),
@@ -206,6 +405,15 @@ pub(super) fn callback(st: &mut Json, inputs: &Json) {
     })();
     match response {
         Ok(info) => {
+            if boolean(&info, "accepted") {
+                match text(st, "link_command").as_str() {
+                    "send" | "new" => put(st, "linked_link_message", Null),
+                    "open" => reset_view(st),
+                    _ => {}
+                }
+                put(st, "link_offset", Null);
+                put(st, "link_review_offset", Null);
+            }
             put(st, "link_report", s(&text(&info, "report")));
             put(st, "link_info", info);
         }
@@ -282,10 +490,51 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             list.retain(|h| text(h, "ip") != ip);
             list.push(peer.clone());
             put(st, "linked_hosts", Arr(list));
+            reset_view(st);
+            put(st, "linked_link_message", Null);
             put(st, "link_peer", peer);
             return request(st, "status");
         }
+        "link_send" | "link_new" | "link_open" | "link_approve" | "link_reject" => {
+            return request(st, &action[5..])
+        }
+        "link_preferences" => {
+            for (key, _) in VOICE {
+                put(st, &format!("linked_{key}"), Null);
+            }
+            put(st, "dialog", s("link_settings"));
+        }
+        "link_settings_save" => return request(st, "settings"),
+        "link_history" | "link_back" => {
+            reset_view(st);
+            if action == "link_history" {
+                put(st, "link_panel", s("history"));
+            }
+            return request(st, "status");
+        }
+        "link_review_older" | "link_review_newer" => {
+            let offset = get(get(st, "link_info"), &action[5..]).clone();
+            put(st, "link_review_offset", offset);
+            return request(st, "status");
+        }
+        "link_older" | "link_newer" => {
+            let offset = get(get(st, "link_info"), &action[5..]).clone();
+            put(st, "link_offset", offset);
+            return request(st, "status");
+        }
+        _ if action.starts_with("link_read:") => {
+            let i = action[10..]
+                .parse::<usize>()
+                .map_err(|_| "Invalid conversation")?;
+            let list = array(get(st, "link_info"), "list");
+            let id = text(list.get(i).ok_or("Refresh chat history")?, "id");
+            reset_view(st);
+            put(st, "link_chat", s(&id));
+            return request(st, "status");
+        }
         "link_forget" => {
+            reset_view(st);
+            put(st, "linked_link_message", Null);
             let mut list = hosts(st);
             list.retain(|p| p != get(st, "link_peer"));
             put(st, "linked_hosts", Arr(list));
@@ -308,6 +557,8 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
                 .parse::<usize>()
                 .map_err(|_| "Invalid desktop")?;
             let peer = hosts(st).get(i).cloned().ok_or("Desktop no longer saved")?;
+            reset_view(st);
+            put(st, "linked_link_message", Null);
             put(st, "link_peer", peer);
             return request(st, "status");
         }
@@ -328,7 +579,10 @@ mod tests {
         ] {
             let mut st = obj(vec![("dialog", s(dialog))]);
             capture(&mut st, &obj(vec![(first, s("one"))]));
-            capture(&mut st, &obj(vec![(second, s("two")), ("data", s("ignored"))]));
+            capture(
+                &mut st,
+                &obj(vec![(second, s("two")), ("data", s("ignored"))]),
+            );
             let form = get(&st, "form_inputs");
             assert_eq!(text(form, first), "one");
             assert_eq!(text(form, second), "two");
