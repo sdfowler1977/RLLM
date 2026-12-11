@@ -54,9 +54,16 @@ fn background() {
         }
     });
 }
-pub fn opening() {
-    ENABLED.store(true, Ordering::Release);
+pub fn opening(enabled: bool) {
     let dir = directory();
+    if dir.is_dir() {
+        let c = cache(&dir);
+        if let Ok(_lock) = c.lock() {
+            if let Err(e) = c.clean() { report(&dir, &format!("Update cleanup: {e}")); }
+        }
+    }
+    if !enabled { return; }
+    ENABLED.store(true, Ordering::Release);
     let c = cache(&dir);
     if let Ok(_lock) = c.lock() {
         match c.ready() {

@@ -1,0 +1,46 @@
+//! Exercise the update cache with synthetic release feeds and private temporary files.
+#![allow(dead_code, unused_imports)]
+include!("../core/lib.rs");
+
+fn main() {
+    use release_update::{Cache, FEED};
+    use std::{fs, path::Path, time::{SystemTime, UNIX_EPOCH}};
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("rllm-update-test-{}-{stamp}", std::process::id()));
+    for (os, prefix, first, second) in [
+        ("android", "Android-Lab", "RLLM-Lab-100.apk", "RLLM-Lab-101.apk"),
+        ("windows", "Windows-Desktop", "RLLM-Setup-x64.exe", "RLLM-Setup-x64.exe"),
+        ("linux", "Linux-Desktop", "RLLM-Desktop-linux-x86_64", "RLLM-Desktop-linux-x86_64"),
+    ] {
+        let directory = root.join(os);
+        let c = Cache { directory: &directory, os, arch: "x86_64", floor: "", version: 99 };
+        let _lock = c.lock().unwrap();
+        let stage = |name: &str, stamp: &str, payload: &[u8]| {
+            let digest = rea_owned::digest(payload);
+            let feed = format!(r#"[{{"draft":false,"prerelease":false,"tag_name":"RLLM__{prefix}__{stamp}","assets":[{{"name":"{name}","size":{},"digest":"sha256:{digest}"}}]}}]"#, payload.len());
+            c.stage(|url, _, sink| sink.write_all(if url == FEED { feed.as_bytes() } else { payload }).map_err(|e| e.to_string())).unwrap();
+            c.ready().unwrap().unwrap()
+        };
+        let user_file = directory.join(first);
+        fs::write(&user_file, b"keep unrelated file").unwrap();
+        let (old, old_release) = stage(first, "2026-12-01__00-00-00Z", b"first payload");
+        c.accepted(&old_release).unwrap();
+        c.clean().unwrap();
+        assert!(old.is_file(), "installation was only offered");
+        let (next, next_release) = stage(second, "2026-12-02__00-00-00Z", b"second payload");
+        assert!(!old.exists() && next.is_file());
+        c.accepted(&next_release).unwrap();
+        fs::write(directory.join("download.part"), b"incomplete").unwrap();
+        let installed = Cache { version: 101, floor: "2026-12-02__00-00-00Z", ..c };
+        installed.clean().unwrap();
+        assert!(!next.exists() && !directory.join("ready.json").exists());
+        assert!(!directory.join("download.part").exists() && user_file.is_file());
+        installed.clean().unwrap();
+    }
+    let absent = root.join("missing-local-evidence");
+    assert!(rea_owned::files(&absent).unwrap_err().contains(absent.to_str().unwrap()));
+    let mut state = obj(vec![]);
+    assert!(rea_investigation::prepare(&mut state, "What time is it?").unwrap().is_none());
+    fs::remove_dir_all(root).unwrap();
+    println!("Android, Windows and Linux cache cleanup, local walk diagnostic, and ordinary request verified");
+}

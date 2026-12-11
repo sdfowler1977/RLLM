@@ -195,8 +195,48 @@ impl Cache<'_> {
         Ok(Some((path, asset)))
     }
     pub fn accepted(&self, asset: &Release) -> Result<()> {
-        fs::write(self.directory.join("offered"), &asset.digest).map_err(io)?;
-        fs::remove_file(self.record()).map_err(io)
+        // Launching an installer does not prove installation. Keep the ready
+        // record until the running version confirms that it was replaced.
+        fs::write(self.directory.join("offered"), &asset.digest).map_err(io)
+    }
+    /// Called with update.lock held. Only inspect direct children of our private cache.
+    pub fn clean(&self) -> Result<()> {
+        let keep = match fs::read_to_string(self.record()) {
+            Ok(record) => {
+                let asset = Release::from_json(&super::parse(&record)?).ok_or("Unreadable update record")?;
+                if !asset.eligible(self.os, self.arch, "", 0) {
+                    return Err("Unrecognized staged update".into());
+                }
+                if self.floor == "unstamped" || asset.eligible(self.os, self.arch, self.floor, self.version) {
+                    Some(self.payload(&asset))
+                } else {
+                    fs::remove_file(self.record()).map_err(io)?;
+                    None
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io(e)),
+        };
+        for entry in fs::read_dir(self.directory).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            if Some(&entry.path()) == keep.as_ref() || !entry.file_type().map_err(io)?.is_file() { continue; }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let owned = name.split_once('-').is_some_and(|(digest, file)| {
+                digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())
+                    && match self.os {
+                        "windows" => matches!(file, "RLLM-Setup.exe" | "RLLM-Setup-x64.exe"),
+                        "linux" => matches!(file, "RLLM-Desktop-linux-x86_64" | "RLLM-Desktop-linux-aarch64"),
+                        "android" => file.strip_prefix("RLLM-Lab-").and_then(|v| v.strip_suffix(".apk"))
+                            .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())),
+                        _ => false,
+                    }
+            });
+            if owned || matches!(name, "download.part" | "record.part") {
+                fs::remove_file(entry.path()).map_err(io)?;
+            }
+        }
+        Ok(())
     }
     pub fn stage(
         &self,
@@ -239,6 +279,7 @@ impl Cache<'_> {
         let record = self.directory.join("record.part");
         fs::write(&record, asset.json().string()).map_err(io)?;
         fs::rename(record, self.record()).map_err(io)?;
+        self.clean()?;
         Ok("Update ready for next opening".into())
     }
 }
@@ -260,6 +301,7 @@ pub fn android(request: &Json) -> Result<Json> {
     };
     let _lock = cache.lock()?;
     match request.get("action")?.text()? {
+        "clean" => { cache.clean()?; Ok(Json::Null) }
         "ready" => Ok(match cache.ready()? {
             Some((path, _)) => super::s(path.to_str().ok_or("Invalid update path")?),
             None => Json::Null,

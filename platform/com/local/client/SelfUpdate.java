@@ -33,10 +33,11 @@ final class SelfUpdate {
         enabled=on;
         if(opening && opened)return;
         if(opening)opened=true;
-        if(on)worker.execute(()->check(opening));
+        if(opening || on)worker.execute(()->check(opening));
     }
     private void check(boolean opening){
         try{
+            if(opening && new File(activity.getNoBackupFilesDir(),"release-updates").isDirectory())request("clean","");
             if(!enabled)return;
             Object staged=opening?request("ready",""):null;
             if(staged instanceof String && enabled){
