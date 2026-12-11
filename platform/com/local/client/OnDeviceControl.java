@@ -135,7 +135,8 @@ public final class OnDeviceControl extends AccessibilityService {
             case "open_app": {
                 Intent app=getPackageManager().getLaunchIntentForPackage(pkg);
                 if(app==null)throw new IllegalStateException("No launchable activity for "+pkg);
-                startActivity(app.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));break;
+                startActivity(app.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                awaitWindow(pkg);break;
             }
             case "browser_search": {
                 Uri uri=Uri.parse("https://www.google.com/search").buildUpon().appendQueryParameter("q",a.getString("query")).build();
@@ -202,6 +203,10 @@ public final class OnDeviceControl extends AccessibilityService {
     }
     private JSONObject screenshot(String expected)throws Exception {
         if(Build.VERSION.SDK_INT<30)throw new IllegalStateException("On-device screenshots require Android 11 or newer.");
+        // Android 11-13 exposes only display capture. A package-scoped request
+        // cannot include pixels from a neighbouring app or an overlay.
+        if(Build.VERSION.SDK_INT<34 && !expected.isEmpty())
+            throw new IllegalStateException("Android 14 is required for an app-window screenshot. Use ui_tree with the same package to inspect this app.");
         AccessibilityNodeInfo before=awaitWindow(expected);
         String pkg=String.valueOf(before.getPackageName());int window=before.getWindowId();
         nodes(before,true);
