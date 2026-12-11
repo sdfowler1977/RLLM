@@ -86,9 +86,9 @@ impl Release {
     }
 }
 
-fn choose(feed: &[u8], os: &str, arch: &str, floor: &str, version: u64) -> Result<Option<Release>> {
+fn releases(feed: &[u8]) -> Result<Vec<Release>> {
     let doc = super::parse(std::str::from_utf8(feed).map_err(|e| e.to_string())?)?;
-    let mut best: Option<Release> = None;
+    let mut releases = Vec::new();
     for row in doc.array()? {
         if row.get("draft") != Ok(&Json::Bool(false))
             || row.get("prerelease") != Ok(&Json::Bool(false))
@@ -115,14 +115,20 @@ fn choose(feed: &[u8], os: &str, arch: &str, floor: &str, version: u64) -> Resul
                     .map_err(|_| "Invalid release size")?,
                 digest: digest.to_ascii_lowercase(),
             };
-            if asset.eligible(os, arch, floor, version)
-                && best.as_ref().is_none_or(|r| r.tag < asset.tag)
-            {
-                best = Some(asset)
-            }
+            releases.push(asset);
         }
     }
-    Ok(best)
+    Ok(releases)
+}
+
+// A browser inserts " (1)" before the extension when downloading another copy.
+fn original_name(name: &str) -> String {
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    let stem = stem.rsplit_once(" (").and_then(|(base, suffix)| {
+        let digits = suffix.strip_suffix(')')?;
+        (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())).then_some(base)
+    }).unwrap_or(stem);
+    if extension.is_empty() { stem.to_owned() } else { format!("{stem}.{extension}") }
 }
 fn io(e: std::io::Error) -> String {
     e.to_string()
@@ -195,24 +201,108 @@ impl Cache<'_> {
         Ok(Some((path, asset)))
     }
     pub fn accepted(&self, asset: &Release) -> Result<()> {
-        fs::write(self.directory.join("offered"), &asset.digest).map_err(io)?;
-        fs::remove_file(self.record()).map_err(io)
+        // Launching an installer does not prove installation. Keep the ready
+        // record until the running version confirms that it was replaced.
+        fs::write(self.directory.join("offered"), &asset.digest).map_err(io)
+    }
+    /// Called with update.lock held. Only inspect direct children of our private cache.
+    pub fn clean(&self) -> Result<()> {
+        let keep = match fs::read_to_string(self.record()) {
+            Ok(record) => {
+                let asset = Release::from_json(&super::parse(&record)?).ok_or("Unreadable update record")?;
+                if !asset.eligible(self.os, self.arch, "", 0) {
+                    return Err("Unrecognized staged update".into());
+                }
+                if self.floor == "unstamped" || asset.eligible(self.os, self.arch, self.floor, self.version) {
+                    Some(self.payload(&asset))
+                } else {
+                    fs::remove_file(self.record()).map_err(io)?;
+                    None
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io(e)),
+        };
+        for entry in fs::read_dir(self.directory).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            if Some(&entry.path()) == keep.as_ref() || !entry.file_type().map_err(io)?.is_file() { continue; }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let owned = name.split_once('-').is_some_and(|(digest, file)| {
+                digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())
+                    && match self.os {
+                        "windows" => matches!(file, "RLLM-Setup.exe" | "RLLM-Setup-x64.exe"),
+                        "linux" => matches!(file, "RLLM-Desktop-linux-x86_64" | "RLLM-Desktop-linux-aarch64"),
+                        "android" => file.strip_prefix("RLLM-Lab-").and_then(|v| v.strip_suffix(".apk"))
+                            .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())),
+                        _ => false,
+                    }
+            });
+            if owned || matches!(name, "download.part" | "record.part") {
+                fs::remove_file(entry.path()).map_err(io)?;
+            }
+        }
+        Ok(())
     }
     pub fn stage(
         &self,
-        mut download: impl FnMut(&str, u64, &mut dyn Write) -> Result<()>,
+        download: impl FnMut(&str, u64, &mut dyn Write) -> Result<()>,
+    ) -> Result<String> {
+        self.stage_with_downloads(download, None)
+    }
+    fn obsolete_downloads(&self, directory: &Path, assets: &[Release]) -> Result<()> {
+        let (older, current_or_newer): (Vec<_>, Vec<_>) = assets.iter()
+            .filter(|r| r.eligible(self.os, self.arch, "", 0)).partition(|r| {
+            if self.os == "android" {
+                r.name.strip_prefix("RLLM-Lab-").and_then(|n| n.strip_suffix(".apk"))
+                    .and_then(|n| n.parse::<u64>().ok()).is_some_and(|v| v < self.version)
+            } else {
+                self.floor != "unstamped" && r.tag.rsplit_once("Desktop__").is_some_and(|(_, t)| t < self.floor)
+            }
+        });
+        if older.is_empty() { return Ok(()); }
+        let current = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+        for entry in fs::read_dir(directory).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|n| n.starts_with("RLLM")) else { continue };
+            let name = original_name(name);
+            if !entry.file_type().map_err(io)?.is_file() { continue; }
+            let path = entry.path();
+            let before = entry.metadata().map_err(io)?;
+            let size = before.len();
+            let mut matches = older.iter().filter(|r| r.name == name && r.size == size).peekable();
+            if matches.peek().is_none() || current.as_ref().is_some_and(|p| path.canonicalize().as_ref().ok() == Some(p)) { continue; }
+            let digest = hash_file(&path, size)?;
+            let after = fs::symlink_metadata(&path).map_err(io)?;
+            if matches.any(|r| r.digest == digest) && !current_or_newer.iter().any(|r| r.digest == digest)
+                && after.is_file() && before.len() == after.len() && before.modified().map_err(io)? == after.modified().map_err(io)? {
+                fs::remove_file(path).map_err(io)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn stage_with_downloads(
+        &self, mut download: impl FnMut(&str, u64, &mut dyn Write) -> Result<()>, downloads: Option<&Path>,
     ) -> Result<String> {
         let mut feed = Vec::new();
         download(FEED, META_LIMIT, &mut feed)?;
-        let Some(asset) = choose(&feed, self.os, self.arch, self.floor, self.version)? else {
-            return Ok("Up to date".into());
+        let assets = releases(&feed)?;
+        let cleanup = downloads.filter(|d| d.is_dir()).and_then(|dir| self.obsolete_downloads(dir, &assets).err());
+        let message = |status: &str| match &cleanup {
+            Some(error) => format!("{status}. Downloads cleanup: {error}"),
+            None => status.to_owned(),
+        };
+        let Some(asset) = assets.into_iter().filter(|r| r.eligible(self.os, self.arch, self.floor, self.version))
+            .max_by(|a,b| a.tag.cmp(&b.tag)) else {
+            return Ok(message("Up to date"));
         };
         if fs::read_to_string(self.directory.join("offered"))
             .ok()
             .as_deref()
             == Some(&asset.digest)
         {
-            return Ok("Update already offered".into());
+            return Ok(message("Update already offered"));
         }
         if self
             .ready()
@@ -220,7 +310,7 @@ impl Cache<'_> {
             .flatten()
             .is_some_and(|(_, previous)| previous.digest == asset.digest)
         {
-            return Ok("Update ready for next opening".into());
+            return Ok(message("Update ready for next opening"));
         }
         let partial = self.directory.join("download.part");
         let mut output = fs::File::create(&partial).map_err(io)?;
@@ -239,7 +329,8 @@ impl Cache<'_> {
         let record = self.directory.join("record.part");
         fs::write(&record, asset.json().string()).map_err(io)?;
         fs::rename(record, self.record()).map_err(io)?;
-        Ok("Update ready for next opening".into())
+        self.clean()?;
+        Ok(message("Update ready for next opening"))
     }
 }
 
@@ -260,6 +351,7 @@ pub fn android(request: &Json) -> Result<Json> {
     };
     let _lock = cache.lock()?;
     match request.get("action")?.text()? {
+        "clean" => { cache.clean()?; Ok(Json::Null) }
         "ready" => Ok(match cache.ready()? {
             Some((path, _)) => super::s(path.to_str().ok_or("Invalid update path")?),
             None => Json::Null,
@@ -268,7 +360,8 @@ pub fn android(request: &Json) -> Result<Json> {
             if request.get("action")?.text()? == "enable" {
                 let _ = fs::remove_file(dir.join("offered"));
             }
-            Ok(super::s(&cache.stage(crate::release_https::download)?))
+            let downloads = request.get("downloads").ok().and_then(|v| v.text().ok()).map(Path::new);
+            Ok(super::s(&cache.stage_with_downloads(crate::release_https::download, downloads)?))
         }
         "accepted" => {
             if let Some((_, asset)) = cache.ready()? {

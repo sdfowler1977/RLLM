@@ -7509,7 +7509,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         return window::open(root, move |root| {
             let vault = desktop_vault(state_path, &key_path)?;
             let state = vault.load()?.unwrap_or(Null);
-            if boolean(&state,"auto_updates") { desktop_update::opening(); }
+            desktop_update::opening(boolean(&state,"auto_updates"));
             // Show the resume surface without settling network or cleanup effects.
             let reply = core_event(&state, root, "resume", &Null)?;
             Ok((reply.get("state")?.clone(), reply.get("ui")?.clone(), vault))

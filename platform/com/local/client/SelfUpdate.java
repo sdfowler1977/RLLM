@@ -23,9 +23,12 @@ final class SelfUpdate {
     private Object request(String action,String digest) throws Exception {
         PackageInfo own=activity.getPackageManager().getPackageInfo(activity.getPackageName(),0);
         long version=Build.VERSION.SDK_INT>=28?own.getLongVersionCode():own.versionCode;
-        return Core.call(new JSONObject().put("op","android_self_update")
+        JSONObject update=new JSONObject().put("op","android_self_update")
             .put("directory",new File(activity.getNoBackupFilesDir(),"release-updates").getAbsolutePath())
-            .put("action",action).put("digest",digest).put("version",version));
+            .put("action",action).put("digest",digest).put("version",version);
+        if(DocumentAccess.directGranted(activity))
+            update.put("downloads",android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS).getAbsolutePath());
+        return Core.call(update);
     }
     String status(){return activity.getSharedPreferences("release-updates",0).getString("status","");}
     private void status(String value){activity.getSharedPreferences("release-updates",0).edit().putString("status",value).apply();}
@@ -33,10 +36,11 @@ final class SelfUpdate {
         enabled=on;
         if(opening && opened)return;
         if(opening)opened=true;
-        if(on)worker.execute(()->check(opening));
+        if(opening || on)worker.execute(()->check(opening));
     }
     private void check(boolean opening){
         try{
+            if(opening && new File(activity.getNoBackupFilesDir(),"release-updates").isDirectory())request("clean","");
             if(!enabled)return;
             Object staged=opening?request("ready",""):null;
             if(staged instanceof String && enabled){
