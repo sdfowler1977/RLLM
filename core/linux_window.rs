@@ -67,6 +67,7 @@ fn glyphs() -> &'static BTreeMap<&'static str, Glyph> {
             ("confirmation", include_str!("../res/drawable/confirmation.xml")),
             ("conversation", include_str!("../res/drawable/conversation.xml")),
             ("directory", include_str!("../res/drawable/directory.xml")),
+            ("remote", arrange::REMOTE_ICON),
             ("history", include_str!("../res/drawable/history.xml")),
             ("icon", include_str!("../res/drawable/icon.xml")),
             ("message", include_str!("../res/drawable/message.xml")),

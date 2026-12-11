@@ -376,6 +376,7 @@ fn request(st: &mut Json, command: &str) -> Result<Json> {
     )?;
     put(&mut effect, "purpose", s(&format!("task_link:{id}")));
     put(&mut effect, "timeout_ms", Num("10000".into()));
+    put(st, "link_retrying", Null);
     put(st, "link_pending", s(&id));
     put(st, "link_info", Null);
     put(st, "link_report", s("Contacting desktop…"));
@@ -384,13 +385,32 @@ fn request(st: &mut Json, command: &str) -> Result<Json> {
     Ok(effect)
 }
 
-pub(super) fn callback(st: &mut Json, inputs: &Json) {
+pub(super) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Json> {
     let id = text(st, "link_pending");
     if id.is_empty() || text(inputs, "purpose") != format!("task_link:{id}") {
-        return;
+        return Ok(Null);
     }
     put(st, "link_pending", Null);
     put(st, "busy", Bool(false));
+    let retrying = boolean(st, "link_retrying");
+    put(st, "link_retrying", Null);
+    let error = text(inputs, "error");
+    let no_reply = if failed {
+        !error.starts_with("HTTP ") || error == "HTTP response framing is incomplete"
+    } else {
+        matches!(get(inputs, "data"), Str(data) if data.is_empty())
+    };
+    if no_reply
+        && !retrying
+        && text(st, "link_command") == "status"
+        && text(st, "dialog") == "link_view"
+    {
+        let mut effect = request(st, "status")?;
+        put(&mut effect, "timeout_ms", Num("20000".into()));
+        put(st, "link_retrying", Bool(true));
+        put(st, "link_report", s("Desktop did not respond. Retrying connection…"));
+        return Ok(effect);
+    }
     let response = (|| -> Result<Json> {
         let raw = network::unbase64(field(inputs, "data")?)?;
         let (_, data) = network::decoded(&raw)?;
@@ -418,7 +438,7 @@ pub(super) fn callback(st: &mut Json, inputs: &Json) {
             put(st, "link_info", info);
         }
         Err(e) => {
-            let hint = if e.starts_with("HTTP 401") {
+            let hint = if e.starts_with("HTTP 401") || error.starts_with("HTTP 401") {
                 "Link code rejected. Copy a current code from the desktop."
             } else {
                 "No verified reply. Check RLLM is open, sharing is on and TCP 38471 is reachable over Tailscale or your LAN. Refresh to check the task."
@@ -426,6 +446,7 @@ pub(super) fn callback(st: &mut Json, inputs: &Json) {
             put(st, "link_report", s(hint));
         }
     }
+    Ok(Null)
 }
 
 pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
@@ -570,6 +591,59 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn linked_state() -> Json {
+        let peer = obj(vec![("ip", s("192.168.1.2")), ("key", s(&network::b64(&[7; 32])))]);
+        obj(vec![("link_peer", peer)])
+    }
+
+    #[test]
+    fn retry_status_once_and_ignore_late_callbacks() {
+        let mut st = linked_state();
+        let first = request(&mut st, "status").unwrap();
+        let retry = callback(&mut st, &first, true).unwrap();
+        assert_ne!(text(&first, "purpose"), text(&retry, "purpose"));
+        assert_eq!(number(&retry, "timeout_ms"), 20000);
+        assert_eq!(callback(&mut st, &first, true).unwrap(), Null);
+        assert!(boolean(&st, "busy"));
+        assert_eq!(callback(&mut st, &retry, true).unwrap(), Null);
+        assert!(!boolean(&st, "busy"));
+        assert!(text(&st, "link_report").starts_with("No verified reply"));
+    }
+
+    #[test]
+    fn retry_empty_close_on_desktop_and_android() {
+        for failed in [false, true] {
+            let mut st = linked_state();
+            let mut closed = request(&mut st, "status").unwrap();
+            if failed {
+                put(&mut closed, "error", s("HTTP response framing is incomplete"));
+            } else {
+                put(&mut closed, "data", s(""));
+            }
+            let retry = callback(&mut st, &closed, failed).unwrap();
+            assert_eq!(text(&retry, "kind"), "network");
+            assert!(boolean(&st, "busy"));
+        }
+    }
+
+    #[test]
+    fn no_retry_after_mutations_rejection_or_unverified_data() {
+        let mut st = linked_state();
+        put(&mut st, "linked_link_message", s("hello"));
+        for command in ["send", "new", "approve", "reject", "pause", "resume", "cancel"] {
+            let failed = request(&mut st, command).unwrap();
+            assert_eq!(callback(&mut st, &failed, true).unwrap(), Null);
+        }
+        let mut denied = request(&mut st, "status").unwrap();
+        put(&mut denied, "error", s("HTTP 401: Unauthorized"));
+        assert_eq!(callback(&mut st, &denied, true).unwrap(), Null);
+        assert!(text(&st, "link_report").starts_with("Link code rejected"));
+        let mut invalid = request(&mut st, "status").unwrap();
+        put(&mut invalid, "data", s(&network::b64(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")));
+        assert_eq!(callback(&mut st, &invalid, false).unwrap(), Null);
+        assert!(!boolean(&st, "busy"));
+    }
 
     #[test]
     fn link_entry_survives_partial_form_refresh() {
