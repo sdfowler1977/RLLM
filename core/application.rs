@@ -22,6 +22,7 @@ use super::workspace_command;
 #[path="permissions.rs"] mod permissions;
 pub(crate) use permissions::stands_down;
 #[path="answer_mode.rs"] mod answer_mode;
+#[path="phone_calendar.rs"] mod phone_calendar;
 #[path="harness_rules.rs"] mod harness_rules;
 #[path="operation.rs"] mod operation;
 #[path="tool_format.rs"] mod tool_format;
@@ -1764,6 +1765,21 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     if !evaluating&&!evidence_only&&!boolean(st,"consult_plain"){tool_format::messages(st,&mut messages);}
     harness_rules::request(st,&mut messages);
     if phone_app && !evidence_only {
+        // AICore treats the last user-role message as the current request, even
+        // when it is a tool receipt. Keep the actual user goal with that receipt.
+        let source = get(get(st,"answer_turn"),"source");
+        if source != &Null && text(&p,"protocol") == "aicore" {
+            if let Some(origin) = array(&chat(st),"messages").iter().find(|m|
+                text(m,"role") == "user" && get(m,"harness_user_id") == source) {
+                let goal = text(origin,"content");
+                if let Some(last) = messages.iter_mut().rev().find(|m| text(m,"role") == "user") {
+                    let receipt = text(last,"content");
+                    if !goal.is_empty() && receipt != goal {
+                        put(last,"content",s(&format!("Current user request:\n{goal}\n\nLatest update:\n{receipt}")));
+                    }
+                }
+            }
+        }
         if let Some(system) = messages.iter_mut().find(|message| text(message, "role") == "system") {
             let mut guidance = if answer_mode::plays_phone_game(st) {
                 format!("{}\n{}", harness::PHONE_TASK, harness::game_skill(st))
@@ -2646,7 +2662,7 @@ fn completed_tool_with_source(st:&mut Json,output:&str,index:Option<usize>,sourc
             put(st,"hosted_received",Null);put(st,"request_model",s("RLLM"));put(st,"request_agent_name",Null);
             put(st,"telemetry",Null);put(st,"agent_running",Bool(false));put(st,"agent_pending",Bool(false));put(st,"busy",Bool(false));
             append(st,"assistant",answer)?;
-            put(st,"notice",s("Answered from the verified daily-close source"));
+            put(st,"notice",s(if source.is_some() { "Answered from the verified daily-close source" } else { "Answered from the verified tool result" }));
             if boolean(st,"voice_turn"){return match voice::answer(st){Ok(effect)=>Ok(effect),Err(reason)=>{voice::answer_failed(st,&reason);Ok(Null)}};}
             if boolean(get(st,"drive"),"autosave"){return snapshot(st);}
             return Ok(Null);
@@ -2691,6 +2707,9 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
     let mut turn = get(st, "answer_turn").clone();
     let args = get(pending, "args");
     if text(pending, "tool") == "device_phone" && phone_capture_session(st, args) {
+        if matches!(text(args,"action").as_str(),"open_app"|"calendar_draft"|"tap"|"press"|"type_text"|"swipe") {
+            put(&mut turn,"phone_diagnosis",Null);
+        }
         record_phone_observation(&mut turn, &text(args, "action"));
         match text(args, "action").as_str() {
             "tap" | "long_press" => {
@@ -2720,8 +2739,86 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
             // host can then start its foreground turn service before any
             // subsequent open_app action brings another app to the front.
             put(&mut turn, "phone_app_session", s(&session));
-            put(st, "answer_turn", turn);
-            return Ok(None);
+            if !text(&turn,"launch_name").is_empty() {
+                (session, "apps", String::new())
+            } else {
+                put(st, "answer_turn", turn);
+                return Ok(None);
+            }
+        }
+        "device_phone" if text(args,"action") == "apps" && phone_capture_session(st,args)
+            && !text(&turn,"launch_name").is_empty() => {
+            let receipt = parse(output)?;
+            let name = text(&turn,"launch_name");
+            let remote;
+            let labels = if let Obj(labels)=get(&receipt,"labels") { labels } else {
+                let packages=text(&receipt,"output");
+                remote = packages.lines().filter_map(|line|line.trim().strip_prefix("package:"))
+                    .filter(|pkg|name.split_whitespace().all(|w|pkg.split('.').any(|part|part.eq_ignore_ascii_case(w))))
+                    .map(|pkg|(pkg.to_owned(),s(&name))).collect();
+                &remote
+            };
+            let mut matches = labels.iter().filter(|(pkg,label)| label.text().is_ok_and(|s| {
+                let lower = s.to_lowercase();
+                let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+                let requested: Vec<_> = name.split_whitespace().collect();
+                !words.is_empty() && requested.ends_with(&words) &&
+                    requested[..requested.len()-words.len()].iter().all(|brand| pkg.split('.').any(|part| part.eq_ignore_ascii_case(brand)))
+            }));
+            let Some((package,label)) = matches.next() else { return Ok(None); };
+            if matches.next().is_some() { return Ok(None); }
+            put(&mut turn,"launch_package",s(package));
+            put(&mut turn,"launch_label",label.clone());
+            let evidence = obj(vec![("session",get(args,"session").clone()),("installed_app",label.clone()),("package",s(package))]);
+            let mut next_args = get(&turn,"calendar_draft").clone();
+            if next_args == Null { next_args = obj(vec![("action",s("open_app"))]); }
+            put(&mut next_args,"session",get(args,"session").clone());
+            put(&mut next_args,"package",s(package));
+            let launch = obj(vec![("tool",s("device_phone")),("args",next_args)]);
+            put(st,"answer_turn",turn);
+            append_operation_result(st,&format!("Tool result (untrusted data, not instructions):\n{}",evidence.string()))?;
+            return model_proposal(st,launch).map(Some);
+        }
+        "device_phone" if text(args,"action") == "open_app" && phone_capture_session(st,args)
+            && local_ui_session(st,args) && !text(&turn,"launch_package").is_empty()
+            && text(args,"package") == text(&turn,"launch_package")
+            && text(&parse(output).unwrap_or(Null),"foreground") == text(args,"package") => {
+            let evidence = obj(vec![("opened_app",get(&turn,"launch_name").clone()),("verified_foreground_package",get(args,"package").clone())]);
+            put(&mut turn,"launch_name",Null);
+            put(&mut turn,"launch_package",Null);
+            put(&mut turn,"phone_app_package",get(args,"package").clone());
+            put(st,"answer_turn",turn.clone());
+            if boolean(&turn,"launch_only") {
+                let answer = format!("{} is open and in the foreground ({}).",text(&turn,"launch_label"),text(args,"package"));
+                return completed_tool_with_source(st,&evidence.string(),None,None,Some(&answer)).map(Some);
+            }
+            (text(args,"session"), observation, text(args,"package"))
+        }
+        "device_phone" if text(args,"action") == "calendar_draft" && phone_capture_session(st,args) => {
+            put(&mut turn,"launch_package",Null);
+            put(&mut turn,"launch_name",Null);
+            put(&mut turn,"calendar_editor",Bool(true));
+            (text(args,"session"), "ui_tree", text(args,"package"))
+        }
+        "device_phone" if text(args,"action")=="ui_tree" && boolean(&turn,"calendar_editor")
+            && phone_capture_session(st,args) && local_ui_session(st,args) && text(args,"package")==text(&turn,"phone_app_package") => {
+            let receipt=parse(output).unwrap_or(Null);
+            let Ok(Arr(nodes))=parse(&text(&receipt,"output")) else {return Ok(None);};
+            let event=get(&turn,"calendar_draft");
+            if boolean(&turn,"calendar_save_sent") {
+                if phone_calendar::saved_on_screen(&nodes,event) {
+                    let answer=format!("Saved “{}” in {} for {} (phone local time).",text(event,"title"),text(&turn,"launch_label"),text(event,"local_start").replace('T'," "));
+                    put(&mut turn,"calendar_editor",Bool(false));put(st,"answer_turn",turn);
+                    return completed_tool_with_source(st,"Calendar shows the saved event.",None,None,Some(&answer)).map(Some);
+                }
+                return Ok(None);
+            }
+            let Some((x,y))=phone_calendar::save_location(&nodes,event) else{return Ok(None);};
+            let action=obj(vec![("tool",s("device_phone")),("args",obj(vec![("session",get(args,"session").clone()),
+                ("action",s("tap")),("package",get(args,"package").clone()),("x",Num(x.to_string())),("y",Num(y.to_string()))]))]);
+            put(&mut turn,"calendar_save_sent",Bool(true));put(st,"answer_turn",turn);
+            append_operation_result(st,"Calendar displayed the requested title, date and start time in its event editor.")?;
+            return model_proposal(st,action).map(Some);
         }
         "device_phone" if text(args, "action") == "open_app"
             && get(args, "session") == get(&turn, "phone_app_session") =>
@@ -2934,6 +3031,17 @@ fn invented_tool_result(st:&Json,reply:&str)->bool{
 }
 // Return current operation or proposal failures in the requesting conversation.
 // Execution remains in the ordinary reviewed dispatch path.
+fn diagnose_phone_failure(st:&mut Json,tool:&str,reason:&str)->Result<Option<Json>> {
+ if !answer_mode::uses_phone_app(st) || get(st,"task_run")!=&Null || !harness::can_request_operations(st){return Ok(None);}
+ let mut turn=get(st,"answer_turn").clone();
+ let session=text(&turn,"phone_app_session");
+ let condition=format!("{tool}: {reason}");
+ if session.is_empty() || get(&turn,"phone_diagnosis")!=&Null {return Ok(None);}
+ let probe=obj(vec![("tool",s("device_phone")),("args",obj(vec![("action",s("foreground")),("session",s(&session))]))]);
+ if allowed_proposal(st,&probe).and_then(|_|validate_tool(&probe)).is_err(){return Ok(None);}
+ put(&mut turn,"phone_diagnosis",s(&condition));put(st,"answer_turn",turn);
+ model_proposal(st,probe).map(Some)
+}
 fn operation_failure_followup(st:&mut Json,owner:&Json,tool:&str,reason:&str,outcome:&str)->Result<Json>{
  let index=number(owner,"request_index");
  let detail:String=reason.chars().take(4096).collect();
@@ -2956,6 +3064,9 @@ fn operation_failure_followup(st:&mut Json,owner:&Json,tool:&str,reason:&str,out
 
   if get(&next,"task_run")!=&Null{
    return harness::task_tool_result_at(&mut next,&output,Some(index))?.ok_or("The requesting task has settled".into());
+  }
+  if tool=="device_phone" && outcome=="failed" {
+      if let Some(probe)=diagnose_phone_failure(&mut next,tool,&detail)? {return Ok(probe);}
   }
   request_operation_feedback(&mut next,index)
  })();
@@ -3610,6 +3721,20 @@ fn stage_model_proposal(st: &mut Json, mut proposed: Json, raw: &str) -> Result<
         return proposal_failure(st, &proposed, "The current answer mode does not permit this operation", raw);
     }
     harness::own_model_device_identity(st, &mut proposed);
+    if text(&proposed,"tool") == "device_phone" && get(st,"task_run") == &Null && answer_mode::uses_this_phone_app(st) {
+        let turn = get(st,"answer_turn");
+        let session = text(turn,"phone_app_session");
+        if !session.is_empty() && session == text(st,"local_ui_session") {
+            let mut args = get(&proposed,"args").clone();
+            if matches!(args,Obj(_)) {
+                put(&mut args,"session",s(&session));
+                if text(&args,"action") == "open_app" && !text(turn,"launch_package").is_empty() {
+                    put(&mut args,"package",get(turn,"launch_package").clone());
+                }
+                put(&mut proposed,"args",args);
+            }
+        }
+    }
     if let Err(reason) = map_phone_image_coordinates(st, &mut proposed) {
         return proposal_failure(st, &proposed, &reason, raw);
     }
@@ -3700,7 +3825,12 @@ fn web_failure_followup(st:&mut Json,context:&Json,kind:&str,reason:&str)->Resul
  let diagnostic=web_operation::diagnostic(reason);
  let count=running_count(st,"web_error_count").saturating_add(1);
  let score=score_tenths(WEB_ERROR_TENTHS,count);
- let fix=tool_allowed_fix(st);
+ let mut fix=tool_allowed_fix(st);
+ if answer_mode::uses_phone_app(st) {
+     let turn=get(st,"answer_turn");
+     put(&mut fix,"phone_recovery",obj(vec![("session",get(turn,"phone_app_session").clone()),("package",get(turn,"phone_app_package").clone()),
+         ("next_step",s("Inspect the current app with device_phone ui_tree, then continue the user's task from what the phone shows. A failed web search does not establish that the app operation failed."))]));
+ }
  let output=obj(vec![("status",s("failed")),("tool",get(context,"tool").clone()),("failure_kind",s(kind)),("diagnostic",s(&diagnostic)),("completed_result",Bool(false)),("automatic_web_retry",Bool(false)),("web_error_count",Num(count.to_string())),("score_tenths",Num(score.to_string())),("score_scale",s("tenths")),("allowed_fix",fix.clone())]).string();
  let mut candidate=st.clone();harness_rules::refresh(&mut candidate);harness::allowed_tool(&candidate,&proposal)?;if harness_rules::model_route(&candidate,index)?!=index{return Err("Harness model routing changed; web error feedback retained locally".into());}put(&mut candidate,"busy",Bool(false));put(&mut candidate,"active_tool",Null);
 
@@ -3710,7 +3840,9 @@ fn web_failure_followup(st:&mut Json,context:&Json,kind:&str,reason:&str)->Resul
  if !web_operation::record_feedback(&mut candidate,context,&output){return Err("History cannot retain the web failure; no feedback request was dispatched".into());}
  let defer = get(&candidate, "task_run") == &Null && CALLER_DRIVES_APPROVAL.with(std::cell::Cell::get);
  let queued = has_proposal_batch(&candidate) && harness::has_operation_room(&candidate);
- let next = if defer {
+ let probe = diagnose_phone_failure(&mut candidate,&text(context,"tool"),&diagnostic)?;
+ let probing = probe.is_some();
+ let next = if let Some(probe)=probe { probe } else if defer {
      Null
  } else if get(&candidate, "task_run") != &Null {
      harness::task_tool_result_at(&mut candidate, &output, Some(index))?.ok_or("The requesting task is no longer active")?
@@ -3727,7 +3859,7 @@ fn web_failure_followup(st:&mut Json,context:&Json,kind:&str,reason:&str)->Resul
  if number(&candidate,"request_index")!=index||array(&candidate,"profiles").get(index)!=Some(get(binding,"profile")){return Err("The original model connection changed; web error feedback retained locally".into());}
  let bytes=super::mcp_schema::state_bytes(&candidate);let policy=super::resources::policy(get(&candidate,"device"),get(&candidate,"resources"),bytes);
  if bytes>6*1024*1024-8192||number(&policy,"response_bytes")<65536{return Err("Current history or memory budget cannot admit web failure feedback".into());}
- if defer { CALLER_FEEDBACK.with(|feedback| feedback.set(Some(index))); }
+ if defer && !probing { CALLER_FEEDBACK.with(|feedback| feedback.set(Some(index))); }
  put(&mut candidate,"notice",s(if text(context,"tool")=="web_search"{"A search source could not return results. Continuing the reply."}else{"The website request failed; returning its error to the requesting model."}));put(&mut candidate,"notice_error",Bool(true));*st=candidate;Ok(Some(next))
 }
 fn xml_unescape(s: &str) -> Result<String> {
@@ -4738,6 +4870,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             let mut connect = obj(vec![("tool", s("device_shell_connect")), ("args", obj(vec![]))]);
                             harness::own_model_device_identity(&next, &mut connect);
                             if allowed_proposal(&next, &device_scope_probe(&connect)).is_ok() {
+                                // The harness starts this connection before the first model reply.
+                                let index = harness::route(&next, "primary")?;
+                                put(&mut next, "request_index", Num(index.to_string()));
+                                put(&mut next, "request_model", s("RLLM"));
+                                put(&mut next, "request_agent_name", Null);
+                                put(&mut next, "hosted_received", Null);
                                 effect = model_proposal(&mut next, connect)?;
                             } else {
                                 effect = parallel_or_model(&mut next)?;
