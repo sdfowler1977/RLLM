@@ -33,6 +33,21 @@ fn main() {
         fs::write(directory.join("download.part"), b"incomplete").unwrap();
         let installed = Cache { version: 101, floor: "2026-12-02__00-00-00Z", ..c };
         installed.clean().unwrap();
+        let downloads = root.join(format!("{os}-downloads"));
+        fs::create_dir(&downloads).unwrap();
+        let duplicate = match first.rsplit_once('.') {
+            Some((stem, ext)) => format!("{stem} (1).{ext}"),
+            None => format!("{first} (1)"),
+        };
+        fs::write(downloads.join(&duplicate), b"first payload").unwrap();
+        fs::write(downloads.join(first), b"other payload").unwrap();
+        let feed = format!(r#"[{{"draft":false,"prerelease":false,"tag_name":"{}","assets":[{{"name":"{}","size":{},"digest":"sha256:{}"}}]}}]"#,old_release.tag,first,old_release.size,old_release.digest);
+        installed.stage_with_downloads(|url,_,sink| {
+            assert_eq!(url, FEED);
+            sink.write_all(feed.as_bytes()).map_err(|e| e.to_string())
+        }, Some(&downloads)).unwrap();
+        assert!(!downloads.join(duplicate).exists());
+        assert_eq!(fs::read(downloads.join(first)).unwrap(), b"other payload");
         assert!(!next.exists() && !directory.join("ready.json").exists());
         assert!(!directory.join("download.part").exists() && user_file.is_file());
         installed.clean().unwrap();
