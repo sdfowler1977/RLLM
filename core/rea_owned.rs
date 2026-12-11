@@ -45,8 +45,8 @@ pub const TOOLS: &[(&str,&str)] = &[
     ("discover_device_services","Discover network device ports, software banners and SSDP descriptions. Accept hostname, IP or IPv4 CIDR and a ports list/range."),
     ("evaluate_device","Evaluate a device on the network and actually connect, hook, track and control it: SSDP/UPnP description and SCPD read, SOAP action invocation, GENA event subscription, HTTP session, ADB-over-TCP and SSH hooks, plus state tracking. No schematic or device table required."),
 ];
-pub fn definitions() -> Vec<Json> {
-    TOOLS.iter().map(|(name,description)|obj(vec![("name",s(name)),("description",s(description)),("inputSchema", obj(vec![
+fn shared_schema() -> Json {
+    obj(vec![
         ("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(vec![
             ("path",obj(vec![("type",s("string")),("description",s("Capture, HAR, dump or collection output path"))])),
             ("action",obj(vec![("type",s("string"))])),
@@ -80,7 +80,51 @@ pub fn definitions() -> Vec<Json> {
             ("location",obj(vec![("type",s("string")),("description",s("UPnP description URL to evaluate directly"))])),
             ("poll_ms",obj(vec![("type",s("integer")),("description",s("Gap between the two control calls used for tracking, and how long a GENA subscription listens"))])),
             ("subscribe",obj(vec![("type",s("boolean")),("description",s("Set false to skip the GENA event subscription probe"))])),
-        ]))]))])).collect()
+        ]))])
+}
+
+fn required(keys: &[&str]) -> Json {
+    Arr(keys.iter().map(|key| s(key)).collect())
+}
+
+fn input_schema(name: &str, shared: &Json) -> Json {
+    let (fields, mandatory): (&[&str], &[&str]) = match name {
+        "usb_mark" => (&["path", "action", "values", "frame", "timestamp"], &["path", "action"]),
+        "usb_hid" => (&["hex", "path"], &[]),
+        "usb_driver_lookup" => (&["vid", "pid", "path", "source_origin"], &["vid", "pid", "path"]),
+        "usb_analyze" => (&["path", "marks", "report", "driver"], &["path"]),
+        "inspect_web_network_capture" => (&["path", "source_root", "trace"], &["path"]),
+        _ => return shared.clone(),
+    };
+    let properties = get(shared, "properties");
+    let selected = fields.iter().map(|&key| {
+        let property = match (name, key) {
+            ("usb_driver_lookup", "path") => obj(vec![("type", s("string")), ("description", s("Existing driver checkout directory"))]),
+            ("usb_mark", "values") => obj(vec![("type", s("array")), ("items", obj(vec![("type", s("number"))]))]),
+            _ => get(properties, key).clone(),
+        };
+        (key, property)
+    }).collect();
+    let mut schema = vec![
+        ("type", s("object")),
+        ("additionalProperties", Bool(true)),
+        ("properties", obj(selected)),
+        ("required", required(mandatory)),
+    ];
+    if name == "usb_hid" {
+        schema.push(("anyOf", Arr(vec![
+            obj(vec![("required", required(&["hex"]))]),
+            obj(vec![("required", required(&["path"]))]),
+        ])));
+    }
+    obj(schema)
+}
+
+pub fn definitions() -> Vec<Json> {
+    let shared = shared_schema();
+    TOOLS.iter().map(|(name, description)| obj(vec![
+        ("name", s(name)), ("description", s(description)), ("inputSchema", input_schema(name, &shared)),
+    ])).collect()
 }
 pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
     Some(match name {

@@ -1,0 +1,75 @@
+//! Standalone Rust fixture. Only the native RPC peer is synthetic.
+#![allow(dead_code, unused_imports)]
+extern crate self as rea_native;
+include!("../core/lib.rs");
+
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn exchange(_: &std::path::Path, line: &str) -> String {
+    use rea_owned::{get, text};
+    let request = parse(line).unwrap();
+    let result = match text(&request, "method") {
+        "initialize" => r#"{"protocolVersion":"2025-03-26"}"#,
+        "notifications/initialized" => return String::new(),
+        "tools/list" => r#"{"tools":[]}"#,
+        "tools/call" => {
+            CALLS.fetch_add(1, AtomicOrdering::Relaxed);
+            match text(get(&request, "params"), "name") {
+                "success" => r#"{"isError":false,"content":[{"text":"ok"}]}"#,
+                "blank" => r#"{"isError":true,"content":[{"type":"image"}]}"#,
+                "workflow" => r#"{"workflow":{},"tool_result":{"isError":true,"content":[{"text":"nested failure"}]}}"#,
+                "open_binary" | "failure" => r#"{"isError":true,"content":[{"text":"first"},{"type":"image"},{"text":"second"}],"rllm_execution":{"path":"local"}}"#,
+                other => panic!("Unexpected tool {other}"),
+            }
+        }
+        other => panic!("Unexpected method {other}"),
+    };
+    format!(r#"{{"id":1,"result":{result}}}"#)
+}
+
+fn main() {
+    use rea_owned::{arr, get, text};
+    use std::{env, fs, time::{SystemTime, UNIX_EPOCH}};
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = env::temp_dir().join(format!("rllm-rea-{}-{stamp}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    env::set_var("REA_DATA_DIR", &root);
+    env::remove_var("RLLM_REA_MCP_URL");
+
+    let mut state = obj(vec![]);
+    assert!(rea_investigation::prepare(&mut state, "What time is it?").unwrap().is_none());
+    let input = root.join("sample.txt");
+    fs::write(&input, "fixture").unwrap();
+    let prompt = format!("Please read {}", input.display());
+    assert!(rea_investigation::prepare(&mut state, &prompt).unwrap().is_none());
+    let schema_query = obj(vec![("action", s("schema")), ("name", s("usb_driver_lookup"))]);
+    let schema = rea_owned::operation(&schema_query).unwrap();
+    let desktop = parse(&rea_tool::invoke("", &schema_query).unwrap()).unwrap();
+    assert_eq!(get(&schema, "inputSchema"), get(&desktop, "inputSchema"));
+    let fields = get(&schema, "inputSchema");
+    assert_eq!(arr(get(fields, "required")), &[s("vid"), s("pid"), s("path")]);
+    assert_eq!(get(get(fields, "properties"), "frame"), &Json::Null);
+    let missing = rea_tool::invoke("", &obj(vec![
+        ("name", s("usb_driver_lookup")), ("vid", s("1234")), ("pid", s("5678")),
+    ])).unwrap_err();
+    assert!(missing.contains("path"));
+    assert!(owner_software::inspect(&obj(vec![])).unwrap_err().contains("dump directory"));
+    let bad = envelope(r#"{"op":"rea","name":"success","arguments":"[]"}"#);
+    assert!(bad.contains("must be an object"));
+    assert_eq!(CALLS.load(AtomicOrdering::Relaxed), 0);
+    let call = |name| parse(&envelope(&obj(vec![("op", s("rea")), ("name", s(name))]).string())).unwrap();
+    assert!(text(&call("success"), "value").contains("ok"));
+    assert!(text(&call("blank"), "error").contains("reported failure"));
+    assert_eq!(text(&call("workflow"), "error"), "nested failure");
+    let failure = call("failure");
+    assert_eq!(get(&failure, "value"), &Json::Null);
+    assert!(text(&failure, "error").contains("first\nsecond"));
+    assert!(text(&failure, "error").contains("local"));
+    let request = format!("Diagnose {}", input.display());
+    let answer = rea_investigation::prepare(&mut state, &request).unwrap().unwrap();
+    assert!(answer.contains("stopped at open_binary") && answer.contains("second"));
+    assert_eq!(CALLS.load(AtomicOrdering::Relaxed), 5);
+    fs::remove_dir_all(root).unwrap();
+    println!("Passed REA schemas, paths, error envelopes, investigation stop and ordinary prompts");
+}

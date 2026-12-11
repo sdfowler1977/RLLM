@@ -216,6 +216,7 @@ pub fn run(name:&str,a:&Json)->Result<Json>{match name{
     "usb_driver_lookup"=>{
         let vid=text(a,"vid").trim_start_matches("0x").to_ascii_lowercase();let pid=text(a,"pid").trim_start_matches("0x").to_ascii_lowercase();
         if vid.len()!=4||pid.len()!=4||u16::from_str_radix(&vid,16).is_err()||u16::from_str_radix(&pid,16).is_err(){return Err("vid and pid must each contain four hex digits".into());}
+        if text(a,"path").is_empty(){return Err("usb_driver_lookup: set path to the existing driver checkout directory to search for the ID pair".into());}
         let root=Path::new(text(a,"path"));let mut matches=Vec::new();
         for path in files(root)? {let bytes=read(&path)?;let Ok(body)=std::str::from_utf8(&bytes)else{continue;};let lines:Vec<_>=body.lines().collect();
             for(i,line)in lines.iter().enumerate(){let lower=line.to_ascii_lowercase();if !lower.contains(&vid){continue;}let end=(i+4).min(lines.len());let context=lines[i..end].join("\n");if context.to_ascii_lowercase().contains(&pid){matches.push(obj(vec![("file",s(&path.to_string_lossy())),("line",n(i+1)),("source_sha256",s(&digest(&bytes))),("evidence",s(&context)),("source_origin",s(text(a,"source_origin")))]));}}

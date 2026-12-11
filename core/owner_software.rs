@@ -121,8 +121,21 @@ fn inspect_file(file:&str,bytes:&[u8],package:&str,inventory:&mut Vec<Json>,find
     }
 }
 pub fn inspect(a:&Json)->Result<Json>{
-    if text(a,"path").is_empty() { return Err("inspect_owned_software requires a directory path".into()); }
-    let (root,receipts)=if text(a,"transport").is_empty()||text(a,"transport")=="dump"{(PathBuf::from(text(a,"path")),vec![])}else{collect(a)?};
+    let transport = text(a, "transport");
+    let supplied = text(a, "path");
+    if supplied.is_empty() {
+        let need = match transport {
+            "" | "dump" => "an existing dump directory",
+            "local" => "an output directory for local diagnostics",
+            "adb" | "ssh" => "an output directory for the selected device",
+            other => return Err(format!("inspect_owned_software: unknown transport {other}")),
+        };
+        return Err(format!("inspect_owned_software: set path to {need}"));
+    }
+    let (root, receipts) = match transport {
+        "" | "dump" => (PathBuf::from(supplied), vec![]),
+        _ => collect(a)?,
+    };
     let mut findings=Vec::new();let mut diagnostics=Vec::new();
     let paths=files(&root)?;
     // Every artifact of the collection is inventoried. The scan runs on several cores and the
