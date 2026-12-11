@@ -315,3 +315,24 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
     }
     Ok(Null)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_entry_survives_partial_form_refresh() {
+        for (dialog, first, second) in [
+            ("link_add", "link_name", "link_code"),
+            ("link_share", "tail", "lan_ip"),
+        ] {
+            let mut st = obj(vec![("dialog", s(dialog))]);
+            capture(&mut st, &obj(vec![(first, s("one"))]));
+            capture(&mut st, &obj(vec![(second, s("two")), ("data", s("ignored"))]));
+            let form = get(&st, "form_inputs");
+            assert_eq!(text(form, first), "one");
+            assert_eq!(text(form, second), "two");
+            assert_eq!(get(form, "data"), &Null);
+        }
+    }
+}

@@ -1041,6 +1041,14 @@ fn capture(st: &mut Json, inputs: &Json) {
             }
         }
         put(st, "edit", edit)
+    } else if matches!(dialog.as_str(),"link_add"|"link_share") {
+        let mut form=if text(st,"form_dialog")==dialog {get(st,"form_inputs").clone()} else {obj(vec![])};
+        let keys=if dialog=="link_add" {["link_name","link_code"]} else {["tail","lan_ip"]};
+        for key in keys {
+            if let Str(value)=get(inputs,key) {put(&mut form,key,s(value));}
+        }
+        put(st,"form_dialog",s(&dialog));
+        put(st,"form_inputs",form);
     } else if !dialog.is_empty() && dialog != "phone_pairing" && !dialog.starts_with("link_") {
         let mut values=JsonObject::new();
         if let Obj(fields)=inputs {
