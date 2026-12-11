@@ -251,8 +251,6 @@ fn project(hint: &str, evidence: &str, view: Json) -> Result<Json> {
 fn call(hint: &str, name: &str, arguments: Json) -> Result<Json> {
     let raw = match crate::rea_tool::invoke(hint, &obj(vec![("name", s(name)), ("arguments", arguments)])) {
         Ok(raw) => raw,
-        // A failed tool call now arrives as Err; re-shape it into the isError
-        // form so the graceful stop flow in investigate keeps working.
         Err(error) => return Ok(obj(vec![
             ("isError", Bool(true)),
             ("content", Json::Arr(vec![obj(vec![("type", s("text")), ("text", s(&error))])])),

@@ -100,7 +100,7 @@ fn input_schema(name: &str, shared: &Json) -> Json {
     let selected = fields.iter().map(|&key| {
         let property = match (name, key) {
             ("usb_driver_lookup", "path") => obj(vec![("type", s("string")), ("description", s("Existing driver checkout directory"))]),
-            ("usb_mark", "values") => obj(vec![("type", s("array")), ("items", obj(vec![("type", s("number"))]))]),
+            ("usb_mark", "values") => obj(vec![("description", s("Observed values for this mark"))]),
             _ => get(properties, key).clone(),
         };
         (key, property)

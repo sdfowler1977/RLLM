@@ -125,9 +125,6 @@ fn call_named(args: &Json) -> Result<String> {
     }
 }
 
-/// REA core reports a failed tool call as isError inside the result string.
-/// Without this conversion the envelope says success while the tool failed,
-/// so the failure text becomes the error the caller sees.
 fn tool_failure(result: &str) -> Option<String> {
     let parsed = parse(result).ok()?;
     let failed = if jget(&parsed, "isError") == &Json::Bool(true) {
@@ -155,14 +152,13 @@ fn tool_failure(result: &str) -> Option<String> {
 fn call_arguments(args: &Json) -> Result<Json> {
     let supplied = jget(args, "arguments");
     if supplied != &Null {
-        let arguments = match supplied {
-            Str(text) => parse(text).map_err(|error| format!("REA arguments must be one JSON object: {error}"))?,
-            value => value.clone(),
-        };
-        if !matches!(arguments, Obj(_)) {
+        if let Str(text) = supplied {
+            return parse(text).map_err(|error| format!("REA arguments must be one JSON object: {error}"));
+        }
+        if !matches!(supplied, Obj(_)) {
             return Err("REA arguments must be an object".into());
         }
-        return Ok(arguments);
+        return Ok(supplied.clone());
     }
     let Obj(fields) = args else { return Err("REA arguments must be an object".into()); };
     let mut rest = Obj(JsonObject::new());
