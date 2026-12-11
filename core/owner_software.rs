@@ -121,6 +121,7 @@ fn inspect_file(file:&str,bytes:&[u8],package:&str,inventory:&mut Vec<Json>,find
     }
 }
 pub fn inspect(a:&Json)->Result<Json>{
+    if text(a,"path").is_empty() { return Err("inspect_owned_software requires a directory path".into()); }
     let (root,receipts)=if text(a,"transport").is_empty()||text(a,"transport")=="dump"{(PathBuf::from(text(a,"path")),vec![])}else{collect(a)?};
     let mut findings=Vec::new();let mut diagnostics=Vec::new();
     let paths=files(&root)?;

@@ -39,6 +39,7 @@ fn main() {
     std::env::set_var("PATH", &temp);
     std::env::remove_var("RLLM_FIXTURE_FAIL");
     let root = temp.join("evidence");
+    assert!(owner_software::inspect(&obj(vec![("transport", s("local"))])).unwrap_err().contains("path"));
     let args = obj(vec![("transport", s("local")), ("path", s(root.to_str().unwrap()))]);
     let first = owner_software::inspect(&args).unwrap();
     let first_root = std::path::Path::new(rea_owned::text(&first, "root"));
