@@ -211,6 +211,26 @@ pub(super) fn current(st:&Json)->Mode{
  if get(st,"task_run")!=&Null{return Mode::Investigate;}
  Mode::from_key(&text(bound_turn(st),"mode")).unwrap_or(Mode::Adaptive)
 }
+// Resolve the name in the opening instruction. The model still decides which
+// action to take and handles the rest of a compound request.
+fn launch_name(parts: &[&str]) -> String {
+ let [ "open" | "launch" | "start", rest @ .. ] = requested_command(parts) else { return String::new() };
+ let clause = rest.iter().position(|w| matches!(*w,"and"|"then")).unwrap_or(rest.len());
+ let mut name = &rest[..clause];
+ for suffix in [&["on","this","phone"][..], &["on","my","phone"]] {
+     name = name.strip_suffix(suffix).unwrap_or(name);
+ }
+ name = name.strip_prefix(&["the"]).unwrap_or(name);
+ name = name.strip_suffix(&["app"]).unwrap_or(name);
+ name.join(" ")
+}
+fn only_launch_or_identify(parts: &[&str]) -> bool {
+ let rest = requested_command(parts);
+ let Some(i) = rest.iter().position(|w| matches!(*w,"and"|"then")) else { return true; };
+ let report = &rest[i+1..];
+ report.contains(&"foreground") && report.iter().all(|w| matches!(*w,
+     "tell"|"me"|"which"|"what"|"app"|"application"|"is"|"in"|"the"|"foreground"|"confirm"|"report"|"its"|"name"|"now"|"currently"))
+}
 pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  let selected=preference(st);
  let lower=prompt.to_lowercase();
@@ -224,7 +244,7 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
   ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
   ("polytopia",Bool(parts.contains(&"polytopia"))),
-  ("this_phone",Bool(local_phone_ui_target(&parts)))]));
+  ("launch_name",s(&launch_name(&parts))),("launch_only",Bool(only_launch_or_identify(&parts))),("this_phone",Bool(local_phone_ui_target(&parts)))]));
 }
 pub(super) fn uses_phone_app(st:&Json)->bool{
  boolean(bound_turn(st),"phone_app")
@@ -382,6 +402,19 @@ pub(super) fn permits(st:&Json,tool:&str,args:&Json)->bool{
 #[cfg(test)]
 mod phone_request_tests {
     use super::*;
+
+    #[test]
+    fn launch_lookup_uses_the_user_requested_name() {
+        assert_eq!(launch_name(&words("open the calculator app on this phone and tell me which app is in the foreground")), "calculator");
+        assert_eq!(launch_name(&words("please launch samsung notes on my phone")), "samsung notes");
+        assert_eq!(launch_name(&words("how do i open calculator")), "");
+        assert_ne!(launch_name(&words("open calculator if maps is closed")), "calculator");
+        let report = words("open the clock app and tell me which app is in the foreground");
+        assert!(only_launch_or_identify(&report));
+        let compound = words("launch clock and set a timer");
+        assert_eq!(launch_name(&compound), "clock");
+        assert!(!only_launch_or_identify(&compound));
+    }
 
     #[test]
     fn local_media_discovery_recognizes_requests_without_a_path() {

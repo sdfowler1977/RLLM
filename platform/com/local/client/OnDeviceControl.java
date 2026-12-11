@@ -121,8 +121,12 @@ public final class OnDeviceControl extends AccessibilityService {
             case "info": text=Build.MODEL+" Android "+Build.VERSION.RELEASE+" API "+Build.VERSION.SDK_INT;break;
             case "apps": {
                 TreeSet<String> apps=new TreeSet<>();
-                for(ResolveInfo item:getPackageManager().queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0))
+                JSONObject labels=new JSONObject();
+                for(ResolveInfo item:getPackageManager().queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0)) {
                     apps.add(item.activityInfo.packageName);
+                    labels.put(item.activityInfo.packageName,limited(item.loadLabel(getPackageManager())));
+                }
+                out.put("labels",labels);
                 text=android.text.TextUtils.join("\n",apps);break;
             }
             case "foreground": text=String.valueOf(root("").getPackageName());break;
@@ -136,7 +140,7 @@ public final class OnDeviceControl extends AccessibilityService {
                 Intent app=getPackageManager().getLaunchIntentForPackage(pkg);
                 if(app==null)throw new IllegalStateException("No launchable activity for "+pkg);
                 startActivity(app.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                awaitWindow(pkg);break;
+                out.put("foreground",String.valueOf(awaitWindow(pkg).getPackageName()));break;
             }
             case "browser_search": {
                 Uri uri=Uri.parse("https://www.google.com/search").buildUpon().appendQueryParameter("q",a.getString("query")).build();
