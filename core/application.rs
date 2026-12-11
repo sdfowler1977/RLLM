@@ -2741,6 +2741,8 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
             put(&mut turn, "phone_app_session", s(&session));
             if !text(&turn,"launch_name").is_empty() {
                 (session, "apps", String::new())
+            } else if boolean(&turn,"email_compose") {
+                (session,"email_compose",String::new())
             } else {
                 put(st, "answer_turn", turn);
                 return Ok(None);
@@ -2771,7 +2773,7 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
             put(&mut turn,"launch_label",label.clone());
             let evidence = obj(vec![("session",get(args,"session").clone()),("installed_app",label.clone()),("package",s(package))]);
             let mut next_args = get(&turn,"calendar_draft").clone();
-            if next_args == Null { next_args = obj(vec![("action",s("open_app"))]); }
+            if next_args == Null { next_args = obj(vec![("action",s(if boolean(&turn,"email_compose"){"email_compose"}else{"open_app"}))]); }
             put(&mut next_args,"session",get(args,"session").clone());
             put(&mut next_args,"package",s(package));
             let launch = obj(vec![("tool",s("device_phone")),("args",next_args)]);
@@ -2794,6 +2796,27 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
             }
             (text(args,"session"), observation, text(args,"package"))
         }
+        "device_phone" if text(args,"action") == "email_compose" && phone_capture_session(st,args) => {
+            let receipt=parse(output).unwrap_or(Null);
+            let pkg=text(&receipt,"foreground");
+            put(&mut turn,"launch_package",Null);
+            put(&mut turn,"launch_name",Null);
+            if boolean(&receipt,"choose_app"){
+                put(st,"answer_turn",turn);
+                return completed_tool_with_source(st,output,None,None,Some("Android found several email apps and opened its app chooser. Select the account’s mail app to continue.")).map(Some);
+            }
+            (text(args,"session"),"ui_tree",if pkg.is_empty(){text(args,"package")}else{pkg})
+        }
+        "device_phone" if text(args,"action")=="ui_tree" && boolean(&turn,"blank_email") && phone_capture_session(st,args) => {
+            let receipt=parse(output).unwrap_or(Null);
+            let rows=text(&receipt,"output").to_lowercase();
+            if rows.contains("subject") && (rows.contains("\"to\"") || rows.contains("recipient")) {
+                let label=text(&turn,"launch_label");
+                let answer=if label.is_empty(){"A blank email draft is open.".into()}else{format!("A blank email draft is open in {label}.")};
+                return completed_tool_with_source(st,"The email editor displays recipient and subject fields.",None,None,Some(&answer)).map(Some);
+            }
+            return Ok(None);
+        }
         "device_phone" if text(args,"action") == "calendar_draft" && phone_capture_session(st,args) => {
             put(&mut turn,"launch_package",Null);
             put(&mut turn,"launch_name",Null);
@@ -2811,6 +2834,13 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
                     put(&mut turn,"calendar_editor",Bool(false));put(st,"answer_turn",turn);
                     return completed_tool_with_source(st,"Calendar shows the saved event.",None,None,Some(&answer)).map(Some);
                 }
+                let reads=number(&turn,"calendar_confirmation_reads");
+                if reads<2 {
+                    put(&mut turn,"calendar_confirmation_reads",Num((reads+1).to_string()));
+                    put(st,"answer_turn",turn);
+                    return model_proposal(st,obj(vec![("tool",s("device_phone")),("args",args.clone())])).map(Some);
+                }
+                append_operation_result(st,"Save was already requested for the verified editor. Inspect Calendar for the entry on the exact requested date and time before considering another save.")?;
                 return Ok(None);
             }
             let Some((x,y))=phone_calendar::save_location(&nodes,event) else{return Ok(None);};

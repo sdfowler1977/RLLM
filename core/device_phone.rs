@@ -206,6 +206,7 @@ enum Action {
     UiTree(Option<String>),
     Screen { package: Option<String>, settle_ms: u64, protect_input: bool },
     OpenApp(String),
+    EmailCompose(Option<String>),
     CalendarDraft { package: String, title: String, local_start: String },
     Zoom { package: String, inward: bool },
     BrowserSearch { package: String, query: String },
@@ -231,6 +232,7 @@ impl Action {
                 format!("trap 'rm -f {path}' EXIT; uiautomator dump {path} >/dev/null && head -c {UI_CAPTURE_BYTES} {path}")
             }
             Self::OpenApp(package) => format!("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package}"),
+            Self::EmailCompose(package) => format!("am start -W -a android.intent.action.SENDTO -d 'mailto:'{}",package.map(|pkg|format!(" -p {pkg}")).unwrap_or_default()),
             Self::CalendarDraft { package, title, local_start } => {
                 let date = local_start.replace('T'," ");
                 let escaped = title.replace('\'', "'\\''");
@@ -289,6 +291,11 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
             let package = required_str(args, "package")?;
             validate_package(&package)?;
             (&["package"], Action::OpenApp(package))
+        }
+        "email_compose" => {
+            let pkg=args.get("package").map(|_|required_str(args,"package")).transpose()?;
+            if let Some(pkg)=&pkg {validate_package(pkg)?;}
+            (&["package"],Action::EmailCompose(pkg))
         }
         "calendar_draft" => {
             let package=required_str(args,"package")?;
