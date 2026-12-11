@@ -208,6 +208,7 @@ enum Action {
     OpenApp(String),
     EmailCompose(Option<String>),
     CalendarDraft { package: String, title: String, local_start: String },
+    CalendarSave,
     Zoom { package: String, inward: bool },
     BrowserSearch { package: String, query: String },
     Tap(u64, u64, Option<String>),
@@ -233,6 +234,7 @@ impl Action {
             }
             Self::OpenApp(package) => format!("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package}"),
             Self::EmailCompose(package) => format!("am start -W -a android.intent.action.SENDTO -d 'mailto:'{}",package.map(|pkg|format!(" -p {pkg}")).unwrap_or_default()),
+            Self::CalendarSave => return Err("The Calendar provider is available on the local Android host. For a remote calendar use calendar_draft, inspect the editor and verify a requested save.".into()),
             Self::CalendarDraft { package, title, local_start } => {
                 let date = local_start.replace('T'," ");
                 let escaped = title.replace('\'', "'\\''");
@@ -297,7 +299,7 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
             if let Some(pkg)=&pkg {validate_package(pkg)?;}
             (&["package"],Action::EmailCompose(pkg))
         }
-        "calendar_draft" => {
+        "calendar_draft" | "calendar_save" => {
             let package=required_str(args,"package")?;
             validate_package(&package)?;
             let title=required_str(args,"title")?;
@@ -307,7 +309,8 @@ fn request(args: &HashMap<String, Json>) -> Result<(String, Action), String> {
                 local_start.len()!=template.len() || !local_start.bytes().zip(template).all(|(b,t)|if *t==b'0'{b.is_ascii_digit()}else{b==*t}) {
                 return Err("Give an event title and a local start in YYYY-MM-DDTHH:MM format.".into());
             }
-            (&["package","title","local_start"],Action::CalendarDraft {package,title,local_start})
+            let action=if name=="calendar_save"{Action::CalendarSave}else{Action::CalendarDraft {package,title,local_start}};
+            (&["package","title","local_start"],action)
         }
         "browser_search" => {
             let query = required_str(args, "query")?;

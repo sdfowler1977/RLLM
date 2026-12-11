@@ -44,6 +44,7 @@ import org.json.*;
 public final class Activity extends android.app.Activity {
     private static final int PICK_APK = 57;
     private String apkPickerChat = "";
+    private String pendingCalendarEffect;
     private String documentTicket="";
     private int documentGeneration;
     private Uri pendingDeviceProviderDocument;
@@ -181,6 +182,7 @@ public final class Activity extends android.app.Activity {
         exportStore=new ExportStore(getFilesDir());
         transferStore=new TransferStore(getFilesDir());
         pendingExportTicket=bundle==null?null:bundle.getString("export_ticket");
+        pendingCalendarEffect=bundle==null?null:bundle.getString("calendar_effect");
         documentJobs.execute(()->{try{JSONObject loaded=load();String selected=loaded==null?"":loaded.optString("workspace_selected");if(!selected.isEmpty()&&!selected.matches("[0-9]{1,24}-[0-9]{1,2}"))throw new IllegalStateException("Invalid workspace selection");File selectedWorkspace=new File(getFilesDir(),selected.isEmpty()?"workspace":"workspace-"+selected);if(!selectedWorkspace.isDirectory()&&!selectedWorkspace.mkdirs())throw new IOException("Workspace directory could not be opened");JSONObject recovered=new JSONObject();try{JSONObject record=exportStore.load(key());recovered.put("export_record",record==null?new JSONObject():ExportStore.metadata(record)).put("export_empty",record==null);}catch(Exception problem){try{recovered.put("export_error",safe(problem));}catch(JSONException ignored){}}try{transferRecovery(recovered);}catch(Exception problem){try{recovered.put("project_error",safe(problem));}catch(JSONException ignored){}}runOnUiThread(()->{if(!closed){state=loaded;storageAccess();dispatch("resume",recovered);rebindTurn();deliverPendingAnnouncement();authorizationReturn(getIntent());requestConversation(getIntent());openRequestedConversation();}});}catch(Throwable e){runOnUiThread(()->{if(!closed)fatal("Saved state could not be opened. It has not been overwritten.\n"+safe(e));});}});
     }
     private void prepareWindow(){
@@ -418,7 +420,13 @@ public final class Activity extends android.app.Activity {
         else{refreshDeviceRoot();dispatch("phone_access_status");}
         if(ratePaused)skipNextDeviceRootResumeRefresh=true;
     }
-    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){super.onRequestPermissionsResult(code,permissions,grants);media.permission(code,grants);if(code==48)finishPhoneAccessRequest();if(code==56)deliverPendingAnnouncement();if(code==57)pairingReply.permission(grants);}
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){super.onRequestPermissionsResult(code,permissions,grants);media.permission(code,grants);if(code==48)finishPhoneAccessRequest();if(code==56)deliverPendingAnnouncement();if(code==57)pairingReply.permission(grants);
+        if(code==58 && pendingCalendarEffect!=null){
+            String pending=pendingCalendarEffect;pendingCalendarEffect=null;
+            try{effect(new JSONObject(pending).put("calendar_permission_returned",true));}
+            catch(Exception failure){android.util.Log.e("RLLM","Could not resume calendar operation",failure);}
+        }
+    }
     private Object phoneReadOrDocument(JSONObject command,int token)throws Exception {
         if(!phoneStorageAccess)throw new IOException("Device storage access is off in Setup");
         JSONObject requested=command.getJSONObject("args");
@@ -2241,6 +2249,14 @@ public final class Activity extends android.app.Activity {
     private void effect(JSONObject e) throws Exception {
         if(media.handle(e))return;
         String kind=e.getString("kind");
+        JSONObject calendarArgs=e.optJSONObject("args");
+        if(kind.equals("tool") && e.optBoolean("android_ui") && "device_phone".equals(e.optString("tool")) &&
+            calendarArgs!=null && "calendar_save".equals(calendarArgs.optString("action")) &&
+            !CalendarProvider.granted(this) && !e.optBoolean("calendar_permission_returned")){
+            pendingCalendarEffect=e.toString();
+            requestPermissions(new String[]{android.Manifest.permission.READ_CALENDAR,android.Manifest.permission.WRITE_CALENDAR},58);
+            return;
+        }
         if(kind.equals("direct_ui_settings")){
             startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));return;
         }
@@ -2385,7 +2401,8 @@ public final class Activity extends android.app.Activity {
             }else if(operation.equals("capture_document")){long until=command.getLong("transport_deadline_ms");JSONObject request=new JSONObject().put("op","capture_document").put("root",root()).put("ticket",command.getString("capture_token")).put("remaining_ms",networkActive(token,until));Object output=Core.call(request);networkActive(token,until);result.put("output",output.toString()).put("purpose","web_tool").put("web_ticket",command.getString("web_ticket"));callback="tool_result";
             }else if(operation.equals("tool")){JSONObject request=new JSONObject(command.toString()).put("op","tool").put("root",root());Object output;if(command.optBoolean("android_ui") && command.optString("tool").equals("device_phone")){
                 Core.call(new JSONObject(request.toString()).put("op","local_tool_start"));
-                output=OnDeviceControl.perform(command.getJSONObject("args"));
+                JSONObject phoneArgs=command.getJSONObject("args");
+                output="calendar_save".equals(phoneArgs.optString("action")) ? CalendarProvider.save(this,phoneArgs) : OnDeviceControl.perform(phoneArgs);
             }else if(command.optString("tool").startsWith("phone_")){Core.call(new JSONObject(request.toString()).put("op","local_tool_start"));output=phoneReadOrDocument(command,token);}else output=Core.call(request);if(output instanceof JSONObject && ((JSONObject)output).has("source")){JSONObject program=localResult(command,(JSONObject)output);runOnUiThread(()->{if(token==generation&&!closed)startExecution(program,token);});return;}localResult(command,result).put("output",output.toString());result.put("editor",command.optBoolean("editor"));result.put("editor_dialog",command.optString("editor_dialog"));callback="tool_result";}
             else throw new IOException("Unknown platform operation");
             if(snapshotHandle!=0){JSONObject checked=new JSONObject().put("op","project_readback").put("handle",snapshotHandle);if(result.has("found"))checked.put("found",result.get("found"));if(result.has("data"))checked.put("data",result.get("data"));result=(JSONObject)Core.call(checked);snapshotHandle=0;}
@@ -3110,7 +3127,7 @@ public final class Activity extends android.app.Activity {
             exportActive(ticket,signal);
         }catch(Exception error){throw new IOException("Selected document may remain incomplete or unverified. "+safe(error),error);}finally{exportSignals.remove(signal);}
     }
-    @Override protected void onSaveInstanceState(Bundle bundle){super.onSaveInstanceState(bundle);if(pendingExportTicket!=null)bundle.putString("export_ticket",pendingExportTicket);if(!apkPickerChat.isEmpty())bundle.putString("apk_picker_chat",apkPickerChat);}
+    @Override protected void onSaveInstanceState(Bundle bundle){super.onSaveInstanceState(bundle);if(pendingExportTicket!=null)bundle.putString("export_ticket",pendingExportTicket);if(!apkPickerChat.isEmpty())bundle.putString("apk_picker_chat",apkPickerChat);if(pendingCalendarEffect!=null)bundle.putString("calendar_effect",pendingCalendarEffect);}
     @Override protected void onRestoreInstanceState(Bundle bundle){
         super.onRestoreInstanceState(bundle);
         apkPickerChat=bundle.getString("apk_picker_chat","");
