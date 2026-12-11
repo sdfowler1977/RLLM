@@ -264,7 +264,6 @@ fn library_line(name: &str, body: &[u8]) -> String {
 }
 
 fn describe(name: &str, body: &[u8]) -> String {
-    #[cfg(not(test))]
     {
         if name == "AndroidManifest.xml" {
             crate::manifest_pool::manifest_pool(body)
@@ -323,7 +322,6 @@ fn expand(bytes: &[u8], member: &Member) -> Result<Vec<u8>, String> {
     Err(format!("method {} is not extracted", member.method))
 }
 
-#[cfg(not(test))]
 fn inflate_raw(data: &[u8], size: usize) -> Result<Vec<u8>, String> {
     crate::compression::inflate(data, size)
 }

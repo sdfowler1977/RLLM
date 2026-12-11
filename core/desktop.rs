@@ -6,6 +6,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 include!("lib.rs");
 mod harness_mcp;
+mod task_host;
 
 use std::io::{Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
@@ -3332,6 +3333,7 @@ struct GatewayOnExit;
 impl Drop for GatewayOnExit {
     fn drop(&mut self) {
         gateway_stop();
+        task_host::stop();
     }
 }
 
@@ -3384,10 +3386,11 @@ struct GatewayService {
     sockets: std::sync::Arc<GatewaySockets>,
 }
 
-static GATEWAY: std::sync::Mutex<Option<GatewayService>> = std::sync::Mutex::new(None);
+type ServiceSlot = std::sync::Mutex<Option<GatewayService>>;
+static GATEWAY: ServiceSlot = std::sync::Mutex::new(None);
 
-fn gateway_lock() -> std::sync::MutexGuard<'static, Option<GatewayService>> {
-    match GATEWAY.lock() {
+fn gateway_lock(slot: &'static ServiceSlot) -> std::sync::MutexGuard<'static, Option<GatewayService>> {
+    match slot.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
@@ -3478,6 +3481,9 @@ fn gateway_exchange_routed(stream: &mut TcpStream, config: &Json) -> std::result
         bytes.push(byte[0]);
     }
     let header = String::from_utf8(bytes).map_err(|_| (true, "Invalid gateway request framing or format."))?;
+    if application::task_link::address(&text(config,"listen")).is_ok() {
+        return task_host::exchange(stream,config,&header).map_err(|_|(true,"Invalid linked task request"));
+    }
     let admission = gateway::preflight(&obj(vec![("header", s(&header)), ("config", config.clone())]))
         .map_err(|_| (true, "Invalid gateway request framing or format."))?;
     if get(&admission, "reply") != &Null {
@@ -3545,9 +3551,14 @@ fn gateway_listen(
     sockets: std::sync::Arc<GatewaySockets>,
     active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) {
+    let linked=application::task_link::address(&text(&config,"listen")).ok();
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
+                if let Some(ip)=linked {
+                    let Ok(source)=application::task_link::address(&peer.ip().to_string()) else {continue;};
+                    if source.is_private()!=ip.is_private(){continue;}
+                }
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
@@ -3579,7 +3590,7 @@ fn gateway_listen(
             Err(_) => break,
         }
     }
-    let _ = a2a::close(&config);
+    if linked.is_none() { let _ = a2a::close(&config); }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
     while active.load(std::sync::atomic::Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -3587,15 +3598,28 @@ fn gateway_listen(
 }
 
 fn gateway_start(config: &Json) -> String {
+    start_service(config,&GATEWAY)
+}
+
+fn start_service(config:&Json, slot:&'static ServiceSlot)->String {
     let listen = text(config, "listen");
     let port = number(config, "port");
-    if listen != "127.0.0.1" && listen != "0.0.0.0" {
-        return "Listen on 127.0.0.1 or 0.0.0.0".into();
-    }
+    let ip = if std::ptr::eq(slot,&GATEWAY) {
+        match listen.as_str() {
+            "127.0.0.1"=>std::net::Ipv4Addr::LOCALHOST,
+            "0.0.0.0"=>std::net::Ipv4Addr::UNSPECIFIED,
+            _=>return "Listen on 127.0.0.1 or 0.0.0.0".into()
+        }
+    } else {
+        match application::task_link::address(&listen) {
+            Ok(ip)=>ip,
+            Err(error)=>return error
+        }
+    };
     if !(1024..=65535).contains(&port) {
         return "Port must be between 1024 and 65535".into();
     }
-    let mut guard = gateway_lock();
+    let mut guard = gateway_lock(slot);
     if let Some(service) = guard.as_ref() {
         if service.thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
             return "Already listening; stop before changing configuration".into();
@@ -3603,14 +3627,10 @@ fn gateway_start(config: &Json) -> String {
     }
     if guard.is_some() {
         drop(guard);
-        gateway_stop();
-        guard = gateway_lock();
+        stop_service(slot);
+        guard = gateway_lock(slot);
     }
-    let address = if listen == "127.0.0.1" {
-        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port as u16))
-    } else {
-        std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port as u16))
-    };
+    let address=std::net::SocketAddr::from((ip,port as u16));
     let listener = match TcpListener::bind(address) {
         Ok(listener) => listener,
         Err(error) => return format!("Gateway stopped: {error}"),
@@ -3649,7 +3669,11 @@ fn gateway_start(config: &Json) -> String {
 }
 
 fn gateway_stop() -> String {
-    let mut guard = gateway_lock();
+    stop_service(&GATEWAY)
+}
+
+fn stop_service(slot:&'static ServiceSlot)->String {
+    let mut guard = gateway_lock(slot);
     let Some(mut service) = guard.take() else {
         return "Stopped".into();
     };
@@ -3664,13 +3688,13 @@ fn gateway_stop() -> String {
         }
     }
     let wake = if service.listen == "0.0.0.0" { "127.0.0.1" } else { service.listen.as_str() };
-    let _ = TcpStream::connect((wake, service.port));
+    if std::ptr::eq(slot,&GATEWAY) {let _ = TcpStream::connect((wake, service.port));}
     let thread = service.thread.take();
     drop(guard);
     if let Some(thread) = thread {
         let _ = thread.join();
     }
-    let _ = a2a::close(&service.config);
+    if std::ptr::eq(slot,&GATEWAY) {let _ = a2a::close(&service.config);}
     "Stopped".into()
 }
 
@@ -3688,8 +3712,18 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
         if inputs==Null{inputs=obj(vec![]);}
         if let Obj(fields)=&mut inputs{fields.insert("release_update_status".into(),s(&desktop_update::status()));}
     }
+    if action=="link_share" {
+        if inputs==Null {inputs=obj(vec![]);}
+        put(&mut inputs,"link_suggestion",s(&task_host::suggest()));
+    }
+    let mut task=task_host::Task::default();
     let mut provider_bytes = None::<Vec<u8>>;
     for _ in 0..EFFECT_HOPS {
+        if action!="cancel" && !task.ready() {
+            provider_bytes=None;
+            action="cancel".into();
+            inputs=obj(vec![]);
+        }
         let mut reply = if let Some(bytes) = provider_bytes.take() {
             application::provider_completion(state, root, std::mem::replace(&mut inputs, Null), &bytes)?
         } else if let Some(with_key) = state_key_inputs(&action, &inputs)? {
@@ -3710,7 +3744,17 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
             return fields.remove("ui").ok_or_else(|| "Missing ui".into());
         }
         shown(reply.get("ui")?);
+        if action!="cancel" && !task.step(state,&effect) {
+            action="cancel".into();
+            inputs=obj(vec![]);
+            continue;
+        }
         match text(&effect, "kind").as_str() {
+            "link_apply" => {
+                task_host::apply(state);
+                action="link_applied".into();
+                inputs=obj(vec![]);
+            }
             "network" => {
                 let ticket = text(&effect, "model_ticket");
                 let started = std::time::Instant::now();
@@ -7508,7 +7552,8 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         hide_console();
         return window::open(root, move |root| {
             let vault = desktop_vault(state_path, &key_path)?;
-            let state = vault.load()?.unwrap_or(Null);
+            let mut state = vault.load()?.unwrap_or(Null);
+            if get(&state,"task_host")!=&Null {task_host::apply(&mut state);}
             desktop_update::opening(boolean(&state,"auto_updates"));
             // Show the resume surface without settling network or cleanup effects.
             let reply = core_event(&state, root, "resume", &Null)?;
@@ -7530,6 +7575,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     if has_flag(args, "--mcp") {
         return harness_mcp::serve(&mut state, &vault, &root);
     }
+    if get(&state,"task_host")!=&Null {task_host::apply(&mut state);}
     println!("{}", ui.string());
     // The text surface drives the runtime one action at a time; the sealed
     // vault is rewritten after every settled action so a crash cannot lose a turn.

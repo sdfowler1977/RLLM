@@ -86,6 +86,7 @@ pub(crate) use permissions::stands_down;
 #[path="throughput.rs"] mod throughput;
 #[path="request_metrics.rs"] mod request_metrics;
 #[path="remote_monitor.rs"] mod remote_monitor;
+#[path="task_link.rs"] pub(crate) mod task_link;
 #[path="project_store.rs"] mod project_store;
 #[path="model_metadata.rs"] mod model_metadata;
 #[path="workspace.rs"] mod workspace;
@@ -852,7 +853,7 @@ fn ui(st: &Json) -> Json {
  "storage_settings"=>workspace::modal_for(&{let mut current=st.clone();put(&mut current,"dialog",s("workspace_setup"));current}).unwrap_or(Null),
  "instruction_settings"=>menu("Instructions and preferences",vec![button("Global instructions","instructions"),button("Investigation preferences","investigation_preferences"),button("Saved refinement","refinement_review")]),
  "connections"|"connection_choose"|"connection_current"|"connection_tools"|"profile_new"|"connection_oauth"|"connection_builtin"=>connection_menu::modal_for(st),
- "services"=>menu("Network services",vec![button("Voice and microphone","voice_settings"),button("Service connections","service_connections"),button("MCP connections","mcp_client_connections"),button("Web access","web_settings"),button("Device API gateway","gateway_edit")]),
+ "services"=>menu("Network services",vec![button("Voice and microphone","voice_settings"),button("Service connections","service_connections"),button("MCP connections","mcp_client_connections"),button("Web access","web_settings"),button("Linked tasks","link_home"),button("Device API gateway","gateway_edit")]),
  "observability"=>menu("Diagnostics",vec![button("Device observations","diagnostics"),button("App inspection","apps_view"),button("Calculated record","server_monitor"),button("Features","capabilities")]),
  "configuration"=>modal("Configuration",vec![field_ui("server","Model server address",&endpoint_summary(&text(&p,"endpoint")),"readonly"),field_ui("detail","Current configuration",&text(&out,"detail"),"readonly"),field_ui("notice","Operation status",&text(st,"notice"),"readonly"),field_ui("fields","Profile fields",if p==Null {"0"}else{"9"},"readonly"),field_ui("budget","Configured memory budget",&format!("{} bytes; measured resource inputs: {}",number(get(st,"policy"),"budget_bytes"),boolean(get(st,"policy"),"measured")),"readonly"),field_ui("rate","Last reply measurements",&telemetry_summary(get(st,"telemetry")),"readonly")],{let mut buttons=vec![button("Apply profile settings","profile_edit"),button("Export configuration","configuration_export")];if get(st,"export_pending")!=&Null{buttons.push(button("Review saved export","export_review"));}buttons}),
  "status"=>modal("Operation status",{
@@ -874,6 +875,7 @@ fn ui(st: &Json) -> Json {
  "drive"=>{let d=get(st,"drive");let header=text(d,"auth_header");let prefix=if get(d,"auth_prefix")==&Null{"Bearer".to_string()}else{text(d,"auth_prefix")};modal("Network drive connection",vec![field_ui("url","WebDAV folder URL, port and share path",&text(d,"url"),"uri"),field_ui("tls_name","Certificate DNS hostname",&text(d,"tls_name"),"text"),field_ui("user","Username",&text(d,"user"),"text"),field_ui("password","Password",&text(d,"password"),"secret"),field_ui("key","Access key/token (optional; overrides username/password)",&text(d,"key"),"secret"),field_ui("auth_header","Key/token header name",if header.is_empty(){"Authorization"}else{&header},"text"),field_ui("auth_prefix","Header value prefix (empty sends the raw key)",&prefix,"text"),field_ui("auth_status","Current saved method",&if boolean(d,"oauth_enabled"){network::storage_authorization(d).map(|_|"Storage authorization active; manual credentials retained".to_string()).unwrap_or_else(|e|e)}else if !text(d,"key").is_empty(){"Key/token header active; username/password retained".into()}else if !text(d,"user").is_empty(){"Username/password credentials active".into()}else{"No network credentials configured".into()},"readonly"),field_ui("plain","Allow HTTP on this LAN or VPN",if boolean(d,"plain"){"true"}else{"false"},"check"),field_ui("access","Allow network storage access",if workspace::allowed(st,"network"){"true"}else{"false"},"check")],vec![button("Save network connection","drive_save"),button("Connection authorization","storage_oauth_settings")])},
  "remote_save_review"=>{let r=get(st,"remote_save");modal("Pending remote save",vec![field_ui("target","Destination",&endpoint_summary(&text(r,"target")),"readonly"),field_ui("phase","Verification state",&text(r,"phase"),"readonly"),field_ui("warning","Status","Not reported as saved until an exact GET readback matches the encrypted pending snapshot.","readonly")],vec![button("Verify existing destination","remote_save_verify"),button("Retry save (verify before creating)","remote_save_retry"),button("Discard pending snapshot","remote_save_discard")])},
  "resources"=>{let r=get(st,"resources");let percent=text(r,"percent");modal("Resources and mode",vec![field_ui("performance","Performance mode",if boolean(r,"performance"){"true"}else{"false"},"check"),field_ui("percent","Performance memory limit: 50–95% of measured heap",if percent.is_empty(){"75"}else{&percent},"text"),field_ui("local","Pause remote model requests (keep file tools available)",if text(st,"capability_mode")=="local"{"true"}else{"false"},"check"),field_ui("fallback","Use next compatible profile if connection fails before sending",if boolean(r,"fallback"){"true"}else{"false"},"check"),field_ui("measurement","Current policy",&get(st,"policy").string(),"readonly")],vec![button("Apply and stop gateway","resources_save")])},
+ "link_home"|"link_share"|"link_codes"|"link_add"|"link_view"=>task_link::dialog(st),
  "gateway"=>{let g=get(st,"gateway");modal("Device API gateway",vec![field_ui("listen","Listen address: 127.0.0.1 or 0.0.0.0",&text(g,"listen"),"text"),field_ui("port","TCP port",&text(g,"port"),"text"),field_ui("token","Client bearer token",&text(g,"token"),"secret"),field_ui("lan","Allow unencrypted traffic from LAN clients",if boolean(g,"lan"){"true"}else{"false"},"check"),field_ui("a2a","Enable read-only A2A for this workspace (127.0.0.1 only)",if boolean(g,"a2a"){"true"}else{"false"},"check"),field_ui("workspace","A2A scope: the currently selected workspace; inspect and compare only",&text(st,"approval_root"),"readonly"),field_ui("status","Current service status",&text(st,"gateway_status"),"readonly")],vec![button("Start gateway","gateway_start"),button("Stop gateway","gateway_stop")])},
  "instructions"=>modal("Agent instructions",vec![field_ui("instructions","Instructions included with each request",&text(st,"instructions"),"multiline")],vec![button("Save instructions","instructions_save")]),
  "phone_update_editor"=>modal("Device text update",vec![field_ui("path","Existing path relative to selected device folder",&text(edit,"path"),"text"),field_ui("content","Replacement UTF-8 text",&text(edit,"content"),"multiline")],vec![button("Load existing device text","phone_update_load"),button("Review device revision and update","phone_update_review")]),
@@ -1039,7 +1041,15 @@ fn capture(st: &mut Json, inputs: &Json) {
             }
         }
         put(st, "edit", edit)
-    } else if !dialog.is_empty() && dialog != "phone_pairing" {
+    } else if matches!(dialog.as_str(),"link_add"|"link_share") {
+        let mut form=if text(st,"form_dialog")==dialog {get(st,"form_inputs").clone()} else {obj(vec![])};
+        let keys=if dialog=="link_add" {["link_name","link_code"]} else {["tail","lan_ip"]};
+        for key in keys {
+            if let Str(value)=get(inputs,key) {put(&mut form,key,s(value));}
+        }
+        put(st,"form_dialog",s(&dialog));
+        put(st,"form_inputs",form);
+    } else if !dialog.is_empty() && dialog != "phone_pairing" && !dialog.starts_with("link_") {
         let mut values=JsonObject::new();
         if let Obj(fields)=inputs {
             for (key,value) in fields {
@@ -4567,6 +4577,14 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         if matches!(action,"network_result"|"project_phone_result"|"failure") && project_store::is_result(inputs){effect=project_store::result(&mut st,action,inputs)?;return Ok(());}
         // Match the exact monitor request before generic network completion can
         // reset another operation. Late callbacks are a scoped no-op.
+        if matches!(action,"network_result"|"failure") && text(inputs,"purpose").starts_with("task_link:") {
+            task_link::callback(&mut st,inputs);
+            return Ok(());
+        }
+        if matches!(action,"cancel"|"resume") && get(&st,"link_pending")!=&Null {
+            put(&mut st,"link_pending",Null);
+            put(&mut st,"link_report",s("Refresh to check task status."));
+        }
         if matches!(action,"network_result"|"failure") && remote_monitor::is_result(inputs) {
             effect=remote_monitor::network_event(&mut st,action,inputs)?;
             return Ok(());
@@ -5300,6 +5318,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     s("Resource settings applied; gateway stopped. Restart it to use the new policy."),
                 );
             }
+            event if event.starts_with("link_") => effect=task_link::action(&mut st,event,inputs)?,
             "gateway_edit" => {
                 if get(&st, "gateway") == &Null {
                     put(
