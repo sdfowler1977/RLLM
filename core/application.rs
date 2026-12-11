@@ -2774,6 +2774,7 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
             let evidence = obj(vec![("session",get(args,"session").clone()),("installed_app",label.clone()),("package",s(package))]);
             let mut next_args = get(&turn,"calendar_draft").clone();
             if next_args == Null { next_args = obj(vec![("action",s(if boolean(&turn,"email_compose"){"email_compose"}else{"open_app"}))]); }
+            else if local_ui_session(st,args) && package=="com.google.android.calendar" {put(&mut next_args,"action",s("calendar_save"));}
             put(&mut next_args,"session",get(args,"session").clone());
             put(&mut next_args,"package",s(package));
             let launch = obj(vec![("tool",s("device_phone")),("args",next_args)]);
@@ -2814,6 +2815,21 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
                 let label=text(&turn,"launch_label");
                 let answer=if label.is_empty(){"A blank email draft is open.".into()}else{format!("A blank email draft is open in {label}.")};
                 return completed_tool_with_source(st,"The email editor displays recipient and subject fields.",None,None,Some(&answer)).map(Some);
+            }
+            return Ok(None);
+        }
+        "device_phone" if text(args,"action") == "calendar_save" && phone_capture_session(st,args) => {
+            let receipt=parse(output)?;
+            let event=get(&turn,"calendar_draft");
+            if boolean(&receipt,"verified") && text(&receipt,"title")==text(event,"title") &&
+                text(&receipt,"local_start")==text(event,"local_start") {
+                let verb=if boolean(&receipt,"existing"){"Already on Google Calendar"}else{"Saved to Google Calendar"};
+                let answer=format!("{verb}: “{}”, {} ({}).",text(event,"title"),text(event,"local_start").replace('T'," "),text(&receipt,"time_zone"));
+                return completed_tool_with_source(st,output,None,None,Some(&answer)).map(Some);
+            }
+            if boolean(&receipt,"editor_opened"){
+                let answer=format!("The event editor is open for “{}”, {} ({}). {} Tap Save in Google Calendar to add it.",text(event,"title"),text(event,"local_start").replace('T'," "),text(&receipt,"time_zone"),text(&receipt,"reason"));
+                return completed_tool_with_source(st,output,None,None,Some(&answer)).map(Some);
             }
             return Ok(None);
         }
