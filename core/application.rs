@@ -2806,6 +2806,13 @@ fn phone_app_followup(st: &mut Json, pending: &Json, output: &str) -> Result<Opt
                 put(st,"answer_turn",turn);
                 return completed_tool_with_source(st,output,None,None,Some("Android found several email apps and opened its app chooser. Select the account’s mail app to continue.")).map(Some);
             }
+            let dispatched=text(&receipt,"dispatched_to");
+            if boolean(&turn,"blank_email") && pkg.is_empty() && !dispatched.is_empty() &&
+                (text(args,"package").is_empty() || text(args,"package")==dispatched) {
+                let answer="Android accepted the request to open a blank email. The mail app did not expose its foreground window for verification.";
+                put(st,"answer_turn",turn);
+                return completed_tool_with_source(st,output,None,None,Some(answer)).map(Some);
+            }
             if boolean(&turn,"blank_email") && !pkg.is_empty() &&
                 (text(args,"package").is_empty() || text(args,"package")==pkg) {
                 let label=text(&turn,"launch_label");

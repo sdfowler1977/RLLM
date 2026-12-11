@@ -31,6 +31,8 @@ public final class OnDeviceControl extends AccessibilityService {
     private static volatile OnDeviceControl bound;
     private static final Object bindingChanged = new Object();
     private volatile String lastApp = "";
+    private volatile String windowPackage = "";
+    private volatile long windowTime;
     private final Handler main = new Handler(Looper.getMainLooper());
 
     @Override protected void onServiceConnected() {
@@ -53,6 +55,9 @@ public final class OnDeviceControl extends AccessibilityService {
     @Override public void onInterrupt() {}
     @Override public void onAccessibilityEvent(AccessibilityEvent e) {
         CharSequence pkg=e.getPackageName();
+        if(pkg!=null && e.getEventType()==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED){
+            windowPackage=pkg.toString();windowTime=e.getEventTime();
+        }
         if (pkg!=null && !pkg.equals(getPackageName()) && !pkg.equals("com.android.systemui")) lastApp=pkg.toString();
     }
 
@@ -80,7 +85,7 @@ public final class OnDeviceControl extends AccessibilityService {
         service.startActivity(mainIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         long deadline=android.os.SystemClock.elapsedRealtime()+3000;
         do{
-            AccessibilityNodeInfo root=service.getRootInActiveWindow();
+            AccessibilityNodeInfo root=service.foregroundRoot();
             if(root!=null && pkg.contentEquals(String.valueOf(root.getPackageName()))){
                 for(AccessibilityNodeInfo item:root.findAccessibilityNodeInfosByViewId(pkg+":id/selected_account_disc")){
                     if(!item.isVisibleToUser())continue;
@@ -95,8 +100,16 @@ public final class OnDeviceControl extends AccessibilityService {
         }while(android.os.SystemClock.elapsedRealtime()<deadline);
         return "";
     }
+    private AccessibilityNodeInfo foregroundRoot() {
+        AccessibilityNodeInfo root=getRootInActiveWindow();
+        if(root!=null)return root;
+        for(android.view.accessibility.AccessibilityWindowInfo window:getWindows()){
+            if(window.isActive())return window.getRoot();
+        }
+        return null;
+    }
     private AccessibilityNodeInfo root(String expected) {
-        AccessibilityNodeInfo node=getRootInActiveWindow();
+        AccessibilityNodeInfo node=foregroundRoot();
         if(node==null)throw new IllegalStateException("Android has no accessible foreground window.");
         if(!expected.isEmpty() && !expected.contentEquals(String.valueOf(node.getPackageName())))
             throw new IllegalStateException("Foreground window changed. Check the foreground app again.");
@@ -195,9 +208,21 @@ public final class OnDeviceControl extends AccessibilityService {
                 if(!pkg.isEmpty())mail.setPackage(pkg);
                 android.content.ComponentName handler=mail.resolveActivity(getPackageManager());
                 if(handler==null)throw new IllegalStateException("Android could not find an installed app for composing email.");
-                startActivity(mail);
                 String target=handler.getPackageName();
-                return out.put("foreground",String.valueOf(awaitWindow(target).getPackageName())).put("choose_app","android".equals(target));
+                long dispatched=android.os.SystemClock.uptimeMillis();
+                startActivity(mail);
+                boolean observed=false;
+                long deadline=dispatched+4000;
+                do{
+                    AccessibilityNodeInfo active=foregroundRoot();
+                    if((active!=null && target.contentEquals(String.valueOf(active.getPackageName()))) ||
+                            (windowTime>=dispatched && target.equals(windowPackage))){
+                        observed=true;break;
+                    }
+                    Thread.sleep(100);
+                }while(android.os.SystemClock.uptimeMillis()<deadline);
+                return out.put("foreground",observed?target:"").put("dispatched_to",target)
+                    .put("choose_app","android".equals(target));
             }
             case "browser_search": {
                 Uri uri=Uri.parse("https://www.google.com/search").buildUpon().appendQueryParameter("q",a.getString("query")).build();
