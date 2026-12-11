@@ -1158,6 +1158,7 @@ fn operation(input: &str) -> Result<Json> {
         "media_verify"=>application::media_verification(&v),
         "scene_open"|"scene_frame"|"scene_close"=>application::scene_operation(&v),
         "capture_document" => application::capture_document(&v),
+        "check_phone_pairing" => application::check_phone_pairing(&v),
         "capture_document_cancel" => application::capture_document_cancel(&v),
         "request" => request(&v),
         "response" => response(&v),

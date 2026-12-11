@@ -138,6 +138,22 @@ fn rea_question(parts:&[&str])->bool{
   ||matches!(command,["how","does"|"do"|"to",..]|["what","does",..])
   ||parts.iter().any(|v|matches!(*v,"disassemble"|"decompile")))
 }
+pub(super) fn local_media_request(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    let parts = words(&lower);
+    let disc = parts.iter().any(|w| matches!(*w, "disc" | "disk" | "dvd" | "cd" | "cdrom"));
+    let optical = parts.iter().any(|w| matches!(*w, "dvd" | "cd" | "cdrom" | "optical" | "dicom" | "mri" | "disc"));
+    let local = parts.iter().any(|w| matches!(*w, "my" | "our" | "this" | "inserted" | "mounted" | "drive"));
+    let cmd = requested_command(&parts);
+    let action = matches!(cmd.first(), Some(&("find" | "locate" | "list" | "inspect" | "evaluate" | "review" | "read" | "open" | "look" | "check" | "scan" | "analyze" | "analyse" | "examine")))
+        || matches!(cmd, ["what", "is" | "s", "on", ..] | ["what", "files", "are", "on", ..] | ["did", "you", "evaluate" | "inspect" | "find" | "review", ..]);
+    if parts.windows(2).any(|pair| matches!(pair, ["how", "to"] | ["do", "not"] | ["don", "t"])) { return false; }
+    let external = parts.windows(2).any(|pair| matches!(pair,
+        ["external" | "usb" | "removable" | "flash" | "thumb", "drive" | "disk" | "stick" | "storage"]));
+    let explicit = !parts.iter().any(|word| matches!(*word, "online" | "buy" | "recommend" | "recommendations"));
+    explicit && action && ((disc && optical && local) || external && local)
+}
+
 fn classify(prompt:&str,attachments:bool)->Mode{
  let lower=prompt.to_lowercase();let parts=words(&lower);
  if attachments{return if rea_question(&parts){Mode::Investigate}else{Mode::Adaptive};}
@@ -357,6 +373,18 @@ pub(super) fn permits(st:&Json,tool:&str,args:&Json)->bool{
 #[cfg(test)]
 mod phone_request_tests {
     use super::*;
+
+    #[test]
+    fn local_media_discovery_recognizes_requests_without_a_path() {
+        for prompt in ["Can you evaluate my MRI DVD?", "Look for my external USB drive",
+                       "Find the inserted disc", "Did you inspect my DVD?"] {
+            assert!(local_media_request(prompt), "{prompt}");
+        }
+        for prompt in ["What is a DVD?", "Find a DVD for me to buy online",
+                       "How do I read my disc?", "Do not open my USB drive"] {
+            assert!(!local_media_request(prompt), "{prompt}");
+        }
+    }
 
     #[test]
     fn natural_app_requests_keep_phone_tools_available() {

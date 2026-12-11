@@ -897,10 +897,10 @@ fn ui(st: &Json) -> Json {
  "approval"=>approval_rules::approval(st),
  "approval_rules"|"approval_rule"=>approval_rules::dialog(st),
  "phone_pairing"=>modal("Pair this phone",vec![
-     field_ui("findings","Phone check",crate::adb_client::PAIRING_REQUIRED,"readonly"),
-     field_ui("setup","Finish pairing","Keep the Android pairing dialog open beside RLLM in split screen. Enter its six-digit code here. RLLM uses it on this phone and then checks the connection, device model and foreground app.","readonly"),
+     field_ui("findings","Phone check","Android pairs this installation once. Already paired phones reconnect using the saved identity.","readonly"),
+     field_ui("setup","Finish pairing","Choose Open pairing settings, then Wireless debugging and Pair device with pairing code. With the code still visible, pull down the notification shade and reply to RLLM with the six digits. You can also enter the code here.","readonly"),
      field_ui("phone_pairing_code","Android pairing code","","secret"),
- ],vec![button("Pair and check this phone","phone_pairing_apply"),button("Close","close")]),
+ ],vec![button("Open pairing settings","phone_pairing_settings"),button("Pair and check this phone","phone_pairing_apply"),button("Close","close")]),
  "output"=>modal("Result",vec![field_ui("output","Output",&text(st,"output"),"readonly")],vec![]),
  "drive_files"=>{let mut rows=vec![button("Drive root","drive_list")];for (i,v) in array(st,"remote").iter().enumerate(){rows.push(button(&text(v,"name"),&format!("remote:{i}")))}modal("Network files",vec![],rows)},
  "branch_review"=>{
@@ -1240,6 +1240,21 @@ fn shell_admission(st: &Json, args: &Json) -> Result<()> {
     }
     harness::allowed_tool(st, &shell_write_subject())?;
     harness_rules::check(st, workspace_command::TOOL, args, true)
+}
+
+#[cfg(not(target_os = "android"))]
+fn desktop_task_start(st: &mut Json, question: &str) -> Result<Json> {
+    if answer_mode::local_media_request(question) && harness::can_request_operations(st) {
+        let discover = obj(vec![("tool", s("device")), ("args", obj(vec![("mode", s("media"))]))]);
+        if allowed_proposal(st, &discover).is_ok() {
+            return model_proposal(st, discover);
+        }
+    }
+    if let Some(answer) = crate::rea_investigation::prepare(st, question)? {
+        return complete_investigation(st, &answer);
+    }
+    profile(st)?;
+    parallel_or_model(st)
 }
 
 fn allowed_proposal(st: &Json, proposed: &Json) -> Result<()> {
@@ -4695,9 +4710,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }else{
                     #[cfg(not(target_os = "android"))]
                     {
-                        if let Some(answer)=crate::rea_investigation::prepare(&mut next,&draft)?{
-                            effect=complete_investigation(&mut next,&answer)?;
-                        }else{profile(&next)?;effect=parallel_or_model(&mut next)?;}
+                        effect=desktop_task_start(&mut next,&draft)?;
                     }
                     #[cfg(target_os = "android")]
                     {
@@ -4732,7 +4745,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     if let Some(answer)=clock_reply.then(||answer_mode::local_clock(&st,&question,false,inputs)).flatten(){complete_clock(&mut st,&answer)?}
                     else{
                         #[cfg(not(target_os = "android"))]
-                        {if let Some(answer)=crate::rea_investigation::prepare(&mut st,&question)?{complete_investigation(&mut st,&answer)?}else{parallel_or_model(&mut st)?}}
+                        {desktop_task_start(&mut st,&question)?}
                         #[cfg(target_os = "android")]
                         {parallel_or_model(&mut st)?}
                     }
@@ -4765,7 +4778,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     complete_clock(&mut next,&answer)?
                 }else{
                     #[cfg(not(target_os = "android"))]
-                    {if let Some(answer)=crate::rea_investigation::prepare(&mut next,&question)?{complete_investigation(&mut next,&answer)?}else{parallel_or_model(&mut next)?}}
+                    {desktop_task_start(&mut next,&question)?}
                     #[cfg(target_os = "android")]
                     {parallel_or_model(&mut next)?}
                 };
@@ -6219,8 +6232,40 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     s("Proposed operation rejected; nothing executed"),
                 );
             }
-            "phone_pairing_apply" => {
-                pair_and_check_phone(&mut st, inputs)?;
+            "phone_pairing_manual" if cfg!(target_os = "android") => {
+                if boolean(&st,"busy") { return Err("Finish the active turn before opening the pairing panel.".into()); }
+                let mut connect = obj(vec![("tool",s("device_shell_connect")),("args",obj(vec![]))]);
+                harness::own_model_device_identity(&st,&mut connect);
+                begin_phone_pairing(&mut st,&connect);
+            }
+            "phone_pairing_settings" | "phone_pairing_apply" => {
+                let pairing = current_phone_pairing(&st)?;
+                let mut id = text(pairing, "id");
+                if id.is_empty() {
+                    let mut updated = pairing.clone();
+                    id = now();
+                    put(&mut updated, "id", s(&id));
+                    put(&mut st, "phone_pairing", updated);
+                }
+                effect = if action == "phone_pairing_settings" {
+                    obj(vec![("kind", s("phone_pairing_settings")), ("id", s(&id))])
+                } else {
+                    obj(vec![("kind", s("phone_pairing_run")), ("id", s(&id)),
+                        ("phone_pairing_code", get(inputs, "phone_pairing_code").clone())])
+                };
+            }
+            "phone_pairing_result" => {
+                if current_phone_pairing(&st).is_ok_and(|pairing| get(pairing, "id") == get(inputs, "id")) {
+                    if let Str(error) = get(inputs, "error") {
+                        return Err(error.clone());
+                    }
+                    let answer = field(inputs, "answer")?;
+                    put(&mut st, "phone_pairing", Null);
+                    put(&mut st, "form_inputs", Null);
+                    put(&mut st, "dialog", Null);
+                    put(&mut st, "notice", s("Phone check finished"));
+                    append(&mut st, "assistant", answer)?;
+                }
             }
             "approve" => {
                 approval_dispatch_base=st.clone();
@@ -7055,6 +7100,17 @@ fn phone_frame_fits_the_attachment_budget_and_retains_tap_dimensions() {
     assert_eq!(number(&compact, "tap_height"), 1800);
 }
 
+fn begin_phone_pairing(st: &mut Json, pending: &Json) {
+    let args = get(pending, "args");
+    put(st, "phone_pairing", obj(vec![
+        ("id", s(&now())),
+        ("chat", get(st, "active").clone()),
+        ("root", get(st, "approval_root_identity").clone()),
+        ("data_dir", get(args, "data_dir").clone()),
+    ]));
+    put(st, "dialog", s("phone_pairing"));
+}
+
 fn show_phone_pairing(st: &mut Json, pending: &Json, steps: usize) -> Result<bool> {
     let host = text(get(pending, "args"), "host");
     if !cfg!(target_os = "android") || !matches!(host.as_str(), "" | "localhost" | "127.0.0.1" | "::1")
@@ -7062,14 +7118,9 @@ fn show_phone_pairing(st: &mut Json, pending: &Json, steps: usize) -> Result<boo
     {
         return Ok(false);
     }
-    let args = get(pending, "args");
-    put(st, "phone_pairing", obj(vec![
-        ("chat", get(st, "active").clone()),
-        ("root", get(st, "approval_root_identity").clone()),
-        ("data_dir", get(args, "data_dir").clone()),
-    ]));
+    begin_phone_pairing(st, pending);
     append_operation_result(st, crate::adb_client::PAIRING_REQUIRED)?;
-    append(st, "assistant", &format!("{} Enter the code in the RLLM pairing panel to complete the phone check.", crate::adb_client::PAIRING_REQUIRED))?;
+    append(st, "assistant", &format!("{} Use the pairing notification or enter the code in RLLM to complete the phone check.", crate::adb_client::PAIRING_REQUIRED))?;
     retain_proposal_batch(st, Vec::new());
     for key in ["pending", "model_expected", "hosted_request", "active_tool", "stream_text"] {
         put(st, key, Null);
@@ -7083,15 +7134,22 @@ fn show_phone_pairing(st: &mut Json, pending: &Json, steps: usize) -> Result<boo
     Ok(true)
 }
 
-fn pair_and_check_phone(st: &mut Json, inputs: &Json) -> Result<()> {
-    let pairing = get(st, "phone_pairing").clone();
+fn current_phone_pairing(st: &Json) -> Result<&Json> {
+    let pairing = get(st, "phone_pairing");
     if !cfg!(target_os = "android") || text(st, "dialog") != "phone_pairing" || boolean(st, "busy")
         || get(&pairing, "chat") != get(st, "active")
         || get(&pairing, "root") != get(st, "approval_root_identity")
     {
         return Err("Start a phone check before pairing.".into());
     }
-    let code = text(inputs, "phone_pairing_code");
+    Ok(pairing)
+}
+
+pub fn check_phone_pairing(request: &Json) -> Result<Json> {
+    let st = get(request, "state");
+    let pairing = current_phone_pairing(st)?;
+    if get(pairing, "id") != get(request, "id") { return Err("Pairing request changed.".into()); }
+    let code = text(request, "phone_pairing_code");
     let code = code.trim();
     if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("Enter the six-digit code shown in Android Wireless debugging.".into());
@@ -7123,11 +7181,7 @@ fn pair_and_check_phone(st: &mut Json, inputs: &Json) -> Result<()> {
             }
         }
     };
-    put(st, "phone_pairing", Null);
-    put(st, "form_inputs", Null);
-    put(st, "dialog", Null);
-    put(st, "notice", s("Phone check finished"));
-    append(st, "assistant", &answer)
+    Ok(s(&answer))
 }
 
 fn check_paired_phone(st: &Json, session: &str) -> Result<String> {
