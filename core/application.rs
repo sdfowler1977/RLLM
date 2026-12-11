@@ -6371,6 +6371,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         put(&mut st, "approval_rules", previous_rules.clone());
                         return Ok(());
                     }
+                    let output = if active_tool == "device_shell_connect" && answer_mode::uses_this_phone_app(&st)
+                        && text(args,"host").is_empty() && get(args,"port") == &Null && !crate::direct_ui_bound() {
+                        output.map_err(|error| format!("{error} For apps on this phone without Wireless debugging, enable RLLM on-device phone control under Android Settings → Accessibility → Installed apps."))
+                    } else { output };
                     synchronous_tool_failed=output.is_err();
                     synchronous_tool_completed=!synchronous_tool_failed;
                     if synchronous_tool_failed {put(&mut st,"approval_rules",previous_rules.clone());}

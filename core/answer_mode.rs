@@ -47,6 +47,15 @@ fn names_phone(parts: &[&str]) -> bool {
         || parts.windows(2).any(|pair| matches!(pair, ["android", "device"] | ["wireless", "debugging"]))
 }
 
+fn local_phone_ui_target(parts: &[&str]) -> bool {
+    if parts.iter().any(|word| matches!(*word, "adb" | "tailscale" | "remote" | "shell" | "usb"))
+        || parts.windows(2).any(|pair| matches!(pair,
+            ["wireless", "debugging"] | ["other" | "another", "phone" | "flip" | "device"])) {
+        return false;
+    }
+    parts.windows(2).any(|pair| matches!(pair, ["this" | "my", "phone"])) || !names_phone(parts)
+}
+
 fn requested_command<'a>(parts: &'a [&'a str]) -> &'a [&'a str] {
     let mut parts = parts;
     loop {
@@ -215,7 +224,7 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
   ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
   ("polytopia",Bool(parts.contains(&"polytopia"))),
-  ("this_phone",Bool(parts.windows(3).any(|phrase|phrase==["on","this","phone"]) || !names_phone(&parts)))]));
+  ("this_phone",Bool(local_phone_ui_target(&parts)))]));
 }
 pub(super) fn uses_phone_app(st:&Json)->bool{
  boolean(bound_turn(st),"phone_app")
@@ -383,6 +392,17 @@ mod phone_request_tests {
         for prompt in ["What is a DVD?", "Find a DVD for me to buy online",
                        "How do I read my disc?", "Do not open my USB drive"] {
             assert!(!local_media_request(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn local_ui_respects_explicit_debugging_or_remote_targets() {
+        for prompt in ["open my calendar", "read the screen on my phone", "open calculator on this phone"] {
+            assert!(local_phone_ui_target(&words(prompt)), "{prompt}");
+        }
+        for prompt in ["open the app on my other phone", "connect to my phone over tailscale",
+                       "open a shell on this phone", "connect with wireless debugging"] {
+            assert!(!local_phone_ui_target(&words(prompt)), "{prompt}");
         }
     }
 

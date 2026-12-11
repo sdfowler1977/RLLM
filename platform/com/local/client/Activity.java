@@ -2242,10 +2242,7 @@ public final class Activity extends android.app.Activity {
         if(media.handle(e))return;
         String kind=e.getString("kind");
         if(kind.equals("direct_ui_settings")){
-            Intent settings=new Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
-                .putExtra(Intent.EXTRA_COMPONENT_NAME,new android.content.ComponentName(this,OnDeviceControl.class).flattenToString());
-            if(settings.resolveActivity(getPackageManager())==null)settings=new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
-            startActivity(settings);return;
+            startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));return;
         }
         if(kind.equals("phone_pairing_settings")){pairingReply.open(e.getString("id"));return;}
         if(kind.equals("phone_pairing_run")){runPairing(e);return;}

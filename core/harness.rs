@@ -664,7 +664,7 @@ pub(super) fn builtin_skill_entries() -> Vec<Json> {
         let mut entry = obj(vec![("id", s(skill.id)), ("name", s(skill.name)),
             ("instructions", s(&builtin_skill_instructions(skill)))]);
         if skill.id == "phone-harness" {
-            put(&mut entry, "when", s("Connect to, pair, debug, inspect, or use an app on an Android phone through Wireless debugging."));
+            put(&mut entry, "when", s("Connect to, pair, debug, inspect, or use an app on an Android phone with on-device control or Wireless debugging."));
         }
         entry
     }).collect()
