@@ -166,6 +166,10 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
 }
 
 fn drain(pipe: &mut (impl Read + platform::Pipe), capture: &mut Capture) -> Result<bool> {
+    read_available(pipe, |chunk| { capture.push(chunk); Ok(()) })
+}
+
+fn read_available(pipe: &mut (impl Read + platform::Pipe), mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
     let mut buffer = [0; 4096];
     let mut grew = false;
     for _ in 0..32 {
@@ -173,12 +177,61 @@ fn drain(pipe: &mut (impl Read + platform::Pipe), capture: &mut Capture) -> Resu
         if available == 0 { break; }
         match pipe.read(&mut buffer[..available]) {
             Ok(0) => break,
-            Ok(count) => grew |= capture.push(&buffer[..count]),
+            Ok(count) => { consume(&buffer[..count])?; grew = true; }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
             Err(error) => return Err(format!("Reading shell output: {error}")),
         }
     }
     Ok(grew)
+}
+
+/// Collect a diagnostic child's exact bytes. Partial or failed output cannot be accepted as evidence.
+pub(crate) fn checked_output(mut command: Command, deadline: Instant, remaining: &mut usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let token = super::execution::cancellation_token();
+    let check = || {
+        if Instant::now() >= deadline { return Err(format!("{program}: collection deadline exceeded")); }
+        if super::execution::token_cancelled(token) { return Err(format!("{program}: collection cancelled")); }
+        Ok(())
+    };
+    check()?;
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child, tree) = platform::spawn(command)?;
+    let result = (|| {
+        let mut stdout = child.stdout.take().ok_or("Missing diagnostic stdout")?;
+        let mut stderr = child.stderr.take().ok_or("Missing diagnostic stderr")?;
+        platform::prepare(&stdout)?;
+        platform::prepare(&stderr)?;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut append = |dest: &mut Vec<u8>, chunk: &[u8]| {
+            *remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| format!("{program}: collection output budget exceeded"))?;
+            dest.try_reserve(chunk.len()).map_err(|e| format!("{program}: {e}"))?;
+            dest.extend_from_slice(chunk);
+            Ok(())
+        };
+        let mut exited = false;
+        loop {
+            check()?;
+            let grew_out = read_available(&mut stdout, |chunk| append(&mut out, chunk))?;
+            let grew_err = read_available(&mut stderr, |chunk| append(&mut err, chunk))?;
+            if exited {
+                if !grew_out && !grew_err { break; }
+            } else if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
+                if !exit.success() { return Err(format!("{program}: {exit}")); }
+                tree.stop()?;
+                exited = true;
+            }
+            if !grew_out && !grew_err && !exited { std::thread::sleep(Duration::from_millis(10)); }
+        };
+        Ok((out, err))
+    })();
+    if result.is_err() {
+        let _ = tree.stop();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
 fn preview(text: &str, max: usize) -> &str {

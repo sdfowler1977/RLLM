@@ -1,0 +1,56 @@
+//! Exercise diagnostic capture and retry isolation using only this fixture as a child.
+#![allow(dead_code, unused_imports)]
+include!("../core/lib.rs");
+
+fn main() {
+    use std::{fs, io::Write, process::Command, time::{Duration, Instant}};
+    let exe = std::env::current_exe().unwrap();
+    if matches!(exe.file_stem().and_then(|s| s.to_str()), Some("powershell" | "sh")) {
+        println!("fixture diagnostic");
+        std::process::exit(if std::env::var_os("RLLM_FIXTURE_FAIL").is_some() { 17 } else { 0 });
+    }
+    match std::env::args().nth(1).as_deref() {
+        Some("binary") => {
+            std::io::stdout().write_all(&[0, 255, 42]).unwrap();
+            eprint!("ab");
+            return;
+        }
+        Some("stall") => { std::thread::sleep(Duration::from_secs(20)); return; }
+        _ => {}
+    }
+    let capture = |mode: &str, ms, remaining: &mut usize| {
+        let mut child = Command::new(&exe);
+        child.arg(mode);
+        workspace_command::checked_output(child, Instant::now() + Duration::from_millis(ms), remaining)
+    };
+    let mut remaining = 7;
+    assert_eq!(capture("binary", 3000, &mut remaining).unwrap(), (vec![0, 255, 42], b"ab".to_vec()));
+    assert_eq!(remaining, 2);
+    assert!(capture("binary", 3000, &mut remaining).unwrap_err().contains("budget"));
+    let start = Instant::now();
+    assert!(capture("stall", 175, &mut 30).unwrap_err().contains("deadline"));
+    assert!(start.elapsed() < Duration::from_secs(3));
+
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let temp = std::env::temp_dir().join(format!("rllm-collection-{}-{stamp}", std::process::id()));
+    fs::create_dir(&temp).unwrap();
+    let shell = temp.join(if cfg!(windows) { "powershell.exe" } else { "sh" });
+    fs::copy(&exe, shell).unwrap();
+    std::env::set_var("PATH", &temp);
+    std::env::remove_var("RLLM_FIXTURE_FAIL");
+    let root = temp.join("evidence");
+    let args = obj(vec![("transport", s("local")), ("path", s(root.to_str().unwrap()))]);
+    let first = owner_software::inspect(&args).unwrap();
+    let first_root = std::path::Path::new(rea_owned::text(&first, "root"));
+    assert_eq!(first_root.parent(), Some(root.as_path()));
+    fs::write(first_root.join("old.txt"), "stale artifact").unwrap();
+    std::env::set_var("RLLM_FIXTURE_FAIL", "1");
+    assert!(owner_software::inspect(&args).unwrap_err().contains("17"));
+    std::env::remove_var("RLLM_FIXTURE_FAIL");
+    let retry = owner_software::inspect(&args).unwrap();
+    let listing = fs::read_to_string(rea_owned::text(&retry, "inventory_path")).unwrap();
+    assert!(listing.contains("packages.txt") && !listing.contains("old.txt"));
+    assert!(first_root.join("old.txt").is_file());
+    fs::remove_dir_all(temp).unwrap();
+    println!("Verified binary evidence, shared output limit, stalled process, failed collection and isolated retry.");
+}
