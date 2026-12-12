@@ -99,6 +99,10 @@ fn main(){
         packets.push((time,fx_usbmon(id,false,3,0x01,2,1,0,&p)));
         packets.push((time+0.01,fx_usbmon(id,true,3,0x01,2,1,0,&[])));
         id+=1;
+        // The device answers with its own two bytes. Those bytes are not the command's value,
+        // so they must not be fitted against the command's mark.
+        packets.push((time+0.02,fx_usbmon(id,true,3,0x81,2,1,0,&[0x7eu8,*v as u8])));
+        id+=1;
         if i>0{marks.push(',');}
         marks.push_str(&format!("{{\"action\":\"fan\",\"values\":[{}],\"timestamp\":{}}}",v,time));
     }
@@ -138,7 +142,7 @@ fn main(){
 
     let commands=rea_owned::arr(rea_owned::get(&result,"commands"));
     // The poll stream would otherwise form a spurious third command on endpoint 0x01.
-    t.eq(commands.len(),2,"command count");
+    t.eq(commands.len(),3,"command count");
     let kinds_of=|name:&str|->Vec<String>{
         commands.iter().filter(|c|rea_owned::text(c,"action")==name)
             .flat_map(|c|rea_owned::arr(rea_owned::get(c,"fields")).iter()
@@ -147,9 +151,10 @@ fn main(){
     };
     t.eq(kinds_of("fan"),fx_ks(&["constant","counter","flag","value","constant","constant","checksum"]),"fan field kinds");
     t.eq(kinds_of("temp"),fx_ks(&["constant","signed"]),"temp field kinds");
+    t.eq(kinds_of("fan reply"),fx_ks(&["constant","unknown"]),"reply field kinds");
     t.eq(rea_owned::arr(rea_owned::get(&result,"background_frames")).len(),12,"background poll frames");
     t.eq(rea_owned::arr(rea_owned::get(&result,"status_report_frames")).len(),0,"status report frames");
-    t.eq(rea_owned::arr(rea_owned::get(&result,"urb_pairs")).len(),5,"urb pairs");
+    t.eq(rea_owned::arr(rea_owned::get(&result,"urb_pairs")).len(),10,"urb pairs");
 
     if let Some(fan)=commands.iter().find(|c|rea_owned::text(c,"action")=="fan"){
         if let Some(flag)=fx_field(fan,"flag"){
@@ -170,6 +175,7 @@ fn main(){
     let report=std::fs::read_to_string(&report_a).unwrap_or_default();
     t.ok(report.contains("## fan"),"report has a fan section");
     t.ok(report.contains("## temp"),"report has a temp section");
+    t.ok(report.contains("## fan reply"),"report has a reply section");
     t.ok(report.contains("Background traffic"),"report notes set-aside background traffic");
     t.ok(report.contains("crc16_modbus"),"report names the checksum algorithm");
     let driver=std::fs::read_to_string(&driver_a).unwrap_or_default();

@@ -393,7 +393,11 @@ fn analyze(a:&Json)->Result<Json>{
         if let Some(m)=mark {
             let action=text(m,"action");
             if !action.is_empty(){
-                groups.entry((action.into(),t.bus,t.device,t.endpoint,t.data.len())).or_default().push(Sample{t:t.clone(),values:values(get(m,"values"))?});
+                // A reply carries no labelled value of its own. Fitting reply bytes against the
+                // command's mark values produced fields the device never sent, so a reply is
+                // grouped on its own and inferred without a value component.
+                let (label,observed)=if is_reply(t){(format!("{action} reply"),Vec::new())}else{(action.to_string(),values(get(m,"values"))?)};
+                groups.entry((label,t.bus,t.device,t.endpoint,t.data.len())).or_default().push(Sample{t:t.clone(),values:observed});
             }
         }
     }
