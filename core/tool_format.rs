@@ -101,6 +101,10 @@ pub(super) fn preview(message:&Json)->String{
     let raw=text(message,"content");
     let streaming=boolean(message,"streaming");
     if streaming||boolean(message,"interrupted"){
+        if let Some((intro, _)) = web_tag_start(&raw) {
+            if !intro.is_empty() { return assistant_display(intro, streaming); }
+            return if streaming { "Preparing a web request…".into() } else { "Web request interrupted. Tap for details.".into() };
+        }
         let ranges=scan(&raw,true).0;
         if !ranges.is_empty(){
             let prose=without_requests(&raw,ranges);
@@ -196,6 +200,142 @@ fn web_request_prose(reply:&str,start:usize,page:bool)->bool{
         _=>false,
     }
 }
+fn web_tag_start(reply: &str) -> Option<(&str, &str)> {
+    let start = reply.find("<tool_call>")?;
+    let intro = reply[..start].trim();
+    let tail = &reply[start..];
+    let body = tail.strip_prefix("<tool_call>")?.trim_start();
+    let page = body.starts_with("<function=web_read>");
+    if !page && !body.starts_with("<function=web_search>") { return None; }
+    if !intro.is_empty() {
+        if intro.contains(['`', '<', '>']) || intro.contains("~~~")
+            || intro.ends_with(['"', '\'', '“', '‘']) { return None; }
+        let label = leading_prose(reply, start);
+        let words = prose_words(&label);
+        let retry = matches!(words.as_slice(),
+            ["i", "ll" | "will", "retry" | "try", ..] | ["let", "me", "retry" | "try", ..])
+            && words.iter().any(|word| matches!(*word, "search" | "searching" | "read" | "open" | "fetch" | "source"))
+            && !words.iter().any(|word| matches!(*word, "example" | "sample" | "template" | "not" | "never"));
+        if !retry && !web_request_prose(reply, start, page) { return None; }
+    }
+    Some((intro, tail))
+}
+
+pub(super) fn tagged_web_calls(reply: &str) -> Option<Result<Vec<Json>>> {
+    let (_, mut rest) = web_tag_start(reply)?;
+    let mut calls = Vec::new();
+    while !rest.is_empty() {
+        let Some((body, next)) = rest.split_once("</tool_call>") else {
+            return Some(Err("Incomplete web proposal. No calls ran. Return one complete web request.".into()));
+        };
+        let block = &rest[..body.len() + "</tool_call>".len()];
+        let Some((name, fields)) = function_tag_proposal(block) else {
+            return Some(Err("Invalid web proposal. No calls ran. Return one complete web request.".into()));
+        };
+        if !matches!(name, "web_search" | "web_read") { return None; }
+        let call = match crate::provider_calls::canonical(name, &Obj(fields)) {
+            Ok(call) => call,
+            Err(error) => return Some(Err(error)),
+        };
+        if let Err(error) = validate_tool(&call) { return Some(Err(error)); }
+        calls.push(call);
+        rest = next.trim_start();
+        if !rest.is_empty() && !rest.starts_with("<tool_call>") { return None; }
+    }
+    Some(Ok(calls))
+}
+
+#[cfg(test)]
+mod web_call_tests {
+    use super::*;
+
+    const SEARCH: &str = "<tool_call>\n<function=web_search>\n<parameter=query>\nRust &amp; docs\n</parameter>\n<parameter=source>\nalternative\n</parameter>\n</function>\n</tool_call>";
+    const READ: &str = "<tool_call><function=web_read><parameter=url>https://example.org/guide?a=1&amp;b=2</parameter></function></tool_call>";
+
+    #[test]
+    fn recovers_narrated_search_and_page_in_order() {
+        let intro = "I'll retry with an alternative search source, and separately try to read a guide on the site.";
+        let reply = format!("{intro}{SEARCH}\n{READ}");
+        let calls = tagged_web_calls(&reply).unwrap().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(text(&calls[0], "tool"), "web_search");
+        assert_eq!(text(get(&calls[0], "args"), "query"), "Rust & docs");
+        assert_eq!(text(get(&calls[0], "args"), "source"), "alternative");
+        assert_eq!(text(&calls[1], "tool"), "web_read");
+        assert_eq!(text(get(&calls[1], "args"), "url"), "https://example.org/guide?a=1&b=2");
+        let message = obj(vec![("content", s(&reply)), ("streaming", Bool(true))]);
+        assert_eq!(preview(&message), intro);
+        let numeric = tagged_web_calls(&SEARCH.replace("Rust &amp; docs", "2026")).unwrap().unwrap();
+        assert_eq!(text(get(&numeric[0], "args"), "query"), "2026");
+        let query = "example template never not sample + 例 & 42";
+        let calls = tagged_web_calls(&format!("{intro}{}", SEARCH.replace("Rust &amp; docs", query))).unwrap().unwrap();
+        assert_eq!(text(get(&calls[0], "args"), "query"), query);
+    }
+
+    #[test]
+    fn exhausted_search_continues_through_replan_and_queued_read() {
+        fn step(state: &Json, action: &str, inputs: Json) -> Json {
+            event(&obj(vec![("state",state.clone()), ("action",s(action)),
+                ("inputs",inputs), ("root",s("."))])).unwrap()
+        }
+        fn callback(turn:&Json, status:&str, content:&str) -> Json {
+            let effect = get(turn, "effect");
+            let purpose = text(effect, "purpose");
+            let ticket = match purpose.as_str() {
+                "model" => "model_ticket",
+                "web_tool" => "web_ticket",
+                _ => panic!("Missing effect: {}", text(get(turn, "state"), "notice")),
+            };
+            let body = if purpose == "model" {
+                obj(vec![("choices", Arr(vec![obj(vec![("finish_reason",s("stop")),
+                    ("message",obj(vec![("content",s(content))]))])]))]).string()
+            } else {content.to_owned()};
+            let raw=format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+            step(get(turn,"state"),"network_result",obj(vec![("purpose",s(&purpose)),
+                (ticket,get(effect,ticket).clone()),("data",s(&network::b64(raw.as_bytes())))]))
+        }
+        let mut state = get(&step(&Null,"resume",obj(vec![])),"state").clone();
+        put(&mut state,"profiles",parse(r#"[{"name":"test","model":"test","protocol":"chat","plain":true,"endpoint":"http://model.test/v1/chat/completions","stream":false}]"#).unwrap());
+        put(&mut state,"agents",parse(r#"[{"name":"test","model":"0","tools":"web_search,web_read"}]"#).unwrap());
+        let mut turn = step(&state,"send",obj(vec![("draft",s("Search the web for Rust documentation and check the guide."))]));
+        turn=callback(&turn,"200 OK",r#"{"tool":"web_search","args":{"query":"Rust docs"}}"#);
+        if text(get(&turn,"effect"),"host")=="api.mwmbl.org" {
+            turn=callback(&turn,"503 Unavailable","unavailable");
+        }
+        assert_eq!(text(get(&turn,"effect"),"host"),"html.duckduckgo.com");
+        turn=callback(&turn,"503 Unavailable","unavailable");
+        assert_eq!(text(get(&turn,"effect"),"purpose"),"model");
+        turn=callback(&turn,"200 OK","I could not get any results.");
+        assert_eq!(text(get(&turn,"effect"),"purpose"),"model");
+        let retry=format!("I'll retry with an alternative search source and read the guide.{SEARCH}\n{READ}");
+        turn=callback(&turn,"200 OK",&retry);
+        assert_eq!(text(get(&turn,"effect"),"host"),"html.duckduckgo.com");
+        for _ in 0..2 {
+            if text(get(&turn,"effect"),"host")=="example.org" {break;}
+            turn=callback(&turn,"503 Unavailable","unavailable");
+        }
+        assert_eq!(text(get(&turn,"effect"),"host"),"example.org");
+        turn=callback(&turn,"200 OK","<html><body><p>This guide describes how to get started with Rust and install its compiler on your computer.</p></body></html>");
+        assert_eq!(text(get(&turn,"effect"),"purpose"),"model");
+        turn=callback(&turn,"200 OK","The guide explains how to install the compiler.");
+        let messages=array(&chat(get(&turn,"state")),"messages");
+        assert!(messages.iter().any(|m|boolean(m,"operation_result") && text(m,"content")==web_operation::REPLAN));
+        assert!(messages.iter().all(|m|!text(m,"content").contains("<tool_call>")));
+        assert!(text(messages.last().unwrap(),"content").contains("compiler"));
+    }
+
+    #[test]
+    fn never_dispatches_examples_or_partial_web_batches() {
+        for prefix in ["For example: ", "I won't search. ", "```xml\n", "> ", "I'll search for \""] {
+            assert!(tagged_web_calls(&format!("{prefix}{SEARCH}")).is_none());
+        }
+        assert!(tagged_web_calls(&format!("{SEARCH} extra text")).is_none());
+        assert!(tagged_web_calls(&format!("{SEARCH}{}", READ.replace("web_read", "write"))).is_none());
+        assert!(tagged_web_calls(&format!("{SEARCH}{}", READ.trim_end_matches("</tool_call>"))).unwrap().is_err());
+        assert!(tagged_web_calls(&SEARCH.replace("</parameter>", "</parameter><parameter=query>x</parameter>")).unwrap().is_err());
+    }
+}
+
 pub(super) fn review_available(st:&Json)->bool{candidate(st,false).is_ok()}
 pub(super) fn review(st:&mut Json)->Result<()>{
     let request=candidate(st,false)?;
