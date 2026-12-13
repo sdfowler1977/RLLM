@@ -2,8 +2,8 @@
 //!
 //! Vendor-specific control is not a built-in REA surface. When reverse engineering
 //! figures out a protocol, the harness installs a playbook here and later runs reuse it.
-use super::*;
-use super::rea_owned::*;
+use super::{Json, Json::*, Result, obj, parse, s};
+use super::rea_owned::{text, get};
 use std::path::PathBuf;
 
 fn store_path() -> PathBuf {

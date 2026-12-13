@@ -4,10 +4,10 @@
 //! The planner keeps dispatching while the goal is unverified and the frontier
 //! still has work - it does not punt to the user for addresses or instructions.
 use super::{Json, Json::*, Result, obj, parse, s};
-fn text<'a>(v:&'a Json,k:&str)->&'a str{v.get(k).and_then(Json::text).unwrap_or("")}
-fn put(v:&mut Json,k:&str,x:Json){if let Obj(m)=v{m.insert(k.into(),x);}}
-fn boolean(v:&Json,k:&str)->bool{matches!(v.get(k), Ok(Bool(true)))}
-fn get<'a>(v:&'a Json,k:&str)->&'a Json{v.get(k).unwrap_or(&Null)}
+fn jtext<'a>(v:&'a Json,k:&str)->&'a str{v.get(k).and_then(Json::text).unwrap_or("")}
+fn jput(v:&mut Json,k:&str,x:Json){if let Obj(m)=v{m.insert(k.into(),x);}}
+fn jboolean(v:&Json,k:&str)->bool{matches!(v.get(k), Ok(Bool(true)))}
+fn jget<'a>(v:&'a Json,k:&str)->&'a Json{v.get(k).unwrap_or(&Null)}
 
 use std::path::PathBuf;
 
@@ -41,21 +41,21 @@ fn save_graph(graph: &Json) -> Result<()> {
 }
 
 fn next_id(graph: &Json, prefix: &str) -> String {
-    let n = match get(graph, "nodes") { Arr(v) => v.len() + 1, _ => 1 };
+    let n = match jget(graph, "nodes") { Arr(v) => v.len() + 1, _ => 1 };
     format!("{prefix}-{n}")
 }
 
 fn nodes_of(graph: &Json) -> Vec<Json> {
-    match get(graph, "nodes") { Arr(v) => v.clone(), _ => Vec::new() }
+    match jget(graph, "nodes") { Arr(v) => v.clone(), _ => Vec::new() }
 }
 
 fn frontier_of(graph: &Json) -> Vec<Json> {
-    match get(graph, "frontier") { Arr(v) => v.clone(), _ => Vec::new() }
+    match jget(graph, "frontier") { Arr(v) => v.clone(), _ => Vec::new() }
 }
 
 /// Start or replace the active exploration goal.
 pub fn set_goal(a: &Json) -> Result<Json> {
-    let goal = text(a, "goal");
+    let goal = jtext(a, "goal");
     if goal.trim().is_empty() { return Err("goal is required".into()); }
     if super::application::tool_format::user_punt_reply(&goal) {
         return Err("Goal must be actionable without asking the user for addresses or instructions".into());
@@ -76,7 +76,7 @@ pub fn set_goal(a: &Json) -> Result<Json> {
         "Execute the goal action and record verification evidence",
     ];
     let mut frontier = Vec::new();
-    let mut edges = match get(&graph, "edges") { Arr(v) => v.clone(), _ => Vec::new() };
+    let mut edges = match jget(&graph, "edges") { Arr(v) => v.clone(), _ => Vec::new() };
     for seed in seeds {
         let iid = next_id(&obj(vec![("nodes", Arr(nodes.clone()))]), "intent");
         let intent = obj(vec![("id", s(&iid)), ("kind", s("intent")), ("text", s(seed)), ("status", s("open")), ("parent", s(&id))]);
@@ -84,60 +84,60 @@ pub fn set_goal(a: &Json) -> Result<Json> {
         frontier.push(obj(vec![("id", s(&iid)), ("text", s(seed))]));
         edges.push(obj(vec![("from", s(&id)), ("to", s(&iid)), ("rel", s("spawns"))]));
     }
-    put(&mut graph, "nodes", Arr(nodes));
-    put(&mut graph, "edges", Arr(edges));
-    put(&mut graph, "frontier", Arr(frontier));
-    put(&mut graph, "goal", s(goal.trim()));
-    put(&mut graph, "verified", Bool(false));
+    jput(&mut graph, "nodes", Arr(nodes));
+    jput(&mut graph, "edges", Arr(edges));
+    jput(&mut graph, "frontier", Arr(frontier));
+    jput(&mut graph, "goal", s(goal.trim()));
+    jput(&mut graph, "verified", Bool(false));
     save_graph(&graph)?;
     Ok(obj(vec![("goal", s(goal.trim())), ("frontier_count", Num(seeds.len().to_string())), ("store", s(&graph_path().display().to_string()))]))
 }
 
 /// Record a fact/finding produced by an intent and optionally mark verification.
 pub fn record_fact(a: &Json) -> Result<Json> {
-    let text_v = text(a, "text");
+    let text_v = jtext(a, "text");
     if text_v.trim().is_empty() { return Err("text is required".into()); }
     if super::application::tool_format::user_punt_reply(&text_v) {
         return Err("Facts must not punt to the user; record observations instead".into());
     }
     let kind = {
-        let k = text(a, "kind");
+        let k = jtext(a, "kind");
         if matches!(k, "fact" | "finding" | "hint") { k.to_string() } else { "fact".into() }
     };
-    let parent = text(a, "parent");
+    let parent = jtext(a, "parent");
     let mut graph = load_graph();
     let id = next_id(&graph, &kind);
     let mut nodes = nodes_of(&graph);
     let node = obj(vec![("id", s(&id)), ("kind", s(&kind)), ("text", s(text_v.trim())), ("parent", s(&parent))]);
     nodes.push(node);
-    let mut edges = match get(&graph, "edges") { Arr(v) => v.clone(), _ => Vec::new() };
+    let mut edges = match jget(&graph, "edges") { Arr(v) => v.clone(), _ => Vec::new() };
     if !parent.is_empty() {
         edges.push(obj(vec![("from", s(&parent)), ("to", s(&id)), ("rel", s("yields"))]));
     }
-    put(&mut graph, "nodes", Arr(nodes));
-    put(&mut graph, "edges", Arr(edges));
-    if boolean(a, "verified") {
-        put(&mut graph, "verified", Bool(true));
-        put(&mut graph, "frontier", Arr(vec![]));
+    jput(&mut graph, "nodes", Arr(nodes));
+    jput(&mut graph, "edges", Arr(edges));
+    if jboolean(a, "verified") {
+        jput(&mut graph, "verified", Bool(true));
+        jput(&mut graph, "frontier", Arr(vec![]));
     }
     save_graph(&graph)?;
-    Ok(obj(vec![("id", s(&id)), ("kind", s(&kind)), ("verified", get(&graph, "verified").clone())]))
+    Ok(obj(vec![("id", s(&id)), ("kind", s(&kind)), ("verified", jget(&graph, "verified").clone())]))
 }
 
 /// Planner step: return the next open frontier intent, or declare exhaustion/verified.
 pub fn next_intent(a: &Json) -> Result<Json> {
     let _ = a;
     let mut graph = load_graph();
-    if boolean(&graph, "verified") {
-        return Ok(obj(vec![("done", Bool(true)), ("reason", s("goal_verified")), ("goal", get(&graph, "goal").clone())]));
+    if jboolean(&graph, "verified") {
+        return Ok(obj(vec![("done", Bool(true)), ("reason", s("goal_verified")), ("goal", jget(&graph, "goal").clone())]));
     }
     let mut frontier = frontier_of(&graph);
     if frontier.is_empty() {
         // No new direction - ARTEX style stop on exhaustion, not on user punt.
-        return Ok(obj(vec![("done", Bool(true)), ("reason", s("frontier_exhausted")), ("goal", get(&graph, "goal").clone()), ("verified", Bool(false))]));
+        return Ok(obj(vec![("done", Bool(true)), ("reason", s("frontier_exhausted")), ("goal", jget(&graph, "goal").clone()), ("verified", Bool(false))]));
     }
     let next = frontier.remove(0);
-    put(&mut graph, "frontier", Arr(frontier.clone()));
+    jput(&mut graph, "frontier", Arr(frontier.clone()));
     save_graph(&graph)?;
     Ok(obj(vec![
         ("done", Bool(false)),
@@ -152,8 +152,8 @@ pub fn status(a: &Json) -> Result<Json> {
     let _ = a;
     let graph = load_graph();
     Ok(obj(vec![
-        ("goal", get(&graph, "goal").clone()),
-        ("verified", get(&graph, "verified").clone()),
+        ("goal", jget(&graph, "goal").clone()),
+        ("verified", jget(&graph, "verified").clone()),
         ("frontier_count", Num(frontier_of(&graph).len().to_string())),
         ("node_count", Num(nodes_of(&graph).len().to_string())),
         ("store", s(&graph_path().display().to_string())),
