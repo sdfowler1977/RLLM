@@ -3374,7 +3374,9 @@ fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
             return None;
         }
         let raw = raw.trim();
-        let value = if matches!(key, "code" | "host" | "data_dir" | "session") {
+        let value = if name == "web_search" && key == "query" {
+            s(&xml_unescape(raw).unwrap_or_else(|_| raw.to_owned()))
+        } else if matches!(key, "code" | "host" | "data_dir" | "session") {
             s(&xml_unescape(raw).ok()?)
         } else {
             task_xml_value(key, raw)
@@ -5755,13 +5757,27 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         };
                         let raw = if original_text.is_empty() { &reply } else { &original_text };
                         let visible = reasoning_text::project(raw, false);
+                        let web_calls = if proposal.is_none() && !received.interrupted && !visible.pending
+                            && harness::can_request_operations(&st) && !harness_rules::is_report(raw)
+                        {
+                            match tool_format::tagged_web_calls(visible.text) {
+                                Some(Ok(calls)) => Some(Arr(calls)),
+                                Some(Err(reason)) => {
+                                    effect = rejected_provider_proposal(&mut st, inputs, &reason)?;
+                                    return Ok(());
+                                }
+                                None => None,
+                            }
+                        } else { None };
+                        let web_recovered = web_calls.is_some();
+                        let proposal = proposal.or(web_calls);
                         let phone_proposal = if proposal.is_none() && !visible.pending {
                             phone_tagged_call(&st, &reply, received.interrupted)
                         } else { None };
                         let phone_call_recovered = phone_proposal.is_some();
                         let interrupted = received.interrupted && !phone_call_recovered;
                         let proposal = proposal.or(phone_proposal);
-                        let recovered = if desktop_text && !received.interrupted && !visible.pending && !harness_rules::is_report(raw)
+                        let recovered = if desktop_text && !web_recovered && !received.interrupted && !visible.pending && !harness_rules::is_report(raw)
                             && (proposal.is_none() || boolean(&st, "request_native_task_tools"))
                         {
                             task_text_calls(visible.text)
@@ -5883,7 +5899,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         let native_proposal = first_proposal.clone();
                         let reply=if let Some(proposal)=first_proposal {
                             if !tool_format::proposal_phase(&st){return Err("A structured tool proposal cannot replace this task phase's required text result; no tool was executed".into());}
-                            if !phone_call_recovered && !reply.trim().is_empty() {
+                            if !phone_call_recovered && !web_recovered && !reply.trim().is_empty() {
                                 append(&mut st, "assistant", &reply)?;
                                 if let Ok(call) = proposal.get("task_chat_call") {
                                     annotate_chat_tail(&mut st, "task_chat_intro", get(call, "turn").clone());
@@ -6032,16 +6048,26 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             return Ok(());
                         }
                         if !child_callback && prose_reply && !task_marked_complete(&reply)
-                            && web_operation::needs_replan(&st) && harness::can_request_operations(&st)
+                            && harness::can_request_operations(&st)
                             && get(&st,"task_run")==&Null && get(&st,"pending")==&Null
                         {
-                            put(&mut st,"stream_text",Null);
-                            append(&mut st,"assistant",&reply)?;
-                            append(&mut st,"user",web_operation::REPLAN)?;
-                            let index=number(&st,"request_index");
-                            effect=request_operation_feedback(&mut st,index)?;
-                            put(&mut st,"notice",s("Looking for another way to complete the request."));
-                            return Ok(());
+                            let replan = web_operation::needs_replan(&st);
+                            let feedback = if replan { Some(web_operation::REPLAN.to_owned()) }
+                                else { web_operation::pending_step(&st, &reply) };
+                            if let Some(feedback) = feedback {
+                                put(&mut st,"stream_text",Null);
+                                if replan { append(&mut st,"assistant",&reply)?; }
+                                append_operation_result(&mut st,&feedback)?;
+                                if !replan {
+                                    let step = number(&st, "steps") + 1;
+                                    put(&mut st, "steps", Num(step.to_string()));
+                                    annotate_chat_tail(&mut st,"web_progress_retry",Bool(true));
+                                }
+                                let index=number(&st,"request_index");
+                                effect=request_operation_feedback(&mut st,index)?;
+                                put(&mut st,"notice",s("Looking for another way to complete the request."));
+                                return Ok(());
+                            }
                         }
                         if !child_callback && prose_reply && !task_marked_complete(&reply)
                             && answer_mode::uses_phone_app(&st) && harness::can_request_operations(&st)
