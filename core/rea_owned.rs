@@ -52,7 +52,22 @@ pub const TOOLS: &[(&str,&str)] = &[
     ("binary_pseudocode","Render decoded machine code as typed C: a typed signature, typed declarations and typed statements, plus the notes the decoder recorded."),
     ("binary_functions","Discover the functions of a whole binary from entry points, exports, harvested call targets and prologue scanning, merged by address, with the container regions and the caps it reached."),
     ("binary_diff","Compare two binaries structurally and report added, removed, changed and identical functions with a similarity score."),
+    ("install_playbook","Install a previously figured-out device playbook into the recursive learned-tool registry so later turns can reuse it."),
+    ("list_playbooks","List learned/installed device playbooks currently registered for this process."),
+    ("exploration_set_goal","Start an ARTEX-shaped persistent exploration goal. Seeds a frontier of discovery intents and refuses user-punt goals."),
+    ("exploration_next","Planner step: return the next frontier intent, or report verified/exhausted. Continues until the goal is verified."),
+    ("exploration_record","Record a fact/finding/hint on the exploration graph; set verified=true when the goal is proven."),
+    ("exploration_status","Show the current exploration goal, verification flag, and frontier size.")
 ];
+fn playbook_schema(name:&str)->Json{
+    match name{
+        "list_playbooks"=>obj(vec![("type",s("object")),("additionalProperties",Bool(false)),("properties",obj(vec![])),("required",Arr(vec![]))]),
+        _=>obj(vec![("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(vec![
+            ("name",obj(vec![("type",s("string")),("description",s("Playbook id to install, for example tuya_local or samsung_tv"))])),
+            ("description",obj(vec![("type",s("string")),("description",s("Optional description retained with the installation"))])),
+        ])),("required",Arr(vec![s("name")]))]),
+    }
+}
 fn shared_schema() -> Json {
     obj(vec![
         ("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(vec![
@@ -283,6 +298,10 @@ pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
         "binary_pseudocode"=>super::binary_pseudocode::run(name,a),
         "binary_functions"=>super::binary_functions::run(name,a),
         "binary_diff"=>super::binary_diff::run(name,a),
+        "exploration_set_goal"|"exploration_next"|"exploration_record"|"exploration_status"=>super::artex::run(name,a),
+        "install_playbook"=>super::learned_tools::install(&text(a,"name"), &text(a,"description")),
+        "list_playbooks"=>Ok(obj(vec![("playbooks", super::learned_tools::list())])),
+        other => match super::learned_tools::run(other,a) { Some(r)=>r, None=>return None },
         _=>return None,
     })
 }

@@ -81,6 +81,80 @@ fn scan(reply:&str,preview:bool)->(Vec<std::ops::Range<usize>>,Option<Json>) {
     }
     (ranges,single)
 }
+/// True when the reply looks like it meant to propose a tool but the body is
+/// missing: an empty or whitespace-only fenced JSON block, an unclosed fence,
+/// or prose that announces a call followed by an empty fence.
+pub(crate) fn incomplete_tool_attempt(reply:&str)->bool{
+    let raw=reply;
+    let lower=raw.to_ascii_lowercase();
+    let mut fence_open=false;
+    for line in raw.lines(){
+        let trimmed=line.trim_start();
+        let ticks=trimmed.chars().take_while(|c| *c=='\u{60}' || *c=='~').count();
+        let marker=trimmed.chars().next().unwrap_or('\0');
+        if matches!(marker,'\u{60}'|'~') && ticks>=3 {
+            if fence_open { fence_open=false; } else { fence_open=true; }
+        }
+    }
+    if fence_open { return true; }
+    let bytes=raw.as_bytes();
+    let mut i=0usize;
+    while i<bytes.len(){
+        if i==0 || bytes[i-1]==b'\n' {
+            let mut p=i; while p<bytes.len() && matches!(bytes[p], b' '|b'\t') { p+=1; }
+            let marker=if p<bytes.len(){bytes[p]}else{0};
+            let mut n=0; while p+n<bytes.len() && bytes[p+n]==marker { n+=1; }
+            if matches!(marker, b'\x60'|b'~') && n>=3 {
+                let lang_start=p+n;
+                let mut lang_end=lang_start; while lang_end<bytes.len() && bytes[lang_end]!=b'\n' { lang_end+=1; }
+                let lang=raw.get(lang_start..lang_end).unwrap_or("").trim().to_ascii_lowercase();
+                let body_start=if lang_end<bytes.len(){lang_end+1}else{lang_end};
+                let mut q=body_start; let mut closed=None;
+                while q<bytes.len(){
+                    let line_start=q;
+                    while q<bytes.len() && bytes[q]!=b'\n' { q+=1; }
+                    let line=raw.get(line_start..q).unwrap_or("");
+                    let trim=line.trim_start();
+                    let c=trim.chars().next().unwrap_or('\0');
+                    let count=trim.chars().take_while(|ch| *ch==c).count();
+                    if matches!(c,'\u{60}'|'~') && count>=n && trim.chars().skip(count).all(|ch| ch.is_whitespace()) {
+                        closed=Some(line_start); break;
+                    }
+                    q=if q<bytes.len(){q+1}else{q};
+                }
+                if let Some(close)=closed {
+                    let body=raw.get(body_start..close).unwrap_or("").trim();
+                    let looks_tool = lang.is_empty() || lang.starts_with("json") || lang=="tool" || lang=="tool_call" || lang=="javascript" || lang=="js";
+                    if looks_tool && (body.is_empty() || body=="{}" || body=="[]" || body=="null") {
+                        return true;
+                    }
+                    i=q.saturating_add(1); continue;
+                }
+            }
+        }
+        i+=1;
+    }
+    let announces = ["calling ","call it","i'll use","i will use","using the ","with the tool","tool needs","checking that tool","invoke ","running "];
+    if announces.iter().any(|p| lower.contains(p)) && scan(raw,false).0.is_empty() && parse(raw.trim()).is_err() {
+        if raw.contains("\u{60}\u{60}\u{60}") { return true; }
+    }
+    false
+}
+
+/// True when the reply abandons the goal by asking the user for an address,
+/// URL, instructions, or which tool to install.
+pub(crate) fn user_punt_reply(reply:&str)->bool{
+    let lower=reply.to_ascii_lowercase();
+    let asks=[
+        "can you give me the", "please provide the", "what is the ip", "what's the ip",
+        "what is the address", "what's the address", "give me the address", "give me the url",
+        "send me the link", "which website", "where can i find", "where do i find",
+        "could you look up", "please look up", "tell me which tool", "which tool should i",
+        "install this tool", "you'll need to provide", "i need the ip",
+        "i need the address", "i need a url", "share the endpoint", "provide the host",
+    ];
+    asks.iter().any(|p| lower.contains(p))
+}
 pub(super) fn embedded(reply:&str)->bool{!scan(reply,false).0.is_empty()}
 
 fn without_requests(raw:&str,ranges:Vec<std::ops::Range<usize>>)->String{
