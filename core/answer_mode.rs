@@ -127,6 +127,13 @@ fn clock_kind(parts:&[&str])->Option<bool>{
  }
 }
 fn dow(parts:&[&str])->bool{parts.contains(&"djia")||parts.windows(2).any(|p|p==["dow","jones"]||p==["the","dow"])}
+/// A request that names one of the REA tools compiled into this build must be
+/// answered through the rea operation. The agent cannot reach an owned tool a
+/// turn never offers, and a request that names a device or artifact tool is not
+/// a plain question. The names are distinctive identifiers, so a match is exact.
+fn owned_tool_named(lower:&str)->bool{
+    crate::rea_owned::TOOLS.iter().any(|(name,_)| !name.is_empty() && lower.contains(name))
+}
 fn rea_question(parts:&[&str])->bool{
  let pair=|a:&str,b:&str| parts.windows(2).any(|p| p==[a,b]);
  let command=parts.strip_prefix(&["please"]).unwrap_or(parts);
@@ -166,11 +173,11 @@ pub(super) fn local_media_request(prompt: &str) -> bool {
 
 fn classify(prompt:&str,attachments:bool)->Mode{
  let lower=prompt.to_lowercase();let parts=words(&lower);
- if attachments{return if rea_question(&parts){Mode::Investigate}else{Mode::Adaptive};}
+ if attachments{return if rea_question(&parts)||owned_tool_named(&lower){Mode::Investigate}else{Mode::Adaptive};}
  let command=parts.strip_prefix(&["please"]).unwrap_or(&parts);
  if matches!(command,["investigate"|"diagnose"|"debug"|"troubleshoot",..]|["reverse","engineer",..]|
   ["find","the","root","cause",..]|["figure","out","why",..]|["use"|"run","rea",..]){return Mode::Investigate;}
- if rea_question(&parts){return Mode::Investigate;}
+ if rea_question(&parts)||owned_tool_named(&lower){return Mode::Investigate;}
  let current=parts.iter().any(|v|matches!(*v,"current"|"currently"|"today"|"latest"|"now"|"doing"|"trading"|"close"|"closed"|"quote"));
  let question=matches!(command,["what","is"|"s"|"are",..]|["how","is"|"s"|"are",..]);
  let search_directive=question && (parts.windows(3).any(|p|p==["search","the","web"]||p==["search","the","internet"])
@@ -265,7 +272,7 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  } else { Null };
  let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
  else if selected==Mode::Adaptive&&!phone{classify(prompt,attachments)}else{selected};
- let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&rea_question(&parts);
+ let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&(rea_question(&parts)||owned_tool_named(&lower));
  put(st,"answer_turn",obj(vec![("chat",get(st,"active").clone()),("source",get(get(st,"harness_native_source"),"id").clone()),
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
   ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),

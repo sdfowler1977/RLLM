@@ -1,6 +1,14 @@
 //! Exercise diagnostic capture and retry isolation using only this fixture as a child.
 #![allow(dead_code, unused_imports)]
+extern crate self as rea_native;
 include!("../core/lib.rs");
+
+/// `core/rea_tool.rs` reaches the REA core through `rea_native::exchange`. This
+/// fixture exercises diagnostic capture, output budgets and retry isolation, and it
+/// never drives an REA RPC peer, so the core is linked against a stub that returns no
+/// result. Any RPC reached from here fails loudly through `take_result` ("REA core
+/// returned no result") instead of fabricating a reply.
+pub fn exchange(_: &std::path::Path, _: &str) -> String { String::new() }
 
 fn main() {
     use std::{fs, io::Write, process::Command, time::{Duration, Instant}};

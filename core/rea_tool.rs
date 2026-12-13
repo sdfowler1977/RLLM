@@ -53,8 +53,12 @@ pub fn validate_proposal(proposal: &Json) -> Result<()> {
     Ok(())
 }
 
+/// Whether the in-process REA core answers. The core is linked into this binary as
+/// `rea_native`; a build that did not link it must not advertise the rea tool and must
+/// not report an absent core as ready. The probe runs once and is then cached.
 pub fn configured(_hint: &str) -> bool {
-    true
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| rpc("tools/list", obj(vec![])).is_ok())
 }
 
 pub fn operation(v: &Json) -> Result<Json> {
@@ -227,16 +231,26 @@ fn schema(name: &str) -> Result<String> {
 
 fn cached_catalog() -> Result<String> {
     let cached = if let Ok(guard) = host().lock() {
-        if guard.ready {
+        if guard.ready && guard.root == data_dir() { // the cache belongs to the directory it was read from
             guard.catalog.clone()
         } else { None }
     } else { None };
     let raw = match cached { Some(raw)=>raw, None=>rpc("tools/list", obj(vec![]))? };
     let mut value = parse(&raw)?;
+    let mut shadowed: Vec<Json> = Vec::new();
     if let Obj(fields) = &mut value {
         if let Some(Json::Arr(tools)) = fields.get_mut("tools") {
+            // A built-in tool that replaces a same-named core tool is a silent override
+            // unless the caller is told which core names stopped answering.
+            let present: Vec<String> = tools.iter().map(|tool| text_of(tool, "name")).collect();
             tools.retain(|tool| !super::rea_owned::TOOLS.iter().any(|(name,_)|text_of(tool,"name")==*name));
+            for (name, _) in super::rea_owned::TOOLS.iter() {
+                if present.iter().any(|candidate| candidate == name) { shadowed.push(s(name)); }
+            }
             tools.extend(super::rea_owned::definitions());
+        }
+        if !shadowed.is_empty() {
+            fields.insert("rllm_shadowed_core_tools".into(), Json::Arr(shadowed));
         }
     }
     Ok(value.string())
@@ -446,6 +460,12 @@ fn end_of_value(bytes: &[u8], start: usize) -> Option<usize> {
 /// for `execution: "remote"` or the tool belongs to the remote-preferred set; a
 /// configured server takes over only when it answers its handshake. Any server
 /// absence, timeout, or transport error falls back to the local core.
+/// The in-process TLS client for HTTPS offload on hosts that do not use the operating
+/// system's stack. Windows offload goes through WinHTTP, so it is not built there.
+#[cfg(not(windows))]
+#[path = "tls_client.rs"]
+mod tls_client;
+
 mod offload {
     use super::{jget, obj, parse, s, take_result, text_of, Json, Result};
     use std::io::{Read, Write};
@@ -609,7 +629,12 @@ mod offload {
             #[cfg(windows)]
             { return post_winhttps(remote, body, sid, timeout); }
             #[cfg(not(windows))]
-            { return Err("HTTPS REA MCP offload is currently available on Windows through the native WinHTTP TLS stack; this platform has no linked native TLS provider".into()); }
+            { return post_tls(remote, body, sid, timeout); }
+        }
+        // A bearer token over plaintext http travels in the clear. Refuse rather than send
+        // a credential the transport does not protect.
+        if !remote.token.is_empty() {
+            return Err("A REA MCP bearer token cannot be sent over plaintext http; configure an https:// URL".into());
         }
         let mut stream = connect(remote)?;
         let _ = stream.set_read_timeout(Some(timeout));
@@ -628,6 +653,42 @@ mod offload {
         let mut chunk = [0u8; 65536];
         loop {
             match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.len() > MAX_RESPONSE { return Err("REA MCP response exceeded 256 MiB".into()); }
+                    if let Some(done) = complete(&raw) { raw.truncate(done); break; }
+                }
+                Err(error) => return Err(format!("REA MCP response failed: {error}")),
+            }
+        }
+        decode(&raw)
+    }
+
+    /// Every host that is not Windows uses the in-process TLS client, so HTTPS offload
+    /// works on every platform instead of only where a native TLS stack is linked.
+    /// Windows keeps the operating system's stack, so this is unused there.
+    #[cfg(not(windows))]
+    fn post_tls(remote: &Remote, body: &str, sid: Option<&str>, timeout: Duration) -> std::result::Result<Reply, String> {
+        let stream = connect(remote)?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let mut tls = super::tls_client::Client::open(stream, &remote.host)
+            .map_err(|error| format!("REA MCP TLS handshake failed: {error}"))?;
+        let host = if remote.host.contains(':') { format!("[{}]:{}", remote.host, remote.port) } else { format!("{}:{}", remote.host, remote.port) };
+        let mut head = format!(
+            "POST {} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: {PROTOCOL}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            remote.path, body.len()
+        );
+        if !remote.token.is_empty() { head.push_str(&format!("Authorization: Bearer {}\r\n", remote.token)); }
+        if let Some(sid) = sid { head.push_str(&format!("Mcp-Session-Id: {sid}\r\n")); }
+        head.push_str("\r\n");
+        tls.write_all(head.as_bytes()).and_then(|_| tls.write_all(body.as_bytes())).and_then(|_| tls.flush())
+            .map_err(|error| format!("REA MCP request was not sent: {error}"))?;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 65536];
+        loop {
+            match tls.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
                     raw.extend_from_slice(&chunk[..n]);
@@ -981,6 +1042,9 @@ mod offload {
         let mut token = text_of(args, "token");
         if token.is_empty() {
             token = file_config(dir).map(|(_, token, ..)| token).unwrap_or_default();
+        }
+        if !token.is_empty() && url.trim().to_ascii_lowercase().starts_with("http://") {
+            return "REA offload was not configured: a bearer token cannot be sent over plaintext http; use an https:// URL".into();
         }
         if token.len() > 16_384 || token.chars().any(char::is_control) {
             return "REA offload was not configured: bearer token contains invalid header characters or exceeds 16384 bytes".into();

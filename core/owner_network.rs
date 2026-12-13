@@ -4,7 +4,7 @@ use super::rea_owned::*;
 use std::{net::{TcpStream,SocketAddr,ToSocketAddrs,UdpSocket,Ipv4Addr},io::{Read,Write},time::{Duration,Instant},sync::{Mutex,atomic::{AtomicUsize,Ordering}}};
 
 pub(super) fn ports(a:&Json)->Result<Vec<u16>>{
-    let supplied=text(a,"ports");let value=if supplied.is_empty(){"22,23,80,443,445,554,1900,5555,8001,8002,8008,8009,8080,8443,9000,9999"}else{supplied};
+    let supplied=text(a,"ports");let value=if supplied.is_empty(){"22,23,80,443,445,554,1900,5555,6666,6667,6668,8001,8002,8008,8009,8080,8443,9000,9999"}else{supplied};
     let mut out=Vec::new();for item in value.split(','){if let Some((l,r))=item.split_once('-'){let l:u16=l.trim().parse().map_err(|_|"Invalid starting port")?;let r:u16=r.trim().parse().map_err(|_|"Invalid ending port")?;out.extend(l..=r);}else{out.push(item.trim().parse().map_err(|_|"Invalid port")?);}}out.sort();out.dedup();Ok(out)
 }
 pub(super) fn addresses(target:&str,ports:&[u16])->Result<Vec<SocketAddr>>{
