@@ -55,6 +55,7 @@ mod owner_control;
 mod samsung_tv;
 mod websocket;
 mod tuya_local;
+mod learned_tools;
 mod dotnet_evidence;
 mod lifted_block;
 mod call_sites;

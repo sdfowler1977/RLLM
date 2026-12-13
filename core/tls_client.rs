@@ -88,7 +88,23 @@ pub fn open(stream: TcpStream, host: &str) -> Result<Client, String> {
         handshake(stream, host, &anchors)
     }
 
-    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
+    
+    /// Completes a verified handshake for `host` over `stream`, trusting only
+    /// the supplied PEM or DER certificate as the trust anchor. Verification
+    /// still checks the chain and host name; this does not disable checks.
+    pub fn open_with_anchor(stream: TcpStream, host: &str, anchor_pem_or_der: &[u8]) -> Result<Client, String> {
+        crypto_self_check()?;
+        if host.is_empty() || host.len() > 253 || host.as_bytes().iter().any(|byte| *byte <= 32 || *byte >= 127) {
+            return Err("TLS host name is not usable".into());
+        }
+        let anchors = parse_anchor_bytes(anchor_pem_or_der)?;
+        if anchors.is_empty() {
+            return Err("No usable trust anchor was supplied".into());
+        }
+        handshake(stream, host, &anchors)
+    }
+
+pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
         self.stream.set_read_timeout(timeout).ok();
     }
 }
@@ -4391,6 +4407,33 @@ fn verify_server_key_exchange(leaf: &Certificate, transcript: &[u8], message: &[
     let subject = Certificate { signature_alg: alg, signature: signature.to_vec(), tbs: signed, ..leaf.clone() };
     verify_signed(leaf, &subject)?;
     Ok((group, point))
+}
+
+fn parse_anchor_bytes(raw: &[u8]) -> Result<Vec<Certificate>, String> {
+    if raw.is_empty() || raw.len() > 256 * 1024 {
+        return Err("Trust anchor encoding is not usable".into());
+    }
+    // DER Certificate starts with SEQUENCE tag 0x30.
+    if raw[0] == 0x30 {
+        return Ok(vec![parse_certificate(raw)?]);
+    }
+    let text = String::from_utf8_lossy(raw);
+    let mut anchors = Vec::new();
+    for part in text.split("-----END CERTIFICATE-----") {
+        let Some(start) = part.find("-----BEGIN CERTIFICATE-----") else { continue };
+        let body = part[start + "-----BEGIN CERTIFICATE-----".len()..]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>();
+        if body.is_empty() { continue; }
+        let der = b64_decode(&body)?;
+        anchors.push(parse_certificate(&der)?);
+        if anchors.len() >= 8 { break; }
+    }
+    if anchors.is_empty() {
+        return Err("No PEM certificate was found in the trust anchor".into());
+    }
+    Ok(anchors)
 }
 
 fn trust_anchors() -> Result<Vec<Certificate>, String> {

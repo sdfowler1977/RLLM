@@ -52,15 +52,18 @@ pub const TOOLS: &[(&str,&str)] = &[
     ("binary_pseudocode","Render decoded machine code as typed C: a typed signature, typed declarations and typed statements, plus the notes the decoder recorded."),
     ("binary_functions","Discover the functions of a whole binary from entry points, exports, harvested call targets and prologue scanning, merged by address, with the container regions and the caps it reached."),
     ("binary_diff","Compare two binaries structurally and report added, removed, changed and identical functions with a similarity score."),
-    ("samsung_tv_info","Read a Samsung Smart TV's own /api/v2/ description over the LAN: model, power state, resolution, MAC, token support and the full raw JSON. Sends nothing that changes the set and raises no prompt."),
-    ("samsung_tv_app","Launch, stop or read a DIAL application on a Samsung Smart TV through its /api/v2/applications endpoint. No pairing token is involved."),
-    ("samsung_tv_pair","Open the Samsung remote-control WebSocket channel and report what the set answers: a ms.channel.connect event carrying the pairing token, or a refusal. Sends no key."),
-    ("samsung_tv_key","Send remote keys and text to a Samsung Smart TV over its remote-control WebSocket channel, reporting every frame sent and every frame received with their digests."),
-    ("samsung_tv_upnp","Invoke one SOAP action on one service a Samsung Smart TV describes itself, over plain HTTP with no pairing token: RenderingControl for volume and mute, AVTransport for playback. Sends exactly the arguments given and never invents one."),
-    ("tuya_discover","Discover Tuya-compatible devices on the local network with a UDP broadcast on ports 6666 and 6667. Returns every reply with its source address, the probed ports and the digest of each frame. Needs no device key."),
-    ("tuya_status","Read the datapoint state of a Tuya-compatible device over the local TCP session on port 6668. Sends an encrypted DP_QUERY, decrypts the reply and returns the dps object with the digest of the bytes sent and received."),
-    ("tuya_control","Set datapoints on a Tuya-compatible device over the local TCP session on port 6668. Sends an encrypted CONTROL carrying a dps object or a power on/off value and returns the device reply with the digest of the bytes sent and received."),
+    ("install_playbook","Install a previously figured-out device playbook into the recursive learned-tool registry so later turns can reuse it."),
+    ("list_playbooks","List learned/installed device playbooks currently registered for this process.")
 ];
+fn playbook_schema(name:&str)->Json{
+    match name{
+        "list_playbooks"=>obj(vec![("type",s("object")),("additionalProperties",Bool(false)),("properties",obj(vec![])),("required",Arr(vec![]))]),
+        _=>obj(vec![("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(vec![
+            ("name",obj(vec![("type",s("string")),("description",s("Playbook id to install, for example tuya_local or samsung_tv"))])),
+            ("description",obj(vec![("type",s("string")),("description",s("Optional description retained with the installation"))])),
+        ])),("required",Arr(vec![s("name")]))]),
+    }
+}
 fn shared_schema() -> Json {
     obj(vec![
         ("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(vec![
@@ -246,12 +249,6 @@ fn input_schema(name: &str, shared: &Json) -> Json {
         "binary_decode" | "binary_demangle" | "binary_pseudocode" | "binary_functions" | "binary_diff" => {
             return binary_schema(name);
         }
-        "samsung_tv_info" | "samsung_tv_app" | "samsung_tv_pair" | "samsung_tv_key" | "samsung_tv_upnp" => {
-            return super::samsung_tv::input_schema(name).unwrap_or_else(|_| shared.clone());
-        }
-        "tuya_discover" | "tuya_status" | "tuya_control" => {
-            return super::tuya_local::input_schema(name).unwrap_or_else(|_| shared.clone());
-        }
         _ => return shared.clone(),
     };
     let properties = get(shared, "properties");
@@ -297,8 +294,9 @@ pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
         "binary_pseudocode"=>super::binary_pseudocode::run(name,a),
         "binary_functions"=>super::binary_functions::run(name,a),
         "binary_diff"=>super::binary_diff::run(name,a),
-        "samsung_tv_info"|"samsung_tv_app"|"samsung_tv_pair"|"samsung_tv_key"|"samsung_tv_upnp"=>super::samsung_tv::run(name,a),
-        "tuya_discover"|"tuya_status"|"tuya_control"=>super::tuya_local::run(name,a),
+        "install_playbook"=>super::learned_tools::install(&text(a,"name"), &text(a,"description")),
+        "list_playbooks"=>Ok(obj(vec![("playbooks", super::learned_tools::list())])),
+        other => match super::learned_tools::run(other,a) { Some(r)=>r, None=>return None },
         _=>return None,
     })
 }
