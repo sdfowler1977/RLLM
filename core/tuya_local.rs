@@ -522,6 +522,12 @@ pub fn decode_reply(frame: &Frame, key: &[u8; 16]) -> Result<Reply> {
     if looks_like_version_header(rest) {
         has_version = true;
         rest = &rest[VERSION_HEADER_LEN..];
+    } else if rest.len() > VERSION_HEADER_LEN && rest.len() % 16 != 0 && (rest.len() - VERSION_HEADER_LEN) % 16 == 0 {
+        // "device22" style firmware prefixes CONTROL_NEW answers with a
+        // header whose bytes are not the plain version string; the length
+        // still shows the header is there.
+        has_version = true;
+        rest = &rest[VERSION_HEADER_LEN..];
     }
     if rest.is_empty() {
         return Ok(Reply {
@@ -538,8 +544,7 @@ pub fn decode_reply(frame: &Frame, key: &[u8; 16]) -> Result<Reply> {
         .map_err(|failure| format!("The reply payload did not decrypt: {failure}"))?;
     let text = String::from_utf8(plain)
         .map_err(|_| "The reply payload decrypted to text that is not UTF-8".to_string())?;
-    let value = parse(&text)
-        .map_err(|failure| format!("The reply payload did not decode as JSON: {failure}"))?;
+    let value = parse(&text).map_err(|failure| { let preview: String = text.chars().take(64).map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '.' }).collect(); format!("The reply payload did not decode as JSON: {failure} (cmd {}, {} plaintext bytes, starts {preview:?})", frame.cmd, text.len()) })?;
     Ok(Reply {
         seq: frame.seq,
         cmd: frame.cmd,
@@ -827,6 +832,50 @@ fn failure_detail(exchange: &Exchange, reply: &Reply) -> String {
 // Tools
 // ---------------------------------------------------------------------------
 
+/// The plaintext some 3.3 firmware sends instead of a DP_QUERY answer.
+const DATA_UNVALID: &str = "json obj data unvalid";
+
+/// The datapoints a CONTROL_NEW status query names, each set to null.
+fn query_dps(args: &Json) -> Json {
+    let mut ids: Vec<String> = match get(args, "dps_ids") {
+        Json::Arr(values) => values.iter().filter_map(|v| match v { Json::Str(t) => Some(t.clone()), Json::Num(t) => Some(t.clone()), _ => None }).collect(),
+        _ => Vec::new(),
+    };
+    if ids.is_empty() { ids.push("1".into()); }
+    let mut fields = Vec::new();
+    for id in &ids { fields.push((id.as_str(), Null)); }
+    obj(fields)
+}
+
+/// Send one request and read frames until one decodes with a body, skipping
+/// empty acknowledgements.
+fn exchange_until_body(target: &str, port: u16, timeout: Duration, seq: u32, cmd: u32, payload: &[u8], key: &[u8; 16]) -> Result<Exchange> {
+    let address = resolve(target, port)?;
+    let deadline = Instant::now() + timeout;
+    let mut stream = TcpStream::connect_timeout(&address, timeout)
+        .map_err(|failure| format!("Could not connect to {address}: {failure}"))?;
+    stream.set_write_timeout(Some(timeout)).map_err(|failure| format!("Could not bound the write: {failure}"))?;
+    stream.set_read_timeout(Some(timeout)).map_err(|failure| format!("Could not bound the read: {failure}"))?;
+    let request = pack_frame(seq, cmd, payload);
+    let mut last = String::new();
+    stream.write_all(&request).map_err(|failure| format!("Could not send the frame to {address}: {failure}"))?;
+    stream.flush().map_err(|failure| format!("Could not flush the frame to {address}: {failure}"))?;
+    loop {
+        let reply_bytes = read_frame(&mut stream, deadline)?;
+        let reply = unpack_frame(&reply_bytes)?;
+        match decode_reply(&reply, key) {
+            Ok(Reply { body: Some(_), .. }) => {
+                return Ok(Exchange { request, request_payload: payload.to_vec(), reply_bytes, reply });
+            }
+            Ok(_) => {}
+            Err(failure) => last = failure,
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("The device acknowledged the query but sent no datapoint body before the deadline{}", if last.is_empty() { String::new() } else { format!(" (last reply: {last})") }));
+        }
+    }
+}
+
 /// Read the datapoint state of a device.
 fn status(args: &Json) -> Result<Json> {
     let target = target_of(args, "tuya_status")?;
@@ -839,8 +888,24 @@ fn status(args: &Json) -> Result<Json> {
     let seq = 1u32;
     let body = dp_query_body(&device_id, &uid, now_seconds());
     let payload = build_payload(CMD_DP_QUERY, &version, &key, &body)?;
-    let exchange = exchange(&target, port, timeout, seq, CMD_DP_QUERY, &payload)?;
-    let reply = decode_reply(&exchange.reply, &key)?;
+    let mut command = CMD_DP_QUERY;
+    let mut body = body;
+    let mut sent = exchange(&target, port, timeout, seq, CMD_DP_QUERY, &payload)?;
+    let reply = match decode_reply(&sent.reply, &key) {
+        Ok(reply) => reply,
+        // Some 3.3 firmware ("device22" style) refuses DP_QUERY with this
+        // plaintext; it answers a CONTROL_NEW that names the datapoints with
+        // null values instead.
+        Err(failure) if failure.contains(DATA_UNVALID) => {
+            command = CMD_CONTROL_NEW;
+            body = control_body(&device_id, &uid, now_seconds(), &query_dps(args));
+            let payload = build_payload(command, &version, &key, &body)?;
+            sent = exchange_until_body(&target, port, timeout, seq, command, &payload, &key)?;
+            decode_reply(&sent.reply, &key)?
+        }
+        Err(failure) => return Err(failure),
+    };
+    let exchange = sent;
     if reply.return_code != 0 {
         return Err(format!(
             "The device answered with return code {} ({})",
@@ -863,10 +928,10 @@ fn status(args: &Json) -> Result<Json> {
         ("device_id", s(&device_id)),
         ("uid", s(&uid)),
         ("version", s(&version)),
-        ("command", n(CMD_DP_QUERY)),
+        ("command", n(command)),
         ("timeout_ms", n(timeout.as_millis())),
         ("timeout_clamped", Bool(clamped)),
-        ("request", request_report(seq, CMD_DP_QUERY, &exchange, carries_version_header(CMD_DP_QUERY))),
+        ("request", request_report(seq, command, &exchange, carries_version_header(command))),
         ("request_body", s(&body)),
         ("reply", reply_report(&exchange, &reply)),
         ("reply_body", s(&reply.body_text)),
