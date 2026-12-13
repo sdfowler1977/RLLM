@@ -47,7 +47,7 @@ fn probe(addr:SocketAddr,timeout:Duration)->Option<Json>{
     // stay silent on a 1.0 one, so the probe asks the way a client actually speaks.
     if matches!(addr.port(),80|8001|8008|8080|9000|9999){let request=format!("GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",addr.ip());let _=socket.write_all(request.as_bytes());}
     if addr.port()!=5555 && addr.port()!=443 && addr.port()!=8443 && addr.port()!=8002 && addr.port()!=8009 {while count<bytes.len(){match socket.read(&mut bytes[count..]){Ok(0)|Err(_)=>break,Ok(n)=>count+=n}}}
-    bytes.truncate(count);let banner=String::from_utf8_lossy(&bytes);let service=if banner.starts_with("SSH-"){"ssh"}else if banner.starts_with("HTTP/"){"http"}else if addr.port()==5555{"adb candidate"}else if addr.port()==23{"telnet candidate"}else{"open TCP"};
+    bytes.truncate(count);let banner=String::from_utf8_lossy(&bytes);let service=if banner.starts_with("SSH-"){"ssh"}else if banner.starts_with("HTTP/"){"http"}else if addr.port()==5555{"adb candidate"}else if addr.port()==23{"telnet candidate"}else if matches!(addr.port(),6666|6667|6668){"tuya-lan candidate"}else{"open TCP"};
     Some(obj(vec![("address",s(&addr.to_string())),("port",n(addr.port())),("service",s(service)),("banner",s(&banner)),("banner_sha256",s(&digest(&bytes)))]))
 }
 pub fn discover(a:&Json)->Result<Json>{
