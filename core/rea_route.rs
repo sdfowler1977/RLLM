@@ -75,6 +75,14 @@ pub(super) fn route(path: &str) -> Result<Subject> {
     if path.is_empty() || path.len() > 32768 || path.contains('\0') {
         return Err("A subject path is required".into());
     }
+    // A remote subject cannot be read here, so the route names the family from the URL
+    // alone and says plainly that no byte was observed.
+    if let Some(end) = path.find("://") {
+        let scheme = path[..end].to_ascii_lowercase();
+        if matches!(scheme.as_str(), "http" | "https" | "ftp" | "file") {
+            return remote(path, &scheme);
+        }
+    }
     let file = Path::new(path);
     if !file.is_absolute() {
         return Err("The subject path must be absolute".into());
@@ -103,6 +111,32 @@ pub(super) fn route(path: &str) -> Result<Subject> {
         return archive(file, meta.len(), path, &extension, subject);
     }
     classify(file, meta.len(), &head, path, &extension, subject)
+}
+
+/// The family of a subject named by a URL. No byte is read, so every statement is
+/// about the URL itself; the route names no operation because the family of the
+/// bytes is unknown until they are fetched.
+fn remote(url: &str, scheme: &str) -> Result<Subject> {
+    let mut subject = Subject::new("Remote subject");
+    subject.note(format!("The subject is named by a {scheme} URL; no byte of it was read."));
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        subject.note(format!("The URL names no authority; the path it names is {rest}."));
+    } else {
+        subject.note(format!("Authority: {authority}"));
+    }
+    subject.traps.push("A URL names a location, not a file; the family of the bytes is unknown until they are fetched.".into());
+    subject.traps.push("A fetch can return a different body than an earlier fetch; record the response digest with the evidence.".into());
+    subject.traps.push("This route names no operation for a remote subject, because the operation that fits depends on bytes it has not read.".into());
+    Ok(subject)
+}
+
+/// An Electron asar archive: three little-endian 32-bit sizes and a JSON object header.
+fn asar(head: &[u8]) -> bool {
+    if head.len() < 16 { return false; }
+    let json = u32_order(head, 8, false).unwrap_or(0) as usize;
+    json >= 2 && json <= head.len() && head.get(12) == Some(&b'{')
 }
 
 /// The family of a subject that is not an archive.
@@ -392,6 +426,30 @@ fn classify(
         subject.note("A length-prefixed header follows the first eight bytes and opens with a brace.".into());
         model_steps(&mut subject, path);
         return Ok(subject);
+    }
+    if asar(head) {
+        subject.family = "Electron archive";
+        subject.note("Three little-endian 32-bit sizes and a JSON object header follow byte 0.".into());
+        subject.traps.push("An asar archive carries a JSON index and concatenated members; this route reads the header and no member.".into());
+        subject.steps.push(step(
+            "open_binary",
+            vec![("path", path.to_string())],
+            "bind the subject to the analysis session that holds its evidence",
+            Provider::Process,
+            None,
+            false,
+        ));
+        return Ok(subject);
+    }
+    if let Ok(text) = std::str::from_utf8(head) {
+        if matches!(extension, "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx") {
+            let electron = text.contains("electron") || text.contains("app.asar");
+            subject.family = if electron { "Electron application source" } else { "JavaScript source" };
+            subject.note("The examined prefix is valid UTF-8 text and the file name ends in a JavaScript extension.".into());
+            if electron { subject.note("The examined prefix mentions Electron.".into()); }
+            subject.traps.push("Source text names no compiled behaviour; this route observes its bytes and does not execute it.".into());
+            return Ok(subject);
+        }
     }
     if std::str::from_utf8(head).is_ok() {
         subject.family = "Text document";

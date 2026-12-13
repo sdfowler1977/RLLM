@@ -25,7 +25,7 @@ pub(crate) use permissions::stands_down;
 #[path="phone_calendar.rs"] mod phone_calendar;
 #[path="harness_rules.rs"] mod harness_rules;
 #[path="operation.rs"] mod operation;
-#[path="tool_format.rs"] mod tool_format;
+#[path="tool_format.rs"] pub(crate) mod tool_format;
 #[path="reasoning_text.rs"] mod reasoning_text;
 #[path="app_observation.rs"] mod app_observation;
 #[path="interaction.rs"] mod interaction;
@@ -5940,6 +5940,19 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 "rejected_before_start")?;
                             return Ok(());
                         }
+                        if tool_format::proposal_phase(&st) && (tool_format::incomplete_tool_attempt(&reply) || tool_format::user_punt_reply(&reply)) {
+                            append(&mut st, "assistant", &reply)?;
+                            harness::finish_attempt(&mut st, inputs, "error");
+                            let owner = st.clone();
+                            put(&mut st, "stream_text", Null);
+                            let reason = if tool_format::user_punt_reply(&reply) {
+                                "Do not ask the user for an address, URL, instructions, or which tool to install. Continue discovering, probing, building, and testing until the goal is verified complete."
+                            } else {
+                                "Tool proposal is incomplete (empty or unfinished JSON fence). Return one complete bare JSON object with tool and args, then continue until the goal is verified."
+                            };
+                            effect = operation_failure_followup(&mut st, &owner, "tool_request", reason, "rejected_before_start")?;
+                            return Ok(());
+                        }
                         if tool_format::proposal_phase(&st)&&tool_format::embedded(&reply){
                             if !child_callback && (desktop_task_feedback(&st)
                                 || harness::can_request_operations(&st) && answer_mode::take_phone_reply_recovery(&mut st)) {
@@ -6933,6 +6946,22 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         }
         effect = Null;
         if !policy_refusal && ["network_result","tool_result","failure"].contains(&action) && (child_callback||array(&st,"delegation_stack").is_empty()) {harness::reset_task(&mut st);}
+        // An automatically approved model proposal that fails before it starts
+        // (for example an mcp call with no configured endpoint) returns its
+        // reason to the requesting model as a rejected_before_start result.
+        // Left on the approval dialog it parks a headless turn for good,
+        // because no reviewer is there to approve or reject it.
+        if automatic_failure_returns_to_model(action,requested_action,policy_refusal,&st) {
+            if approval_dispatch_base!=Null { st=std::mem::replace(&mut approval_dispatch_base,Null); }
+            let pending=get(&st,"pending").clone();
+            put(&mut st,"pending",Null);put(&mut st,"dialog",Null);
+            let owner=st.clone();
+            put(&mut st,"agent_pending",Bool(false));put(&mut st,"notice_error",Bool(true));
+            match operation_failure_followup(&mut st,&owner,&text(&pending,"tool"),&e,"rejected_before_start"){
+                Ok(next)=>effect=next,
+                Err(error)=>e=format!("{e}. Error feedback was not sent: {error}"),
+            }
+        }
         put(&mut st, "notice", s(&e));
         if action == "phone_revision_result" {let record=get(&st,"phone_revision").clone();put(&mut st,"phone_revision",super::document::interrupt(&record));put(&mut st,"active_tool",Null);}
         if action == "network_result" || action == "tool_result" || action=="phone_revision_result" || action=="parallel_result" {
@@ -7082,6 +7111,14 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         ("ui", display),
         ("effect", effect),
     ]))
+}
+/// Whether an approval failure belongs to the requesting model instead of the
+/// approval dialog: only an automatic (approve_matching_rule) approval of a
+/// model proposal that was refused before it started, outside a harness policy
+/// refusal and the web path, which records its own blocked-before-execution note.
+fn automatic_failure_returns_to_model(action:&str,requested_action:&str,policy_refusal:bool,st:&Json)->bool{
+ action=="approve" && requested_action=="approve_matching_rule" && !policy_refusal
+  && text(st,"dialog")=="approval" && boolean(st,"agent_pending") && !web_operation::is_web(get(st,"pending"))
 }
 fn automatic_approval(st:&Json)->bool{
  let pending=get(st,"pending");
@@ -8308,3 +8345,29 @@ pub fn project_readback(v:&Json)->Result<Json>{project_store::readback(v)}
 pub fn project_close(v:&Json)->Result<Json>{project_store::close(v)}
 
 pub fn project_chunks(v:&Json)->Result<Json>{project_store::chunks(v)}
+
+#[cfg(test)]
+mod automatic_failure_tests {
+    use super::*;
+    fn parked(tool:&str,agent:bool)->Json{
+        obj(vec![("dialog",s("approval")),("agent_pending",Bool(agent)),
+            ("pending",obj(vec![("tool",s(tool)),("args",obj(vec![("name",s("samsung_tv_info"))]))]))])
+    }
+    #[test]
+    fn an_automatic_approval_refused_before_start_returns_to_the_model() {
+        // The headless park: YOLO auto-approves a model mcp proposal, the call is
+        // refused before it starts (no MCP endpoint), and the proposal must go back
+        // to the model as rejected_before_start rather than stay on the dialog.
+        assert!(automatic_failure_returns_to_model("approve","approve_matching_rule",false,&parked("mcp",true)));
+        // A person pressing Approve keeps the dialog and the notice.
+        assert!(!automatic_failure_returns_to_model("approve","approve",false,&parked("mcp",true)));
+        // A harness policy refusal keeps its own denial dialog.
+        assert!(!automatic_failure_returns_to_model("approve","approve_matching_rule",true,&parked("mcp",true)));
+        // An owner (non-model) proposal has no model to return to.
+        assert!(!automatic_failure_returns_to_model("approve","approve_matching_rule",false,&parked("mcp",false)));
+        // Nothing awaiting approval: nothing to return.
+        let mut idle=parked("mcp",true);put(&mut idle,"dialog",Null);
+        assert!(!automatic_failure_returns_to_model("approve","approve_matching_rule",false,&idle));
+        assert!(!automatic_failure_returns_to_model("send","send",false,&parked("mcp",true)));
+    }
+}
