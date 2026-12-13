@@ -44,6 +44,14 @@ pub const TOOLS: &[(&str,&str)] = &[
     ("inspect_owned_software","Census software, firmware, unwanted components and back-door indicators from a dump or live local/ADB/SSH device. action remove, disable, quarantine or enable executes changes derived from discoveries, then repeats census; select narrows the change to a discovered evidence path. No package-name input needed."),
     ("discover_device_services","Discover network device ports, software banners and SSDP descriptions. Accept hostname, IP or IPv4 CIDR and a ports list/range."),
     ("evaluate_device","Evaluate a device on the network and actually connect, hook, track and control it: SSDP/UPnP description and SCPD read, SOAP action invocation, GENA event subscription, HTTP session, ADB-over-TCP and SSH hooks, plus state tracking. No schematic or device table required."),
+    ("program_graph_build","Build a typed program graph from a JVM .class file or a JavaScript source file. Emits functions, methods, parameters, locals, constants, call sites, calls, fields, types, interfaces, annotations, resources, statements and blocks, with containment, call, dataflow, read, write, declaration, annotation, resource and resolution edges. Reports the caps it reached instead of dropping data silently."),
+    ("program_graph_query","Run a pattern query over a program graph: node and edge patterns with labelled variables, property equality and inequality filters, variable-length paths, projections, aggregation counts, ordering, limit and offset. A malformed query is rejected with the reason."),
+    ("program_graph_slice","Compute a backward slice from a sink node over dataflow edges and report every node in the slice together with the edge that justifies its inclusion."),
+    ("binary_decode","Decode machine code for x86_64, i386, arm32, thumb, riscv32, riscv64 or aarch64 into a normalized instruction list with operand kinds, widths, signedness and control flow. An encoding that cannot be decoded is reported as a data byte with the reason, never dropped."),
+    ("binary_demangle","Demangle Itanium C++, MSVC, legacy Rust and Go symbol names. An unrecognised scheme is reported as such with the reason."),
+    ("binary_pseudocode","Render decoded machine code as typed C: a typed signature, typed declarations and typed statements, plus the notes the decoder recorded."),
+    ("binary_functions","Discover the functions of a whole binary from entry points, exports, harvested call targets and prologue scanning, merged by address, with the container regions and the caps it reached."),
+    ("binary_diff","Compare two binaries structurally and report added, removed, changed and identical functions with a similarity score."),
 ];
 fn shared_schema() -> Json {
     obj(vec![
@@ -87,6 +95,124 @@ fn required(keys: &[&str]) -> Json {
     Arr(keys.iter().map(|key| s(key)).collect())
 }
 
+/// The input schema of one binary analysis tool, written from the arguments its own
+/// operation reads. The shared schema does not describe these arguments.
+fn binary_schema(name: &str) -> Json {
+    fn text_property(description: &str) -> Json {
+        obj(vec![("type", s("string")), ("description", s(description))])
+    }
+    fn number_property(description: &str) -> Json {
+        obj(vec![("type", s("integer")), ("description", s(description))])
+    }
+    fn isa_property() -> Json {
+        text_property("Instruction set: x86_64, i386, arm32, thumb, riscv32, riscv64 or aarch64; x64, amd64, x86, i686, arm, armv7, aarch32, thumb2, rv32, rv64 and arm64 are accepted")
+    }
+    fn source_properties() -> Vec<(&'static str, Json)> {
+        vec![
+            ("hex", text_property("Hex-encoded machine code or file bytes")),
+            ("bytes", text_property("Hex-encoded bytes; an alternative to hex")),
+            ("path", text_property("Path of the file to read")),
+        ]
+    }
+    fn source_any_of() -> Json {
+        Arr(vec![
+            obj(vec![("required", required(&["hex"]))]),
+            obj(vec![("required", required(&["bytes"]))]),
+            obj(vec![("required", required(&["path"]))]),
+        ])
+    }
+    fn schema(properties: Vec<(&'static str, Json)>, mandatory: &[&str], any_of: Option<Json>) -> Json {
+        let mut fields = vec![
+            ("type", s("object")),
+            ("additionalProperties", Bool(true)),
+            ("properties", obj(properties)),
+            ("required", required(mandatory)),
+        ];
+        if let Some(value) = any_of { fields.push(("anyOf", value)); }
+        obj(fields)
+    }
+    fn side(label: &str) -> Json {
+        obj(vec![
+            ("type", s("object")),
+            ("description", s(&format!("The {label} side, with bytes or path"))),
+            ("properties", obj(vec![
+                ("bytes", text_property("Hex-encoded bytes")),
+                ("path", text_property("Path of the file to read")),
+            ])),
+        ])
+    }
+    match name {
+        "binary_decode" => {
+            let mut properties = source_properties();
+            properties.push(("isa", isa_property()));
+            properties.push(("address", number_property("Address the first instruction is decoded at; decimal or 0x text")));
+            properties.push(("limit", number_property("Maximum instruction count; 0 uses the decode cap")));
+            schema(properties, &["isa"], Some(source_any_of()))
+        }
+        "binary_pseudocode" => {
+            let mut properties = source_properties();
+            properties.push(("isa", isa_property()));
+            properties.push(("address", number_property("Address the first instruction is decoded at; decimal or 0x text")));
+            properties.push(("limit", number_property("Maximum instruction count; 0 uses the decode cap")));
+            properties.push(("name", text_property("Function name; derived from the address when omitted")));
+            properties.push(("params", obj(vec![("description", s("Parameter names, as an array or a comma-separated string"))])));
+            schema(properties, &["isa"], Some(source_any_of()))
+        }
+        "binary_functions" => {
+            let mut properties = source_properties();
+            properties.push(("isa", text_property("Instruction set, or auto to read it from the container")));
+            properties.push(("limit", number_property("Maximum reported functions; 0 reports every discovered function")));
+            schema(properties, &[], Some(source_any_of()))
+        }
+        "binary_demangle" => {
+            let properties = vec![
+                ("symbols", obj(vec![
+                    ("type", s("array")),
+                    ("items", obj(vec![("type", s("string"))])),
+                    ("description", s("Symbol names to demangle")),
+                ])),
+                ("symbol", text_property("One symbol name to demangle")),
+                ("name", text_property("One symbol name to demangle; an alternative to symbol")),
+            ];
+            schema(properties, &[], Some(Arr(vec![
+                obj(vec![("required", required(&["symbols"]))]),
+                obj(vec![("required", required(&["symbol"]))]),
+                obj(vec![("required", required(&["name"]))]),
+            ])))
+        }
+        "binary_diff" => {
+            let properties = vec![
+                ("left", side("left")),
+                ("right", side("right")),
+                ("left_bytes", text_property("Hex-encoded bytes of the left side; an alternative to left")),
+                ("left_path", text_property("Path of the left side; an alternative to left")),
+                ("right_bytes", text_property("Hex-encoded bytes of the right side; an alternative to right")),
+                ("right_path", text_property("Path of the right side; an alternative to right")),
+                ("isa", text_property("Instruction set, or auto to read it from the containers")),
+            ];
+            obj(vec![
+                ("type", s("object")),
+                ("additionalProperties", Bool(true)),
+                ("properties", obj(properties)),
+                ("required", Arr(vec![])),
+                ("allOf", Arr(vec![
+                    obj(vec![("anyOf", Arr(vec![
+                        obj(vec![("required", required(&["left"]))]),
+                        obj(vec![("required", required(&["left_bytes"]))]),
+                        obj(vec![("required", required(&["left_path"]))]),
+                    ]))]),
+                    obj(vec![("anyOf", Arr(vec![
+                        obj(vec![("required", required(&["right"]))]),
+                        obj(vec![("required", required(&["right_bytes"]))]),
+                        obj(vec![("required", required(&["right_path"]))]),
+                    ]))]),
+                ])),
+            ])
+        }
+        _ => obj(vec![("type", s("object"))]),
+    }
+}
+
 fn input_schema(name: &str, shared: &Json) -> Json {
     let (fields, mandatory): (&[&str], &[&str]) = match name {
         "usb_mark" => (&["path", "action", "values", "frame", "timestamp"], &["path", "action"]),
@@ -104,6 +230,14 @@ fn input_schema(name: &str, shared: &Json) -> Json {
         "discover_device_services" => (&["target", "ports", "timeout_ms"], &["target"]),
         // evaluate_device refuses an empty target. path selects the census output directory.
         "evaluate_device" => (&["target", "ports", "timeout_ms", "poll_ms", "subscribe", "location", "path"], &["target"]),
+        // The two subsystems carry argument shapes the shared schema does not describe,
+        // so each one answers with the schema its own operation reads.
+        "program_graph_build" | "program_graph_query" | "program_graph_slice" => {
+            return super::program_graph::input_schema(name).unwrap_or_else(|_| shared.clone());
+        }
+        "binary_decode" | "binary_demangle" | "binary_pseudocode" | "binary_functions" | "binary_diff" => {
+            return binary_schema(name);
+        }
         _ => return shared.clone(),
     };
     let properties = get(shared, "properties");
@@ -143,6 +277,12 @@ pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
         "inspect_owned_software"=>super::owner_software::inspect(a),
         "discover_device_services"=>super::owner_network::discover(a),
         "evaluate_device"=>super::owner_control::evaluate(a),
+        "program_graph_build"|"program_graph_query"|"program_graph_slice"=>super::program_graph::run(name,a),
+        "binary_decode"=>super::binary_decode::run(name,a),
+        "binary_demangle"=>super::binary_demangle::run(name,a),
+        "binary_pseudocode"=>super::binary_pseudocode::run(name,a),
+        "binary_functions"=>super::binary_functions::run(name,a),
+        "binary_diff"=>super::binary_diff::run(name,a),
         _=>return None,
     })
 }

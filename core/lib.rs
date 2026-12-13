@@ -97,6 +97,16 @@ mod apk_sign;
 mod zipalign;
 mod smali;
 #[path="js_evidence.rs"] mod js_evidence;
+mod program_graph;
+mod program_graph_java;
+mod program_graph_js;
+mod program_graph_query;
+mod program_graph_slice;
+mod binary_decode;
+mod binary_demangle;
+mod binary_pseudocode;
+mod binary_functions;
+mod binary_diff;
 use std::{ffi::CString, os::raw::c_char};
 use std::sync::atomic::{AtomicU64, Ordering};
 
