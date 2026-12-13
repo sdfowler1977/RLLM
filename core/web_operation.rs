@@ -17,6 +17,28 @@ pub(super) const REPLAN: &str = "The last web operation could not supply evidenc
 pub(super) fn needs_replan(st: &Json) -> bool {
     array(&chat(st), "messages").last().is_some_and(|message| boolean(message, "web_recovery"))
 }
+
+pub(super) fn pending_step(st: &Json, reply: &str) -> Option<String> {
+    let visible = task_visible_reply(reply).trim();
+    let prose = visible.strip_suffix("```").and_then(|tail| tail.rsplit_once("```"))
+        .and_then(|(intro, block)| {
+            let block = block.trim();
+            let payload = block.strip_prefix("json").unwrap_or(block).trim();
+            matches!(payload, "" | "[]" | "{}").then_some(intro.trim_end())
+        }).unwrap_or(visible);
+    let tail = prose.trim_end_matches(['.', '!', ':', '…']).rsplit(['.', '!', '?', '\n'])
+        .next()?.trim().to_ascii_lowercase();
+    let action = tail.split_whitespace().next().unwrap_or("");
+    if !task_narration(prose) && !(prose.len() != visible.len() && matches!(action, "fetching" | "reading" | "opening" | "searching" | "checking" | "looking" | "trying" | "retrying" | "verifying")
+        && !tail.ends_with('?') && !tail.split_whitespace().any(|w|matches!(w,"failed"|"returned"|"found"|"yielded"|"was"|"is"|"did"|"requires"|"means"))) {
+        return None;
+    }
+    let messages = array(&chat(st), "messages");
+    let last = messages.last()?;
+    if !boolean(last,"web_progress_retry") && text(last,"web_result_label").is_empty() &&
+        !(boolean(last,"operation_result") && text(last,"content") == REPLAN) { return None; }
+    Some(format!("The last reply described a step but issued no operation. No request ran. Continue from the evidence already returned. If another page or search is needed, send one actual web_read or web_search call using the declared function or a bare JSON object with tool and args. Otherwise give the verified answer or the specific remaining blocker. Last progress update: {}", text_prefix(prose, 700)))
+}
 fn identity(st:&Json)->Json{
  let run=get(st,"task_run");let agent=if run==&Null{harness::active_agent(st)}else{get(run,"agent").clone()};
  let value=obj(vec![("root",get(st,"approval_root").clone()),("root_identity",get(st,"approval_root_identity").clone()),("index",Num(interaction::agent_index(st).to_string())),("agent",agent),("mode",get(run,"mode").clone()),("phase",get(run,"phase").clone()),("task",get(run,"task").clone()),("chat",get(run,"chat").clone()),("connection",get(run,"connection").clone()),("depth",Num(array(st,"delegation_stack").len().to_string()))]);

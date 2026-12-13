@@ -6035,16 +6035,26 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             return Ok(());
                         }
                         if !child_callback && prose_reply && !task_marked_complete(&reply)
-                            && web_operation::needs_replan(&st) && harness::can_request_operations(&st)
+                            && harness::can_request_operations(&st)
                             && get(&st,"task_run")==&Null && get(&st,"pending")==&Null
                         {
-                            put(&mut st,"stream_text",Null);
-                            append(&mut st,"assistant",&reply)?;
-                            append_operation_result(&mut st,web_operation::REPLAN)?;
-                            let index=number(&st,"request_index");
-                            effect=request_operation_feedback(&mut st,index)?;
-                            put(&mut st,"notice",s("Looking for another way to complete the request."));
-                            return Ok(());
+                            let replan = web_operation::needs_replan(&st);
+                            let feedback = if replan { Some(web_operation::REPLAN.to_owned()) }
+                                else { web_operation::pending_step(&st, &reply) };
+                            if let Some(feedback) = feedback {
+                                put(&mut st,"stream_text",Null);
+                                if replan { append(&mut st,"assistant",&reply)?; }
+                                append_operation_result(&mut st,&feedback)?;
+                                if !replan {
+                                    let step = number(&st, "steps") + 1;
+                                    put(&mut st, "steps", Num(step.to_string()));
+                                    annotate_chat_tail(&mut st,"web_progress_retry",Bool(true));
+                                }
+                                let index=number(&st,"request_index");
+                                effect=request_operation_feedback(&mut st,index)?;
+                                put(&mut st,"notice",s("Looking for another way to complete the request."));
+                                return Ok(());
+                            }
                         }
                         if !child_callback && prose_reply && !task_marked_complete(&reply)
                             && answer_mode::uses_phone_app(&st) && harness::can_request_operations(&st)

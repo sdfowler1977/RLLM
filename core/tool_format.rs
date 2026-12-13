@@ -51,6 +51,9 @@ fn request_prefix(text:&str)->bool{
     !fields.is_empty()&&["\"tool\"","\"args\""].iter().any(|key|key.starts_with(fields)||fields.strip_prefix(key).is_some_and(|rest|rest.trim_start().starts_with(':')))
 }
 fn scan(reply:&str,preview:bool)->(Vec<std::ops::Range<usize>>,Option<Json>) {
+    scan_visible(reply, preview, |_| false)
+}
+fn scan_visible(reply:&str,preview:bool,mut stop:impl FnMut(usize)->bool)->(Vec<std::ops::Range<usize>>,Option<Json>) {
     if !preview&&parse(reply.trim()).is_ok(){return(Vec::new(),None);}
     let mut ranges=Vec::new();let mut single=None;
     let projection=reasoning_text::project(reply,false);if projection.pending{return(Vec::new(),None);}
@@ -72,6 +75,7 @@ fn scan(reply:&str,preview:bool)->(Vec<std::ops::Range<usize>>,Option<Json>) {
             let end_quote=if reply[i..].starts_with('“'){'”'}else{'’'};i+=3;
             i=reply[i..].find(end_quote).map(|p|i+p+3).unwrap_or(b.len());continue;
         }
+        if stop(i) { break; }
         if matches!(b[i],b'{'|b'['){let end=object_end(b,i);candidates+=1;if candidates>32{return(ranges,None);}if reply.is_char_boundary(end){let item=&reply[i..end];match parse(item){
             Ok(value) if envelope(&value)=>{single=if ranges.is_empty(){Some(value)}else{None};ranges.push(i..end);}
             Err(_) if preview&&end==b.len()&&request_prefix(item)=>ranges.push(i..end),
@@ -205,18 +209,15 @@ fn web_tag_start(reply: &str) -> Option<(&str, &str)> {
     let intro = reply[..start].trim();
     let tail = &reply[start..];
     let body = tail.strip_prefix("<tool_call>")?.trim_start();
-    let page = body.starts_with("<function=web_read>");
-    if !page && !body.starts_with("<function=web_search>") { return None; }
+    if !body.starts_with("<function=web_read>") && !body.starts_with("<function=web_search>") { return None; }
     if !intro.is_empty() {
-        if intro.contains(['`', '<', '>']) || intro.contains("~~~")
-            || intro.ends_with(['"', '\'', '“', '‘']) { return None; }
-        let label = leading_prose(reply, start);
-        let words = prose_words(&label);
-        let retry = matches!(words.as_slice(),
-            ["i", "ll" | "will", "retry" | "try", ..] | ["let", "me", "retry" | "try", ..])
-            && words.iter().any(|word| matches!(*word, "search" | "searching" | "read" | "open" | "fetch" | "source"))
-            && !words.iter().any(|word| matches!(*word, "example" | "sample" | "template" | "not" | "never"));
-        if !retry && !web_request_prose(reply, start, page) { return None; }
+        if non_request_prose(&prose_words(&leading_prose(reply, start))) { return None; }
+        let mut visible = false;
+        let (other_calls, _) = scan_visible(reply, true, |pos| {
+            visible = pos == start;
+            pos >= start
+        });
+        if !visible || !other_calls.is_empty() { return None; }
     }
     Some((intro, tail))
 }
@@ -273,6 +274,16 @@ mod web_call_tests {
     }
 
     #[test]
+    fn narrated_web_reads_do_not_require_an_english_action_phrase() {
+        for intro in ["Alternate endpoints.", "JSON via `/api` next.", "Il reste trois sources.", "別の方法を試します。", "The original page didn't render."] {
+            let reply = format!("{intro}{READ}{READ}{READ}");
+            assert_eq!(tagged_web_calls(&reply).unwrap().unwrap().len(),3);
+            let message = obj(vec![("content", s(&reply)), ("streaming", Bool(true))]);
+            assert_eq!(preview(&message), intro);
+        }
+    }
+
+    #[test]
     fn exhausted_search_continues_through_replan_and_queued_read() {
         fn step(state: &Json, action: &str, inputs: Json) -> Json {
             event(&obj(vec![("state",state.clone()), ("action",s(action)),
@@ -307,6 +318,7 @@ mod web_call_tests {
         assert_eq!(text(get(&turn,"effect"),"purpose"),"model");
         turn=callback(&turn,"200 OK","I could not get any results.");
         assert_eq!(text(get(&turn,"effect"),"purpose"),"model");
+        let mut pages = turn.clone();
         let retry=format!("I'll retry with an alternative search source and read the guide.{SEARCH}\n{READ}");
         turn=callback(&turn,"200 OK",&retry);
         assert_eq!(text(get(&turn,"effect"),"host"),"html.duckduckgo.com");
@@ -322,11 +334,40 @@ mod web_call_tests {
         assert!(messages.iter().any(|m|boolean(m,"operation_result") && text(m,"content")==web_operation::REPLAN));
         assert!(messages.iter().all(|m|!text(m,"content").contains("<tool_call>")));
         assert!(text(messages.last().unwrap(),"content").contains("compiler"));
+
+        let intro = "Let me try alternate endpoints that serve JSON or sitemap data, which don't depend on JS rendering.";
+        let links = ["one.example.org","two.example.org","three.example.org"];
+        let batch = links.map(|host| READ.replace("example.org", host)).concat();
+        pages=callback(&pages,"200 OK",&format!("{intro}{batch}"));
+        for (host,status,body) in [
+            (links[0],"200 OK","<html><title>Docs</title><body><script>render()</script></body></html>"),
+            (links[1],"503 Unavailable","offline"),
+            (links[2],"200 OK\r\nContent-Type: application/json",r#"{"guide":"The compiler is documented in chapter three."}"#),
+        ] {
+            assert_eq!(text(get(&pages,"effect"),"host"),host);
+            pages=callback(&pages,status,body);
+        }
+        assert_eq!(text(get(&pages,"effect"),"purpose"),"model");
+        assert!(chat(get(&pages,"state")).string().contains("chapter three"));
+        let stalled = "Chapter 3's heading falls past the truncated region. Fetching the chapter 3 page directly to confirm its exact title.\n```json\n[]\n```";
+        assert!(web_operation::pending_step(&state,stalled).is_none());
+        assert!(web_operation::pending_step(get(&pages,"state"),"Fetching the document failed.").is_none());
+        assert!(web_operation::pending_step(get(&pages,"state"),"There were no matches.\n```json\n[]\n```").is_none());
+        pages=callback(&pages,"200 OK",stalled);
+        assert_eq!(text(get(&pages,"effect"),"purpose"),"model");
+        pages=callback(&pages,"200 OK",&format!("The chapter is available here.{READ}"));
+        assert_eq!(text(get(&pages,"effect"),"host"),"example.org");
+        pages=callback(&pages,"200 OK","<html><body>See chapter three for the compiler and instructions for the first program.</body></html>");
+        assert_eq!(text(get(&pages,"effect"),"purpose"),"model");
+        pages=callback(&pages,"200 OK","See chapter three for the compiler.");
+        let messages=array(&chat(get(&pages,"state")),"messages");
+        assert!(messages.iter().all(|m|!text(m,"content").contains("<tool_call>")));
+        assert_eq!(text(messages.last().unwrap(),"content"),"See chapter three for the compiler.");
     }
 
     #[test]
     fn never_dispatches_examples_or_partial_web_batches() {
-        for prefix in ["For example: ", "I won't search. ", "```xml\n", "> ", "I'll search for \""] {
+        for prefix in ["For example: ", "I won't search. ", "```xml\n", "> ", "I'll search for \"", "Here is an example: ", "Quoted: “text ", "Look at `code ", "Description:\n~~~xml\n"] {
             assert!(tagged_web_calls(&format!("{prefix}{SEARCH}")).is_none());
         }
         assert!(tagged_web_calls(&format!("{SEARCH} extra text")).is_none());
