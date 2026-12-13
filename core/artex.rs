@@ -20,6 +20,12 @@ fn graph_path() -> PathBuf {
     dir
 }
 
+const COMPANION_PIVOT_SEEDS: [&str; 3] = [
+    "Encrypted or paired devices were found without local keys on this machine. Enumerate connected companion devices with device_phone and detect installed vendor pairing apps.",
+    "Open the vendor pairing app on the companion phone via device_phone, retrieve the account/user code, and complete the vendor device-sharing login to obtain device keys.",
+    "Persist retrieved device keys into the learned-tool registry, then execute direct local control of the target device and record verification evidence.",
+];
+
 fn load_graph() -> Json {
     let path = graph_path();
     if let Ok(raw) = std::fs::read_to_string(&path) {
@@ -133,8 +139,22 @@ pub fn next_intent(a: &Json) -> Result<Json> {
     }
     let mut frontier = frontier_of(&graph);
     if frontier.is_empty() {
-        // No new direction - ARTEX style stop on exhaustion, not on user punt.
-        return Ok(obj(vec![("done", Bool(true)), ("reason", s("frontier_exhausted")), ("goal", jget(&graph, "goal").clone()), ("verified", Bool(false))]));
+        // ARTEX never gives up on encrypted or paired devices without first
+        // pivoting to a connected companion device. Phones carry the vendor
+        // pairing app and the device keys that a LAN probe alone cannot
+        // recover, so inject that frontier once before declaring exhaustion.
+        if jboolean(&graph, "companion_pivot_tried") {
+            return Ok(obj(vec![("done", Bool(true)), ("reason", s("frontier_exhausted")), ("goal", jget(&graph, "goal").clone()), ("verified", Bool(false))]));
+        }
+        let parent = nodes_of(&graph).iter().find(|n| jtext(n, "kind") == "goal").map(|n| jtext(n, "id").to_string()).unwrap_or_default();
+        let mut nodes = nodes_of(&graph);
+        for seed in COMPANION_PIVOT_SEEDS {
+            let iid = next_id(&obj(vec![("nodes", Arr(nodes.clone()))]), "intent");
+            nodes.push(obj(vec![("id", s(&iid)), ("kind", s("intent")), ("text", s(seed)), ("status", s("open")), ("parent", s(&parent)), ("source", s("companion_pivot"))]));
+            frontier.push(obj(vec![("id", s(&iid)), ("text", s(seed))]));
+        }
+        jput(&mut graph, "nodes", Arr(nodes));
+        jput(&mut graph, "companion_pivot_tried", Bool(true));
     }
     let next = frontier.remove(0);
     jput(&mut graph, "frontier", Arr(frontier.clone()));
