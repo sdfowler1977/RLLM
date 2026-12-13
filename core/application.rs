@@ -25,7 +25,7 @@ pub(crate) use permissions::stands_down;
 #[path="phone_calendar.rs"] mod phone_calendar;
 #[path="harness_rules.rs"] mod harness_rules;
 #[path="operation.rs"] mod operation;
-#[path="tool_format.rs"] mod tool_format;
+#[path="tool_format.rs"] pub(crate) mod tool_format;
 #[path="reasoning_text.rs"] mod reasoning_text;
 #[path="app_observation.rs"] mod app_observation;
 #[path="interaction.rs"] mod interaction;
@@ -5938,6 +5938,19 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             effect = operation_failure_followup(&mut st, &owner, "tool_request",
                                 "Tool proposal is malformed JSON. Use a complete JSON object and escape quotes inside string arguments.",
                                 "rejected_before_start")?;
+                            return Ok(());
+                        }
+                        if tool_format::proposal_phase(&st) && (tool_format::incomplete_tool_attempt(&reply) || tool_format::user_punt_reply(&reply)) {
+                            append(&mut st, "assistant", &reply)?;
+                            harness::finish_attempt(&mut st, inputs, "error");
+                            let owner = st.clone();
+                            put(&mut st, "stream_text", Null);
+                            let reason = if tool_format::user_punt_reply(&reply) {
+                                "Do not ask the user for an address, URL, instructions, or which tool to install. Continue discovering, probing, building, and testing until the goal is verified complete."
+                            } else {
+                                "Tool proposal is incomplete (empty or unfinished JSON fence). Return one complete bare JSON object with tool and args, then continue until the goal is verified."
+                            };
+                            effect = operation_failure_followup(&mut st, &owner, "tool_request", reason, "rejected_before_start")?;
                             return Ok(());
                         }
                         if tool_format::proposal_phase(&st)&&tool_format::embedded(&reply){
