@@ -39,10 +39,25 @@ pub(super) fn stream_target(st:&Json,kind:&str,route:&str,limit:usize)->Result<(
 }
 fn allocate(st:&Json,name:&str,limit:usize)->Result<(StreamFile,usize)>{
  let dir=directory(st)?;let pinned=fs::OpenOptions::new().read(true).custom_flags(131072|65536).open(&dir).map_err(|e|e.to_string())?;
+ #[cfg(not(windows))]
  pinned.try_lock().map_err(|e|format!("Media allocation is occupied or unavailable: {e}"))?;
+ #[cfg(windows)]
+ let _reservation = {
+     use std::os::windows::fs::OpenOptionsExt as WinOpen;
+     const FILE_FLAG_DELETE_ON_CLOSE:u32 = 0x0400_0000;
+     let mut options = fs::OpenOptions::new();
+     options.write(true).create_new(true).share_mode(0);
+     WinOpen::custom_flags(&mut options, FILE_FLAG_DELETE_ON_CLOSE);
+     options.open(dir.join(".rllm-allocate.lock"))
+         .map_err(|e|format!("Media allocation is occupied or unavailable: {e}"))?
+ };
  let current=fs::symlink_metadata(&dir).map_err(|e|e.to_string())?;let original=pinned.metadata().map_err(|e|e.to_string())?;if current.dev()!=original.dev()||current.ino()!=original.ino(){return Err("Media directory changed during allocation".into());}
  let mut count=0;let mut total=0u64;
- for item in fs::read_dir(&dir).map_err(|e|e.to_string())?.take(513){let item=item.map_err(|e|e.to_string())?;count+=1;let meta=fs::symlink_metadata(item.path()).map_err(|e|e.to_string())?;let mut length=meta.len();if item.file_name().to_string_lossy().starts_with("capture-")&&meta.is_file()&&!meta.file_type().is_symlink(){let active=fs::OpenOptions::new().read(true).custom_flags(131072).open(item.path()).map_err(|e|e.to_string())?;match active.try_lock(){Err(std::fs::TryLockError::WouldBlock)=>length=length.max(INPUT_LIMIT as u64),Err(error)=>return Err(error.to_string()),Ok(())=>{}}}total=total.saturating_add(length);}
+ for item in fs::read_dir(&dir).map_err(|e|e.to_string())?.take(513){
+     let item=item.map_err(|e|e.to_string())?;
+     #[cfg(windows)]
+     if item.file_name()==".rllm-allocate.lock"{continue;}
+     count+=1;let meta=fs::symlink_metadata(item.path()).map_err(|e|e.to_string())?;let mut length=meta.len();if item.file_name().to_string_lossy().starts_with("capture-")&&meta.is_file()&&!meta.file_type().is_symlink(){let active=fs::OpenOptions::new().read(true).custom_flags(131072).open(item.path()).map_err(|e|e.to_string())?;match active.try_lock(){Err(std::fs::TryLockError::WouldBlock)=>length=length.max(INPUT_LIMIT as u64),Err(error)=>return Err(error.to_string()),Ok(())=>{}}}total=total.saturating_add(length);}
  let limit=limit.min((256*1024*1024u64).saturating_sub(total)as usize);if count>=512||limit==0{return Err("Local media storage limit reached (512 files / 256 MiB)".into());}
  let current=fs::symlink_metadata(&dir).map_err(|e|e.to_string())?;if current.dev()!=original.dev()||current.ino()!=original.ino(){return Err("Media directory changed during admission".into());}
  let file=crate::host_fs::open_at(&pinned,name.as_bytes(),0x80000|0x20000|0x80|0x40|1).map_err(|e|e.to_string())?;file.set_len(limit as u64).map_err(|e|e.to_string())?;Ok((StreamFile{file,written:0,limit:limit as u64},limit))
