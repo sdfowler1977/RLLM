@@ -168,6 +168,14 @@ pub fn next_intent(a: &Json) -> Result<Json> {
     ]))
 }
 
+/// Whether an exploration goal is open and not yet verified. The turn classifier
+/// uses this so a running exploration keeps its rea route on the messages that
+/// follow, instead of dropping it when the wording does not repeat the original
+/// request. A verified or absent goal closes the route again.
+pub fn goal_open() -> bool {
+    let graph = load_graph();
+    !jtext(&graph, "goal").trim().is_empty() && !jboolean(&graph, "verified")
+}
 pub fn status(a: &Json) -> Result<Json> {
     let _ = a;
     let graph = load_graph();

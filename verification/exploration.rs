@@ -50,6 +50,14 @@ fn main() {
     let punt = artex::run("exploration_set_goal", &parse("{\"goal\":\"Can you give me the IP address and local key for the lights?\"}").unwrap());
     if punt.is_err() { passed += 1; } else { failed.push("punting goal is rejected".into()); }
 
+    let _ = artex::run("exploration_set_goal", &parse("{\"goal\":\"Verify the living room TV is powered on\"}").unwrap());
+    if artex::goal_open() { passed += 1; } else { failed.push("goal_open is true while a set goal is unverified".into()); }
+    let graph_file = tmp.join("rllm").join("exploration").join("graph.json");
+    std::fs::write(&graph_file, "{\"goal\":\"Verify the living room TV is powered on\",\"verified\":true,\"nodes\":[],\"edges\":[],\"frontier\":[]}").unwrap();
+    if !artex::goal_open() { passed += 1; } else { failed.push("goal_open is false once the goal is verified".into()); }
+    std::fs::write(&graph_file, "{\"goal\":null,\"verified\":false,\"nodes\":[],\"edges\":[],\"frontier\":[]}").unwrap();
+    if !artex::goal_open() { passed += 1; } else { failed.push("goal_open is false with no goal".into()); }
+
     let _ = std::fs::remove_dir_all(&tmp);
     println!("exploration: {} checks passed, {} failed", passed, failed.len());
     for line in &failed { println!("FAILED: {line}"); }
