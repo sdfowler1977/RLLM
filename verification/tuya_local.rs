@@ -425,11 +425,13 @@ fn main() {
     );
     let status_schema = tuya_local::input_schema("tuya_status").expect("the status schema");
     let required = arr(get(&status_schema, "required"));
+    let properties = get(&status_schema, "properties");
     report.check(
-        required.contains(&s("target"))
-            && required.contains(&s("device_id"))
-            && required.contains(&s("local_key")),
-        "the status schema requires the target, the device id and the local key",
+        required.is_empty()
+            && ["target", "device_id", "local_key", "name"]
+                .iter()
+                .all(|field| !matches!(get(properties, field), Json::Null)),
+        "the status schema offers target, device id, local key and name, none required since saved devices fill them",
     );
     let control_schema = tuya_local::input_schema("tuya_control").expect("the control schema");
     report.check(
@@ -612,6 +614,78 @@ fn main() {
         "a device that does not answer is a reported failure",
     );
     let _ = take(&records_rx);
+
+    // --- saved device keys ---
+    const FAKE_KEY: &str = "00112233445566778899aabbccddeeff";
+    let saved_root = std::env::temp_dir().join(format!("rllm_tuya_saved_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&saved_root);
+    let learned = saved_root.join("rllm").join("learned");
+    std::fs::create_dir_all(&learned).expect("create the scratch learned directory");
+    let prior_xdg = std::env::var_os("XDG_DATA_HOME");
+    let prior_local = std::env::var_os("LOCALAPPDATA");
+    std::env::set_var("XDG_DATA_HOME", &saved_root);
+    std::env::set_var("LOCALAPPDATA", &saved_root);
+    let inventory = obj(vec![
+        ("note", s("scratch inventory for the saved-key checks")),
+        ("devices", Arr(vec![
+            obj(vec![
+                ("name", s("Loopback Lamp")), ("device_id", s("device-ok")), ("ip", s("127.0.0.1")),
+                ("port", n(device_port)), ("version", s("3.3")), ("local_key", s(DEVICE_KEY)),
+                ("dps", obj(vec![("1", Bool(false))])),
+            ]),
+            obj(vec![
+                ("name", s("Fake Key Plug")), ("device_id", s("device-fake")), ("ip", s("127.0.0.1")),
+                ("version", s("3.3")), ("local_key", s(FAKE_KEY)),
+            ]),
+        ])),
+    ]);
+    std::fs::write(learned.join(tuya_local::SAVED_DEVICES_FILE), inventory.string()).expect("write the scratch inventory");
+    let leaks = |rendered: &str| rendered.contains(DEVICE_KEY) || rendered.contains(FAKE_KEY);
+    let render = |answer: &Result<Json>| match answer { Ok(value) => value.string(), Err(reason) => reason.clone() };
+
+    let by_id = tuya_local::run("tuya_status", &obj(vec![("device_id", s("device-ok")), ("uid", s("uid-1"))]));
+    report.check(by_id.is_ok(), "a status request naming only a saved device_id loads its key, target and port");
+    if let Ok(answer) = &by_id {
+        report.check(rea_owned::text(answer, "key_source") == "saved" && rea_owned::text(answer, "target") == "127.0.0.1"
+            && rea_owned::text(answer, "device_name") == "Loopback Lamp", "the answer says the key came from the saved inventory");
+        report.check(get(answer, "dps") == &obj(vec![("1", Bool(true))]), "the saved-key status reads the device datapoints");
+    }
+    report.check(!leaks(&render(&by_id)), "the saved-key status answer never carries the local key");
+    let received = take(&records_rx);
+    report.check(received.contains("\"devId\":\"device-ok\""), "the device decrypted the request made with the saved key");
+
+    let by_name = tuya_local::run("tuya_status", &obj(vec![("name", s("loopback lamp"))]));
+    report.check(by_name.as_ref().map(|a| rea_owned::text(a, "key_source") == "saved").unwrap_or(false), "a saved device name alone resolves the device");
+    report.check(!leaks(&render(&by_name)), "the name-resolved answer never carries the local key");
+    let _ = take(&records_rx);
+
+    let by_name_control = tuya_local::run("tuya_control", &obj(vec![("name", s("Loopback Lamp")), ("power", s("on"))]));
+    report.check(by_name_control.as_ref().map(|a| rea_owned::text(a, "key_source") == "saved").unwrap_or(false), "a control request resolves its key from the saved inventory");
+    report.check(!leaks(&render(&by_name_control)), "the saved-key control answer never carries the local key");
+    let _ = take(&records_rx);
+
+    let ambiguous = tuya_local::run("tuya_status", &obj(vec![("target", s("127.0.0.1"))]));
+    report.check(ambiguous.as_ref().err().map(|r| r.contains("2 saved devices")).unwrap_or(false), "a target shared by two saved devices is refused as ambiguous");
+    report.check(!leaks(&render(&ambiguous)), "the ambiguity error never carries a local key");
+
+    let bad_saved = tuya_local::run("tuya_status", &obj(vec![("device_id", s("device-fake"))]));
+    report.check(bad_saved.as_ref().err().map(|r| r.contains("16 bytes")).unwrap_or(false), "a saved key of the wrong length is refused");
+    report.check(!leaks(&render(&bad_saved)), "the refused saved key is never echoed in the error");
+
+    let unknown = tuya_local::run("tuya_status", &obj(vec![("device_id", s("device-unknown"))]));
+    report.check(unknown.as_ref().err().map(|r| r.contains("no saved device")).unwrap_or(false), "an unknown device without a key names the missing saved entry");
+    report.check(!leaks(&render(&unknown)), "the missing-entry error never carries a local key");
+
+    let mut explicit = base.clone();
+    explicit.push(("device_id", s("device-ok")));
+    let explicit_answer = tuya_local::run("tuya_status", &obj(explicit));
+    report.check(explicit_answer.as_ref().map(|a| rea_owned::text(a, "key_source") == "request").unwrap_or(false), "a caller-supplied key is used as given");
+    report.check(!leaks(&render(&explicit_answer)), "a caller-supplied key is not echoed either");
+    let _ = take(&records_rx);
+
+    match prior_xdg { Some(v) => std::env::set_var("XDG_DATA_HOME", v), None => std::env::remove_var("XDG_DATA_HOME") }
+    match prior_local { Some(v) => std::env::set_var("LOCALAPPDATA", v), None => std::env::remove_var("LOCALAPPDATA") }
+    let _ = std::fs::remove_dir_all(&saved_root);
 
     // --- discovery ---
     let (discovery_port, responder) = discovery_responder();

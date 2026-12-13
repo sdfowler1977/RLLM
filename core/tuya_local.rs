@@ -588,6 +588,122 @@ fn local_key(args: &Json) -> Result<[u8; 16]> {
     Ok(key)
 }
 
+// ---------------------------------------------------------------------------
+// Saved device keys
+// ---------------------------------------------------------------------------
+
+/// File name of the saved device inventory under the learned directory. It is
+/// kept apart from the playbook registry so playbook saves never rewrite it.
+pub const SAVED_DEVICES_FILE: &str = "tuya_devices.json";
+
+/// Candidate locations of the saved device inventory, in the product data
+/// directory order: XDG_DATA_HOME, then LOCALAPPDATA, then ~/.local/share.
+pub fn saved_devices_paths() -> Vec<std::path::PathBuf> {
+    let mut bases = Vec::new();
+    for var in ["XDG_DATA_HOME", "LOCALAPPDATA"] {
+        if let Ok(base) = std::env::var(var) {
+            if !base.is_empty() && !base.contains('\0') { bases.push(std::path::PathBuf::from(base)); }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() { bases.push(std::path::PathBuf::from(home).join(".local").join("share")); }
+    }
+    bases.into_iter().map(|base| base.join("rllm").join("learned").join(SAVED_DEVICES_FILE)).collect()
+}
+
+/// The saved device entries from the first inventory that exists.
+fn saved_devices() -> Vec<Json> {
+    for path in saved_devices_paths() {
+        let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+        let Ok(parsed) = parse(&raw) else { continue };
+        return match parsed {
+            Json::Arr(items) => items,
+            other => match get(&other, "devices") { Json::Arr(items) => items.clone(), _ => Vec::new() },
+        };
+    }
+    Vec::new()
+}
+
+/// A request with any missing device_id, target or local_key filled from the
+/// saved inventory, and where the key came from. The key itself is never
+/// copied into an answer or an error.
+pub struct Resolved {
+    pub args: Json,
+    pub key_source: &'static str,
+    pub device_name: String,
+}
+
+fn entry_id(entry: &Json) -> &str {
+    let id = text(entry, "device_id");
+    if id.is_empty() { text(entry, "id") } else { id }
+}
+fn entry_ip(entry: &Json) -> &str {
+    let ip = text(entry, "ip");
+    if ip.is_empty() { text(entry, "target") } else { ip }
+}
+
+/// Fill a request from the saved device inventory when it omits the device
+/// identifier, the target address or the local key.
+pub fn resolve_saved(args: &Json, tool: &str) -> Result<Resolved> {
+    let mut filled = args.clone();
+    let mut target = text(args, "target").trim().to_string();
+    if target.is_empty() { target = text(args, "ip").trim().to_string(); }
+    let device_id = text(args, "device_id").trim().to_string();
+    let name = text(args, "name").trim().to_string();
+    let supplied_key = !text(args, "local_key").is_empty();
+    if !target.is_empty() { put_field(&mut filled, "target", s(&target)); }
+    if supplied_key && !device_id.is_empty() && !target.is_empty() {
+        return Ok(Resolved { args: filled, key_source: "request", device_name: name });
+    }
+    if device_id.is_empty() && target.is_empty() && name.is_empty() {
+        return Err(format!("{tool} needs a device_id, a target address or a saved device name"));
+    }
+    let devices = saved_devices();
+    let pick = |matches: Vec<&Json>, by: &str| -> Result<Option<Json>> {
+        match matches.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some((*one).clone())),
+            many => Err(format!("{tool}: {} saved devices match that {by}: {}", many.len(),
+                many.iter().map(|e| format!("{} ({})", text(e, "name"), entry_ip(e))).collect::<Vec<_>>().join(", "))),
+        }
+    };
+    let mut entry = None;
+    if !device_id.is_empty() { entry = pick(devices.iter().filter(|e| entry_id(e) == device_id).collect(), "device_id")?; }
+    if entry.is_none() && !target.is_empty() { entry = pick(devices.iter().filter(|e| entry_ip(e) == target).collect(), "target")?; }
+    if entry.is_none() && !name.is_empty() {
+        let wanted = name.to_lowercase();
+        entry = pick(devices.iter().filter(|e| text(e, "name").trim().to_lowercase() == wanted).collect(), "name")?;
+    }
+    let Some(entry) = entry else {
+        let what = if !device_id.is_empty() { format!("device_id {device_id}") } else if !target.is_empty() { format!("target {target}") } else { format!("name {name}") };
+        return Err(if supplied_key {
+            format!("{tool} needs both a device_id and a target address; no saved device matched {what}")
+        } else {
+            format!("{tool}: no local_key was given and no saved device in {SAVED_DEVICES_FILE} matched {what}")
+        });
+    };
+    if device_id.is_empty() { put_field(&mut filled, "device_id", s(entry_id(&entry))); }
+    if target.is_empty() { put_field(&mut filled, "target", s(entry_ip(&entry))); }
+    let key_source = if supplied_key { "request" } else {
+        put_field(&mut filled, "local_key", s(text(&entry, "local_key")));
+        "saved"
+    };
+    if text(args, "version").trim().is_empty() && !text(&entry, "version").is_empty() {
+        put_field(&mut filled, "version", s(text(&entry, "version")));
+    }
+    if num(args, "port") == 0 && num(&entry, "port") != 0 { put_field(&mut filled, "port", get(&entry, "port").clone()); }
+    if matches!(get(args, "dps_ids"), Json::Null) {
+        if let Json::Obj(fields) = get(&entry, "dps") {
+            if !fields.is_empty() { put_field(&mut filled, "dps_ids", Arr(fields.keys().map(|k| s(k)).collect())); }
+        }
+    }
+    Ok(Resolved { args: filled, key_source, device_name: text(&entry, "name").to_string() })
+}
+
+fn put_field(v: &mut Json, k: &str, x: Json) {
+    if let Json::Obj(fields) = v { fields.insert(k.into(), x); }
+}
+
 /// The device port, defaulting to the protocol port.
 fn port_of(args: &Json) -> Result<u16> {
     let value = num(args, "port");
@@ -878,6 +994,8 @@ fn exchange_until_body(target: &str, port: u16, timeout: Duration, seq: u32, cmd
 
 /// Read the datapoint state of a device.
 fn status(args: &Json) -> Result<Json> {
+    let resolved = resolve_saved(args, "tuya_status")?;
+    let args = &resolved.args;
     let target = target_of(args, "tuya_status")?;
     let device_id = device_id_of(args, "tuya_status")?;
     let key = local_key(args)?;
@@ -937,6 +1055,8 @@ fn status(args: &Json) -> Result<Json> {
         ("reply_body", s(&reply.body_text)),
         ("dps", dps),
         ("dps_present", Bool(present)),
+        ("key_source", s(resolved.key_source)),
+        ("device_name", s(&resolved.device_name)),
     ]))
 }
 
@@ -962,6 +1082,8 @@ fn control_dps(args: &Json) -> Result<Json> {
 
 /// Set datapoints on a device.
 fn control(args: &Json) -> Result<Json> {
+    let resolved = resolve_saved(args, "tuya_control")?;
+    let args = &resolved.args;
     let target = target_of(args, "tuya_control")?;
     let device_id = device_id_of(args, "tuya_control")?;
     let key = local_key(args)?;
@@ -998,6 +1120,8 @@ fn control(args: &Json) -> Result<Json> {
         ("reply", reply_report(&exchange, &reply)),
         ("reply_body", s(&reply.body_text)),
         ("dps_sent", dps),
+        ("key_source", s(resolved.key_source)),
+        ("device_name", s(&resolved.device_name)),
     ]))
 }
 
@@ -1220,7 +1344,14 @@ pub fn input_schema(name: &str) -> Result<Json> {
             "target",
             obj(vec![
                 ("type", s("string")),
-                ("description", s("IPv4 address or host name of the device")),
+                ("description", s("IPv4 address or host name of the device; may be omitted when device_id or name names a saved device")),
+            ]),
+        ),
+        (
+            "name",
+            obj(vec![
+                ("type", s("string")),
+                ("description", s("Saved device name, used to look up target, device_id and local_key when they are omitted")),
             ]),
         ),
         (
@@ -1234,7 +1365,7 @@ pub fn input_schema(name: &str) -> Result<Json> {
             "local_key",
             obj(vec![
                 ("type", s("string")),
-                ("description", s("Device local key, exactly 16 ASCII bytes")),
+                ("description", s("Device local key, exactly 16 ASCII bytes. Omit it to use the key saved for this device in the learned device inventory; it is never echoed back")),
             ]),
         ),
         (
@@ -1293,7 +1424,7 @@ pub fn input_schema(name: &str) -> Result<Json> {
             ("type", s("object")),
             ("additionalProperties", Bool(true)),
             ("properties", obj(connection)),
-            ("required", Arr(vec![s("target"), s("device_id"), s("local_key")])),
+            ("required", Arr(vec![])),
         ])),
         "tuya_control" => {
             let mut properties = connection;
@@ -1315,7 +1446,7 @@ pub fn input_schema(name: &str) -> Result<Json> {
                 ("type", s("object")),
                 ("additionalProperties", Bool(true)),
                 ("properties", obj(properties)),
-                ("required", Arr(vec![s("target"), s("device_id"), s("local_key")])),
+                ("required", Arr(vec![])),
                 ("anyOf", Arr(vec![
                     obj(vec![("required", Arr(vec![s("dps")]))]),
                     obj(vec![("required", Arr(vec![s("power")]))]),
