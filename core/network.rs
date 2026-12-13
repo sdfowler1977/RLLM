@@ -820,6 +820,22 @@ fn decoded_bytes_with_interim(bytes: &[u8], interim_count: u8, allowed_error: u1
     }
     Ok((code, out))
 }
+pub(super) fn verification_body(raw:&[u8])->Result<(bool,Vec<u8>)>{
+    let (head,start)=scan_response_head(raw)?;
+    if !matches!(head.code,200|202|403|429|503){return Err(String::new());}
+    let header=std::str::from_utf8(&raw[..start]).map_err(|_|String::new())?;
+    for line in header.lines(){
+        if let Some((name,value))=line.split_once(':'){
+            if name.eq_ignore_ascii_case("Content-Type") && !value.trim_start().to_ascii_lowercase().starts_with("text/html"){return Err(String::new());}
+        }
+    }
+    let (_,body)=decoded_bytes_with_interim(raw,0,head.code,true,false)?;
+    match head.coding.as_deref(){
+        Some(coding) if coding.eq_ignore_ascii_case("gzip")=>Ok((true,body)),
+        Some(coding) if !coding.eq_ignore_ascii_case("identity")=>Err(String::new()),
+        _=>Ok((false,body))
+    }
+}
 pub fn decoded(bytes: &[u8]) -> Result<(u16, String)> {
     let (code, data) = decoded_bytes(bytes)?;
     Ok((

@@ -121,9 +121,10 @@ pub(super) fn notice_fit(st:&mut Json){
 pub(super) fn alternative(st:&mut Json,context:&Json,reason:&str,source_observed:bool)->Result<Option<Json>>{
  let chain=get(context,"search_chain");if chain==&Null{return Ok(None);}
  if get(chain,"binding")!=&search::binding(st)||get(context,"identity")!=&identity(st){return Err("Search owner or configuration changed; no alternative was contacted".into());}
- let next=match search::advance(chain,reason,source_observed){Ok(next)=>next,Err(_)=>{
+ let mut next=match search::advance(chain,reason,source_observed){Ok(next)=>next,Err(_)=>{
   let empty=text(chain,"valid_empty");if !empty.is_empty()&&!boolean(context,"model_origin"){let output=format!("{empty}\nRemaining attempt observations:\n{}\nFinal source outcome: {}",search::trail(chain),diagnostic(reason));let mut candidate=st.clone();put(&mut candidate,"active_tool",Null);put(&mut candidate,"busy",Bool(false));let completion=completed_search(&mut candidate,context,&output);web_evidence::adopt_retention(st,&candidate);let effect=completion?;let bytes=super::super::mcp_schema::state_bytes(&candidate);let policy=super::super::resources::policy(get(&candidate,"device"),get(&candidate,"resources"),bytes);if bytes>6*1024*1024-8192||(text(&effect,"kind")=="network"&&number(&policy,"response_bytes")<65536){return Err("Current history or memory budget cannot return the zero-result observation; existing conversation retained".into());}*st=candidate;return Ok(Some(effect));}
   return Err(format!("All approved search sources were exhausted. {}\nFinal source: {}",search::trail(chain),diagnostic(reason)))} };
+ if reason==web_verification::CHALLENGE&&boolean(chain,"builtin"){put(&mut next,"verification_index",get(chain,"index").clone());}
  let mut candidate=st.clone();let mut effect=search::effect(&next)?;put(&mut effect,"search_chain",next);
  let proposal=obj(vec![("tool",s("web_search")),("web_owner",context.clone())]);bind(&mut candidate,&mut effect,&proposal)?;
  put(&mut candidate,"web_source",s(&text(&effect,"host")));put(&mut candidate,"active_tool",s("web_search"));put(&mut candidate,"busy",Bool(true));

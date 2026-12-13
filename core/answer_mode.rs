@@ -435,6 +435,8 @@ pub(super) fn permits(st:&Json,tool:&str,args:&Json)->bool{
 }
 
 #[cfg(test)]
+static ROUTE_TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+#[cfg(test)]
 mod phone_request_tests {
     use super::*;
 
@@ -485,6 +487,7 @@ mod phone_request_tests {
 
     #[test]
     fn natural_app_requests_keep_phone_tools_available() {
+        let _lock=ROUTE_TEST_LOCK.lock().unwrap();
         for (prompt, on_android) in [
             ("on this phone please open chrome and look up the price", true),
             ("test my browser and find out why this is failing", true),
@@ -573,6 +576,7 @@ mod exploration_route_tests {
 
     #[test]
     fn an_open_exploration_goal_keeps_the_rea_route_until_verified() {
+        let _lock=ROUTE_TEST_LOCK.lock().unwrap();
         let prior=std::env::var_os("LOCALAPPDATA");
         let dir=std::env::temp_dir().join(format!("rllm_route_test_{}",std::process::id()));
         let graph_dir=dir.join("rllm").join("exploration");

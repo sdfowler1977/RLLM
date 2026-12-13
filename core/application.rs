@@ -78,6 +78,7 @@ pub(crate) use permissions::stands_down;
 #[path="subject_reports.rs"] mod subject_reports;
 #[path="capture_job.rs"] mod capture_job;
 #[path="web_operation.rs"] mod web_operation;
+#[path="web_verification.rs"] mod web_verification;
 #[path="web_document.rs"] mod web_document;
 #[path="page_program.rs"] mod page_program;
 #[path="search.rs"] mod search;
@@ -640,7 +641,7 @@ fn menu(title: &str, buttons: Vec<Json>) -> Json {
     put(&mut value,"presentation",s("pills"));value
 }
 fn app_settings_menu(st:&Json) -> Json {
-    let mut settings=menu("App settings",vec![button("Harness rules","harness_settings"),button("Permissions","permissions"),button("LLM connections","connections"),button("Files and storage","storage_settings"),button("Voice and microphone","voice_settings"),button("Appearance","appearance"),button("Resources","resources_edit"),button("Network services","services"),button("Diagnostics","observability"),button(if boolean(st,"auto_updates") {"Automatic updates · On"}else{"Automatic updates · Off"},"toggle_auto_updates")]);
+    let mut settings=menu("App settings",vec![button("Harness rules","harness_settings"),button("Permissions","permissions"),button("LLM connections","connections"),button("Files and storage","storage_settings"),button("Voice and microphone","voice_settings"),button("Appearance","appearance"),button("Resources","resources_edit"),button("Network services","services"),button("Web & browser","web_browser"),button("Diagnostics","observability"),button(if boolean(st,"auto_updates") {"Automatic updates · On"}else{"Automatic updates · Off"},"toggle_auto_updates")]);
     let status=text(st,"update_status");
     if boolean(st,"auto_updates") && !status.is_empty(){
         put(&mut settings,"fields",Arr(vec![field_ui("release_update_status","Update status",&status,"readonly")]));
@@ -863,6 +864,8 @@ fn ui(st: &Json) -> Json {
     if page=="diagnostics" {put(&mut out,"monitor",monitor::dashboard(st));}
     let edit = get(st, "edit");
     let mut pop=if let Some(value)=oauth::dialog(st){value}else if let Some(value)=voice::dialog(st){value}else if let Some(value)=jobs::dialog(st){value}else if let Some(value)=mcp_history::dialog(st){value}else if let Some(value)=mcp_image::dialog(st){value}else if let Some(value)=media::dialog(st){value}else if let Some(value)=services::dialog(st){value}else if let Some(value)=workspace::modal_for(st){value}else{match dialog.as_str(){
+ "web_browser"=>web_verification::settings(st),
+ "website_verification"=>web_verification::dialog(st),
  "chat_actions"=>modal("Conversation actions",vec![],{
     let mut actions=vec![button("New conversation","new"),button("Main agent profile","chat_agents"),button(&format!("Answer mode · {}",answer_mode::label(st)),"answer_modes"),button(&format!("Permission mode · {}",permissions::chat_label(st)),"permission_modes"),button("Agent task / compact context","task"),button("Attach image or file","phone_file"),button("Generation jobs","jobs_menu"),button("Voice and media","media_menu"),button("Voice and microphone settings","voice_settings"),button("Service request","service_request"),button("Save conversation to default storage","save_drive"),button("Export conversation","conversation_export"),button(if get(st,"pending")!=&Null {"Review proposed operation"}else{"Retry last request"},if get(st,"pending")!=&Null {"review"}else{"retry"})];
     if cfg!(target_os="android"){actions.push(button("Install APK","apk_install_open"));}
@@ -4413,6 +4416,23 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     let experiment_descriptor=get(get(&st,"operation_expected"),"experiment").clone();
     let observation_format=boolean(get(&st,"operation_expected"),"observation_format");
     approval_rules::namespace(&mut st,&text(v,"root"));harness_rules::identity_refresh(&mut st);
+    let verifying=get(&st,"verification_wait")!=&Null;
+    let verification_action=verifying&&matches!(requested_action,"verification_open"|"verification_retry"|"verification_return"|"verification_unavailable"|"verification_skip"|"back"|"close");
+    if verifying {
+        if requested_action=="cancel" {web_verification::clear(&mut st);}
+        else if requested_action=="resume" {
+            put(&mut st,"verification_launched",Bool(false));
+            put(&mut st,"dialog",s("website_verification"));
+            let display=ui(&st);return Ok(obj(vec![("state",st),("ui",display),("effect",Null)]));
+        }
+        else if (!verification_action && !matches!(requested_action,"apk_install_result"|"rate_tick"|"voice_suspend"|"mcp_client_server_progress"|"turn_protection") &&
+            !model_metadata::is_result(inputs) && !remote_monitor::is_result(inputs) && !project_store::is_result(inputs))
+            || (requested_action=="verification_return"&&!boolean(&st,"verification_launched")){
+            let display=ui(&st);return Ok(obj(vec![("state",st),("ui",display),("effect",Null)]));
+        }
+    }else if requested_action.starts_with("verification_"){
+        let display=ui(&st);return Ok(obj(vec![("state",st),("ui",display),("effect",Null)]));
+    }
     if cfg!(target_os="android") && requested_action=="apk_install_result" {
         // This can arrive while the user is in another chat or a turn is running.
         let mut captured=obj(vec![]);
@@ -4596,6 +4616,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     let mut effect = if metadata_cancel || app_navigation_cancel {obj(vec![("kind",s("cancel"))])}else{Null};
     let mut format_error_received=false;
     let result = (|| -> Result<()> {
+        if verification_action {
+            effect=web_verification::handle(&mut st,requested_action)?;
+            return Ok(());
+        }
         if parallel_redirect!=Null{effect=parallel_redirect.clone();put(&mut st,"busy",Bool(true));return Ok(());}
         if action=="failure"{network::http_redirect::forget(&text(v,"root"),Some(inputs));}
         if matches!(action,"cancel"|"resume"|"oauth_cancel"){network::http_redirect::forget(&text(v,"root"),None);}
@@ -4855,6 +4879,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 oauth::recover(&mut st);
                 put(&mut st,"model_probe_queue",Arr(resume_models));
                 effect=connection_menu::resume_probe(&mut st);
+            }
+            "web_browser" => put(&mut st,"dialog",s("web_browser")),
+            "toggle_verification" => {
+                let enabled=!web_verification::enabled(&st);
+                put(&mut st,"automatic_verification",Bool(enabled));
+                put(&mut st,"dialog",s("web_browser"));
             }
             "toggle_auto_updates" => {
                 let enabled = !boolean(&st,"auto_updates");
@@ -5479,6 +5509,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         reason
                     })?;
                     if let Some(next)=redirect{effect=next;return Ok(());}
+                }
+                if web_callback && web_verification::challenge(bytes,&st) {
+                    web_failure_kind=Some("verification");
+                    return Err(web_verification::CHALLENGE.into());
                 }
                 if text(inputs,"purpose")=="web_tool"&&get(&web_context,"capture")!=&Null{
                     let(html,program_note)=web_document::capture_html(&bytes,web_document::response_room(&st),&web_context).map_err(|e|{let(response,text)=web_document::explain(e);if response{web_failure_kind=Some("response");web_operation::page_error(text)}else{text}})?;if !program_note.is_empty(){page_program::set_web_summary(&mut web_context,&program_note)?;}let state_bytes=super::mcp_schema::state_bytes(&st);let policy=super::resources::policy(get(&st,"device"),get(&st,"resources"),state_bytes);let room=number(&policy,"budget_bytes").saturating_sub(state_bytes.saturating_mul(3));if capture_file::minimum_bytes(&html,get(&web_context,"capture"))?>room{return Err("Current resource budget cannot admit remote capture staging; no render job was created".into());}effect=capture_job::prepare(&mut st,&web_context,html,field(v,"root")?,room)?;return Ok(());
@@ -6892,12 +6926,17 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     // terminal failure/reset. A fetched result whose follow-up failed is never
     // searched again or sent twice.
     let result=if web_callback&&!web_fetched&&result.is_err()&&web_failure_kind.is_some()&&get(&web_context,"search_chain")!=&Null {
-        let source_observed=matches!(web_failure_kind,Some("http"|"search_response"|"empty_search"));
+        let source_observed=matches!(web_failure_kind,Some("http"|"search_response"|"empty_search"|"verification"));
         match web_operation::alternative(&mut st,&web_context,result.as_ref().unwrap_err(),source_observed) {
             Ok(Some(next))=>{effect=next;Ok(())},
             Ok(None)=>result,
             Err(reason)=>Err(reason),
         }
+    }else{result};
+    let result=if web_callback&&!web_fetched&&result.is_err()&&web_failure_kind.is_some()
+        &&web_verification::suspend(&mut st,&web_context,web_failure_kind==Some("verification")){
+        effect=Null;
+        Ok(())
     }else{result};
     // A terminal source failure returns once to its current model owner; it never replays a web request.
     let result=if web_callback&&!web_fetched&&result.is_err()&&web_failure_kind.is_some(){
@@ -7033,7 +7072,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         match voice::answer(&mut st){Ok(next)=>effect=next,Err(reason)=>voice::answer_failed(&mut st,&reason)}
     }
     let cancelled_captures=capture_job::reconcile(&mut st);if cancelled_captures.contains(&text(&effect,"capture_token")){effect=Null;}
-    if effect==Null{if let Some(next)=resume_waiting_model_route(&mut st){effect=next;}}
+    if effect==Null&&get(&st,"verification_wait")==&Null{if let Some(next)=resume_waiting_model_route(&mut st){effect=next;}}
     if effect!=Null {if let Err(reason)=workspace::check_effect(&st,&effect).and_then(|_|harness_rules::effect_check(&st,&effect,effect_model_origin)){effect=Null;put(&mut st,"busy",Bool(false));put(&mut st,"notice_error",Bool(true));put(&mut st,"notice",s(&reason));put(&mut st,"dialog",s("harness_denial"));let token=text(get(&st,"web_expected"),"capture_token");capture_job::cancel(&token);}}
     if creation_interrupted {let notice=text(&st,"notice");put(&mut st,"notice",s(&format!("{notice} A network file creation was interrupted and may exist remotely; its contents are unconfirmed. No write was repeated.")));}
     if !boolean(&st,"busy")&&matches!(text(get(&st,"drive_creation"),"phase").as_str(),"writing"|"verifying") {

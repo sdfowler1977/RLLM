@@ -15,7 +15,7 @@ rem Each desktop executable embeds desktop.manifest, including longPathAware.
 rem REA lives only on bodhi at /home/shawn/REA. Never default to the deleted cursor-rea path.
 rem Set REA_CORE to that clone's core\service.rs, or compile against a bodhi-built librea_native.rlib.
 if not defined REA_CORE (
-  echo Set REA_CORE to REA's core\service.rs (bodhi: /home/shawn/REA/core/service.rs). On this laptop, either set REA_CORE to a copy of that file or point rustc --extern rea_native at a bodhi-built librea_native.rlib.
+  echo Set REA_CORE to REA's core\service.rs ^(bodhi: /home/shawn/REA/core/service.rs^). On this laptop, either set REA_CORE to a copy of that file or point rustc --extern rea_native at a bodhi-built librea_native.rlib.
   exit /b 1
 )
 if not exist "%REA_CORE%" (

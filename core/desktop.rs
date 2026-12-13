@@ -4346,6 +4346,10 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                     inputs = callback;
                 }
             },
+            "verification_browser" => match launch_authorization(&text(&effect,"url")) {
+                Ok(())=>return Ok(reply.get("ui")?.clone()),
+                Err(_)=>{action="verification_unavailable".into();inputs=obj(vec![]);}
+            },
             "oauth_browser" => match open_authorization(&text(&effect, "url")) {
                 Ok(()) => return Ok(reply.get("ui")?.clone()),
                 Err(_) => {

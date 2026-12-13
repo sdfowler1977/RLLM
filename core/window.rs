@@ -1877,6 +1877,11 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             }
             return FIELD_BRUSH.load(Ordering::Relaxed);
         }
+        0x001C if wparam!=0 => {
+            if with_app(|app| get(&app.state,"verification_launched")==&Bool(true)).unwrap_or(false) {
+                launch("verification_return".into());
+            }
+        }
         WM_SETFOCUS => {
             with_app(|app| {
                 if get(&app.ui, "modal") == &Null && app.scene.draft.is_some() {

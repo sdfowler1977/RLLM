@@ -445,6 +445,7 @@ pub enum Event {
     /// A wheel detent. `up` is true for scroll-up (button 4).
     Wheel { up: bool, x: i32, y: i32 },
     /// The pointer left the window; a hover must not keep its highlight.
+    FocusIn,
     Leave,
     /// The window was closed by the window manager or destroyed.
     Close,
@@ -657,7 +658,7 @@ impl Surface {
                 window,
                 KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK
                     | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | LEAVE_WINDOW_MASK | EXPOSURE_MASK
-                    | STRUCTURE_NOTIFY_MASK,
+                    | STRUCTURE_NOTIFY_MASK | (1 << 21),
             );
             let gc = XCreateGC(display, window, 0, std::ptr::null_mut());
             if gc.is_null() {
@@ -928,6 +929,7 @@ impl Surface {
                         let e = &*(&raw as *const XEventUnion as *const XEventButton);
                         events.push(Event::Move { x: e.x, y: e.y });
                     }
+                    9 => events.push(Event::FocusIn),
                     LEAVE_NOTIFY => events.push(Event::Leave),
                     SELECTION_REQUEST => {
                         let sel = &*(&raw as *const XEventUnion as *const XSelectionRequestEvent);

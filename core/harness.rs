@@ -818,16 +818,28 @@ mod builtin_skill_tests {
         let mut prompt = String::new();
         append_skills(&saved, &active_agent(&saved), &mut prompt);
         assert!(prompt.contains("Custom guidance"));
-        assert!(prompt.contains("device_shell_pair"));
+        assert!(prompt.contains("device_shell_connect"));
+        assert!(prompt.contains("pairing panel"));
         let disabled = dispatch(&saved, "builtin_skill_toggle");
         let state = get(&disabled, "state");
         let mut prompt = String::new();
         append_skills(state, &active_agent(state), &mut prompt);
         assert!(prompt.contains("Custom guidance"));
-        assert!(!prompt.contains("device_shell_pair"));
+        assert!(!prompt.contains("device_shell_connect"));
+        assert!(!prompt.contains("pairing panel"));
         let ids: Vec<_> = builtin_skills::GROUPS.iter()
             .flat_map(|(_, _, group)| group.iter().map(|skill| skill.id)).collect();
-        assert_eq!(ids.len(), 29);
+        for expected in [
+            "assist-in-app", "play-game", "phone-harness", "polytopia-single-player",
+            "agent-sdk-create-agent", "sdk", "create-hook", "create-rule", "create-skill",
+            "create-subagent", "dispatch-subagents", "migrate-to-skills", "shell",
+            "deploy-with-vercel", "review", "review-bugbot", "review-security", "autopilot",
+            "split-to-prs", "new-repo", "origin", "share", "automate", "goal", "loop",
+            "onboard", "rename-chat", "statusline", "update-cli-config", "update-cursor-settings",
+            "canvas", "visualize",
+        ] {
+            assert!(ids.contains(&expected), "Missing built-in skill {expected}");
+        }
         assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(), ids.len());
     }
 }

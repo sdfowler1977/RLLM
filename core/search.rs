@@ -247,6 +247,14 @@ pub(super) fn learn(st:&mut Json,chain:&Json){
 }
 fn saved_attempt(chain:&Json)->bool{!boolean(chain,"builtin")&&!text(chain,"destination").trim().is_empty()}
 fn source(chain:&Json)->Result<(&'static str,&'static str)>{SOURCES.get(number(chain,"index")).copied().ok_or_else(||"Search alternatives exhausted".into())}
+pub(super) fn verification_url(chain:&mut Json)->Option<String>{
+ if !boolean(chain,"builtin"){return None;}
+ let (_,template)=source(chain).ok()?;
+ let query=text(chain,"query");
+ put(chain,"destination",s(template));
+ put(chain,"remaining",Arr(Vec::new()));
+ Some(template.replace("{query}",&network::encoded(&query)))
+}
 fn custom_saved_template(template:&str)->bool{
  let template=template.trim();
  !template.is_empty()&&template!=SOURCES[0].1&&template!=SOURCES[1].1

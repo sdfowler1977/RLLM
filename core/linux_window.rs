@@ -2186,6 +2186,11 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
                     place(&mut app);
                     app.dirty = true;
                 }
+                Event::FocusIn => {
+                    if get(&app.state,"verification_launched")==&Bool(true) {
+                        launch(&mut app,"verification_return".into());
+                    }
+                }
                 Event::Leave => {
                     app.pointer = (-1, -1);
                     if app.hover.take().is_some() {
