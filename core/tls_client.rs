@@ -9,6 +9,11 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 const RECORD_LIMIT: usize = 16 * 1024;
+
+thread_local! {
+    /// Set only for the duration of an open_pinned_leaf handshake on this thread.
+    static PINNED_LEAF: std::cell::RefCell<Option<Vec<u8>>> = std::cell::RefCell::new(None);
+}
 const HANDSHAKE_LIMIT: usize = 256 * 1024;
 const CHAIN_LIMIT: usize = 8;
 const HANDSHAKE_RECORD_BUDGET: usize = 64;
@@ -104,7 +109,27 @@ pub fn open(stream: TcpStream, host: &str) -> Result<Client, String> {
         handshake(stream, host, &anchors)
     }
 
-pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
+/// Completes a verified handshake trusting exactly one pinned leaf certificate
+    /// (PEM or DER). The presented leaf must be byte-identical to the pin, inside its
+    /// validity window, allowed to sign the handshake, and must prove possession of
+    /// its private key in the handshake signature. This is for LAN devices whose
+    /// self-issued certificates carry no host name (for example Samsung
+    /// SmartViewSDK on port 8002). The sni argument is only the server name sent in
+    /// the hello; identity comes from the exact pin, never from a disabled check.
+    pub fn open_pinned_leaf(stream: TcpStream, sni: &str, leaf_pem_or_der: &[u8]) -> Result<Client, String> {
+        crypto_self_check()?;
+        if sni.is_empty() || sni.len() > 253 || sni.as_bytes().iter().any(|byte| *byte <= 32 || *byte >= 127) {
+            return Err("TLS host name is not usable".into());
+        }
+        let pins = parse_anchor_bytes(leaf_pem_or_der)?;
+        let pin = pins.into_iter().next().ok_or("No usable pinned certificate was supplied")?;
+        PINNED_LEAF.with(|cell| *cell.borrow_mut() = Some(pin.raw.clone()));
+        let result = handshake(stream, sni, &[pin]);
+        PINNED_LEAF.with(|cell| *cell.borrow_mut() = None);
+        result
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
         self.stream.set_read_timeout(timeout).ok();
     }
 }
@@ -3872,7 +3897,32 @@ fn leap(year: i64) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
+fn verify_pinned_leaf(pin: &[u8], chain: &[Certificate]) -> Result<Certificate, String> {
+    let leaf = chain.first().ok_or("TLS server sent no certificate")?;
+    if leaf.raw.as_slice() != pin {
+        return Err("Presented certificate does not match the pinned certificate".into());
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|value| value.as_secs() as i64).unwrap_or(0);
+    if now < leaf.not_before || now > leaf.not_after {
+        return Err("Certificate is outside its validity window".into());
+    }
+    if let Some(usage) = leaf.key_usage {
+        if usage & KU_DIGITAL_SIGNATURE == 0 {
+            return Err("Certificate is not allowed to sign the handshake".into());
+        }
+    }
+    if let Some(eku) = &leaf.eku {
+        if !eku_allows_server(eku) {
+            return Err("Certificate is not allowed for this service".into());
+        }
+    }
+    Ok(leaf.clone())
+}
+
 fn verify_chain(host: &str, anchors: &[Certificate], chain: &[Certificate]) -> Result<Certificate, String> {
+    if let Some(pin) = PINNED_LEAF.with(|cell| cell.borrow().clone()) {
+        return verify_pinned_leaf(&pin, chain);
+    }
     if chain.is_empty() || chain.len() > CHAIN_LIMIT {
         return Err("Certificate chain is too long".into());
     }
@@ -4704,6 +4754,7 @@ pub mod tests {
         rsa_exponent_is_bounded_before_exponentiation();
         signatures_cover_the_full_certificate_encoding();
         trust_anchor_is_selected_before_signatures();
+        pinned_leaf_is_exact_match_only();
         path_constraints_key_use_and_names_are_enforced();
         certificate_verify_stops_at_the_certificate();
         key_usage_rejects_bits_declared_unused();
@@ -5139,6 +5190,15 @@ pub mod tests {
     }
 
     #[cfg_attr(not(rllm_module_tests), test)]
+    fn pinned_leaf_is_exact_match_only() {
+        let (_, anchor) = root_anchor();
+        let err = verify_pinned_leaf(b"not the pinned certificate", &[anchor.clone()]).expect_err("mismatch");
+        assert!(err.contains("pinned"), "{err}");
+        let err = verify_pinned_leaf(&anchor.raw, &[]).expect_err("empty");
+        assert!(err.contains("no certificate"), "{err}");
+        PINNED_LEAF.with(|cell| assert!(cell.borrow().is_none()));
+    }
+
     fn trust_anchor_is_selected_before_signatures() {
         let (root, anchor) = root_anchor();
         let mid = parsed(&dn("Nobody"), &dn("Mid"), &ca_exts(None));
