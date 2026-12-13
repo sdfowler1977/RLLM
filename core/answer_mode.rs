@@ -127,6 +127,13 @@ fn clock_kind(parts:&[&str])->Option<bool>{
  }
 }
 fn dow(parts:&[&str])->bool{parts.contains(&"djia")||parts.windows(2).any(|p|p==["dow","jones"]||p==["the","dow"])}
+/// A request that names one of the REA tools compiled into this build must be
+/// answered through the rea operation. The agent cannot reach an owned tool a
+/// turn never offers, and a request that names a device or artifact tool is not
+/// a plain question. The names are distinctive identifiers, so a match is exact.
+fn owned_tool_named(lower:&str)->bool{
+    crate::rea_owned::TOOLS.iter().any(|(name,_)| !name.is_empty() && lower.contains(name))
+}
 fn rea_question(parts:&[&str])->bool{
  let pair=|a:&str,b:&str| parts.windows(2).any(|p| p==[a,b]);
  let command=parts.strip_prefix(&["please"]).unwrap_or(parts);
@@ -166,11 +173,11 @@ pub(super) fn local_media_request(prompt: &str) -> bool {
 
 fn classify(prompt:&str,attachments:bool)->Mode{
  let lower=prompt.to_lowercase();let parts=words(&lower);
- if attachments{return if rea_question(&parts){Mode::Investigate}else{Mode::Adaptive};}
+ if attachments{return if rea_question(&parts)||owned_tool_named(&lower)||crate::artex::goal_open(){Mode::Investigate}else{Mode::Adaptive};}
  let command=parts.strip_prefix(&["please"]).unwrap_or(&parts);
  if matches!(command,["investigate"|"diagnose"|"debug"|"troubleshoot",..]|["reverse","engineer",..]|
   ["find","the","root","cause",..]|["figure","out","why",..]|["use"|"run","rea",..]){return Mode::Investigate;}
- if rea_question(&parts){return Mode::Investigate;}
+ if rea_question(&parts)||owned_tool_named(&lower)||crate::artex::goal_open(){return Mode::Investigate;}
  let current=parts.iter().any(|v|matches!(*v,"current"|"currently"|"today"|"latest"|"now"|"doing"|"trading"|"close"|"closed"|"quote"));
  let question=matches!(command,["what","is"|"s"|"are",..]|["how","is"|"s"|"are",..]);
  let search_directive=question && (parts.windows(3).any(|p|p==["search","the","web"]||p==["search","the","internet"])
@@ -265,7 +272,7 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  } else { Null };
  let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
  else if selected==Mode::Adaptive&&!phone{classify(prompt,attachments)}else{selected};
- let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&rea_question(&parts);
+ let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&(rea_question(&parts)||owned_tool_named(&lower)||crate::artex::goal_open());
  put(st,"answer_turn",obj(vec![("chat",get(st,"active").clone()),("source",get(get(st,"harness_native_source"),"id").clone()),
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
   ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
@@ -547,5 +554,65 @@ mod phone_request_tests {
         capture(&mut state, "Quick lookup of the current price", &Null, false);
         assert!(!uses_phone_app(&state));
         assert!(!permits(&state, "device_phone", &Null));
+    }
+}
+
+#[cfg(test)]
+mod exploration_route_tests {
+    use super::*;
+
+    fn turn(st:&Json)->(String,bool){
+        let t=get(st,"answer_turn");
+        (text(t,"mode"),boolean(t,"rea"))
+    }
+    fn state(mode:Option<&str>)->Json{
+        let mut c=obj(vec![("id",s("route-test"))]);
+        if let Some(m)=mode{put(&mut c,"answer_mode",s(m));}
+        obj(vec![("active",s("route-test")),("chats",Arr(vec![c]))])
+    }
+
+    #[test]
+    fn an_open_exploration_goal_keeps_the_rea_route_until_verified() {
+        let prior=std::env::var_os("LOCALAPPDATA");
+        let dir=std::env::temp_dir().join(format!("rllm_route_test_{}",std::process::id()));
+        let graph_dir=dir.join("rllm").join("exploration");
+        std::fs::create_dir_all(&graph_dir).unwrap();
+        std::env::set_var("LOCALAPPDATA",&dir);
+        let write=|goal:&str,verified:bool|std::fs::write(graph_dir.join("graph.json"),
+            obj(vec![("goal",s(goal)),("verified",Bool(verified)),("nodes",Arr(vec![])),("edges",Arr(vec![])),("frontier",Arr(vec![]))]).string()).unwrap();
+        let follow_up="ok, keep going";
+
+        let mut st=state(None);
+        capture(&mut st,follow_up,&Null,false);
+        let (mode,rea)=turn(&st);
+        assert_ne!(mode,"investigate","no goal: a plain follow-up is not routed to investigation");
+        assert!(!rea,"no goal: rea is not offered");
+
+        write("Verify the living room TV is powered on",false);
+        let mut st=state(None);
+        capture(&mut st,follow_up,&Null,false);
+        assert_eq!(turn(&st),("investigate".to_string(),true),"open goal keeps Investigate and rea");
+        let mut st=state(None);
+        capture(&mut st,follow_up,&Null,true);
+        assert_eq!(turn(&st),("investigate".to_string(),true),"open goal keeps Investigate with attachments");
+
+        let mut st=state(Some("direct"));
+        capture(&mut st,follow_up,&Null,false);
+        assert_eq!(turn(&st),("direct".to_string(),false),"explicit Direct mode wins over an open goal");
+
+        write("Verify the living room TV is powered on",true);
+        let mut st=state(None);
+        capture(&mut st,follow_up,&Null,false);
+        let (mode,rea)=turn(&st);
+        assert_ne!(mode,"investigate","verified goal closes the route");
+        assert!(!rea,"verified goal stops offering rea");
+
+        write("   ",false);
+        let mut st=state(None);
+        capture(&mut st,follow_up,&Null,false);
+        assert!(!turn(&st).1,"blank goal is not open");
+
+        match prior{Some(v)=>std::env::set_var("LOCALAPPDATA",v),None=>std::env::remove_var("LOCALAPPDATA")}
+        let _=std::fs::remove_dir_all(&dir);
     }
 }

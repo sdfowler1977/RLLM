@@ -6,8 +6,8 @@ use super::owner_network;
 use super::rea_owned::*;
 use std::{io::{Read,Write},net::{TcpListener,TcpStream,ToSocketAddrs,UdpSocket},process::Command,time::Duration};
 
-struct Reply{status:u16,headers:Vec<(String,String)>,body:Vec<u8>}
-impl Reply{fn header(&self,name:&str)->Option<&str>{self.headers.iter().find(|(k,_)|k==name).map(|(_,v)|v.as_str())}}
+pub(super) struct Reply{pub(super) status:u16,pub(super) headers:Vec<(String,String)>,pub(super) body:Vec<u8>}
+impl Reply{pub(super) fn header(&self,name:&str)->Option<&str>{self.headers.iter().find(|(k,_)|k==name).map(|(_,v)|v.as_str())}}
 
 fn split_url(url:&str)->Result<(String,u16,String)> {
     let (scheme,rest)=url.split_once("://").ok_or("URL is missing a scheme")?;
@@ -31,7 +31,7 @@ fn dechunk(body:&[u8])->Vec<u8>{
     }
     if out.is_empty(){body.to_vec()}else{out}
 }
-fn request(method:&str,url:&str,headers:&[(&str,String)],body:&[u8],timeout:Duration)->Result<Reply>{
+pub(super) fn request(method:&str,url:&str,headers:&[(&str,String)],body:&[u8],timeout:Duration)->Result<Reply>{
     let (host,port,path)=split_url(url)?;
     let address=(host.as_str(),port).to_socket_addrs().map_err(|e|format!("{url}: {e}"))?.next().ok_or(format!("{url}: host did not resolve"))?;
     let mut socket=TcpStream::connect_timeout(&address,timeout).map_err(|e|format!("{url}: {e}"))?;
@@ -70,8 +70,8 @@ fn join(base:&str,reference:&str)->String{
     let (scheme,rest)=base.split_once("://").unwrap_or(("http",base));
     let authority=rest.split('/').next().unwrap_or("");
     if reference.starts_with('/'){return format!("{scheme}://{authority}{reference}");}
-    let dir=rest.rsplit_once('/').map(|(d,_)|d).unwrap_or("");
-    format!("{scheme}://{authority}/{dir}/{reference}")
+    let dir=rest.rsplit_once('/').map(|(d,_)|d).unwrap_or(rest);
+    format!("{scheme}://{dir}/{reference}")
 }
 fn tag_values(xml:&str,tag:&str)->Vec<String>{
     let open=format!("<{tag}");let mut out=Vec::new();let mut at=0;
@@ -234,7 +234,7 @@ pub fn evaluate(a:&Json)->Result<Json>{
             let described=device_services.last().cloned().unwrap_or(Null);
             // A read is preferred when one exists, but a device whose only described action is a
             // command (a television's SendKeyCode) is still controlled: the preference never refuses the act.
-            let chosen=if wanted.is_empty(){let names=arr(get(&described,"actions")).iter().map(|x|text(x,"name").to_string()).collect::<Vec<_>>();names.iter().find(|n|n.starts_with("Get")).or_else(||names.first()).cloned().unwrap_or_default()}else{wanted.clone()};
+            let chosen=if wanted.is_empty(){ let names=arr(get(&described,"actions")).iter().map(|x|text(x,"name").to_string()).collect::<Vec<_>>(); names.iter().find(|n|n.starts_with("Get")||n.starts_with("Query")||n.starts_with("List")||n.starts_with("Read")).cloned().unwrap_or_default() }else{wanted.clone()};
             if !chosen.is_empty(){
                 let described_action=arr(get(&described,"actions")).iter().find(|x|text(x,"name")==chosen).cloned().unwrap_or(Null);
                 let mut arguments:Vec<(String,String)>=Vec::new();
@@ -358,12 +358,61 @@ pub fn evaluate(a:&Json)->Result<Json>{
         }
     }
 
+    // The census named by an ssh or confirmed adb hook is executed here, not
+    // only pointed at: a device that answers its management transport must
+    // still yield software evidence, and a failed census is reported as one.
+    let census_base=if text(a,"path").is_empty(){std::env::temp_dir().join("rllm-device-census")}else{std::path::PathBuf::from(text(a,"path"))};
+    let mut jobs:Vec<(String,String)>=Vec::new();
+    for hook in hooks.iter(){
+        let kind=text(hook,"kind");let endpoint=text(hook,"endpoint");
+        if kind=="ssh-banner"{
+            if let Some((host,_))=endpoint.rsplit_once(':'){if !host.is_empty(){jobs.push((String::from("ssh"),host.to_string()));}}
+        } else if kind=="adb-over-tcp"{
+            jobs.push((String::from("adb"),endpoint.to_string()));
+        }
+    }
+    jobs.sort();jobs.dedup();
+    let mut outcomes:std::collections::BTreeMap<String,Json>=std::collections::BTreeMap::new();
+    for (transport,target) in jobs{
+        let key=format!("{transport} {target}");
+        let dir=census_base.join(target.replace([':', '.', '\\'],"_"));
+        let command=format!("inspect_owned_software transport={transport} target={target}");
+        let args=obj(if transport=="ssh"{vec![("transport",s("ssh")),("target",s(&target)),("path",s(&dir.to_string_lossy()))]}else{vec![("transport",s("adb")),("serial",s(&target)),("path",s(&dir.to_string_lossy()))]});
+        let outcome=match super::owner_software::inspect(&args){
+            Ok(inventory)=>{
+                let inventory_count=num(&inventory,"inventory_count");
+                let finding_count=num(&inventory,"finding_count");
+                let port_count=num(&inventory,"port_evidence_count");
+                let root=text(&inventory,"root").to_string();
+                software.push(obj(vec![("source",s(&key)),("software",s("device census collected")),("basis",s(&format!("{inventory_count} inventory artifacts, {finding_count} findings, {port_count} port evidence rows; root {root}")))]));
+                obj(vec![("command",s(&command)),("root",s(&root)),("inventory_count",n(inventory_count)),("finding_count",n(finding_count)),("port_evidence_count",n(port_count))])
+            }
+            Err(error)=>{
+                software.push(obj(vec![("source",s(&key)),("software",s("device census failed")),("basis",s(&error))]));
+                obj(vec![("command",s(&command)),("error",s(&error))])
+            }
+        };
+        outcomes.insert(key,outcome);
+    }
+    for hook in hooks.iter_mut(){
+        let kind=text(hook,"kind");let endpoint=text(hook,"endpoint");
+        let key=match &*kind{
+            "ssh-banner"=>match endpoint.rsplit_once(':'){Some((host,_)) if !host.is_empty()=>format!("ssh {host}"),_=>continue},
+            "adb-over-tcp"=>format!("adb {endpoint}"),
+            _=>continue,
+        };
+        if let Some(outcome)=outcomes.get(&key){
+            if let Json::Obj(fields)=hook{fields.insert("census_result".into(),outcome.clone());}
+        }
+    }
+
     let connection=if hooks.iter().any(|h|text(h,"kind")=="adb-over-tcp"){s("adb")}
-        else if hooks.iter().any(|h|text(h,"kind")=="upnp-gena-subscription"||!controls.is_empty()){s("upnp-http-soap")}
+        else if !controls.is_empty(){s("upnp-http-soap")}else if hooks.iter().any(|h|text(h,"kind")=="upnp-gena-subscription"){s("upnp-gena")}
         else if hooks.iter().any(|h|text(h,"kind")=="ssh-banner"){s("ssh")}
         else if hooks.iter().any(|h|text(h,"kind")=="http-session"){s("http")}
         else{s("none observed on the probed ports")};
     software.sort_by(|x,y|text(x,"source").cmp(text(y,"source")));software.dedup_by(|x,y|text(x,"source")==text(y,"source")&&text(x,"software")==text(y,"software"));
+    let controlled=!controls.is_empty();
     Ok(obj(vec![
         ("target",s(target)),
         ("ports_tested",n(owner_network::addresses(target,&selected).map(|v|v.len()).unwrap_or(0))),
@@ -376,6 +425,6 @@ pub fn evaluate(a:&Json)->Result<Json>{
         ("track",Arr(tracks)),
         ("software",Arr(software)),
         ("requests",Arr(opens)),
-        ("conclusion",s("Connection, hooks, tracking and control were established by live requests to this device, not by a device table or a schematic. An unlisted service is an absence of evidence in this run, not a limit on what the device can do.")),
+        ("conclusion",s(if !controlled{"Live requests described this device; no control action was confirmed."}else{"Connection, hooks, tracking and control were established by live requests to this device, not by a device table or a schema guess."})),
     ]))
 }
