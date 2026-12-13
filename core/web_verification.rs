@@ -17,7 +17,7 @@ pub(super) fn settings(st: &Json) -> Json {
                 },
                 "toggle_verification",
             ),
-            button("Back", "app_settings"),
+            button("Back", "config"),
         ],
     )
 }
@@ -278,6 +278,25 @@ mod tests {
                 ("data", s(&network::b64(raw.as_bytes()))),
             ]),
         )
+    }
+    #[test]
+    fn navigation_uses_the_actual_menu_buttons() {
+        let mut st = blank();
+        send(&mut st, "config");
+        for (label, title) in [
+            ("Web & browser", "Web & browser"),
+            ("Automatic CAPTCHA handling · On", "Web & browser"),
+            ("Back", "App settings"),
+            ("Web & browser", "Web & browser"),
+            ("Automatic CAPTCHA handling · Off", "Web & browser"),
+            ("Back", "App settings"),
+        ] {
+            let modal = get(&ui(&st), "modal").clone();
+            let buttons = array(&modal, "buttons");
+            let button = buttons.iter().find(|b| text(b, "label") == label).unwrap();
+            send(&mut st, &text(button, "event"));
+            assert_eq!(text(get(&ui(&st), "modal"), "title"), title);
+        }
     }
     #[test]
     fn toggle_and_normal_content() {
