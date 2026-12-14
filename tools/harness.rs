@@ -31,7 +31,7 @@ const GROUPS: &[&str] = &[
     "dav_listing", "server_admission", "http_framing", "gateway_expectation", "device_shortcut",
     "request_fields", "response_fields", "chunk_fields", "storage_etags", "platform_resolution",
     "query_feedback", "carry_flow", "workspace_navigation", "mcp_catalog", "mcp_catalog_events",
-    "mcp_images", "mcp_continuation", "mcp_history", "document_providers", "snapshot_identity",
+    "mcp_images", "mcp_continuation", "mcp_history", "mcp_connection_save", "document_providers", "snapshot_identity",
     "storage_auth", "storage_oauth", "credential_rotation", "storage_owner", "voice_settings",
     "field_flow", "flags_flow", "product_flow", "diagnostics", "services", "media", "jobs", "voice",
     "media_stream", "media_upload", "voice_interruption", "voice_background", "voice_session",
