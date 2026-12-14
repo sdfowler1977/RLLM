@@ -15,7 +15,7 @@ fn workspace_root(st: &Json) -> String {
 }
 
 fn ioc_list(st: &Json) -> Vec<String> {
-    array(st, "risk_iocs")
+    let mut markers: Vec<String> = array(st, "risk_iocs")
         .into_iter()
         .filter_map(|row| {
             let value = if let Obj(_) = &row {
@@ -35,7 +35,13 @@ fn ioc_list(st: &Json) -> Vec<String> {
                 Some(trimmed)
             }
         })
-        .collect()
+        .collect();
+    for marker in intel::live_markers(st) {
+        if !markers.iter().any(|have| have.eq_ignore_ascii_case(&marker)) {
+            markers.push(marker);
+        }
+    }
+    markers
 }
 
 fn fail_closed(st: &Json) -> bool {
@@ -173,6 +179,37 @@ mod tests {
         assert!(!text(row, "confidence").is_empty() || get(row, "confidence") != &Null);
         assert_eq!(text(row, "explain"), "no risk signals");
         assert_eq!(get(&st, "risk_last_verdict"), row);
+    }
+
+    #[test]
+    fn an_active_indicator_raises_ioc_hit() {
+        let book = obj(vec![
+            ("schema", s("1")),
+            ("indicators", Arr(vec![
+                obj(vec![("type", s("domain")), ("value", s("malicious.example")), ("active", Bool(true))]),
+                obj(vec![
+                    ("type", s("domain")),
+                    ("value", s("expired.example")),
+                    ("active", Bool(true)),
+                    ("expiry", Num("1".into())),
+                ]),
+                obj(vec![("type", s("ip")), ("value", s("203.0.113.9")), ("active", Bool(false))]),
+            ])),
+        ]);
+        let st = obj(vec![("root", s("/home/owner/project")), ("intel_book", book)]);
+        let hit = assess(&st, "read", &obj(vec![
+            ("path", s("/home/owner/project/notes.txt")),
+            ("text", s("lookup malicious.example")),
+        ]));
+        assert!(array(&hit, "signals").iter().any(|row| text(row, "id") == "ioc_hit"));
+        let miss = assess(&st, "read", &obj(vec![
+            ("path", s("/home/owner/project/notes.txt")),
+            ("text", s("lookup expired.example and 203.0.113.9")),
+        ]));
+        assert!(!array(&miss, "signals").iter().any(|row| text(row, "id") == "ioc_hit"));
+        let corrupt = obj(vec![("root", s("/home/owner/project")), ("intel_book", s("nope"))]);
+        let quiet = assess(&corrupt, "read", &obj(vec![("path", s("/home/owner/project/notes.txt"))]));
+        assert_eq!(text(&quiet, "disposition"), "allow");
     }
 }
 
