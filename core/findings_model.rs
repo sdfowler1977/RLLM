@@ -80,9 +80,6 @@ pub const MAX_LIST: usize = 100;
 pub const MAX_CWE: usize = 32;
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-/// A schema write appends a journal entry. It does not open a review dialog.
-pub const SCHEMA_WRITE_CREATES_PENDING: bool = false;
-
 /// Replay has no effects. The list stays empty so a test can see that directly.
 pub const REPLAY_EXECUTES: bool = false;
 pub const REPLAY_SIDE_EFFECTS: &[&str] = &[];
@@ -275,12 +272,6 @@ pub fn parse_proof_digest(raw: &str) -> Result<String, String> {
 /// Schema actions mutate the journal. Export, list, and replay do not.
 pub fn schema_action_mutates(action: &str) -> bool {
     matches!(action, "set_severity" | "set_cwe" | "set_poc" | "set_remediation")
-}
-
-/// YOLO stands down for a mutation when no written rule requires review.
-/// Web tools are outside this branch. The findings wiring test calls permissions::stands_down.
-pub fn yolo_stands_down(permission_mode: &str, review_required: bool) -> bool {
-    !review_required && permission_mode == "yolo"
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2143,6 +2134,15 @@ mod tests {
 
     fn hex_digest(byte: u8) -> String {
         format!("{byte:02x}").repeat(32)
+    }
+
+    /// A schema write appends a journal entry. It does not open a review dialog.
+    const SCHEMA_WRITE_CREATES_PENDING: bool = false;
+
+    /// YOLO stands down for a mutation when no written rule requires review.
+    /// The findings wiring test calls permissions::stands_down for the same actions.
+    fn yolo_stands_down(permission_mode: &str, review_required: bool) -> bool {
+        !review_required && permission_mode == "yolo"
     }
 
     #[test]

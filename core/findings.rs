@@ -164,7 +164,11 @@ pub(super) fn validate(args: &Json) -> Result<()> {
 }
 
 pub(super) fn read_only(args: &Json) -> bool {
-    matches!(text(args, "action").as_str(), "list_findings" | "export" | "replay_chain")
+    let action = text(args, "action");
+    if model::schema_action_mutates(&action) {
+        return false;
+    }
+    matches!(action.as_str(), "list_findings" | "export" | "replay_chain")
 }
 
 pub(super) fn check(_st: &Json, args: &Json) -> Result<()> {
@@ -636,7 +640,6 @@ mod wiring_tests {
             assert!(permissions::stands_down(&yolo, &pending));
             let review = obj(vec![("permission_mode", s("review"))]);
             assert!(!permissions::stands_down(&review, &pending));
-            assert!(!model::SCHEMA_WRITE_CREATES_PENDING);
         }
     }
 }
