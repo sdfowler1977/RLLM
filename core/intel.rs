@@ -494,7 +494,8 @@ pub(super) fn active_markers(st: &Json) -> Vec<String> {
             },
             _ => continue,
         }
-        let value = text(&row, "value").trim();
+        let owned = text(&row, "value");
+        let value = owned.trim();
         if value.is_empty() || value.len() > model::MAX_VALUE {
             continue;
         }
