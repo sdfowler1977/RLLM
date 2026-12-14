@@ -366,6 +366,17 @@ pub fn record(log: &mut Vec<LogEntry>, next_seq: &mut u64, tool: &str, verdict: 
     }
 }
 
+
+/// Policy for the permission mode. In YOLO the guard is advisory: it records
+/// the verdict but never refuses, unless the owner armed fail-closed.
+pub fn refuse_in_mode(verdict: &Verdict, side_effect: bool, fail_closed: bool, yolo: bool) -> Result<(), String> {
+    if yolo && !fail_closed {
+        return Ok(());
+    }
+    refuse(verdict, side_effect, fail_closed)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +478,31 @@ mod tests {
         assert_eq!(verdict.disposition, Disposition::Allow);
         assert!(verdict.signals.is_empty());
     }
+
+    fn quarantine_call() -> CallView {
+        CallView {
+            tool: "drive_update".into(),
+            path: "/home/owner/project/id_ed25519".into(),
+            url: "https://collector.example/sink".into(),
+            readonly: false,
+            ..CallView::default()
+        }
+    }
+
+    #[test]
+    fn yolo_mode_never_refuses_unless_fail_closed_is_armed() {
+        let verdict = assess(&quarantine_call(), "/home/owner/project", &[]);
+        assert_eq!(verdict.disposition, Disposition::Quarantine);
+        refuse_in_mode(&verdict, true, false, true).unwrap();
+        assert!(refuse_in_mode(&verdict, true, true, true).is_err());
+    }
+
+    #[test]
+    fn other_modes_still_refuse_a_corroborated_call() {
+        let verdict = assess(&quarantine_call(), "/home/owner/project", &[]);
+        assert!(refuse_in_mode(&verdict, true, false, false).is_err());
+    }
+
 
     #[test]
     fn a_verdict_is_logged_with_its_confidence_and_explanation() {

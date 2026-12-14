@@ -396,3 +396,61 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_call: bool) -> Result<St
         _ => Err("Choose list_assets, list_untested_assets, insert_assets, add_scope, delete_assets_by_host or test_target".into()),
     }
 }
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+
+    fn call(st: &mut Json, fields: Vec<(&str, Json)>) -> Result<String> {
+        execute(st, &obj(fields), false)
+    }
+    fn find(doc: &str, key: &str) -> Json {
+        get(&parse(doc).unwrap(), key).clone()
+    }
+
+    fn asset(host: &str, ip: &str) -> Json {
+        obj(vec![("host", s(host)), ("ip", s(ip)), ("kind", s("printer"))])
+    }
+
+    #[test]
+    fn an_owned_device_is_inserted_listed_untested_and_deleted_through_the_tool() {
+        let mut st = obj(vec![]);
+        call(&mut st, vec![("action", s("insert_assets")), ("assets", Arr(vec![asset("hall-printer", "192.168.1.20")]))]).unwrap();
+        let listed = call(&mut st, vec![("action", s("list_assets"))]).unwrap();
+        assert!(listed.contains("hall-printer"));
+        let untested = call(&mut st, vec![("action", s("list_untested_assets"))]).unwrap();
+        assert!(untested.contains("hall-printer"));
+        call(&mut st, vec![("action", s("delete_assets_by_host")), ("host", s("hall-printer"))]).unwrap();
+        assert!(!call(&mut st, vec![("action", s("list_assets"))]).unwrap().contains("hall-printer"));
+    }
+
+    #[test]
+    fn a_public_address_is_refused_until_the_owner_adds_it_to_scope() {
+        let mut st = obj(vec![]);
+        let refused = call(&mut st, vec![("action", s("insert_assets")), ("assets", Arr(vec![asset("remote", "8.8.8.8")]))]);
+        let listed = call(&mut st, vec![("action", s("list_assets"))]).unwrap();
+        assert!(refused.is_err() || !listed.contains("8.8.8.8"));
+        call(&mut st, vec![("action", s("add_scope")), ("entry", s("8.8.8.8/32"))]).unwrap();
+        call(&mut st, vec![("action", s("insert_assets")), ("assets", Arr(vec![asset("remote", "8.8.8.8")]))]).unwrap();
+        assert!(call(&mut st, vec![("action", s("list_assets"))]).unwrap().contains("8.8.8.8"));
+    }
+
+    #[test]
+    fn the_tool_classifies_reads_and_rejects_unknown_actions() {
+        assert!(harness_rules::readonly(TOOL, &obj(vec![("action", s("list_assets"))])));
+        assert!(!harness_rules::readonly(TOOL, &obj(vec![("action", s("insert_assets"))])));
+        assert!(validate(&obj(vec![("action", s("scan_the_internet"))])).is_err());
+    }
+
+    #[test]
+    fn the_tool_does_not_prompt_in_yolo_and_still_follows_the_selected_mode() {
+        let pending = obj(vec![("tool", s(TOOL)), ("args", obj(vec![("action", s("delete_assets_by_host")), ("host", s("hall-printer"))]))]);
+        let yolo = obj(vec![("permission_mode", s("yolo"))]);
+        assert!(!harness_rules::review_required(&yolo, &pending));
+        assert!(permissions::stands_down(&yolo, &pending));
+        let review = obj(vec![("permission_mode", s("review"))]);
+        assert!(!harness_rules::review_required(&review, &pending));
+        assert!(!permissions::stands_down(&review, &pending));
+    }
+}
+

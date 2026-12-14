@@ -758,3 +758,20 @@ mod tests {
         assert!(error.contains("missing"));
     }
 }
+
+#[cfg(test)]
+mod yolo_tests {
+    use super::*;
+
+    #[test]
+    fn the_tool_does_not_prompt_in_yolo_and_still_follows_the_selected_mode() {
+        let pending = obj(vec![("tool", s(TOOL)), ("args", obj(vec![("action", s("add_intents"))]))]);
+        let yolo = obj(vec![("permission_mode", s("yolo"))]);
+        assert!(!harness_rules::review_required(&yolo, &pending));
+        assert!(permissions::stands_down(&yolo, &pending));
+        let review = obj(vec![("permission_mode", s("review"))]);
+        assert!(!harness_rules::review_required(&review, &pending));
+        assert!(!permissions::stands_down(&review, &pending));
+    }
+}
+

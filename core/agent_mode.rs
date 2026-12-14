@@ -654,3 +654,54 @@ fn id_field(args: &Json) -> Result<u32> {
     }
     Ok(value as u32)
 }
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+
+    fn call(st: &mut Json, fields: Vec<(&str, Json)>) -> Result<String> {
+        execute(st, &obj(fields), false)
+    }
+    fn find(doc: &str, key: &str) -> Json {
+        get(&parse(doc).unwrap(), key).clone()
+    }
+
+    #[test]
+    fn a_mode_is_selected_reported_and_an_unknown_mode_is_refused() {
+        let mut st = obj(vec![]);
+        let status = call(&mut st, vec![("action", s("select")), ("mode", s("deep"))]).unwrap();
+        assert!(status.to_ascii_lowercase().contains("deep"));
+        let again = call(&mut st, vec![("action", s("status"))]).unwrap();
+        assert!(again.to_ascii_lowercase().contains("deep"));
+        assert!(call(&mut st, vec![("action", s("select")), ("mode", s("turbo"))]).is_err());
+    }
+
+    #[test]
+    fn a_plan_is_set_and_advanced_through_the_tool() {
+        let mut st = obj(vec![]);
+        call(&mut st, vec![("action", s("select")), ("mode", s("plan_execute"))]).unwrap();
+        let set = call(&mut st, vec![("action", s("plan_set")), ("plan", s("1. Read the file\n2. Summarize it"))]).unwrap();
+        assert!(set.contains("Read the file"));
+        let advanced = call(&mut st, vec![("action", s("plan_advance")), ("outcome", s("done"))]).unwrap();
+        assert!(advanced.contains("Summarize it"));
+        assert!(call(&mut st, vec![("action", s("plan_advance")), ("outcome", s("maybe"))]).is_err());
+    }
+
+    #[test]
+    fn the_tool_classifies_status_as_read_only() {
+        assert!(harness_rules::readonly(TOOL, &obj(vec![("action", s("status"))])));
+        assert!(!harness_rules::readonly(TOOL, &obj(vec![("action", s("plan_set"))])));
+    }
+
+    #[test]
+    fn the_tool_does_not_prompt_in_yolo_and_still_follows_the_selected_mode() {
+        let pending = obj(vec![("tool", s(TOOL)), ("args", obj(vec![("action", s("select")), ("mode", s("deep"))]))]);
+        let yolo = obj(vec![("permission_mode", s("yolo"))]);
+        assert!(!harness_rules::review_required(&yolo, &pending));
+        assert!(permissions::stands_down(&yolo, &pending));
+        let review = obj(vec![("permission_mode", s("review"))]);
+        assert!(!harness_rules::review_required(&review, &pending));
+        assert!(!permissions::stands_down(&review, &pending));
+    }
+}
+

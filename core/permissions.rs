@@ -6,6 +6,8 @@ const ACCESS:[&str;3]=["inherit","ask","off"];
 fn mode_label(key:&str)->&'static str{match key{"yolo"=>"YOLO","limited"=>"Limited",_=>"Ask"}}
 pub(super) fn mode(st:&Json)->String{let m=text(st,"permission_mode");if MODES.contains(&m.as_str()){m}else{"review".into()}}
 pub(super) fn label(st:&Json)->&'static str{mode_label(&mode(st))}
+/// True when the effective permission mode is YOLO (no review dialogs, no extra gates).
+pub(super) fn yolo(st:&Json)->bool{effective(st).0=="yolo"}
 pub(super) fn chat_label(st: &Json) -> &'static str { mode_label(&effective(st).0) }
 // The connection whose limits apply is the one this conversation would run on, so a
 // child task is bounded by the child connection rather than the chat connection.
