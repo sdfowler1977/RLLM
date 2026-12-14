@@ -42,7 +42,7 @@ const GROUPS: &[&str] = &[
     "deep_assess", "evidence_gates", "exploration", "findings_chain", "finding_schema", "findings_rag",
     "intel", "interrupt_steer", "owned_driver", "program_graph", "progressive_skills", "rea_catalog_shadow",
     "rea_core_gate", "rea_diagnostics", "risk_guard", "samsung_wss_live", "spool_seal", "subsystem_tools",
-    "tool_continuation", "traffic_map", "tuya_local", "update_cleanup", "usb_inference", "wstg_routing",
+    "tool_continuation", "traffic_map", "tuya_local", "update_cleanup", "usb_inference", "workflow", "wstg_routing",
 ];
 
 // Scripts under verification/ that are not runner groups. A file outside these

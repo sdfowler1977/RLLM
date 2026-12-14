@@ -1996,6 +1996,7 @@ const HYPHEN_PAIRS: &[&str] = &[
     "tuya_local",
     "update_cleanup",
     "usb_inference",
+    "workflow",
     "wstg_routing",
 ];
 
@@ -2400,7 +2401,7 @@ const TOOL_PYTHON: &[ToolPython] = &[];
 
 // Both ceilings are the measured verification/ totals after every Python leg
 // that a native twin replaced was retired. Measured against the runner's own
-// inventory: 104 groups in GROUPS, and none of them with a verification/<name>.py
+// inventory: 105 groups in GROUPS, and none of them with a verification/<name>.py
 // left. The last two legs were retired to bloat/retired-python-legs/ as .leg
 // files, one wired group (history_migration) and one helper (live_web), so the
 // tree now carries 0 verification Python files and 0 verification Python lines
