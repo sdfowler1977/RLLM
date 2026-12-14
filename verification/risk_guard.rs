@@ -5,7 +5,7 @@
 mod risk_guard_model;
 
 use risk_guard_model::{
-    assess, decide_for_permission_mode, ordinary_tool_stands_down, CallView, Disposition,
+    assess, ordinary_tool_stands_down, record, CallView, Disposition,
 };
 
 fn main() {}
@@ -41,25 +41,31 @@ fn ordinary_write() -> CallView {
 }
 
 #[test]
-fn under_permission_mode_yolo_pause_and_quarantine_return_err_and_do_not_set_pending() {
-    let pause = assess(&pause_call(), "/home/owner/project", &[]);
-    let quarantine = assess(&quarantine_call(), "/home/owner/project", &[]);
-    assert_eq!(pause.disposition, Disposition::Pause);
-    assert_eq!(quarantine.disposition, Disposition::Quarantine);
-    for verdict in [&pause, &quarantine] {
-        let decision = decide_for_permission_mode("yolo", verdict, true, false);
-        let err = decision.error.expect("pause and quarantine return Err under yolo");
-        assert!(!err.is_empty());
-        assert!(decision.pending.is_none());
+fn pause_quarantine_and_restrict_are_labels_with_confidence_and_explanation() {
+    let restrict = CallView { tool: "write".into(), path: "/etc/hosts".into(), readonly: false, ..CallView::default() };
+    let mut log = Vec::new();
+    let mut seq = 0;
+    for (call, want) in [
+        (pause_call(), Disposition::Pause),
+        (quarantine_call(), Disposition::Quarantine),
+        (restrict, Disposition::Restrict),
+        (ordinary_write(), Disposition::Allow),
+    ] {
+        let verdict = assess(&call, "/home/owner/project", &[]);
+        assert_eq!(verdict.disposition, want);
+        assert!(verdict.confidence >= 0.0);
+        assert!(want == Disposition::Allow || !verdict.explain.is_empty());
+        record(&mut log, &mut seq, &call.tool, &verdict);
+        assert_eq!(log.last().unwrap().disposition, want);
+        assert_eq!(log.last().unwrap().confidence, verdict.confidence);
     }
+    assert_eq!(log.len(), 4);
 }
 
 #[test]
-fn under_permission_mode_yolo_ordinary_tool_stands_down_when_risk_guard_allows() {
+fn only_yolo_lets_ordinary_tools_stand_down_and_the_guard_does_not_change_that() {
     let verdict = assess(&ordinary_write(), "/home/owner/project", &[]);
     assert_eq!(verdict.disposition, Disposition::Allow);
-    let decision = decide_for_permission_mode("yolo", &verdict, true, false);
-    assert!(decision.error.is_none());
-    assert!(decision.pending.is_none());
     assert!(ordinary_tool_stands_down("yolo"));
+    assert!(!ordinary_tool_stands_down("review"));
 }

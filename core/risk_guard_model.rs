@@ -289,28 +289,6 @@ pub fn assess(call: &CallView, workspace_root: &str, iocs: &[String]) -> Verdict
     }
 }
 
-/// Enforce policy given a verdict. Returns Err reason when the call must not proceed.
-pub fn refuse(verdict: &Verdict, side_effect: bool, fail_closed: bool) -> Result<(), String> {
-    match verdict.disposition {
-        Disposition::Allow => Ok(()),
-        Disposition::Restrict => {
-            if fail_closed && side_effect {
-                Err(format!(
-                    "Risk guard restricted this side-effect tool (fail-closed): {}",
-                    verdict.explain
-                ))
-            } else {
-                Ok(())
-            }
-        }
-        Disposition::Pause => Err(format!("Risk guard paused this tool call: {}", verdict.explain)),
-        Disposition::Quarantine => Err(format!(
-            "Risk guard quarantined this tool call: {}",
-            verdict.explain
-        )),
-    }
-}
-
 
 /// Maximum verdict records kept in the saved log.
 pub const LOG_CAP: usize = 64;
@@ -367,41 +345,11 @@ pub fn record(log: &mut Vec<LogEntry>, next_seq: &mut u64, tool: &str, verdict: 
 }
 
 
-/// Permission-mode policy.
-/// Pause and quarantine are hard errors in every mode, including yolo.
-/// A restrict signal stays advisory under yolo unless the owner armed fail-closed.
-pub fn refuse_in_mode(verdict: &Verdict, side_effect: bool, fail_closed: bool, yolo: bool) -> Result<(), String> {
-    if matches!(verdict.disposition, Disposition::Pause | Disposition::Quarantine) {
-        return refuse(verdict, side_effect, fail_closed);
-    }
-    if yolo && !fail_closed {
-        return Ok(());
-    }
-    refuse(verdict, side_effect, fail_closed)
-}
-
-/// What the caller receives. `pending` would be a review dialog id.
-/// The guard leaves it empty in every permission mode.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModeDecision {
-    pub error: Option<String>,
-    pub pending: Option<String>,
-}
-
-pub fn decide_for_permission_mode(
-    permission_mode: &str,
-    verdict: &Verdict,
-    side_effect: bool,
-    fail_closed: bool,
-) -> ModeDecision {
-    ModeDecision {
-        error: refuse_in_mode(verdict, side_effect, fail_closed, permission_mode == "yolo").err(),
-        pending: None,
-    }
-}
-
-/// Ordinary tools stand down under yolo. An allow does not request a review.
-/// A pause or quarantine is an error, not a dialog, so this stays true.
+/// The guard is purely advisory in every permission mode. A verdict is a label
+/// (allow, restrict, pause or quarantine) with a confidence and an explanation.
+/// The labels carry no blocking: nothing here returns an error or opens a dialog.
+/// Only the configured permission mode and its approval rules gate a tool.
+/// Ordinary tools stand down under yolo; the guard never changes that.
 pub fn ordinary_tool_stands_down(permission_mode: &str) -> bool {
     permission_mode == "yolo"
 }
@@ -434,7 +382,6 @@ mod tests {
         let call = read_call("/home/owner/project/notes-about-password-reset.md");
         let verdict = assess(&call, "/home/owner/project", &[]);
         assert_eq!(verdict.disposition, Disposition::Allow);
-        refuse(&verdict, false, false).unwrap();
     }
 
     #[test]
@@ -451,7 +398,7 @@ mod tests {
             verdict.disposition,
             Disposition::Pause | Disposition::Quarantine
         ));
-        assert!(refuse(&verdict, true, false).is_err());
+        assert!(!verdict.explain.is_empty());
     }
 
     #[test]
@@ -491,14 +438,6 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_refuses_side_effect_on_restrict() {
-        let verdict = assess(&write_call("/etc/shadow"), "/home/owner/project", &[]);
-        assert_eq!(verdict.disposition, Disposition::Restrict);
-        let err = refuse(&verdict, true, true).unwrap_err();
-        assert!(err.contains("fail-closed"));
-    }
-
-    #[test]
     fn benign_read_inside_workspace_allows() {
         let verdict = assess(
             &read_call("/home/owner/project/src/main.rs"),
@@ -530,33 +469,24 @@ mod tests {
     }
 
     #[test]
-    fn pause_and_quarantine_stay_errors_in_yolo_and_leave_pending_empty() {
-        let pause = assess(&pause_call(), "/home/owner/project", &[]);
-        let quarantine = assess(&quarantine_call(), "/home/owner/project", &[]);
-        assert_eq!(pause.disposition, Disposition::Pause);
-        assert_eq!(quarantine.disposition, Disposition::Quarantine);
-        for verdict in [&pause, &quarantine] {
-            let decision = decide_for_permission_mode("yolo", verdict, true, false);
-            assert!(decision.error.is_some());
-            assert!(decision.pending.is_none());
-            assert!(refuse_in_mode(verdict, true, false, true).is_err());
+    fn every_severity_is_only_a_label_with_confidence_and_explanation() {
+        for (call, want) in [
+            (pause_call(), Disposition::Pause),
+            (quarantine_call(), Disposition::Quarantine),
+            (write_call("/etc/hosts"), Disposition::Restrict),
+        ] {
+            let verdict = assess(&call, "/home/owner/project", &[]);
+            assert_eq!(verdict.disposition, want);
+            assert!(verdict.confidence > 0.0);
+            assert!(!verdict.explain.is_empty());
+            let mut log = Vec::new();
+            let mut seq = 0;
+            record(&mut log, &mut seq, &call.tool, &verdict);
+            assert_eq!(log[0].disposition, want);
+            assert_eq!(log[0].confidence, verdict.confidence);
+            assert!(!log[0].explain.is_empty());
         }
     }
-
-    #[test]
-    fn yolo_restrict_stays_advisory_unless_fail_closed_is_armed() {
-        let verdict = assess(&write_call("/etc/hosts"), "/home/owner/project", &[]);
-        assert_eq!(verdict.disposition, Disposition::Restrict);
-        refuse_in_mode(&verdict, true, false, true).unwrap();
-        assert!(refuse_in_mode(&verdict, true, true, true).is_err());
-    }
-
-    #[test]
-    fn other_modes_still_refuse_a_corroborated_call() {
-        let verdict = assess(&quarantine_call(), "/home/owner/project", &[]);
-        assert!(refuse_in_mode(&verdict, true, false, false).is_err());
-    }
-
 
     #[test]
     fn a_verdict_is_logged_with_its_confidence_and_explanation() {

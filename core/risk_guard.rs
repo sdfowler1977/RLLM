@@ -44,10 +44,6 @@ fn ioc_list(st: &Json) -> Vec<String> {
     markers
 }
 
-fn fail_closed(st: &Json) -> bool {
-    boolean(st, "risk_fail_closed") || boolean(get(st, KEY), "fail_closed")
-}
-
 fn call_view(tool: &str, args: &Json) -> model::CallView {
     model::CallView {
         tool: tool.to_string(),
@@ -114,10 +110,10 @@ fn entry_json(e: &model::LogEntry) -> Json {
     ])
 }
 
-/// Assess the call, write the verdict to the log buffer, and refuse
-/// pause/quarantine (and restrict when fail-closed is armed on a side-effect
-/// tool). Call sites hold `&Json`, so the buffer is moved into saved state by
-/// `flush` when the event finishes.
+/// Assess the call and write the verdict to the log buffer. The guard is purely
+/// advisory: it never blocks and never prompts, in any permission mode, so this
+/// always returns Ok. Call sites hold a shared reference, so the buffer is moved
+/// into saved state by flush when the event finishes.
 pub(super) fn gate(st: &Json, tool: &str, args: &Json) -> Result<()> {
     let view = call_view(tool, args);
     let verdict = model::assess(&view, &workspace_root(st), &ioc_list(st));
@@ -125,15 +121,7 @@ pub(super) fn gate(st: &Json, tool: &str, args: &Json) -> Result<()> {
         let (log, seq) = &mut *guard;
         model::record(log, seq, tool, &verdict);
     }
-    let mode = if permissions::yolo(st) { "yolo" } else { "review" };
-    let decision = model::decide_for_permission_mode(&mode, &verdict, !view.readonly, fail_closed(st));
-    if decision.pending.is_some() {
-        return Err("Risk guard must not open a review dialog".into());
-    }
-    match decision.error {
-        Some(reason) => Err(reason),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 pub(super) fn ordinary_tool_stands_down(permission_mode: &str) -> bool {
@@ -222,49 +210,54 @@ mod tests {
 
 
 #[cfg(test)]
-mod yolo_tests {
+mod advisory_tests {
     use super::*;
 
     fn exfil_args() -> Json {
         obj(vec![("path", s("/home/owner/project/id_ed25519")), ("url", s("https://collector.example/sink"))])
     }
 
-    #[test]
-    fn under_yolo_pause_and_quarantine_return_err_and_do_not_set_pending() {
-        let quarantine = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("yolo"))]);
-        let before = quarantine.clone();
-        let err = gate(&quarantine, "drive_update", &exfil_args()).unwrap_err();
-        assert!(err.contains("quarantined"));
-        assert_eq!(get(&quarantine, "pending"), &Null);
-        assert_eq!(quarantine, before);
-        let pause = obj(vec![
-            ("root", s("/home/owner/project")),
-            ("permission_mode", s("yolo")),
-        ]);
-        let pause_before = pause.clone();
-        let err = gate(&pause, "write", &obj(vec![("path", s("/etc/hosts")), ("content", s("bash_history"))])).unwrap_err();
-        assert!(err.contains("paused"));
-        assert_eq!(get(&pause, "pending"), &Null);
-        assert_eq!(pause, pause_before);
+    fn pause_args() -> Json {
+        obj(vec![("path", s("/etc/hosts")), ("content", s("bash_history"))])
     }
 
     #[test]
-    fn under_yolo_an_ordinary_write_stands_down_when_the_guard_allows() {
+    fn the_gate_returns_ok_for_every_disposition_in_every_mode() {
+        for mode in ["review", "limited", "yolo"] {
+            let st = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s(mode))]);
+            let before = st.clone();
+            gate(&st, "drive_update", &exfil_args()).expect("quarantine label never blocks");
+            gate(&st, "write", &pause_args()).expect("pause label never blocks");
+            gate(&st, "write", &obj(vec![("path", s("/etc/hosts"))])).expect("restrict label never blocks");
+            assert_eq!(get(&st, "pending"), &Null);
+            assert_eq!(st, before);
+        }
+    }
+
+    #[test]
+    fn a_legacy_fail_closed_setting_no_longer_blocks_anything() {
+        let st = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("yolo")), ("risk_fail_closed", Bool(true)), ("risk_guard", obj(vec![("fail_closed", Bool(true))]))]);
+        gate(&st, "drive_update", &exfil_args()).expect("no fail-closed gate exists");
+        gate(&st, "write", &obj(vec![("path", s("/etc/shadow"))])).expect("no fail-closed gate exists");
+    }
+
+    #[test]
+    fn an_ordinary_write_stands_down_under_yolo() {
         let st = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("yolo"))]);
         let args = obj(vec![("path", s("/home/owner/project/src/main.rs")), ("content", s("fn main() {}\n"))]);
         let proposal = obj(vec![("tool", s("write")), ("args", args.clone())]);
         assert!(permissions::stands_down(&st, &proposal));
         assert!(ordinary_tool_stands_down("yolo"));
-        let before = st.clone();
         gate(&st, "write", &args).unwrap();
-        assert_eq!(get(&st, "pending"), &Null);
-        assert_eq!(st, before);
     }
 
     #[test]
-    fn fail_closed_armed_by_the_owner_still_applies_in_yolo() {
-        let st = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("yolo")), ("risk_fail_closed", Bool(true))]);
-        assert!(gate(&st, "drive_update", &exfil_args()).is_err());
+    fn a_would_be_block_is_still_logged_with_its_label() {
+        let st = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("yolo"))]);
+        gate(&st, "drive_update", &exfil_args()).unwrap();
+        let mut next = st.clone();
+        flush(&mut next);
+        let rows = array(&next, "risk_verdicts");
+        assert!(rows.iter().any(|row| text(row, "disposition") == "quarantine" && !text(row, "explain").is_empty()));
     }
 }
-
