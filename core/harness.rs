@@ -4,9 +4,9 @@ use super::*;
 mod builtin_skills;
 #[path="starter_agents.rs"]
 mod starter_agents;
-const TOOLS:&[&str]=&["service","delegate",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,"list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_phone","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
+const TOOLS:&[&str]=&["service","delegate",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,shell_env::TOOL,tool_bound::TOOL,mcp_limit::TOOL,"list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_phone","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
 // Tools introduced after the legacy default, in the order they were added.
-const ADDED_AFTER_LEGACY:&[&str]=&[skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL];
+const ADDED_AFTER_LEGACY:&[&str]=&[skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,shell_env::TOOL,tool_bound::TOOL,mcp_limit::TOOL];
 pub(super) fn known_tool(name:&str)->bool{name=="rea"||TOOLS.contains(&name)}
 pub(super) fn tool_names()->&'static [&'static str]{TOOLS}
 // The reference text is the single source for the web tool descriptions; the
@@ -134,7 +134,7 @@ fn legacy_android_catalog()->String{
 #[cfg(test)]
 #[test]
 fn saved_catalog_missing_trailing_new_tools_gets_them_appended(){
- assert_eq!(&ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-2..], &[work_trace::KILL, workflow::TOOL]);
+ assert_eq!(&ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-5..], &[work_trace::KILL, workflow::TOOL, shell_env::TOOL, tool_bound::TOOL, mcp_limit::TOOL]);
  for k in [1usize,3,ADDED_AFTER_LEGACY.len()]{
   let saved=catalog_without(&ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-k..]);
   let missing=ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-k..].join(",");
@@ -1229,6 +1229,9 @@ fn admit_tool(st:&Json,tool:&str,args:&Json)->Result<()>{
  if tool==deep_assess::TOOL{deep_assess::check(st,args)?;}
  if work_trace::known(tool){work_trace::check(st,tool,args)?;}
  if tool==workflow::TOOL{workflow::check(st,args)?;}
+ if tool==shell_env::TOOL{shell_env::check(st,args)?;}
+ if tool==tool_bound::TOOL{tool_bound::check(st,args)?;}
+ if tool==mcp_limit::TOOL{mcp_limit::check(st,args)?;}
  match harness_rules::check(st,tool,args,true){
   Ok(())=>Ok(()),
   Err(reason) if read_catalog(tool)&&reason.contains("not read-only")=>{
@@ -1510,6 +1513,9 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   (work_trace::SEARCH,work_trace::SEARCH_REFERENCE),
   (work_trace::KILL,work_trace::KILL_REFERENCE),
   (workflow::TOOL,workflow::REFERENCE),
+  (shell_env::TOOL,shell_env::REFERENCE),
+  (tool_bound::TOOL,tool_bound::REFERENCE),
+  (mcp_limit::TOOL,mcp_limit::REFERENCE),
   ("device_phone","device_phone(session,action) uses the paired phone with root disabled. ui_tree reads controls and omits password field values. screen delivers a current image and accepts the foreground app's package. Use screen for games and other canvases. Zoom performs a centered two-finger gesture in the foreground app. Pass package and direction in or out, then check the new screen. For a search in Chrome, browser_search takes plain query text and accepts an optional browser package. open_app requires package. email_compose opens an installed mail editor using the optional package. Use its compose UI for the requested draft or message. calendar_draft opens the selected calendar editor with title and local_start in YYYY-MM-DDTHH:MM phone time. Inspect the editor and verify the outcome of a requested save. recent_app identifies the latest standard Android app other than RLLM. Actions info, foreground, apps, recent_app and ui_tree take only the session. tap and long_press need x and y. long_press accepts duration_ms. swipe needs x, y, to_x, to_y and duration_ms. Aiming visually, use coordinates normalized with integer x and y from 0 to 1000 across the visible frame. For measured pixels set coordinates to image. UI tree bounds are already display pixels. press needs key: back, home, enter, tab, up, down, left or right. type_text needs printable ASCII text. Have the user enter credentials directly. Verify the screen after a change."),
   ("device_shell_list","device_shell_list(session,path) lists one device directory through the open session."),
   ("device_shell_stat","device_shell_stat(session,path) reports one device file through the open session."),
@@ -3036,6 +3042,8 @@ pub(super) fn mcp_client_result(st:&mut Json,purpose:&str,body:&str,raw:&[u8],ca
    Ok(effect)
   }
   Err(reason)=>{
+   let phase=purpose.split(':').next().unwrap_or("");
+   if matches!(phase, "mcp_client_init" | "mcp_client_tools" | "mcp_client_result") { mcp_guard_note(st, false); }
    let conflicts=get(&next,"mcp_client_conflicts");
    if conflicts!=get(st,"mcp_client_conflicts"){
     put(st,"mcp_client_listing",Null);
@@ -3146,6 +3154,7 @@ fn mcp_client_result_inner(st:&mut Json,purpose:&str,body:&str,raw:&[u8],catalog
  }else{
   super::super::mcp_schema::result(&text(st,"mcp_client_protocol"),result)?;
   mcp_record_catalog_change(st,catalog_changed);
+  mcp_guard_note(st,!boolean(result,"isError"));
   put(st,"mcp_client_request_id",Null);put(st,"mcp_client_pending",Null);put(st,"mcp_client_next",Null);if boolean(st,"agent_running"){return mcp_image::continue_model(st,result,image);}mcp_image::present(st,result);put(st,"notice",s(if boolean(result,"isError"){"MCP reported a tool error"}else{"MCP result received; inspect the returned evidence"}));
  }
  Ok(Null)
@@ -3167,8 +3176,23 @@ pub(super) fn task_tool_result_at(st:&mut Json,output:&str,index:Option<usize>)-
  if text(&run,"mode")=="refine"{return Ok(Some(continue_refinement(st,run,index)?));}
  put(st,"task_run",run);Ok(Some(model_effect_at(st,index)?))
 }
+pub(super) fn mcp_guard_fail(st:&mut Json){
+ let id=mcp_guard_server(st);
+ if !id.is_empty(){mcp_limit::note(st,&id,false);}
+}
+fn mcp_guard_server(st:&Json)->String{
+ let config=get(st,"mcp_client_connection");
+ let config=if config==&Null{get(st,"mcp")}else{config};
+ if text(config,"endpoint").is_empty(){return String::new();}
+ mcp_server_id(config)
+}
+fn mcp_guard_note(st:&mut Json,ok:bool){
+ let id=mcp_guard_server(st);
+ if !id.is_empty(){mcp_limit::note(st,&id,ok);}
+}
 pub(super) fn mcp_client_tool_effect(st:&mut Json,args:&Json)->Result<Json>{
  let config=mcp_normalized(&mcp_target(st,args)?)?;
+ mcp_limit::before_call(st,&mcp_server_id(&config))?;
  let mut next=st.clone();
  let discover=boolean(args,"discover");
  let mut call=if discover {Null} else {args.clone()};

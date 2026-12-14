@@ -18,6 +18,9 @@ use super::workspace_command;
 #[path="deep_assess.rs"] mod deep_assess;
 #[path="work_trace.rs"] mod work_trace;
 #[path="workflow.rs"] mod workflow;
+#[path="shell_env.rs"] pub(crate) mod shell_env;
+#[path="tool_bound.rs"] pub(crate) mod tool_bound;
+#[path="mcp_limit.rs"] mod mcp_limit;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -2716,7 +2719,8 @@ fn completed_tool_at(st: &mut Json, output: &str,index:Option<usize>) -> Result<
 }
 fn completed_tool_with_source(st:&mut Json,output:&str,index:Option<usize>,source:Option<&str>,local_answer:Option<&str>)->Result<Json>{
     let spilled = if get(st, "task_run") == &Null { pageable_tool_output(st, output) } else { output.to_owned() };
-    let output = spilled.as_str();
+    let capped = tool_bound::cap_text(&spilled);
+    let output = capped.as_str();
     inquiry::generic_result(st,output);
     if let Some(effect)=delegation::verification_failure_result(st,output)?{return Ok(effect);}
     if let Some(effect)=match index{None=>harness::task_tool_result(st,output)?,Some(index)=>harness::task_tool_result_at(st,output,Some(index))?} {return Ok(effect);}
@@ -5216,6 +5220,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 if text(inputs,"purpose").starts_with("mcp_client_"){
                     if let Some(next)=harness::mcp_client_recover_session(&mut st,&text(inputs,"error"))?{effect=next;return Ok(());}
+                    harness::mcp_guard_fail(&mut st);
                 }
                 if crate::verifier::expects_failure(&st, inputs) {
                     put(&mut st, "busy", Bool(false));
@@ -5574,6 +5579,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         } else if text(inputs,"purpose")=="web_tool" {web_operation::page_error(error)} else if text(inputs,"purpose")=="model" && error.contains("404") {format!("{} Edit this connection and check its API format and URL. Chat completions normally use a base URL ending /v1 or the complete /v1/chat/completions path.", named_model_status(&st,&error))} else if text(inputs,"purpose").starts_with("mcp_client_") {harness::mcp_client_http_error(&st,&bytes,&error)} else { error };
                         if text(inputs,"purpose").starts_with("mcp_client_"){
                             if let Some(next)=harness::mcp_client_recover_session(&mut st,&named)?{effect=next;return Ok(());}
+                            harness::mcp_guard_fail(&mut st);
                         }
                         return Err(named);
                     }
@@ -6868,10 +6874,40 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
+                if active_tool == shell_env::TOOL {
+                    let model = boolean(&st, "agent_pending");
+                    let mut next = st.clone();
+                    let output = shell_env::execute(&mut next, get(&pending, "args"), model);
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
                 if active_tool == workflow::TOOL {
                     let model = boolean(&st, "agent_pending");
                     let mut next = st.clone();
                     let output = workflow::execute(&mut next, get(&pending, "args"), model);
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
+                if active_tool == tool_bound::TOOL {
+                    let model = boolean(&st, "agent_pending");
+                    let mut next = st.clone();
+                    let output = tool_bound::execute(&mut next, get(&pending, "args"), model);
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
+                if active_tool == mcp_limit::TOOL {
+                    let model = boolean(&st, "agent_pending");
+                    let mut next = st.clone();
+                    let output = mcp_limit::execute(&mut next, get(&pending, "args"), model);
                     synchronous_tool_failed = output.is_err();
                     synchronous_tool_completed = !synchronous_tool_failed;
                     if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
@@ -7898,6 +7934,9 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==deep_assess::TOOL{return deep_assess::validate(get(v,"args"));}
     if work_trace::known(&text(v,"tool")){return work_trace::validate(&text(v,"tool"), get(v,"args"));}
     if text(v,"tool")==workflow::TOOL{return workflow::validate(get(v,"args"));}
+    if text(v,"tool")==shell_env::TOOL{return shell_env::validate(get(v,"args"));}
+    if text(v,"tool")==tool_bound::TOOL{return tool_bound::validate(get(v,"args"));}
+    if text(v,"tool")==mcp_limit::TOOL{return mcp_limit::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {
