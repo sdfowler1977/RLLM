@@ -16,8 +16,8 @@ const DOMAINS: &[(&str, &[&str])] = &[
     ("ssrf", &["ssrf", "169.254.169.254"]),
     ("file", &["upload", "path traversal", "lfi", "rfi", "xxe", "deserialization"]),
     ("logic", &["race condition", "mass assignment", "replay"]),
-    ("exposure", &["disclosure", "backup", ".git", ".env", "swagger", "cors", "open redirect", "stack trace"]),
-    ("service", &["banner", "cve", "nmap", "ssh", "redis", "smb", "rdp"]),
+    ("exposure", &["disclosure", "backup", ".git", ".env", "api catalog", "cors", "open redirect", "stack trace"]),
+    ("service", &["banner", "cve", "port scan", "ssh", "cache service", "smb", "rdp"]),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

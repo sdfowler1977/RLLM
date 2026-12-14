@@ -6,9 +6,18 @@
 pub const MAX_ITEMS: usize = 32;
 pub const MAX_TEXT: usize = 512;
 
-const PRODUCT_TOKENS: &[&str] = &[
-    "cowrie", "kippo", "dionaea", "conpot", "glastopf", "honeytrap", "opencanary", "t-pot", "tpot", "beelzebub",
-    "heralding", "endlessh", "mailoney", "adbhoney", "elasticpot", "honeypot", "honey pot",
+/// Generic deception phrases. A recorded banner or service line hits when it
+/// describes a decoy, a fixture, a trap, or a stock default credential.
+/// "honeypot" and "honey pot" stay in the list.
+const DECOY_MARKS: &[&str] = &[
+    "default credential",
+    "default password",
+    "stock fixture",
+    "honey pot",
+    "honeypot",
+    "decoy",
+    "fixture",
+    "trap",
 ];
 
 const WATCH_PORTS: &[u16] = &[21, 22, 23, 25, 110, 143, 445, 1433, 3306, 3389, 5432, 5900, 6379, 9200, 11211, 27017];
@@ -60,11 +69,11 @@ pub fn prompts(permission_mode: &str, action: &str) -> bool {
 
 pub fn assess(traits: &Traits) -> Assessment {
     let mut signals = Vec::new();
-    if let Some(token) = product_token(traits) {
+    if let Some(token) = decoy_mark(traits) {
         signals.push(Signal {
-            id: "deception_product",
+            id: "deception_trait",
             weight: 80,
-            detail: format!("recorded service token matches a known deception banner: {token}"),
+            detail: format!("recorded text matches a deception trait: {token}"),
         });
     }
     for path in paths_of(traits) {
@@ -109,19 +118,39 @@ pub fn assess(traits: &Traits) -> Assessment {
     Assessment { likelihood, level, signals, advisory, blocks: false, prompts: false, used_network: false }
 }
 
-fn product_token(traits: &Traits) -> Option<String> {
+fn decoy_mark(traits: &Traits) -> Option<String> {
     let mut haystacks = traits.technologies.clone();
     haystacks.push(traits.service.clone());
     haystacks.push(traits.banner.clone());
     for text in haystacks {
         let lower = text.to_ascii_lowercase();
-        for token in PRODUCT_TOKENS {
-            if lower.contains(token) {
-                return Some((*token).to_string());
+        for mark in DECOY_MARKS {
+            if mark_hit(&lower, mark) {
+                return Some((*mark).to_string());
             }
         }
     }
     None
+}
+
+fn mark_hit(text: &str, mark: &str) -> bool {
+    if mark.contains(' ') {
+        return text.contains(mark);
+    }
+    let bytes = text.as_bytes();
+    let needle = mark.as_bytes();
+    let mut offset = 0;
+    while let Some(found) = text[offset..].find(mark) {
+        let start = offset + found;
+        let end = start + needle.len();
+        let start_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let end_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if start_ok && end_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
 }
 
 fn paths_of(traits: &Traits) -> Vec<String> {
@@ -249,21 +278,21 @@ mod tests {
     #[test]
     fn honeypot_assess_scores_a_recorded_target_from_local_traits_with_no_network_call() {
         let scored = assess(&Traits {
-            technologies: vec!["Cowrie".into()],
+            technologies: vec!["fixture-decoy".into()],
             service: "ssh".into(),
-            banner: "SSH-2.0-OpenSSH_6.0p1".into(),
+            banner: "SSH-2.0-fixture-decoy".into(),
             paths: vec!["/.env".into()],
             ..Traits::default()
         });
         assert!(scored.likelihood >= 80);
         assert_eq!(scored.level, "high");
-        assert!(scored.signals.iter().any(|signal| signal.id == "deception_product" && signal.detail.contains("cowrie")));
+        assert!(scored.signals.iter().any(|signal| signal.id == "deception_trait" && signal.detail.contains("decoy")));
         assert!(scored.signals.iter().any(|signal| signal.id == "credential_lure"));
         assert!(!scored.blocks);
         assert!(!scored.prompts);
         assert!(!scored.used_network);
         assert!(scored.advisory.contains("does not block"));
-        let quiet = assess(&Traits { service: "ssh".into(), banner: "SSH-2.0-OpenSSH_9.6".into(), ..Traits::default() });
+        let quiet = assess(&Traits { service: "ssh".into(), banner: "SSH-2.0-stock-service".into(), ..Traits::default() });
         assert_eq!(quiet.likelihood, 0);
         assert!(!quiet.blocks);
         assert!(!quiet.used_network);
