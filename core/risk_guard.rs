@@ -70,11 +70,11 @@ fn verdict_json(v: &model::Verdict) -> Json {
     let rows: Vec<Json> = v
         .signals
         .iter()
-        .map(|s| {
+        .map(|sig| {
             obj(vec![
-                ("id", s(s.id)),
-                ("confidence", Num(format!("{:.2}", s.confidence))),
-                ("detail", s(&s.detail)),
+                ("id", s(sig.id)),
+                ("confidence", Num(format!("{:.2}", sig.confidence))),
+                ("detail", s(&sig.detail)),
             ])
         })
         .collect();
