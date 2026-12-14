@@ -175,6 +175,25 @@ pub(super) fn check(_st: &Json, args: &Json) -> Result<()> {
     validate(args)
 }
 
+pub(super) fn recorded_bodies(st: &Json) -> Vec<String> {
+    let (book, _) = model::fold(&journal(st));
+    let mut out = Vec::new();
+    for finding in &book.findings {
+        out.push(format!("{} {}", finding.title, finding.summary));
+        for item in &finding.history {
+            if !item.note.is_empty() {
+                out.push(item.note.clone());
+            }
+        }
+        if let Some(steps) = &finding.remediation {
+            if !steps.is_empty() {
+                out.push(steps.clone());
+            }
+        }
+    }
+    out
+}
+
 fn facts(st: &Json) -> Vec<model::FactRecord> {
     campaign::recorded_facts(st).into_iter().map(|(id, text)| model::FactRecord { id, text }).collect()
 }
