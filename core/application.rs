@@ -7,6 +7,7 @@ use super::workspace_command;
 #[path="findings.rs"] mod findings;
 #[path="assets.rs"] mod assets;
 #[path="agent_mode.rs"] mod agent_mode;
+#[path="authoring.rs"] mod authoring;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -6736,6 +6737,33 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
+                if active_tool == authoring::TOOL {
+                    let model = boolean(&st, "agent_pending");
+                    let args = get(&pending, "args").clone();
+                    if let Some(mcp_args) = match authoring::federated_http(&mut st, &args, model) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            put(&mut st, "approval_rules", previous_rules.clone());
+                            return Err(error);
+                        }
+                    } {
+                        effect = match harness::mcp_client_tool_effect(&mut st, &mcp_args) {
+                            Ok(effect) => effect,
+                            Err(error) => {
+                                put(&mut st, "approval_rules", previous_rules.clone());
+                                return Err(error);
+                            }
+                        };
+                        return Ok(());
+                    }
+                    let mut next = st.clone();
+                    let output = authoring::execute(&mut next, &args, model);
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
                 inquiry::prepare(&mut st,&pending);
                 inquiry::approve_export(&mut st,&mut pending,boolean(&approval_dispatch_base,"agent_pending"))?;
                 if active_tool=="delegate"{let started=if delegation::batch(&pending){delegation::start_parallel(&mut st,&pending)}else{delegation::start(&mut st,&pending)};effect=match started{Ok(effect)=>effect,Err(error)=>{if !delegation::review_owner_current(&st,&pending){delegation::review_changed(&mut st,&error);return Err(error);}delegation::blocked(&mut st,&error,None)?}};return Ok(());}
@@ -7745,6 +7773,7 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==findings::TOOL{return findings::validate(get(v,"args"));}
     if text(v,"tool")==assets::TOOL{return assets::validate(get(v,"args"));}
     if text(v,"tool")==agent_mode::TOOL{return agent_mode::validate(get(v,"args"));}
+    if text(v,"tool")==authoring::TOOL{return authoring::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {
