@@ -202,11 +202,14 @@ fn yolo_stands_down() {
             ("root", s("/home/owner/skills")),
         ])),
     ]);
-    let mut state = obj(vec![("permission_mode", s("yolo"))]);
     assert!(!read_only(get(&proposal, "args")));
-    assert!(permissions::stands_down(&state, &proposal));
-    put(&mut state, "permission_mode", s("review"));
-    assert!(!permissions::stands_down(&state, &proposal));
-    put(&mut state, "permission_mode", s("limited"));
-    assert!(!permissions::stands_down(&state, &proposal));
+    let yolo = obj(vec![("permission_mode", s("yolo"))]);
+    assert!(!harness_rules::review_required(&yolo, &proposal));
+    assert!(permissions::stands_down(&yolo, &proposal));
+    assert_eq!(get(&yolo, "pending"), &Null);
+    let review = obj(vec![("permission_mode", s("review"))]);
+    assert!(!harness_rules::review_required(&review, &proposal));
+    assert!(!permissions::stands_down(&review, &proposal));
+    let limited = obj(vec![("permission_mode", s("limited"))]);
+    assert!(!permissions::stands_down(&limited, &proposal));
 }
