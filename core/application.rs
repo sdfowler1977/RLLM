@@ -15,6 +15,7 @@ use super::workspace_command;
 #[path="interrupt_steer.rs"] mod interrupt_steer;
 #[path="findings_rag.rs"] mod findings_rag;
 #[path="intel.rs"] mod intel;
+#[path="deep_assess.rs"] mod deep_assess;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -6845,6 +6846,16 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
+                if active_tool == deep_assess::TOOL {
+                    let model = boolean(&st, "agent_pending");
+                    let mut next = st.clone();
+                    let output = deep_assess::execute(&mut next, get(&pending, "args"), model);
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
                 inquiry::prepare(&mut st,&pending);
                 inquiry::approve_export(&mut st,&mut pending,boolean(&approval_dispatch_base,"agent_pending"))?;
                 if active_tool=="delegate"{let started=if delegation::batch(&pending){delegation::start_parallel(&mut st,&pending)}else{delegation::start(&mut st,&pending)};effect=match started{Ok(effect)=>effect,Err(error)=>{if !delegation::review_owner_current(&st,&pending){delegation::review_changed(&mut st,&error);return Err(error);}delegation::blocked(&mut st,&error,None)?}};return Ok(());}
@@ -7862,6 +7873,7 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==interrupt_steer::TOOL{return interrupt_steer::validate(get(v,"args"));}
     if text(v,"tool")==findings_rag::TOOL{return findings_rag::validate(get(v,"args"));}
     if text(v,"tool")==intel::TOOL{return intel::validate(get(v,"args"));}
+    if text(v,"tool")==deep_assess::TOOL{return deep_assess::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {
