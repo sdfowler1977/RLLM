@@ -18,6 +18,8 @@ Measured against:
 
 Bob RLLM refs from GAP.md: (1) ARTEX-Ultra 1:1 (2) cyberstrikeai claimed functions 1:1 — plus (3) CyberStrikeus/CyberStrike as the obtainable source for CyberStrike's actual implementation.
 
+Build-lane hard rules (R-rules+ceiling, no default ask / YOLO=zero prompts, Rust white-room for real gaps only): see docs/CYBERSTRIKE-CLAIMS-20261213.md section G.
+
 ## GAP.md RLLM-relevant
 
 | Entry | RLLM? | Notes |
