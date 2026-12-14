@@ -551,16 +551,24 @@ pub(super) fn federated_http(st: &mut Json, args: &Json, model_origin: bool) -> 
 }
 
 #[cfg(test)]
-#[test]
-fn authoring_mutation_does_not_prompt_in_yolo() {
-    let st = obj(vec![("permission_mode", s("yolo"))]);
-    let pending = obj(vec![
-        ("tool", s(TOOL)),
-        ("args", obj(vec![
-            ("action", s("create_skill")),
-            ("path", s("notes/checklist.md")),
-            ("body", s("Check the visible result.")),
-        ])),
-    ]);
-    assert!(permissions::stands_down(&st, &pending));
+mod yolo_tests {
+    use super::*;
+
+    #[test]
+    fn the_tool_does_not_prompt_in_yolo_and_still_follows_the_selected_mode() {
+        let pending = obj(vec![
+            ("tool", s(TOOL)),
+            ("args", obj(vec![
+                ("action", s("create_skill")),
+                ("path", s("notes/checklist.md")),
+                ("body", s("Check the visible result.")),
+            ])),
+        ]);
+        let yolo = obj(vec![("permission_mode", s("yolo"))]);
+        assert!(!harness_rules::review_required(&yolo, &pending));
+        assert!(permissions::stands_down(&yolo, &pending));
+        let review = obj(vec![("permission_mode", s("review"))]);
+        assert!(!harness_rules::review_required(&review, &pending));
+        assert!(!permissions::stands_down(&review, &pending));
+    }
 }
