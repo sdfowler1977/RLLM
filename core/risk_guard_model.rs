@@ -367,13 +367,43 @@ pub fn record(log: &mut Vec<LogEntry>, next_seq: &mut u64, tool: &str, verdict: 
 }
 
 
-/// Policy for the permission mode. In YOLO the guard is advisory: it records
-/// the verdict but never refuses, unless the owner armed fail-closed.
+/// Permission-mode policy.
+/// Pause and quarantine are hard errors in every mode, including yolo.
+/// A restrict signal stays advisory under yolo unless the owner armed fail-closed.
 pub fn refuse_in_mode(verdict: &Verdict, side_effect: bool, fail_closed: bool, yolo: bool) -> Result<(), String> {
+    if matches!(verdict.disposition, Disposition::Pause | Disposition::Quarantine) {
+        return refuse(verdict, side_effect, fail_closed);
+    }
     if yolo && !fail_closed {
         return Ok(());
     }
     refuse(verdict, side_effect, fail_closed)
+}
+
+/// What the caller receives. `pending` would be a review dialog id.
+/// The guard leaves it empty in every permission mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModeDecision {
+    pub error: Option<String>,
+    pub pending: Option<String>,
+}
+
+pub fn decide_for_permission_mode(
+    permission_mode: &str,
+    verdict: &Verdict,
+    side_effect: bool,
+    fail_closed: bool,
+) -> ModeDecision {
+    ModeDecision {
+        error: refuse_in_mode(verdict, side_effect, fail_closed, permission_mode == "yolo").err(),
+        pending: None,
+    }
+}
+
+/// Ordinary tools stand down under yolo. An allow does not request a review.
+/// A pause or quarantine is an error, not a dialog, so this stays true.
+pub fn ordinary_tool_stands_down(permission_mode: &str) -> bool {
+    permission_mode == "yolo"
 }
 
 
@@ -489,10 +519,34 @@ mod tests {
         }
     }
 
+    fn pause_call() -> CallView {
+        CallView {
+            tool: "write".into(),
+            path: "/etc/hosts".into(),
+            content: "bash_history".into(),
+            readonly: false,
+            ..CallView::default()
+        }
+    }
+
     #[test]
-    fn yolo_mode_never_refuses_unless_fail_closed_is_armed() {
-        let verdict = assess(&quarantine_call(), "/home/owner/project", &[]);
-        assert_eq!(verdict.disposition, Disposition::Quarantine);
+    fn pause_and_quarantine_stay_errors_in_yolo_and_leave_pending_empty() {
+        let pause = assess(&pause_call(), "/home/owner/project", &[]);
+        let quarantine = assess(&quarantine_call(), "/home/owner/project", &[]);
+        assert_eq!(pause.disposition, Disposition::Pause);
+        assert_eq!(quarantine.disposition, Disposition::Quarantine);
+        for verdict in [&pause, &quarantine] {
+            let decision = decide_for_permission_mode("yolo", verdict, true, false);
+            assert!(decision.error.is_some());
+            assert!(decision.pending.is_none());
+            assert!(refuse_in_mode(verdict, true, false, true).is_err());
+        }
+    }
+
+    #[test]
+    fn yolo_restrict_stays_advisory_unless_fail_closed_is_armed() {
+        let verdict = assess(&write_call("/etc/hosts"), "/home/owner/project", &[]);
+        assert_eq!(verdict.disposition, Disposition::Restrict);
         refuse_in_mode(&verdict, true, false, true).unwrap();
         assert!(refuse_in_mode(&verdict, true, true, true).is_err());
     }

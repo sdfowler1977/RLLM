@@ -43,7 +43,7 @@ pub(crate) fn stands_down(st:&Json,p:&Json)->bool{
  // Core discovery and local planning can run while the harness is in Ask mode.
  // Operations invoked by name use the same mode as other harness operations.
  if t=="rea" && crate::rea_owned::core_query(get(p,"args")) {return true;}
- match mode.as_str(){"yolo"=>true,"limited"=>harness_rules::readonly(&t,get(p,"args")),_=>false}
+ match mode.as_str(){"yolo"=>risk_guard::ordinary_tool_stands_down(mode.as_str()),"limited"=>harness_rules::readonly(&t,get(p,"args")),_=>false}
 }
 fn options(class:&str)->Vec<(&'static str,&'static str)>{
  if class=="mode"{vec![("Ask before every operation","review"),("Limited: read-only runs free","limited"),("YOLO: no review dialog","yolo")]}

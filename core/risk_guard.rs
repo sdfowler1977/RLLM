@@ -119,7 +119,19 @@ pub(super) fn gate(st: &Json, tool: &str, args: &Json) -> Result<()> {
         let (log, seq) = &mut *guard;
         model::record(log, seq, tool, &verdict);
     }
-    model::refuse_in_mode(&verdict, !view.readonly, fail_closed(st), permissions::yolo(st))
+    let mode = if permissions::yolo(st) { "yolo" } else { "review" };
+    let decision = model::decide_for_permission_mode(&mode, &verdict, !view.readonly, fail_closed(st));
+    if decision.pending.is_some() {
+        return Err("Risk guard must not open a review dialog".into());
+    }
+    match decision.error {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn ordinary_tool_stands_down(permission_mode: &str) -> bool {
+    model::ordinary_tool_stands_down(permission_mode)
 }
 
 /// Move buffered verdicts into the saved state log (`risk_verdicts`, newest
@@ -174,11 +186,35 @@ mod yolo_tests {
     }
 
     #[test]
-    fn the_guard_is_advisory_in_yolo_and_refuses_corroborated_calls_in_other_modes() {
-        let yolo = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("yolo"))]);
-        gate(&yolo, "drive_update", &exfil_args()).unwrap();
-        let review = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("review"))]);
-        assert!(gate(&review, "drive_update", &exfil_args()).is_err());
+    fn under_yolo_pause_and_quarantine_return_err_and_do_not_set_pending() {
+        let quarantine = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("yolo"))]);
+        let before = quarantine.clone();
+        let err = gate(&quarantine, "drive_update", &exfil_args()).unwrap_err();
+        assert!(err.contains("quarantined"));
+        assert_eq!(get(&quarantine, "pending"), &Null);
+        assert_eq!(quarantine, before);
+        let pause = obj(vec![
+            ("root", s("/home/owner/project")),
+            ("permission_mode", s("yolo")),
+        ]);
+        let pause_before = pause.clone();
+        let err = gate(&pause, "write", &obj(vec![("path", s("/etc/hosts")), ("content", s("bash_history"))])).unwrap_err();
+        assert!(err.contains("paused"));
+        assert_eq!(get(&pause, "pending"), &Null);
+        assert_eq!(pause, pause_before);
+    }
+
+    #[test]
+    fn under_yolo_an_ordinary_write_stands_down_when_the_guard_allows() {
+        let st = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("yolo"))]);
+        let args = obj(vec![("path", s("/home/owner/project/src/main.rs")), ("content", s("fn main() {}\n"))]);
+        let proposal = obj(vec![("tool", s("write")), ("args", args.clone())]);
+        assert!(permissions::stands_down(&st, &proposal));
+        assert!(ordinary_tool_stands_down("yolo"));
+        let before = st.clone();
+        gate(&st, "write", &args).unwrap();
+        assert_eq!(get(&st, "pending"), &Null);
+        assert_eq!(st, before);
     }
 
     #[test]
