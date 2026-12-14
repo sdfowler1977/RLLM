@@ -21,6 +21,8 @@ use super::workspace_command;
 #[path="shell_env.rs"] pub(crate) mod shell_env;
 #[path="tool_bound.rs"] pub(crate) mod tool_bound;
 #[path="mcp_limit.rs"] mod mcp_limit;
+#[path="tool_job.rs"] mod tool_job;
+#[path="cold_digest.rs"] mod cold_digest;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -6864,6 +6866,26 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
+                if active_tool == tool_job::TOOL {
+                    let model = boolean(&st, "agent_pending");
+                    let mut next = st.clone();
+                    let output = tool_job::execute(&mut next, get(&pending, "args"), model);
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
+                if active_tool == cold_digest::TOOL {
+                    let model = boolean(&st, "agent_pending");
+                    let mut next = st.clone();
+                    let output = cold_digest::execute(&mut next, get(&pending, "args"), model);
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
                 if work_trace::known(&active_tool) {
                     let model = boolean(&st, "agent_pending");
                     let mut next = st.clone();
@@ -7932,6 +7954,8 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==findings_rag::TOOL{return findings_rag::validate(get(v,"args"));}
     if text(v,"tool")==intel::TOOL{return intel::validate(get(v,"args"));}
     if text(v,"tool")==deep_assess::TOOL{return deep_assess::validate(get(v,"args"));}
+    if text(v,"tool")==tool_job::TOOL{return tool_job::validate(get(v,"args"));}
+    if text(v,"tool")==cold_digest::TOOL{return cold_digest::validate(get(v,"args"));}
     if work_trace::known(&text(v,"tool")){return work_trace::validate(&text(v,"tool"), get(v,"args"));}
     if text(v,"tool")==workflow::TOOL{return workflow::validate(get(v,"args"));}
     if text(v,"tool")==shell_env::TOOL{return shell_env::validate(get(v,"args"));}

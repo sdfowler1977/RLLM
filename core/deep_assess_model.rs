@@ -13,6 +13,9 @@ pub const MAX_LABEL: usize = 256;
 pub const MAX_NOTE: usize = 512;
 pub const MAX_CRITERIA: usize = 16;
 pub const MAX_PRIORITY: u32 = 100;
+pub const MIN_DIGEST: usize = 2;
+pub const MAX_DIGEST: usize = 32;
+pub const MAX_DIGEST_BODY: usize = 240;
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn digest_bytes(bytes: &[u8]) -> String {
@@ -191,6 +194,8 @@ pub enum EntryKind {
     Paused,
     Resumed,
     NodeArchived,
+    DigestFolded,
+    NodeRestored,
 }
 
 impl EntryKind {
@@ -203,6 +208,8 @@ impl EntryKind {
             Self::Paused => "assessment_paused",
             Self::Resumed => "assessment_resumed",
             Self::NodeArchived => "node_archived",
+            Self::DigestFolded => "digest_folded",
+            Self::NodeRestored => "node_restored",
         }
     }
 
@@ -215,6 +222,8 @@ impl EntryKind {
             "assessment_paused" => Some(Self::Paused),
             "assessment_resumed" => Some(Self::Resumed),
             "node_archived" => Some(Self::NodeArchived),
+            "digest_folded" => Some(Self::DigestFolded),
+            "node_restored" => Some(Self::NodeRestored),
             _ => None,
         }
     }
@@ -239,6 +248,8 @@ pub enum Payload {
     Paused,
     Resumed,
     NodeArchived { node: String },
+    DigestFolded { body: String, members: Vec<String> },
+    NodeRestored { node: String },
 }
 
 impl Payload {
@@ -251,6 +262,8 @@ impl Payload {
             Self::Paused => EntryKind::Paused,
             Self::Resumed => EntryKind::Resumed,
             Self::NodeArchived { .. } => EntryKind::NodeArchived,
+            Self::DigestFolded { .. } => EntryKind::DigestFolded,
+            Self::NodeRestored { .. } => EntryKind::NodeRestored,
         }
     }
 
@@ -267,6 +280,12 @@ impl Payload {
             Self::Paused => "paused".to_string(),
             Self::Resumed => "resumed".to_string(),
             Self::NodeArchived { node } => format!("archived|{}", field(node)),
+            Self::DigestFolded { body, members } => format!(
+                "digest|{}|{}",
+                field(body),
+                members.iter().map(|item| field(item)).collect::<Vec<_>>().join(";")
+            ),
+            Self::NodeRestored { node } => format!("restored|{}", field(node)),
         }
     }
 }
@@ -404,6 +423,16 @@ pub struct Assessment {
     pub nodes: Vec<Node>,
     pub intents: Vec<Intent>,
     pub receipts: Vec<Receipt>,
+    pub digests: Vec<Digest>,
+    pub restored: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Digest {
+    pub id: String,
+    pub body: String,
+    pub members: Vec<String>,
+    pub seq: u64,
 }
 
 impl Assessment {
@@ -424,6 +453,13 @@ impl Assessment {
 
     pub fn node(&self, id: &str) -> Option<&Node> {
         self.nodes.iter().find(|item| item.id == id)
+    }
+
+    /// A folded member stays hidden until expand marks it restored.
+    pub fn hidden(&self, id: &str) -> bool {
+        let covered = self.digests.iter().any(|digest| digest.members.iter().any(|member| member == id));
+        let restored = self.restored.iter().any(|item| item == id);
+        covered && !restored
     }
 
     pub fn intent(&self, id: &str) -> Option<&Intent> {
@@ -605,6 +641,24 @@ fn apply(assessment: &mut Assessment, entry: &Entry, seq: u64) {
                 }
             }
         }
+        Payload::DigestFolded { body, members } => {
+            assessment.digests.push(Digest {
+                id: object_id("digest", seq, 0, body),
+                body: body.clone(),
+                members: members.clone(),
+                seq,
+            });
+        }
+        Payload::NodeRestored { node } => {
+            if let Some(record) = assessment.nodes.iter_mut().find(|item| &item.id == node) {
+                if record.kind == NodeKind::Explore {
+                    record.store = Store::Hot;
+                }
+            }
+            if !assessment.restored.iter().any(|item| item == node) {
+                assessment.restored.push(node.clone());
+            }
+        }
     }
 }
 
@@ -618,6 +672,8 @@ pub enum Request {
     Resume,
     List,
     ArchiveNode { node: String },
+    FoldDigest { body: String, members: Vec<String> },
+    RestoreNode { node: String },
 }
 
 fn require_text(value: &str, max: usize, label: &str) -> Result<(), String> {
@@ -733,6 +789,40 @@ pub fn prepare(entries: &[Entry], request: Request) -> Result<Option<Payload>, S
                 return Err("The explore node is already cold".into());
             }
             Payload::NodeArchived { node }
+        }
+        Request::FoldDigest { body, members } => {
+            require_running(&assessment)?;
+            require_text(&body, MAX_DIGEST_BODY, "digest")?;
+            if !(MIN_DIGEST..=MAX_DIGEST).contains(&members.len()) {
+                return Err(format!("A digest folds {MIN_DIGEST}–{MAX_DIGEST} cold explore nodes"));
+            }
+            for (index, id) in members.iter().enumerate() {
+                if members[..index].iter().any(|prior| prior == id) {
+                    return Err(format!("Digest member {id} is repeated"));
+                }
+                let record = require_node(&assessment, id)?;
+                if record.kind != NodeKind::Explore {
+                    return Err("Only explore nodes fold into a digest".into());
+                }
+                if record.store != Store::Cold {
+                    return Err(format!("Node {id} is not cold"));
+                }
+                if assessment.hidden(id) {
+                    return Err(format!("Node {id} is already folded"));
+                }
+            }
+            Payload::DigestFolded { body, members }
+        }
+        Request::RestoreNode { node } => {
+            require_running(&assessment)?;
+            let record = require_node(&assessment, &node)?;
+            if !assessment.digests.iter().any(|digest| digest.members.iter().any(|member| member == &node)) {
+                return Err(format!("Node {node} is not in a digest"));
+            }
+            if record.store != Store::Cold || assessment.restored.iter().any(|item| item == &node) {
+                return Err(format!("Node {node} is already restored"));
+            }
+            Payload::NodeRestored { node }
         }
     };
     Ok(Some(payload))

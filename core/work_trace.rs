@@ -1,6 +1,7 @@
 //! Reads of the live run book, and a stop of one named work id.
 //!
 //! The typed model projects `task_run`, `delegation_stack`, and `consult_batch`.
+//! Jobs stored on the current run are rows of that same book.
 //! It does not keep a second registry. `kill_work` stops the named id.
 //! The active run goes through `run_steer` action `interrupt`. A parallel lane
 //! that is not the live index is marked interrupted in `consult_batch`, and the
@@ -311,7 +312,33 @@ fn project(st: &Json) -> model::Book {
         }
         works.push(work);
     }
+    push_jobs(&mut works, get(st, "task_run"));
     model::Book { works }
+}
+
+fn push_jobs(works: &mut Vec<model::Work>, run: &Json) {
+    if run == &Null {
+        return;
+    }
+    for job in array(run, "jobs") {
+        let id = text(&job, "id");
+        if id.is_empty() {
+            continue;
+        }
+        let status = text(&job, "status");
+        let status = if status.is_empty() { "running" } else { status.as_str() };
+        let mut work = model::Work::new(&id, status);
+        work.task = clip_store(&text(&job, "task"));
+        let output = text(&job, "output");
+        work.output_bytes = output.len();
+        work.output = clip_store(&output);
+        work.started = text(&job, "started");
+        work.updated = text(&job, "updated");
+        for event in array(&job, "events") {
+            work.push_event(&text(&event, "kind"), clip_store(&text(&event, "text")), &text(&event, "at"));
+        }
+        works.push(work);
+    }
 }
 
 fn steer_notes(st: &Json) -> Vec<String> {
@@ -397,6 +424,7 @@ enum Class {
     Active,
     Lane(usize),
     Suspended,
+    Job,
     Elsewhere,
 }
 
@@ -432,7 +460,30 @@ fn classify(st: &Json, id: &str) -> Class {
             return Class::Active;
         }
     }
+    if array(get(st, "task_run"), "jobs").iter().any(|job| text(job, "id") == id) {
+        return Class::Job;
+    }
     Class::Elsewhere
+}
+
+fn mark_job_interrupted(st: &mut Json, id: &str) -> bool {
+    let mut run = get(st, "task_run").clone();
+    if run == Null {
+        return false;
+    }
+    let mut jobs = array(&run, "jobs");
+    let mut found = false;
+    for job in &mut jobs {
+        if text(job, "id") == id {
+            put(job, "status", s("interrupted"));
+            found = true;
+        }
+    }
+    if found {
+        put(&mut run, "jobs", Arr(jobs));
+        put(st, "task_run", run);
+    }
+    found
 }
 
 fn release_lane_seat(st: &mut Json, lane: &mut Json) {
@@ -473,6 +524,7 @@ fn kill_document(st: &mut Json, book: &model::Book, id: &str, mode: model::Mode,
                 mark_lane_interrupted(st, index);
                 true
             }
+            Class::Job => mark_job_interrupted(st, id),
             Class::Suspended | Class::Elsewhere => false,
         }
     } else {

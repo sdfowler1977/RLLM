@@ -68,6 +68,8 @@ pub(super) fn readonly(t:&str,a:&Json)->bool{
  if t==findings_rag::TOOL {return findings_rag::read_only(a);}
  if t==intel::TOOL {return intel::read_only(a);}
  if t==deep_assess::TOOL {return deep_assess::read_only(a);}
+ if t==tool_job::TOOL {return tool_job::read_only(a);}
+ if t==cold_digest::TOOL {return cold_digest::read_only(a);}
  if work_trace::known(t) {return work_trace::read_only(t);}
  if t==workflow::TOOL {return workflow::read_only(a);}
  if t==shell_env::TOOL {return shell_env::read_only(a);}

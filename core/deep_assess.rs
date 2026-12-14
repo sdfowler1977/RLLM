@@ -7,9 +7,11 @@ use super::*;
 mod model;
 
 use model::{
-    Counts, Criterion, Edge, Entry, EntryKind, Intent, Node, NodeKind, Payload, Receipt, ReceiptDraft, Request,
-    Store, MAX_CRITERIA, MAX_GOAL, MAX_LABEL, MAX_NOTE, MAX_PRIORITY, MAX_TEXT,
+    Counts, Criterion, Edge, Entry, EntryKind, Intent, Node, NodeKind, Payload, Receipt, ReceiptDraft,
+    MAX_CRITERIA, MAX_GOAL, MAX_LABEL, MAX_NOTE, MAX_PRIORITY, MAX_TEXT,
 };
+
+pub(super) use model::{Assessment, Integrity, Request, Store};
 
 pub(super) const TOOL: &str = "deep_assess";
 pub(super) const REFERENCE: &str = "deep_assess(action,...) keeps one evidence-only assessment in an append-only journal and reads it back through a typed model. The journal records a goal, acceptance criteria, attack-surface nodes, explore nodes, a priority intent queue, and receipt digests. It does not run tools or open a session. action open takes goal and criteria:[{text}] and starts the assessment; a second open is refused. action add_node takes kind attack_surface or explore, label, and optional parent node id. action add_intent takes text, priority 0-100 (higher is first; equal priority keeps the older intent first), and optional node and prerequisite node ids. action attach_receipt takes tool, result_digest (64 lowercase hex characters of a result that already exists), optional note, and optional node, intent, and criterion ids. A receipt that names an open criterion marks that criterion met. action archive_node takes node and moves an explore node to cold storage; the node stays in the graph. Attack-surface nodes stay hot. action pause freezes writes. action resume continues them. action list_graph returns the goal, phase, nodes, edges, priority queue, criteria, receipts, counts, and journal integrity. Pause and resume append journal entries and do not drop earlier entries. Every read reports journal integrity, the verified entry count, and the entry where the chain or the recorded counts no longer agree.";
@@ -206,6 +208,11 @@ fn payload_json(payload: &Payload) -> Json {
         ]),
         Payload::Paused | Payload::Resumed => obj(vec![]),
         Payload::NodeArchived { node } => obj(vec![("node", s(node))]),
+        Payload::DigestFolded { body, members } => obj(vec![
+            ("body", s(body)),
+            ("members", Arr(members.iter().map(|item| s(item)).collect())),
+        ]),
+        Payload::NodeRestored { node } => obj(vec![("node", s(node))]),
     }
 }
 
@@ -261,6 +268,15 @@ fn entry_text(value: &Json) -> Option<Entry> {
         EntryKind::Paused => Payload::Paused,
         EntryKind::Resumed => Payload::Resumed,
         EntryKind::NodeArchived => Payload::NodeArchived { node: stored_text(body, "node")? },
+        EntryKind::DigestFolded => {
+            let text = stored_text(body, "body")?;
+            let members = get(body, "members").array().ok()?.iter().filter_map(|item| item.text().ok().map(|text| text.to_string())).collect::<Vec<_>>();
+            if members.len() < 2 {
+                return None;
+            }
+            Payload::DigestFolded { body: text, members }
+        }
+        EntryKind::NodeRestored => Payload::NodeRestored { node: stored_text(body, "node")? },
     };
     Some(Entry {
         seq: number(value, "seq") as u64,
@@ -306,14 +322,34 @@ fn journal_json(entries: &[Entry], integrity: &model::Integrity) -> Json {
     ])
 }
 
-fn node_json(node: &Node) -> Json {
+fn clip_label(value: &str) -> String {
+    const MAX: usize = 24;
+    if value.len() <= MAX {
+        return value.to_string();
+    }
+    let end = value.floor_char_boundary(MAX);
+    value[..end].to_string()
+}
+
+fn node_json(node: &Node, hidden: bool) -> Json {
+    let label = if hidden { clip_label(&node.label) } else { node.label.clone() };
     obj(vec![
         ("id", s(&node.id)),
         ("kind", s(node.kind.as_str())),
-        ("label", s(&node.label)),
+        ("label", s(&label)),
         ("parent", opt_json(&node.parent)),
         ("store", s(node.store.as_str())),
+        ("folded", Bool(hidden)),
         ("entry", Num(node.seq.to_string())),
+    ])
+}
+
+fn digest_json(digest: &model::Digest) -> Json {
+    obj(vec![
+        ("id", s(&digest.id)),
+        ("body", s(&digest.body)),
+        ("member_count", Num(digest.members.len().to_string())),
+        ("entry", Num(digest.seq.to_string())),
     ])
 }
 
@@ -362,7 +398,8 @@ fn graph_json(entries: &[Entry]) -> Json {
     obj(vec![
         ("goal", s(&view.goal)),
         ("phase", s(view.phase_label())),
-        ("nodes", Arr(view.nodes.iter().map(node_json).collect())),
+        ("nodes", Arr(view.nodes.iter().map(|node| node_json(node, view.hidden(&node.id))).collect())),
+        ("digests", Arr(view.digests.iter().map(digest_json).collect())),
         ("edges", Arr(view.edges().iter().map(edge_json).collect())),
         ("queue", Arr(view.queue().iter().map(|intent| intent_json(intent)).collect())),
         ("criteria", Arr(view.criteria.iter().map(criterion_json).collect())),
@@ -370,6 +407,17 @@ fn graph_json(entries: &[Entry]) -> Json {
         ("counts", counts_json(&view.counts())),
         ("journal", journal_json(entries, &integrity)),
     ])
+}
+
+pub(super) fn folded(st: &Json) -> (Assessment, Integrity) {
+    model::fold(&journal(st))
+}
+
+pub(super) fn commit(st: &mut Json, request: Request) -> Result<()> {
+    if let Some(payload) = model::prepare(&journal(st), request)? {
+        append(st, payload)?;
+    }
+    Ok(())
 }
 
 pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<String> {
@@ -387,10 +435,12 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
     if let Some(entry) = entry {
         let added = match entry.payload.kind() {
             EntryKind::Opened => obj(vec![("criteria", Arr(view.criteria.iter().filter(|item| item.seq == entry.seq).map(criterion_json).collect()))]),
-            EntryKind::NodeAdded => view.nodes.iter().find(|item| item.seq == entry.seq).map(node_json).unwrap_or(Null),
+            EntryKind::NodeAdded => view.nodes.iter().find(|item| item.seq == entry.seq).map(|node| node_json(node, view.hidden(&node.id))).unwrap_or(Null),
             EntryKind::IntentAdded => view.intents.iter().find(|item| item.seq == entry.seq).map(intent_json).unwrap_or(Null),
             EntryKind::ReceiptAttached => view.receipts.iter().find(|item| item.seq == entry.seq).map(receipt_json).unwrap_or(Null),
-            EntryKind::NodeArchived => view.nodes.iter().find(|item| item.store == Store::Cold && item.id == match &entry.payload { Payload::NodeArchived { node } => node.clone(), _ => String::new() }).map(node_json).unwrap_or(Null),
+            EntryKind::NodeArchived => view.nodes.iter().find(|item| item.store == Store::Cold && item.id == match &entry.payload { Payload::NodeArchived { node } => node.clone(), _ => String::new() }).map(|node| node_json(node, view.hidden(&node.id))).unwrap_or(Null),
+            EntryKind::DigestFolded => view.digests.iter().find(|item| item.seq == entry.seq).map(digest_json).unwrap_or(Null),
+            EntryKind::NodeRestored => view.nodes.iter().find(|item| item.id == match &entry.payload { Payload::NodeRestored { node } => node.clone(), _ => String::new() }).map(|node| node_json(node, view.hidden(&node.id))).unwrap_or(Null),
             EntryKind::Paused | EntryKind::Resumed => s(view.phase_label()),
         };
         put(&mut document, "wrote", added);
