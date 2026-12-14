@@ -423,7 +423,7 @@ pub(super) fn project_lightweight(st:&Json,messages:&mut Vec<Json>){
  }
 }
 pub(super) fn permits(st:&Json,tool:&str,args:&Json)->bool{
- if tool=="agent_mode" { return true; }
+ if tool=="agent_mode" || tool==interrupt_steer::TOOL { return true; }
  if plays_phone_game(st) {
   return matches!(tool, "device_shell_connect" | "device_shell_status" | "device_shell_close"
       | "device_phone" | "web_search" | "web_read" | "skill_library" | "hypotheses" | "observations");

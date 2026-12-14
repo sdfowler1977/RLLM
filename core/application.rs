@@ -12,6 +12,7 @@ use super::workspace_command;
 #[path="wstg_route.rs"] mod wstg_route;
 #[path="traffic_map.rs"] mod traffic_map;
 #[path="progressive_skills.rs"] mod progressive_skills;
+#[path="interrupt_steer.rs"] mod interrupt_steer;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -1431,6 +1432,9 @@ fn adopt_loaded_model(st: &mut Json, error: &str) -> Result<Option<Json>> {
 }
 fn model_effect_at(st: &mut Json, index: usize) -> Result<Json> {
     task_link::steer(st)?;
+    if interrupt_steer::paused(st) {
+        return interrupt_steer::hold(st);
+    }
     if boolean(st, "agent_running") && get(st, "pending") == &Null {
         let owner = proposal_batch_owner(st);
         let mut batches = array(st, "proposal_batches");
@@ -3011,6 +3015,7 @@ fn synchronous_result(st:&mut Json,mut next:Json,tool:&str,result:Result<String>
  };
  let pending = get(st, "pending").clone();
  put(&mut next,"agent_running",Bool(model));put(&mut next,"agent_pending",Bool(false));put(&mut next,"steps",Num((steps+1).to_string()));put(&mut next,"pending",Null);put(&mut next,"dialog",Null);*st=next;
+ if interrupt_steer::take_resume(st) { put(st, "agent_running", Bool(true)); }
  if model && matches!(tool, "device_shell_connect" | "device_phone") {
      if let Some(effect) = phone_app_followup(st, &pending, &output)? { return Ok(effect); }
  }
@@ -6808,6 +6813,16 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
+                if active_tool == interrupt_steer::TOOL {
+                    let model = boolean(&st, "agent_pending");
+                    let mut next = st.clone();
+                    let output = interrupt_steer::execute(&mut next, get(&pending, "args"), model);
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
                 inquiry::prepare(&mut st,&pending);
                 inquiry::approve_export(&mut st,&mut pending,boolean(&approval_dispatch_base,"agent_pending"))?;
                 if active_tool=="delegate"{let started=if delegation::batch(&pending){delegation::start_parallel(&mut st,&pending)}else{delegation::start(&mut st,&pending)};effect=match started{Ok(effect)=>effect,Err(error)=>{if !delegation::review_owner_current(&st,&pending){delegation::review_changed(&mut st,&error);return Err(error);}delegation::blocked(&mut st,&error,None)?}};return Ok(());}
@@ -7822,6 +7837,7 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==wstg_route::TOOL{return wstg_route::validate(get(v,"args"));}
     if text(v,"tool")==traffic_map::TOOL{return traffic_map::validate(get(v,"args"));}
     if text(v,"tool")==progressive_skills::TOOL{return progressive_skills::validate(get(v,"args"));}
+    if text(v,"tool")==interrupt_steer::TOOL{return interrupt_steer::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {
