@@ -463,7 +463,8 @@ fn assignment_lines(book: &model::Book) -> String {
 }
 
 fn load(st: &Json) -> model::Book {
-    let saved = if chat(st) == Null { get(st, BOOK) } else { get(&chat(st), BOOK) };
+    let current = chat(st);
+    let saved = if current == Null { get(st, BOOK) } else { get(&current, BOOK) };
     let mut book = book_from(saved);
     let raw = text(&harness::active_agent(st), "agent_mode");
     book.profile = model::Kind::parse(&raw);
