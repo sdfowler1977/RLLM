@@ -6,6 +6,7 @@ use super::workspace_command;
 #[path="campaign.rs"] mod campaign;
 #[path="findings.rs"] mod findings;
 #[path="assets.rs"] mod assets;
+#[path="agent_mode.rs"] mod agent_mode;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -520,6 +521,8 @@ fn branch_through(st: &mut Json, index: usize) -> Result<()> {
     let mut branch = chat(st);
     put(&mut branch,"agent_profile",Num(source_agent.to_string()));
     put(&mut branch,"answer_mode",get(&original,"answer_mode").clone());
+    put(&mut branch,"agent_mode",get(&original,"agent_mode").clone());
+    put(&mut branch,"agent_mode_book",get(&original,"agent_mode_book").clone());
     if let Some(index)=source_model {put(&mut branch,"primary_connection",Num(index.to_string()));}
     put(&mut branch, "title", s(&title));
     put(&mut branch, "messages", Arr(retained));
@@ -871,7 +874,7 @@ fn ui(st: &Json) -> Json {
  "web_browser"=>web_verification::settings(st),
  "website_verification"=>web_verification::dialog(st),
  "chat_actions"=>modal("Conversation actions",vec![],{
-    let mut actions=vec![button("New conversation","new"),button("Main agent profile","chat_agents"),button(&format!("Answer mode · {}",answer_mode::label(st)),"answer_modes"),button(&format!("Permission mode · {}",permissions::chat_label(st)),"permission_modes"),button("Agent task / compact context","task"),button("Attach image or file","phone_file"),button("Generation jobs","jobs_menu"),button("Voice and media","media_menu"),button("Voice and microphone settings","voice_settings"),button("Service request","service_request"),button("Save conversation to default storage","save_drive"),button("Export conversation","conversation_export"),button(if get(st,"pending")!=&Null {"Review proposed operation"}else{"Retry last request"},if get(st,"pending")!=&Null {"review"}else{"retry"})];
+    let mut actions=vec![button("New conversation","new"),button("Main agent profile","chat_agents"),button(&format!("Answer mode · {}",answer_mode::label(st)),"answer_modes"),button(&format!("Agent mode · {}",agent_mode::label(st)),"agent_modes"),button(&format!("Permission mode · {}",permissions::chat_label(st)),"permission_modes"),button("Agent task / compact context","task"),button("Attach image or file","phone_file"),button("Generation jobs","jobs_menu"),button("Voice and media","media_menu"),button("Voice and microphone settings","voice_settings"),button("Service request","service_request"),button("Save conversation to default storage","save_drive"),button("Export conversation","conversation_export"),button(if get(st,"pending")!=&Null {"Review proposed operation"}else{"Retry last request"},if get(st,"pending")!=&Null {"review"}else{"retry"})];
     if cfg!(target_os="android"){actions.push(button("Install APK","apk_install_open"));}
     if let Some(review)=mcp_image::review_button(st){actions.push(review);}
     if array(&current,"messages").last().map(|m|text(m,"role")=="assistant").unwrap_or(false){actions.push(button("Regenerate reply in new branch","regenerate"));}if boolean(get(st,"hosted_request"),"paused"){actions.push(button("Continue hosted search","hosted_continue"));}if !array(&current,"hosted_responses").is_empty(){actions.push(button("Inspect hosted search responses","hosted_details"));}if tool_format::review_available(st){actions.push(button("Review proposed request","format_review"));}if tool_format::available(st){actions.push(button("Request format correction","format_correction"));}actions
@@ -880,6 +883,7 @@ fn ui(st: &Json) -> Json {
     vec![field_ui("apk_path","APK path relative to the current workspace",&text(edit,"apk_path"),"text")],
     vec![button("Install workspace APK","apk_install_workspace"),button("Choose APK file","apk_install_pick")]),
  "answer_modes"=>answer_mode::dialog(st),
+ "agent_modes"=>agent_mode::dialog(st),
  "permission_modes"=>permissions::dialog(st),
  "permissions"=>permissions::settings(st),
  "chat_models"=>model_picker(st),
@@ -1065,7 +1069,7 @@ fn capture(st: &mut Json, inputs: &Json) {
         }
         if let Obj(fields) = inputs {
             for (k, v) in fields {
-                if dialog=="agent_editor" && !["name","instructions","investigation_preferences","tools","role","sub_role","specialty","parallel","parallel_model","parallel_grounding","parallel_agents_max_lanes"].contains(&k.as_str()) && !k.starts_with("child_") && !k.starts_with("skill_") {continue;}
+                if dialog=="agent_editor" && !["name","instructions","investigation_preferences","tools","role","sub_role","specialty","agent_mode","parallel","parallel_model","parallel_grounding","parallel_agents_max_lanes"].contains(&k.as_str()) && !k.starts_with("child_") && !k.starts_with("skill_") {continue;}
                 if dialog=="agent_models" && !k.starts_with("profile_model_") {continue;}
                 if dialog=="phone_update_editor" && !["path","content"].contains(&k.as_str()) {continue;}
                 if dialog=="investigation_records" && k!="query" {continue;}
@@ -4969,6 +4973,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             selected if selected.starts_with("answer_mode:")=>{
                 answer_mode::save(&mut st,selected.trim_start_matches("answer_mode:"))?;
             }
+            "agent_modes"=>{put(&mut st,"dialog",s("agent_modes"));},
+            selected if selected.starts_with("agent_mode:")=>{
+                agent_mode::save(&mut st,selected.trim_start_matches("agent_mode:"))?;
+            }
             "parallel_result" => {
                 effect = if crate::verifier::expects_parallel(&st, inputs) {
                     crate::verifier::on_parallel(&mut st, inputs)?
@@ -6718,6 +6726,16 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
+                if active_tool == agent_mode::TOOL {
+                    let model = boolean(&st, "agent_pending");
+                    let mut next = st.clone();
+                    let output = agent_mode::execute(&mut next, get(&pending, "args"), model);
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
                 inquiry::prepare(&mut st,&pending);
                 inquiry::approve_export(&mut st,&mut pending,boolean(&approval_dispatch_base,"agent_pending"))?;
                 if active_tool=="delegate"{let started=if delegation::batch(&pending){delegation::start_parallel(&mut st,&pending)}else{delegation::start(&mut st,&pending)};effect=match started{Ok(effect)=>effect,Err(error)=>{if !delegation::review_owner_current(&st,&pending){delegation::review_changed(&mut st,&error);return Err(error);}delegation::blocked(&mut st,&error,None)?}};return Ok(());}
@@ -7726,6 +7744,7 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==campaign::TOOL{return campaign::validate(get(v,"args"));}
     if text(v,"tool")==findings::TOOL{return findings::validate(get(v,"args"));}
     if text(v,"tool")==assets::TOOL{return assets::validate(get(v,"args"));}
+    if text(v,"tool")==agent_mode::TOOL{return agent_mode::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {

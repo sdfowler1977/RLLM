@@ -58,6 +58,7 @@ pub(super) fn readonly(t:&str,a:&Json)->bool{
  if t==campaign::TOOL {return campaign::read_only(a);}
  if t==findings::TOOL {return findings::read_only(a);}
  if t==assets::TOOL {return assets::read_only(a);}
+ if t==agent_mode::TOOL {return agent_mode::read_only(a);}
  if t=="device_phone" {return matches!(text(a,"action").as_str(),"info"|"foreground"|"apps"|"recent_app"|"ui_tree"|"screen");}
  ["list","read","search","inspect","compare","web_search","phone_list","phone_read","phone_stat","phone_search","drive_list","drive_read","script_check","observation","observations","import","device_shell_status","device_shell_list","device_shell_stat","device_shell_read"].contains(&t)||t=="hypotheses"||t=="experiments"||(t=="web_read"&&get(a,"capture")==&Null)
 }
