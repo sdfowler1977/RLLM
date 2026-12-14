@@ -92,26 +92,75 @@ pub(super) fn assess(st: &Json, tool: &str, args: &Json) -> Json {
     verdict_json(&verdict)
 }
 
-/// Record the verdict on state and refuse pause/quarantine (and restrict when
-/// fail-closed is armed on a side-effect tool).
-pub(super) fn enforce(st: &mut Json, tool: &str, args: &Json) -> Result<()> {
-    let view = call_view(tool, args);
-    let verdict = model::assess(&view, &workspace_root(st), &ioc_list(st));
-    let document = verdict_json(&verdict);
-    put(st, "risk_last_verdict", document.clone());
-    let mut log = array(st, "risk_verdicts");
-    if log.len() >= 64 {
-        log.remove(0);
-    }
-    log.push(obj(vec![("tool", s(tool)), ("verdict", document)]));
-    put(st, "risk_verdicts", Arr(log));
-    model::refuse(&verdict, !view.readonly, fail_closed(st)).map_err(|e| e)
+static LOG: std::sync::OnceLock<std::sync::Mutex<(Vec<model::LogEntry>, u64)>> = std::sync::OnceLock::new();
+
+fn log_buffer() -> &'static std::sync::Mutex<(Vec<model::LogEntry>, u64)> {
+    LOG.get_or_init(|| std::sync::Mutex::new((Vec::new(), 0)))
 }
 
+fn entry_json(e: &model::LogEntry) -> Json {
+    obj(vec![
+        ("seq", Num(e.seq.to_string())),
+        ("tool", s(&e.tool)),
+        ("disposition", s(e.disposition.as_str())),
+        ("confidence", Num(format!("{:.2}", e.confidence))),
+        ("explain", s(&e.explain)),
+    ])
+}
 
-/// Refuse-only gate for call sites that hold `&Json` (no verdict log write).
+/// Assess the call, write the verdict to the log buffer, and refuse
+/// pause/quarantine (and restrict when fail-closed is armed on a side-effect
+/// tool). Call sites hold `&Json`, so the buffer is moved into saved state by
+/// `flush` when the event finishes.
 pub(super) fn gate(st: &Json, tool: &str, args: &Json) -> Result<()> {
     let view = call_view(tool, args);
     let verdict = model::assess(&view, &workspace_root(st), &ioc_list(st));
-    model::refuse(&verdict, !view.readonly, fail_closed(st)).map_err(|e| e)
+    if let Ok(mut guard) = log_buffer().lock() {
+        let (log, seq) = &mut *guard;
+        model::record(log, seq, tool, &verdict);
+    }
+    model::refuse(&verdict, !view.readonly, fail_closed(st))
 }
+
+/// Move buffered verdicts into the saved state log (`risk_verdicts`, newest
+/// `LOG_CAP` rows) and publish the newest as `risk_last_verdict`.
+pub(super) fn flush(st: &mut Json) {
+    let pending = match log_buffer().lock() {
+        Ok(mut guard) => std::mem::take(&mut guard.0),
+        Err(_) => return,
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let mut rows = array(st, "risk_verdicts");
+    rows.extend(pending.iter().map(entry_json));
+    while rows.len() > model::LOG_CAP {
+        rows.remove(0);
+    }
+    if let Some(last) = pending.last() {
+        put(st, "risk_last_verdict", entry_json(last));
+    }
+    put(st, "risk_verdicts", Arr(rows));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gated_call_lands_in_the_saved_state_log() {
+        let mut st = obj(vec![("root", s("/home/owner/project"))]);
+        let args = obj(vec![("path", s("/home/owner/project/a.rs"))]);
+        gate(&st, "read", &args).unwrap();
+        flush(&mut st);
+        let rows = array(&st, "risk_verdicts");
+        assert!(!rows.is_empty());
+        let row = rows.last().unwrap();
+        assert_eq!(text(row, "tool"), "read");
+        assert_eq!(text(row, "disposition"), "allow");
+        assert!(!text(row, "confidence").is_empty() || get(row, "confidence") != &Null);
+        assert_eq!(text(row, "explain"), "no risk signals");
+        assert_eq!(get(&st, "risk_last_verdict"), row);
+    }
+}
+

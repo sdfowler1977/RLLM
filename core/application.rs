@@ -4315,7 +4315,7 @@ fn finish_event(v: &Json, mut result: Json) -> Result<Json> {
   let effect=get(&result,"effect").clone();if !text(&effect,"capture_token").is_empty(){capture_job::cancel(&text(&effect,"capture_token"));}
   if let Obj(fields)=&mut result{if let Some(state)=fields.get_mut("state"){operation::interrupt(state);}}
   return Err(reason);
- }if let Obj(fields)=&mut result{if let Some(state)=fields.get_mut("state"){harness_rules::adopt_current(state)?;}}}Ok(result)
+ }if let Obj(fields)=&mut result{if let Some(state)=fields.get_mut("state"){harness_rules::adopt_current(state)?;risk_guard::flush(state);}}}Ok(result)
 }
 pub fn harness_policy_commit(v:&Json)->Result<Json>{let state=get(v,"state");if !matches!(state,Obj(_))||get(state,"version")!=&Num("1".into()){return Err("Policy commit requires the actual application state object with version1".into());}let mut imported=state.clone();connection_migration::apply(&mut imported);harness_rules::publish_global(&imported)?;Ok(Null)}
 pub(super) fn gateway_policy_current(config:&Json)->Result<Json>{harness_rules::gateway_current(get(config,"harness_global"))}

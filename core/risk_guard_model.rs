@@ -311,6 +311,61 @@ pub fn refuse(verdict: &Verdict, side_effect: bool, fail_closed: bool) -> Result
     }
 }
 
+
+/// Maximum verdict records kept in the saved log.
+pub const LOG_CAP: usize = 64;
+const EXPLAIN_CAP: usize = 512;
+
+/// One saved verdict: what was asked, what was decided, how sure, and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogEntry {
+    pub seq: u64,
+    pub tool: String,
+    pub disposition: Disposition,
+    pub confidence: f64,
+    pub explain: String,
+}
+
+impl LogEntry {
+    pub fn line(&self) -> String {
+        format!(
+            "#{} {} {} confidence={:.2} {}",
+            self.seq,
+            self.tool,
+            self.disposition.as_str(),
+            self.confidence,
+            self.explain
+        )
+    }
+}
+
+fn bounded(text: &str) -> String {
+    if text.len() <= EXPLAIN_CAP {
+        return text.to_string();
+    }
+    let mut end = EXPLAIN_CAP;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+/// Append a verdict to the log, dropping the oldest entries past the cap.
+/// Sequence numbers keep rising so a reader can see that older rows were dropped.
+pub fn record(log: &mut Vec<LogEntry>, next_seq: &mut u64, tool: &str, verdict: &Verdict) {
+    *next_seq += 1;
+    log.push(LogEntry {
+        seq: *next_seq,
+        tool: tool.to_string(),
+        disposition: verdict.disposition,
+        confidence: verdict.confidence,
+        explain: bounded(&verdict.explain),
+    });
+    while log.len() > LOG_CAP {
+        log.remove(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,4 +467,56 @@ mod tests {
         assert_eq!(verdict.disposition, Disposition::Allow);
         assert!(verdict.signals.is_empty());
     }
+
+    #[test]
+    fn a_verdict_is_logged_with_its_confidence_and_explanation() {
+        let call = write_call("/etc/hosts");
+        let verdict = assess(&call, "/home/owner/project", &[]);
+        let mut log = Vec::new();
+        let mut seq = 0;
+        record(&mut log, &mut seq, "write", &verdict);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].tool, "write");
+        assert_eq!(log[0].disposition, verdict.disposition);
+        assert!((log[0].confidence - verdict.confidence).abs() < 1e-9);
+        assert!(log[0].explain.contains("scope_drift"));
+        let line = log[0].line();
+        assert!(line.contains("confidence=0.80"));
+        assert!(line.contains("restrict"));
+    }
+
+    #[test]
+    fn an_allowed_call_is_logged_too() {
+        let verdict = assess(&read_call("/home/owner/project/a.rs"), "/home/owner/project", &[]);
+        let mut log = Vec::new();
+        let mut seq = 0;
+        record(&mut log, &mut seq, "read", &verdict);
+        assert_eq!(log[0].disposition, Disposition::Allow);
+        assert_eq!(log[0].explain, "no risk signals");
+    }
+
+    #[test]
+    fn the_log_keeps_only_the_newest_entries_and_sequence_keeps_rising() {
+        let verdict = assess(&read_call("/home/owner/project/a.rs"), "/home/owner/project", &[]);
+        let mut log = Vec::new();
+        let mut seq = 0;
+        for _ in 0..(LOG_CAP + 6) {
+            record(&mut log, &mut seq, "read", &verdict);
+        }
+        assert_eq!(log.len(), LOG_CAP);
+        assert_eq!(log[0].seq, 7);
+        assert_eq!(log[LOG_CAP - 1].seq, (LOG_CAP + 6) as u64);
+    }
+
+    #[test]
+    fn a_long_explanation_is_bounded_on_a_character_boundary() {
+        let mut verdict = assess(&read_call("/home/owner/project/a.rs"), "/home/owner/project", &[]);
+        verdict.explain = "é".repeat(600);
+        let mut log = Vec::new();
+        let mut seq = 0;
+        record(&mut log, &mut seq, "read", &verdict);
+        assert!(log[0].explain.len() <= EXPLAIN_CAP + 3);
+        assert!(log[0].explain.ends_with("..."));
+    }
 }
+
