@@ -36,7 +36,7 @@ fn ioc_list(st: &Json) -> Vec<String> {
             }
         })
         .collect();
-    for marker in intel::live_markers(st) {
+    for marker in intel::active_markers(st) {
         if !markers.iter().any(|have| have.eq_ignore_ascii_case(&marker)) {
             markers.push(marker);
         }
@@ -183,31 +183,38 @@ mod tests {
 
     #[test]
     fn an_active_indicator_raises_ioc_hit() {
-        let book = obj(vec![
-            ("schema", s("1")),
-            ("indicators", Arr(vec![
-                obj(vec![("type", s("domain")), ("value", s("malicious.example")), ("active", Bool(true))]),
-                obj(vec![
-                    ("type", s("domain")),
-                    ("value", s("expired.example")),
-                    ("active", Bool(true)),
-                    ("expiry", Num("1".into())),
-                ]),
-                obj(vec![("type", s("ip")), ("value", s("203.0.113.9")), ("active", Bool(false))]),
-            ])),
-        ]);
-        let st = obj(vec![("root", s("/home/owner/project")), ("intel_book", book)]);
-        let hit = assess(&st, "read", &obj(vec![
+        let mut state = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("yolo"))]);
+        intel::execute(&mut state, &obj(vec![("action", s("add")), ("kind", s("ip")), ("value", s("198.51.100.10"))]), false).unwrap();
+        intel::execute(&mut state, &obj(vec![("action", s("add")), ("kind", s("domain")), ("value", s("expired.example"))]), false).unwrap();
+        intel::execute(
+            &mut state,
+            &obj(vec![
+                ("action", s("expire")),
+                ("kind", s("domain")),
+                ("value", s("expired.example")),
+                ("expiry", Num("1".into())),
+            ]),
+            false,
+        )
+        .unwrap();
+        intel::execute(&mut state, &obj(vec![("action", s("add")), ("kind", s("ip")), ("value", s("203.0.113.9"))]), false).unwrap();
+        intel::execute(
+            &mut state,
+            &obj(vec![("action", s("deactivate")), ("kind", s("ip")), ("value", s("203.0.113.9"))]),
+            false,
+        )
+        .unwrap();
+        let hit = assess(&state, "read", &obj(vec![
             ("path", s("/home/owner/project/notes.txt")),
-            ("text", s("lookup malicious.example")),
+            ("content", s("seen 198.51.100.10")),
         ]));
         assert!(array(&hit, "signals").iter().any(|row| text(row, "id") == "ioc_hit"));
-        let miss = assess(&st, "read", &obj(vec![
+        let miss = assess(&state, "read", &obj(vec![
             ("path", s("/home/owner/project/notes.txt")),
             ("text", s("lookup expired.example and 203.0.113.9")),
         ]));
         assert!(!array(&miss, "signals").iter().any(|row| text(row, "id") == "ioc_hit"));
-        let corrupt = obj(vec![("root", s("/home/owner/project")), ("intel_book", s("nope"))]);
+        let corrupt = obj(vec![("root", s("/home/owner/project")), ("intel_store", s("nope"))]);
         let quiet = assess(&corrupt, "read", &obj(vec![("path", s("/home/owner/project/notes.txt"))]));
         assert_eq!(text(&quiet, "disposition"), "allow");
     }
