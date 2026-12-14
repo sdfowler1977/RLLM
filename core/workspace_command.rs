@@ -106,6 +106,7 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
     let mut command = platform::shell(args_parsed.command)?;
     command.current_dir(platform::working_directory(&working_dir)?)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::application::shell_env::strip_child(&mut command);
     let (mut child, tree) = platform::spawn(command)?;
     let outcome = (|| {
         let mut stdout = child.stdout.take().ok_or("Shell stdout unavailable")?;
@@ -119,6 +120,9 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
         let (status, reason) = loop {
             if cancelled() {
                 break (None, "cancelled");
+            }
+            if started.elapsed() >= crate::application::tool_bound::wall() {
+                break (None, "bounded");
             }
             if started.elapsed() >= args_parsed.timeout {
                 break (None, "timed_out");
@@ -142,6 +146,9 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
         };
         let _ = drain(&mut stdout, &mut out);
         let _ = drain(&mut stderr, &mut err);
+        if reason == "bounded" {
+            return Err(crate::application::tool_bound::stop_error());
+        }
         if reason == "idle" {
             let mut message = format!(
                 "run_shell_command produced no output for two minutes and was stopped. The command was still running. Captured {} stdout bytes and {} stderr bytes before it stalled.",
@@ -155,7 +162,7 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
             }
             return Err(message);
         }
-        Ok(shell_result(root, reason, status.code(), &out, &err)?)
+        Ok(crate::application::tool_bound::cap_text(&shell_result(root, reason, status.code(), &out, &err)?))
     })();
     if outcome.is_err() {
         let _ = tree.stop();

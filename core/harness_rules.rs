@@ -68,6 +68,9 @@ pub(super) fn readonly(t:&str,a:&Json)->bool{
  if t==findings_rag::TOOL {return findings_rag::read_only(a);}
  if t==intel::TOOL {return intel::read_only(a);}
  if t==deep_assess::TOOL {return deep_assess::read_only(a);}
+ if t==shell_env::TOOL {return shell_env::read_only(a);}
+ if t==tool_bound::TOOL {return tool_bound::read_only(a);}
+ if t==mcp_limit::TOOL {return mcp_limit::read_only(a);}
  if t=="device_phone" {return matches!(text(a,"action").as_str(),"info"|"foreground"|"apps"|"recent_app"|"ui_tree"|"screen");}
  ["list","read","search","inspect","compare","web_search","phone_list","phone_read","phone_stat","phone_search","drive_list","drive_read","script_check","observation","observations","import","device_shell_status","device_shell_list","device_shell_stat","device_shell_read"].contains(&t)||t=="hypotheses"||t=="experiments"||(t=="web_read"&&get(a,"capture")==&Null)
 }

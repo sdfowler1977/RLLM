@@ -210,6 +210,7 @@ pub(super) fn bounded_process(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::application::shell_env::strip_child(&mut command);
     let mut child = command
         .spawn()
         .map_err(|e| format!("Cannot start {program}: {e}"))?;
@@ -454,6 +455,7 @@ pub(super) fn bounded_process(
     }
     let mut command = Command::new(program);
     command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::application::shell_env::strip_child(&mut command);
     spawn_bounded(program, command, timeout, cancelled, CHILD_CAPTURE)
 }
 
