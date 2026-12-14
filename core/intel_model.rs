@@ -24,6 +24,7 @@ pub enum Kind {
     Hash,
     Email,
     Rule,
+    Cve,
 }
 
 impl Kind {
@@ -35,6 +36,7 @@ impl Kind {
             Self::Hash => "hash",
             Self::Email => "email",
             Self::Rule => "rule",
+            Self::Cve => "cve",
         }
     }
 
@@ -46,6 +48,7 @@ impl Kind {
             "hash" => Some(Self::Hash),
             "email" => Some(Self::Email),
             "rule" => Some(Self::Rule),
+            "cve" => Some(Self::Cve),
             _ => None,
         }
     }
@@ -417,6 +420,7 @@ pub fn normalize(kind: Kind, raw: &str) -> Result<String, String> {
         Kind::Hash => normalize_hash(raw),
         Kind::Email => normalize_email(raw),
         Kind::Rule => Ok(raw.to_string()),
+        Kind::Cve => canonicalize_cve(raw).ok_or_else(|| "cve value must be a CVE id".to_string()),
     }
 }
 
@@ -1756,6 +1760,7 @@ fn pattern_for(kind: Kind, value: &str) -> String {
             format!("[file:hashes.'{algorithm}' = '{escaped}']")
         }
         Kind::Rule => format!("[x-rule:value = '{escaped}']"),
+        Kind::Cve => format!("[x-cve:value = '{escaped}']"),
     }
 }
 
@@ -2621,11 +2626,325 @@ fn take_quoted(text: &str, index: usize) -> Result<(String, usize), String> {
     Err("unterminated string".into())
 }
 
-#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CveRecord {
+    pub id: String,
+    pub severity: String,
+    pub refs: Vec<String>,
+}
+
+const CVE_REFS: usize = 16;
+const CREDENTIAL_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "token",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "secret",
+    "client_secret",
+    "authorization",
+    "auth",
+    "credential",
+    "credentials",
+    "session",
+    "private_key",
+    "bearer",
+    "key",
+];
+
+/// Read a CVE lookup object or plain text. The record keeps the id, a severity
+/// word, and http links. Credential query fields are dropped and are not part
+/// of the record that a caller may store.
+pub fn normalize_cve_document(document: &str) -> Result<CveRecord, String> {
+    if document.len() > MAX_DOCUMENT {
+        return Err(format!("CVE result exceeds {MAX_DOCUMENT} bytes"));
+    }
+    if document.contains('\0') {
+        return Err("CVE result must be an object or text".into());
+    }
+    let Some(id) = first_cve_id(document) else {
+        return Err("CVE result did not include a CVE id".into());
+    };
+    Ok(CveRecord {
+        id,
+        severity: severity_of(document),
+        refs: refs_of(document),
+    })
+}
+
+pub fn cve_draft(id: &str, seen: i64) -> Draft {
+    Draft {
+        kind: Kind::Cve,
+        value: id.to_string(),
+        tags: Vec::new(),
+        source: String::new(),
+        confidence: None,
+        expiry: None,
+        seen,
+        active: true,
+    }
+}
+
+fn canonicalize_cve(raw: &str) -> Option<String> {
+    let id = first_cve_id(raw)?;
+    if id.eq_ignore_ascii_case(raw.trim()) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn first_cve_id(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index + 13 <= bytes.len() {
+        if cve_prefix(bytes, index) && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric()) {
+            if let Some(id) = take_cve(bytes, index) {
+                return Some(id);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn cve_prefix(bytes: &[u8], index: usize) -> bool {
+    index + 4 <= bytes.len()
+        && bytes[index].eq_ignore_ascii_case(&b'C')
+        && bytes[index + 1].eq_ignore_ascii_case(&b'V')
+        && bytes[index + 2].eq_ignore_ascii_case(&b'E')
+        && bytes[index + 3] == b'-'
+}
+
+fn take_cve(bytes: &[u8], start: usize) -> Option<String> {
+    let year_at = start + 4;
+    let year_end = year_at + 4;
+    if year_end >= bytes.len() || bytes[year_end] != b'-' {
+        return None;
+    }
+    if !bytes[year_at..year_end].iter().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let mut end = year_end + 1;
+    let seq_at = end;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    let seq_len = end - seq_at;
+    if !(4..=19).contains(&seq_len) {
+        return None;
+    }
+    if end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        return None;
+    }
+    let raw = std::str::from_utf8(&bytes[start..end]).ok()?;
+    Some(raw.to_ascii_uppercase())
+}
+
+fn severity_of(document: &str) -> String {
+    if let Some(word) = json_string_after(document, "baseSeverity").or_else(|| json_string_after(document, "severity")) {
+        let canon = canon_severity(&word);
+        if canon != "unknown" {
+            return canon;
+        }
+    }
+    if let Some(score) = json_number_after(document, "baseScore")
+        .or_else(|| json_number_after(document, "score"))
+        .or_else(|| json_number_after(document, "cvss"))
+    {
+        return score_band(score);
+    }
+    "unknown".to_string()
+}
+
+fn canon_severity(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "critical" => "critical".to_string(),
+        "high" => "high".to_string(),
+        "medium" | "moderate" => "medium".to_string(),
+        "low" => "low".to_string(),
+        "none" | "informational" | "info" => "none".to_string(),
+        other => parse_score_prefix(other).map(score_band).unwrap_or_else(|| "unknown".to_string()),
+    }
+}
+
+fn score_band(score: f64) -> String {
+    if !(0.0..=10.0).contains(&score) {
+        "unknown".to_string()
+    } else if score == 0.0 {
+        "none".to_string()
+    } else if score < 4.0 {
+        "low".to_string()
+    } else if score < 7.0 {
+        "medium".to_string()
+    } else if score < 9.0 {
+        "high".to_string()
+    } else {
+        "critical".to_string()
+    }
+}
+
+fn json_string_after(document: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key.to_ascii_lowercase());
+    let lower = document.to_ascii_lowercase();
+    let index = lower.find(&needle)?;
+    let mut rest = document[index + needle.len()..].trim_start();
+    rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    let quoted = rest.strip_prefix('"')?;
+    let end = quoted.find('"')?;
+    Some(quoted[..end].to_string())
+}
+
+fn json_number_after(document: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{}\"", key.to_ascii_lowercase());
+    let lower = document.to_ascii_lowercase();
+    let index = lower.find(&needle)?;
+    let mut rest = document[index + needle.len()..].trim_start();
+    rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    if let Some(inner) = rest.strip_prefix('"') {
+        rest = inner;
+    }
+    parse_score_prefix(rest)
+}
+
+fn parse_score_prefix(text: &str) -> Option<f64> {
+    let mut whole: i64 = 0;
+    let mut frac: i64 = 0;
+    let mut scale = 1i64;
+    let mut seen_dot = false;
+    let mut seen = false;
+    for ch in text.chars() {
+        if ch == '.' && !seen_dot {
+            seen_dot = true;
+            continue;
+        }
+        let Some(digit) = ch.to_digit(10) else {
+            break;
+        };
+        seen = true;
+        if seen_dot {
+            if scale < 1_000_000 {
+                scale *= 10;
+                frac = frac * 10 + digit as i64;
+            }
+        } else {
+            whole = whole.saturating_mul(10).saturating_add(digit as i64);
+        }
+    }
+    if seen {
+        Some(whole as f64 + frac as f64 / scale as f64)
+    } else {
+        None
+    }
+}
+
+fn refs_of(document: &str) -> Vec<String> {
+    let bytes = document.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let rest = &document[index..];
+        let https = rest.starts_with("https://");
+        let http = !https && rest.starts_with("http://");
+        if https || http {
+            let start = index;
+            index += if https { 8 } else { 7 };
+            while index < bytes.len()
+                && !matches!(
+                    bytes[index],
+                    b' ' | b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b',' | b'\\' | b'\n' | b'\r' | b'\t'
+                )
+            {
+                index += 1;
+            }
+            if let Some(clean) = clean_ref(&document[start..index]) {
+                if out.len() < CVE_REFS && !out.iter().any(|item| item == &clean) {
+                    out.push(clean);
+                }
+            }
+        } else {
+            index += 1;
+        }
+    }
+    out
+}
+
+fn clean_ref(raw: &str) -> Option<String> {
+    let value = raw.trim().trim_end_matches('.');
+    if value.len() > MAX_VALUE
+        || value.contains('@')
+        || value.contains('#')
+        || value.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    if !(value.starts_with("https://") || value.starts_with("http://")) {
+        return None;
+    }
+    let bare = if let Some((base, query)) = value.split_once('?') {
+        if query_has_credential(query) {
+            base
+        } else {
+            value
+        }
+    } else {
+        value
+    };
+    if bare.len() < 8 {
+        return None;
+    }
+    Some(bare.to_string())
+}
+
+fn query_has_credential(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        let key = pair.split_once('=').map(|(key, _)| key).unwrap_or(pair);
+        let key = key.trim().to_ascii_lowercase().replace('-', "_");
+        CREDENTIAL_KEYS.contains(&key.as_str())
+    })
+}
+
 mod tests {
     use super::*;
 
     const NOW: i64 = 1_767_225_600;
+
+    #[test]
+    fn normalize_cve_extracts_id_severity_refs() {
+        let document = r#"{"vulnerabilities":[{"cve":{"id":"CVE-2024-12345","metrics":{"cvssMetricV31":[{"cvssData":{"baseSeverity":"HIGH","baseScore":7.5}}]},"references":[{"url":"https://example.test/advisory"},{"url":"https://example.test/advisory?api_key=super-secret-token"}]}}]}"#;
+        let record = normalize_cve_document(document).unwrap();
+        assert_eq!(record.id, "CVE-2024-12345");
+        assert_eq!(record.severity, "high");
+        assert_eq!(record.refs, vec!["https://example.test/advisory".to_string()]);
+        assert!(!format!("{record:?}").to_ascii_lowercase().contains("super-secret"));
+        assert!(!format!("{record:?}").contains("api_key"));
+    }
+
+    #[test]
+    fn normalize_cve_rejects_text_without_a_cve_id() {
+        let error = normalize_cve_document("vendor note without an identifier").unwrap_err();
+        assert!(error.contains("CVE id"));
+        assert!(normalize_cve_document("CVE-2024-12 is too short").is_err());
+    }
+
+    #[test]
+    fn normalize_cve_store_adds_cve_indicator() {
+        let document = r#"{"id":"CVE-2020-0001","severity":"low","password":"super-secret-token","references":["https://example.test/low?token=super-secret-token"]}"#;
+        let record = normalize_cve_document(document).unwrap();
+        let mut store = Store::default();
+        assert!(store.add(cve_draft(&record.id, NOW)).unwrap());
+        assert_eq!(store.indicators.len(), 1);
+        assert_eq!(store.indicators[0].kind, Kind::Cve);
+        assert_eq!(store.indicators[0].value, "CVE-2020-0001");
+        assert!(store.indicators[0].source.is_empty());
+        assert!(store.indicators[0].tags.is_empty());
+        let dumped = format!("{:?}", store.indicators[0]);
+        assert!(!dumped.to_ascii_lowercase().contains("super-secret"));
+        assert!(!dumped.to_ascii_lowercase().contains("password"));
+        assert!(!record.refs.iter().any(|item| item.contains("token") || item.contains("super-secret")));
+    }
 
     fn draft(kind: Kind, value: &str, tags: &[&str]) -> Draft {
         Draft {

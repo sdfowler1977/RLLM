@@ -9,7 +9,7 @@ use super::*;
 mod model;
 
 pub(super) const TOOL: &str = "intel";
-pub(super) const REFERENCE: &str = "intel(action,...) keeps owner-supplied indicators and detection-rule metadata in application state. An indicator has type ip, domain, url, hash, email or rule, a normalized value, tags, source, first_seen, last_seen, confidence, expiry and an active flag. action add takes kind, value and optional tags, source, confidence, expiry and seen. action list returns the stored indicators and rule metadata, with an optional kind filter. action search takes query and an optional kind. action tag takes tags and either id or kind plus value. action deactivate and action expire use that same selector. expire also takes expiry as a unix second. action ingest takes format stix, taxii, misp, feed, csv, text, sigma, yara or suricata plus the document text and parses it offline. action match takes sample and returns each literal hit with where it sat and which indicator or rule it came from. Expired and inactive rows stay out of match, export and the marker list read by the risk guard. action export takes format values or stix. action pull takes an https url and an optional format and returns one web_read request for the existing network path. It does not open a socket and it does not schedule a pull.";
+pub(super) const REFERENCE: &str = "intel(action,...) keeps owner-supplied indicators and detection-rule metadata in application state. An indicator has type ip, domain, url, hash, email, rule or cve, a normalized value, tags, source, first_seen, last_seen, confidence, expiry and an active flag. action add takes kind, value and optional tags, source, confidence, expiry and seen. action list returns the stored indicators and rule metadata, with an optional kind filter. action search takes query and an optional kind. action tag takes tags and either id or kind plus value. action deactivate and action expire use that same selector. expire also takes expiry as a unix second. action ingest takes format stix, taxii, misp, feed, csv, text, sigma, yara or suricata plus the document text and parses it offline. action match takes sample and returns each literal hit with where it sat and which indicator or rule it came from. Expired and inactive rows stay out of match, export and the marker list read by the risk guard. action export takes format values or stix. action pull takes an https url and an optional format and returns one web_read request for the existing network path. It does not open a socket and it does not schedule a pull. action normalize_cve takes result, a CVE lookup object or text, and returns id, severity and refs. id is CVE-YYYY-N with a four digit year and at least four sequence digits. Optional store true records only that id as an indicator of kind cve. Credential-looking fields are not stored.";
 
 const KEY: &str = "intel_store";
 const SCHEMA: &str = "1";
@@ -41,7 +41,7 @@ fn text_field(args: &Json, key: &str, max: usize) -> Result<String> {
 
 fn kind_of(args: &Json) -> Result<model::Kind> {
     let name = text_field(args, "kind", 16)?;
-    model::Kind::parse(&name).ok_or_else(|| "Intel kind must be ip, domain, url, hash, email or rule".into())
+    model::Kind::parse(&name).ok_or_else(|| "Intel kind must be ip, domain, url, hash, email, rule or cve".into())
 }
 
 fn optional_kind(args: &Json) -> Result<Option<model::Kind>> {
@@ -87,6 +87,27 @@ fn selector_args(args: &Json) -> Result<()> {
         return Err("Name the indicator id or its type and value".into());
     }
     Ok(())
+}
+
+fn result_document(args: &Json) -> Result<String> {
+    let result = get(args, "result");
+    let document = match result {
+        Str(text) => text.clone(),
+        Obj(_) | Arr(_) => result.string(),
+        _ => return Err("CVE result must be an object or text".into()),
+    };
+    if document.is_empty() || document.len() > model::MAX_DOCUMENT || document.contains('\0') {
+        return Err(format!("CVE result must contain 1–{} bytes", model::MAX_DOCUMENT));
+    }
+    Ok(document)
+}
+
+fn cve_json(record: &model::CveRecord) -> Json {
+    obj(vec![
+        ("id", s(&record.id)),
+        ("severity", s(&record.severity)),
+        ("refs", Arr(record.refs.iter().map(|item| s(item)).collect())),
+    ])
 }
 
 fn document_of(args: &Json) -> Result<String> {
@@ -204,7 +225,14 @@ pub(super) fn validate(args: &Json) -> Result<()> {
             }
             &["action", "url", "format"]
         }
-        _ => return Err("Choose add, list, search, tag, deactivate, expire, ingest, match, export or pull".into()),
+        "normalize_cve" => {
+            result_document(args)?;
+            if fields.contains_key("store") && !matches!(get(args, "store"), Bool(_)) {
+                return Err("Intel store must be true or false".into());
+            }
+            &["action", "result", "store"]
+        }
+        _ => return Err("Choose add, list, search, tag, deactivate, expire, ingest, match, export, pull or normalize_cve".into()),
     };
     if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err("Unexpected intel arguments".into());
@@ -213,7 +241,11 @@ pub(super) fn validate(args: &Json) -> Result<()> {
 }
 
 pub(super) fn read_only(args: &Json) -> bool {
-    matches!(text(args, "action").as_str(), "list" | "search" | "match" | "export" | "pull")
+    match text(args, "action").as_str() {
+        "list" | "search" | "match" | "export" | "pull" => true,
+        "normalize_cve" => !boolean(args, "store"),
+        _ => false,
+    }
 }
 
 pub(super) fn check(_st: &Json, args: &Json) -> Result<()> {
@@ -546,6 +578,15 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_call: bool) -> Result<St
             ])
             .string())
         }
+        "normalize_cve" => {
+            let record = model::normalize_cve_document(&result_document(args)?)?;
+            if boolean(args, "store") {
+                let mut store = load(st)?;
+                store.add(model::cve_draft(&record.id, now))?;
+                save(st, &store)?;
+            }
+            Ok(cve_json(&record).string())
+        }
         "add" => {
             let mut store = load(st)?;
             let kind = kind_of(args)?;
@@ -604,7 +645,7 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_call: bool) -> Result<St
             ])
             .string())
         }
-        _ => Err("Choose add, list, search, tag, deactivate, expire, ingest, match, export or pull".into()),
+        _ => Err("Choose add, list, search, tag, deactivate, expire, ingest, match, export, pull or normalize_cve".into()),
     }
 }
 
@@ -622,5 +663,100 @@ mod tests {
         assert!(permissions::stands_down(&state, &pending));
         let review = obj(vec![("permission_mode", s("review"))]);
         assert!(!permissions::stands_down(&review, &pending));
+    }
+
+    #[test]
+    fn normalize_cve_extracts_id_severity_refs() {
+        let result = obj(vec![(
+            "vulnerabilities",
+            Arr(vec![obj(vec![(
+                "cve",
+                obj(vec![
+                    ("id", s("CVE-2024-12345")),
+                    (
+                        "metrics",
+                        obj(vec![(
+                            "cvssMetricV31",
+                            Arr(vec![obj(vec![(
+                                "cvssData",
+                                obj(vec![
+                                    ("baseSeverity", s("HIGH")),
+                                    ("baseScore", Num("7.5".into())),
+                                ]),
+                            )])]),
+                        )]),
+                    ),
+                    (
+                        "references",
+                        Arr(vec![
+                            obj(vec![("url", s("https://example.test/advisory"))]),
+                            obj(vec![("url", s("https://example.test/advisory?api_key=super-secret-token"))]),
+                        ]),
+                    ),
+                ]),
+            )])]),
+        )]);
+        let mut state = obj(vec![("permission_mode", s("yolo"))]);
+        let output = execute(
+            &mut state,
+            &obj(vec![("action", s("normalize_cve")), ("result", result)]),
+            false,
+        )
+        .unwrap();
+        let parsed = parse(&output).unwrap();
+        assert_eq!(text(&parsed, "id"), "CVE-2024-12345");
+        assert_eq!(text(&parsed, "severity"), "high");
+        let refs: Vec<String> = array(&parsed, "refs")
+            .iter()
+            .map(|item| item.text().unwrap().to_string())
+            .collect();
+        assert_eq!(refs, vec!["https://example.test/advisory".to_string()]);
+        assert!(!output.to_ascii_lowercase().contains("super-secret"));
+        assert!(!output.contains("api_key"));
+        assert!(get(&state, "intel_store") == &Null);
+    }
+
+    #[test]
+    fn normalize_cve_rejects_text_without_a_cve_id() {
+        let mut state = obj(vec![("permission_mode", s("yolo"))]);
+        let error = execute(
+            &mut state,
+            &obj(vec![("action", s("normalize_cve")), ("result", s("vendor note without an identifier"))]),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("CVE id"));
+    }
+
+    #[test]
+    fn normalize_cve_store_adds_cve_indicator() {
+        let result = obj(vec![
+            ("id", s("CVE-2020-0001")),
+            ("severity", s("low")),
+            ("password", s("super-secret-token")),
+            ("refs", Arr(vec![s("https://example.test/low?token=super-secret-token")])),
+        ]);
+        let mut state = obj(vec![("permission_mode", s("yolo"))]);
+        let pending = obj(vec![
+            ("tool", s(TOOL)),
+            (
+                "args",
+                obj(vec![("action", s("normalize_cve")), ("result", result.clone()), ("store", Bool(true))]),
+            ),
+        ]);
+        assert!(permissions::stands_down(&state, &pending));
+        execute(
+            &mut state,
+            &obj(vec![("action", s("normalize_cve")), ("result", result), ("store", Bool(true))]),
+            false,
+        )
+        .unwrap();
+        let listed = parse(&execute(&mut state, &obj(vec![("action", s("list")), ("kind", s("cve"))]), false).unwrap()).unwrap();
+        let rows = array(&listed, "indicators");
+        assert!(rows.iter().any(|row| text(row, "kind") == "cve" && text(row, "value") == "CVE-2020-0001"));
+        let stored = get(&state, "intel_store").string();
+        assert!(!stored.to_ascii_lowercase().contains("super-secret"));
+        assert!(!stored.to_ascii_lowercase().contains("password"));
+        assert!(!stored.to_ascii_lowercase().contains("token"));
     }
 }
