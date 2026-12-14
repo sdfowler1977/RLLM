@@ -407,7 +407,9 @@ mod tests {
     fn image_facts_returns_facts_for_a_local_image_path_and_refuses_challenge_solving() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         let dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/home/shawn/RLLM/bloat/lanes/rc-target-assess-1/scratch/tmp".into());
-        let path = format!("{dir}/image_facts_sample.png");
+        let thread = format!("{:?}", std::thread::current().id());
+        let thread: String = thread.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect();
+        let path = format!("{dir}/image_facts_sample_{thread}.png");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, sample_png()).unwrap();
         let facts = facts_from_path(&path).unwrap();
