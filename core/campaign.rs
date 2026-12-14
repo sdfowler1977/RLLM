@@ -286,60 +286,63 @@ fn entry_json(entry: &Entry) -> Json {
     ])
 }
 
+fn required_text(value: &Json, key: &str) -> Option<String> {
+    let text = get(value, key).text().ok()?.to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn payload_rows(body: &Json) -> Option<Vec<Json>> {
+    match get(body, "items") {
+        Arr(items) => Some(items.clone()),
+        _ => None,
+    }
+}
+
 fn entry_text(value: &Json) -> Option<Entry> {
     let kind = EntryKind::parse(get(value, "kind").text().ok()?)?;
+    let body = get(value, "payload");
     let payload = match kind {
-        EntryKind::Opened => Payload::Opened { name: get(value, "payload").text().ok()?.to_string() },
+        EntryKind::Opened => Payload::Opened { name: required_text(body, "name")? },
         EntryKind::IntentsAdded => Payload::IntentsAdded {
-            items: get(value, "payload")
-                .array()
-                .ok()?
+            items: payload_rows(body)?
                 .iter()
                 .map(|item| IntentDraft {
                     summary: get(item, "summary").text().unwrap_or_default().to_string(),
-                    parent: get(item, "parent").text().ok().map(|value| value.to_string()),
+                    parent: get(item, "parent").text().ok().map(|text| text.to_string()),
                 })
                 .collect(),
         },
         EntryKind::FactsRecorded => Payload::FactsRecorded {
-            items: get(value, "payload")
-                .array()
-                .ok()?
+            items: payload_rows(body)?
                 .iter()
                 .map(|item| FactDraft {
                     text: get(item, "text").text().unwrap_or_default().to_string(),
-                    node: get(item, "node").text().ok().map(|value| value.to_string()),
+                    node: get(item, "node").text().ok().map(|text| text.to_string()),
                 })
                 .collect(),
         },
         EntryKind::GoalsSet => Payload::GoalsSet {
-            items: get(value, "payload")
-                .array()
-                .ok()?
+            items: payload_rows(body)?
                 .iter()
                 .map(|item| GoalDraft { text: get(item, "text").text().unwrap_or_default().to_string() })
                 .collect(),
         },
         EntryKind::GoalProven => Payload::GoalProven {
-            goal: get(value, "payload").text().unwrap_or_default().to_string(),
-            evidence: get(get(value, "payload"), "evidence").text().ok().map(|value| value.to_string()),
+            goal: required_text(body, "goal")?,
+            evidence: get(body, "evidence").text().ok().map(|text| text.to_string()),
         },
-        EntryKind::GoalMet => Payload::GoalMet { goal: get(value, "payload").text().unwrap_or_default().to_string() },
+        EntryKind::GoalMet => Payload::GoalMet { goal: required_text(body, "goal")? },
         EntryKind::HintsAdded => Payload::HintsAdded {
-            items: get(value, "payload")
-                .array()
-                .ok()?
+            items: payload_rows(body)?
                 .iter()
                 .map(|item| HintDraft {
                     text: get(item, "text").text().unwrap_or_default().to_string(),
-                    node: get(item, "node").text().ok().map(|value| value.to_string()),
+                    node: get(item, "node").text().ok().map(|text| text.to_string()),
                 })
                 .collect(),
         },
         EntryKind::ConstraintsSet => Payload::ConstraintsSet {
-            items: get(value, "payload")
-                .array()
-                .ok()?
+            items: payload_rows(body)?
                 .iter()
                 .map(|item| ConstraintDraft { text: get(item, "text").text().unwrap_or_default().to_string() })
                 .collect(),
@@ -356,6 +359,12 @@ fn entry_text(value: &Json) -> Option<Entry> {
 
 fn journal(st: &Json) -> Vec<Entry> {
     array(get(st, KEY), "entries").iter().filter_map(entry_text).collect()
+}
+
+/// Fact id and text pairs from the typed campaign journal. Findings bind these ids.
+pub(super) fn recorded_facts(st: &Json) -> Vec<(String, String)> {
+    let (campaign, _) = model::fold(&journal(st));
+    campaign.facts.into_iter().map(|fact| (fact.id, fact.text)).collect()
 }
 
 fn append(st: &mut Json, payload: Payload) -> Result<Entry> {
