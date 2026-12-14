@@ -4,7 +4,9 @@ use super::*;
 mod builtin_skills;
 #[path="starter_agents.rs"]
 mod starter_agents;
-const TOOLS:&[&str]=&["service","delegate",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,"list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_phone","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
+const TOOLS:&[&str]=&["service","delegate",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,"list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_phone","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
+// Tools introduced after the legacy default, in the order they were added.
+const ADDED_AFTER_LEGACY:&[&str]=&[skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL];
 pub(super) fn known_tool(name:&str)->bool{name=="rea"||TOOLS.contains(&name)}
 pub(super) fn tool_names()->&'static [&'static str]{TOOLS}
 // The reference text is the single source for the web tool descriptions; the
@@ -62,22 +64,7 @@ pub(super) fn ensure_general(st:&mut Json){
   put(&mut agent,"models",Arr(vec![s("primary")]));
   let name=if agents.iter().enumerate().any(|(other,profile)|other!=index&&text(profile,"name")=="General"){"General (built-in)"}else{"General"};
   put(&mut agent,"name",s(name));
-  let previous_default=TOOLS.iter().copied().filter(|name|*name!=skill_library::TOOL&&*name!=campaign::TOOL&&*name!=findings::TOOL&&*name!=assets::TOOL&&*name!=agent_mode::TOOL&&*name!=authoring::TOOL).collect::<Vec<_>>().join(",");
-  let older_default=previous_default.replace("device_phone,","");
-  let saved_tools=text(&agent,"tools");
-  let catalog_before_mode=TOOLS.iter().copied().filter(|name|*name!=agent_mode::TOOL&&*name!=authoring::TOOL).collect::<Vec<_>>().join(",");
-  let catalog_before_authoring=TOOLS.iter().copied().filter(|name|*name!=authoring::TOOL).collect::<Vec<_>>().join(",");
-  // An older Android General profile stored MCP twice and omitted desktop REA.
-  // Match that saved catalog exactly so custom tool choices remain respected.
-  if older_default.strip_suffix(",rea").is_some_and(|base| saved_tools==format!("{base},mcp")){
-   put(&mut agent,"tools",s(&format!("{saved_tools},device_phone,{},{},{},{},{},{}",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL)));
-  }else if saved_tools==catalog_before_mode{
-   put(&mut agent,"tools",s(&format!("{saved_tools},{},{}",agent_mode::TOOL,authoring::TOOL)));
-  }else if saved_tools==catalog_before_authoring{
-   put(&mut agent,"tools",s(&format!("{saved_tools},{}",authoring::TOOL)));
-  }else if get(&agent,"tools")==&Null||saved_tools==previous_default||saved_tools==older_default{
-   put(&mut agent,"tools",s(&TOOLS.join(",")));
-  }
+  reconcile_saved_tools(&mut agent);
   agents[index]=agent;index
  }else{
   let name=if agents.iter().any(|agent|text(agent,"name")=="General"){"General (built-in)"}else{"General"};
@@ -101,26 +88,73 @@ pub(super) fn ensure_general(st:&mut Json){
  if get(st,"default_agent")==&Null||number(st,"default_agent")>=array(st,"agents").len(){put(st,"default_agent",Num(general.to_string()));}
 }
 
+fn catalog_without(skip:&[&str])->String{
+ TOOLS.iter().copied().filter(|name|!skip.contains(&name)).collect::<Vec<_>>().join(",")
+}
+// A saved list that is still a historical default gains the later names.
+// Anything else, including a list that dropped an older tool, stays put.
+fn reconcile_saved_tools(agent:&mut Json){
+ let saved_tools=text(agent,"tools");
+ let legacy=catalog_without(ADDED_AFTER_LEGACY);
+ let older_default=legacy.replace("device_phone,","");
+ // An older Android General profile stored MCP twice and omitted desktop REA.
+ if get(agent,"tools")==&Null{
+  put(agent,"tools",s(&TOOLS.join(",")));
+ }else if older_default.strip_suffix(",rea").is_some_and(|base| saved_tools==format!("{base},mcp")){
+  put(agent,"tools",s(&format!("{saved_tools},device_phone,{}",ADDED_AFTER_LEGACY.join(","))));
+ }else if let Some(updated)=trailing_default_append(&saved_tools){
+  put(agent,"tools",s(&updated));
+ }else if saved_tools==older_default{
+  put(agent,"tools",s(&TOOLS.join(",")));
+ }
+}
+fn trailing_default_append(saved:&str)->Option<String>{
+ let total=ADDED_AFTER_LEGACY.len();
+ for k in (1..=total).rev(){
+  let missing=&ADDED_AFTER_LEGACY[total-k..];
+  if saved==catalog_without(missing){return Some(format!("{saved},{}",missing.join(",")));}
+ }
+ None
+}
+#[cfg(test)]
+fn general_tools_after_migrate(saved:&str)->String{
+ let mut state=obj(vec![
+  ("starter_team_seeded",Bool(true)),
+  ("agents",Arr(vec![obj(vec![("builtin_id",s("general")),("tools",s(saved))])])),
+ ]);
+ ensure_general(&mut state);
+ ensure_general(&mut state);
+ text(&array(&state,"agents")[0],"tools")
+}
+#[cfg(test)]
+fn legacy_android_catalog()->String{
+ let base=TOOLS.iter().copied().filter(|name|*name!="device_phone"&&*name!="rea"&&!ADDED_AFTER_LEGACY.contains(&name)).collect::<Vec<_>>().join(",");
+ format!("{base},mcp")
+}
 #[cfg(test)]
 #[test]
-fn restores_phone_and_skill_tools_for_the_legacy_android_default() {
-    let base = TOOLS.iter().copied()
-        .filter(|name| !matches!(*name, "device_phone" | skill_library::TOOL | campaign::TOOL | findings::TOOL | assets::TOOL | agent_mode::TOOL | authoring::TOOL | "rea"))
-        .collect::<Vec<_>>().join(",");
-    let legacy = format!("{base},mcp");
-    let custom = legacy.replace("device_shell_connect,", "");
-    for (saved, expected) in [
-        (&legacy, format!("{legacy},device_phone,{},{},{},{},{},{}", skill_library::TOOL, campaign::TOOL, findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL)),
-        (&custom, custom.clone()),
-    ] {
-        let mut state = obj(vec![
-            ("starter_team_seeded", Bool(true)),
-            ("agents", Arr(vec![obj(vec![("builtin_id", s("general")), ("tools", s(saved))])])),
-        ]);
-        ensure_general(&mut state);
-        ensure_general(&mut state);
-        assert_eq!(text(&array(&state, "agents")[0], "tools"), expected);
-    }
+fn saved_catalog_missing_trailing_new_tools_gets_them_appended(){
+ for k in [1usize,3,ADDED_AFTER_LEGACY.len()]{
+  let saved=catalog_without(&ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-k..]);
+  let missing=ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-k..].join(",");
+  assert_eq!(general_tools_after_migrate(&saved),format!("{saved},{missing}"),"trailing {k}");
+ }
+}
+#[cfg(test)]
+#[test]
+fn custom_tool_choice_is_left_unchanged(){
+ let custom=legacy_android_catalog().replace("device_shell_connect,","");
+ assert_eq!(general_tools_after_migrate(&custom),custom);
+ let dropped=TOOLS.join(",").replacen("search,", "", 1);
+ assert_ne!(dropped,TOOLS.join(","));
+ assert_eq!(general_tools_after_migrate(&dropped),dropped);
+}
+#[cfg(test)]
+#[test]
+fn legacy_android_default_still_restored(){
+ let legacy=legacy_android_catalog();
+ let expected=format!("{legacy},device_phone,{}",ADDED_AFTER_LEGACY.join(","));
+ assert_eq!(general_tools_after_migrate(&legacy),expected);
 }
 
 /// The conversation's explicit connection, otherwise the user's selected default.
@@ -1179,6 +1213,7 @@ fn admit_tool(st:&Json,tool:&str,args:&Json)->Result<()>{
  if tool==assets::TOOL{assets::check(st,args)?;}
  if tool==agent_mode::TOOL{agent_mode::check(st,args)?;}
  if tool==authoring::TOOL{authoring::check(st,args)?;}
+ if tool==evidence_gates::TOOL{evidence_gates::check(st,args)?;}
  match harness_rules::check(st,tool,args,true){
   Ok(())=>Ok(()),
   Err(reason) if read_catalog(tool)&&reason.contains("not read-only")=>{
@@ -1446,6 +1481,7 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   (assets::TOOL,assets::REFERENCE),
   (agent_mode::TOOL,agent_mode::REFERENCE),
   (authoring::TOOL,authoring::REFERENCE),
+  (evidence_gates::TOOL,evidence_gates::REFERENCE),
   ("device_phone","device_phone(session,action) uses the paired phone with root disabled. ui_tree reads controls and omits password field values. screen delivers a current image and accepts the foreground app's package. Use screen for games and other canvases. Zoom performs a centered two-finger gesture in the foreground app. Pass package and direction in or out, then check the new screen. For a search in Chrome, browser_search takes plain query text and accepts an optional browser package. open_app requires package. email_compose opens an installed mail editor using the optional package. Use its compose UI for the requested draft or message. calendar_draft opens the selected calendar editor with title and local_start in YYYY-MM-DDTHH:MM phone time. Inspect the editor and verify the outcome of a requested save. recent_app identifies the latest standard Android app other than RLLM. Actions info, foreground, apps, recent_app and ui_tree take only the session. tap and long_press need x and y. long_press accepts duration_ms. swipe needs x, y, to_x, to_y and duration_ms. Aiming visually, use coordinates normalized with integer x and y from 0 to 1000 across the visible frame. For measured pixels set coordinates to image. UI tree bounds are already display pixels. press needs key: back, home, enter, tab, up, down, left or right. type_text needs printable ASCII text. Have the user enter credentials directly. Verify the screen after a change."),
   ("device_shell_list","device_shell_list(session,path) lists one device directory through the open session."),
   ("device_shell_stat","device_shell_stat(session,path) reports one device file through the open session."),
