@@ -1,8 +1,10 @@
-//! Typed findings journal, status lifecycle, and evidence-chain replay.
+//! Typed findings journal, status lifecycle, evidence-chain replay, and schema fields.
 //!
 //! The model performs no I/O. Replay recomputes recorded digests, checks step
 //! order, and checks that a referenced campaign fact is still present with the
 //! same text digest. It never spawns a process, opens a socket, or reads a file.
+//! Schema writes record a severity, weakness ids, proof digests, and remediation
+//! text. Proof digests are references to bytes already measured by the caller.
 
 fn digest_bytes(bytes: &[u8]) -> String {
     sha256(bytes)
@@ -75,7 +77,11 @@ pub const MAX_NOTE: usize = 1024;
 pub const MAX_NAME: usize = 128;
 pub const MAX_PATH: usize = 1024;
 pub const MAX_LIST: usize = 100;
+pub const MAX_CWE: usize = 32;
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// A schema write appends a journal entry. It does not open a review dialog.
+pub const SCHEMA_WRITE_CREATES_PENDING: bool = false;
 
 /// Replay has no effects. The list stays empty so a test can see that directly.
 pub const REPLAY_EXECUTES: bool = false;
@@ -155,6 +161,126 @@ impl Outcome {
             _ => None,
         }
     }
+}
+
+/// Qualitative severity. `info` is included because current inventory ratings use it
+/// beside the none/low/medium/high/critical bands. A score, when present, is stored
+/// and is not calculated here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    None,
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "info" => Some(Self::Info),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "critical" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+}
+
+pub fn parse_severity(raw: &str) -> Result<Severity, String> {
+    let text = raw.trim();
+    Severity::parse(text).ok_or_else(|| "Severity must be none, info, low, medium, high or critical".to_string())
+}
+
+/// One decimal from 0.0 through 10.0. The stored form always has one decimal place.
+pub fn parse_score(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    let (whole, frac) = match text.split_once('.') {
+        Some((whole, frac)) => {
+            if frac.len() != 1 || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("Score must be 0.0 through 10.0 with one decimal".into());
+            }
+            (whole, frac)
+        }
+        None => (text, "0"),
+    };
+    if whole.is_empty() || !whole.bytes().all(|byte| byte.is_ascii_digit()) || (whole.len() > 1 && whole.starts_with('0')) {
+        return Err("Score must be 0.0 through 10.0 with one decimal".into());
+    }
+    let units: u32 = whole.parse().map_err(|_| "Score must be 0.0 through 10.0 with one decimal".to_string())?;
+    let tenth: u32 = frac.parse().map_err(|_| "Score must be 0.0 through 10.0 with one decimal".to_string())?;
+    if units > 10 || (units == 10 && tenth != 0) {
+        return Err("Score must be 0.0 through 10.0 with one decimal".into());
+    }
+    Ok(format!("{units}.{tenth}"))
+}
+
+/// CWE- then a number from 1 through 99999, with no leading zero.
+pub fn parse_cwe_id(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    let digits = text.strip_prefix("CWE-").ok_or_else(|| format!("CWE id {text} must look like CWE-79"))?;
+    let legal = (5..=9).contains(&text.len())
+        && !digits.is_empty()
+        && !digits.starts_with('0')
+        && digits.bytes().all(|byte| byte.is_ascii_digit());
+    if legal {
+        Ok(text.to_string())
+    } else {
+        Err(format!("CWE id {text} must look like CWE-79"))
+    }
+}
+
+pub fn parse_cwe_list(raw: &str) -> Result<Vec<String>, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("CWE id must look like CWE-79".into());
+    }
+    let mut ids = Vec::new();
+    for part in text.split(',') {
+        let id = parse_cwe_id(part)?;
+        if ids.iter().any(|have| have == &id) {
+            return Err(format!("CWE id {id} is repeated"));
+        }
+        ids.push(id);
+        if ids.len() > MAX_CWE {
+            return Err(format!("A finding records at most {MAX_CWE} CWE ids"));
+        }
+    }
+    Ok(ids)
+}
+
+pub fn parse_proof_digest(raw: &str) -> Result<String, String> {
+    let text = raw.trim().to_ascii_lowercase();
+    if text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(text)
+    } else {
+        Err("Proof digest must be 64 hex characters of bytes already measured".into())
+    }
+}
+
+/// Schema actions mutate the journal. Export, list, and replay do not.
+pub fn schema_action_mutates(action: &str) -> bool {
+    matches!(action, "set_severity" | "set_cwe" | "set_poc" | "set_remediation")
+}
+
+/// YOLO stands down for a mutation when no written rule requires review.
+/// Web tools are outside this branch. The findings wiring test calls permissions::stands_down.
+pub fn yolo_stands_down(permission_mode: &str, review_required: bool) -> bool {
+    !review_required && permission_mode == "yolo"
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +413,13 @@ pub struct Evidence {
     pub digest: String,
 }
 
+/// Request and response digests only. The bytes stay with the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Poc {
+    pub request_digest: String,
+    pub response_digest: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
     pub id: String,
@@ -295,6 +428,11 @@ pub struct Finding {
     pub status: Status,
     pub history: Vec<History>,
     pub evidence: Vec<Evidence>,
+    pub severity: Option<Severity>,
+    pub score: Option<String>,
+    pub cwe: Vec<String>,
+    pub poc: Option<Poc>,
+    pub remediation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,6 +502,10 @@ pub enum Payload {
     Retest { finding: String, outcome: Outcome, note: String },
     ChainOpened { name: String, finding: Option<String> },
     Step { chain: String, kind: StepKind, reference: String, digest: String, link_previous: String },
+    Severity { finding: String, severity: Severity, score: Option<String> },
+    Cwe { finding: String, cwe: Vec<String> },
+    Poc { finding: String, request_digest: String, response_digest: String },
+    Remediation { finding: String, steps: String },
 }
 
 impl Payload {
@@ -375,6 +517,10 @@ impl Payload {
             Self::Retest { .. } => "retest_recorded",
             Self::ChainOpened { .. } => "chain_opened",
             Self::Step { .. } => "chain_step",
+            Self::Severity { .. } => "finding_severity",
+            Self::Cwe { .. } => "finding_cwe",
+            Self::Poc { .. } => "finding_poc",
+            Self::Remediation { .. } => "finding_remediation",
         }
     }
 
@@ -390,6 +536,12 @@ impl Payload {
             Self::Step { chain, kind, reference, digest, link_previous } => {
                 format!("step|{}|{}|{}|{}|{}", field(chain), kind.as_str(), field(reference), field(digest), field(link_previous))
             }
+            Self::Severity { finding, severity, score } => format!("severity|{}|{}|{}", field(finding), severity.as_str(), optional(score)),
+            Self::Cwe { finding, cwe } => format!("cwe|{}|{}", field(finding), field(&cwe.join(","))),
+            Self::Poc { finding, request_digest, response_digest } => {
+                format!("poc|{}|{}|{}", field(finding), field(request_digest), field(response_digest))
+            }
+            Self::Remediation { finding, steps } => format!("remediation|{}|{}", field(finding), field(steps)),
         }
     }
 }
@@ -492,6 +644,11 @@ fn apply(book: &mut Book, entry: &Entry) -> bool {
                     note: summary.clone(),
                 }],
                 evidence: Vec::new(),
+                severity: None,
+                score: None,
+                cwe: Vec::new(),
+                poc: None,
+                remediation: None,
             });
             true
         }
@@ -555,6 +712,27 @@ fn apply(book: &mut Book, entry: &Entry) -> bool {
                 link_previous: link_previous.clone(),
                 entry_digest: entry.digest.clone(),
             });
+            true
+        }
+        Payload::Severity { finding, severity, score } => {
+            let Some(record) = book.findings.iter_mut().find(|item| &item.id == finding) else { return false };
+            record.severity = Some(*severity);
+            record.score = score.clone();
+            true
+        }
+        Payload::Cwe { finding, cwe } => {
+            let Some(record) = book.findings.iter_mut().find(|item| &item.id == finding) else { return false };
+            record.cwe = cwe.clone();
+            true
+        }
+        Payload::Poc { finding, request_digest, response_digest } => {
+            let Some(record) = book.findings.iter_mut().find(|item| &item.id == finding) else { return false };
+            record.poc = Some(Poc { request_digest: request_digest.clone(), response_digest: response_digest.clone() });
+            true
+        }
+        Payload::Remediation { finding, steps } => {
+            let Some(record) = book.findings.iter_mut().find(|item| &item.id == finding) else { return false };
+            record.remediation = Some(steps.clone());
             true
         }
     }
@@ -735,6 +913,47 @@ fn admit(book: &Book, mut payload: Payload, facts: &[FactRecord], traffic: &[&st
             *reference = bound.reference;
             *digest = bound.digest;
             *link_previous = previous;
+        }
+        Payload::Severity { finding, score, .. } => {
+            if book.finding(finding).is_none() {
+                return Err(format!("No finding has the id {finding}"));
+            }
+            if let Some(raw) = score {
+                *raw = parse_score(raw)?;
+            }
+        }
+        Payload::Cwe { finding, cwe } => {
+            if book.finding(finding).is_none() {
+                return Err(format!("No finding has the id {finding}"));
+            }
+            if cwe.is_empty() {
+                return Err("CWE id must look like CWE-79".into());
+            }
+            let mut ids = Vec::new();
+            for id in cwe.iter() {
+                let parsed = parse_cwe_id(id)?;
+                if ids.iter().any(|have: &String| have == &parsed) {
+                    return Err(format!("CWE id {parsed} is repeated"));
+                }
+                ids.push(parsed);
+            }
+            if ids.len() > MAX_CWE {
+                return Err(format!("A finding records at most {MAX_CWE} CWE ids"));
+            }
+            *cwe = ids;
+        }
+        Payload::Poc { finding, request_digest, response_digest } => {
+            if book.finding(finding).is_none() {
+                return Err(format!("No finding has the id {finding}"));
+            }
+            *request_digest = parse_proof_digest(request_digest)?;
+            *response_digest = parse_proof_digest(response_digest)?;
+        }
+        Payload::Remediation { finding, steps } => {
+            if book.finding(finding).is_none() {
+                return Err(format!("No finding has the id {finding}"));
+            }
+            *steps = clean("Remediation", steps, MAX_TEXT)?;
         }
     }
     Ok(payload)
@@ -1087,6 +1306,14 @@ fn j_arr<'a>(value: &'a JVal, key: &str) -> Result<&'a [JVal], String> {
     }
 }
 
+fn j_arr_opt<'a>(value: &'a JVal, key: &str) -> Result<Option<&'a [JVal]>, String> {
+    match obj_opt(value, key)? {
+        None | Some(JVal::Null) => Ok(None),
+        Some(JVal::Arr(items)) => Ok(Some(items)),
+        Some(_) => Err(format!("{key} must be an array")),
+    }
+}
+
 fn parse_status_field(value: &JVal, key: &str, required: bool) -> Result<Option<Status>, String> {
     match obj_opt(value, key)? {
         None | Some(JVal::Null) if !required => Ok(None),
@@ -1164,6 +1391,29 @@ fn payload_value(payload: &Payload) -> JVal {
             ("digest".into(), JVal::Str(digest.clone())),
             ("link_previous".into(), JVal::Str(link_previous.clone())),
         ],
+        Payload::Severity { finding, severity, score } => {
+            let mut fields = vec![
+                ("finding".into(), JVal::Str(finding.clone())),
+                ("severity".into(), JVal::Str(severity.as_str().into())),
+            ];
+            if let Some(score) = score {
+                fields.push(("score".into(), JVal::Str(score.clone())));
+            }
+            fields
+        }
+        Payload::Cwe { finding, cwe } => vec![
+            ("finding".into(), JVal::Str(finding.clone())),
+            ("cwe".into(), JVal::Arr(cwe.iter().map(|id| JVal::Str(id.clone())).collect())),
+        ],
+        Payload::Poc { finding, request_digest, response_digest } => vec![
+            ("finding".into(), JVal::Str(finding.clone())),
+            ("request_digest".into(), JVal::Str(request_digest.clone())),
+            ("response_digest".into(), JVal::Str(response_digest.clone())),
+        ],
+        Payload::Remediation { finding, steps } => vec![
+            ("finding".into(), JVal::Str(finding.clone())),
+            ("steps".into(), JVal::Str(steps.clone())),
+        ],
     };
     JVal::Obj(fields)
 }
@@ -1207,6 +1457,41 @@ fn payload_from(kind: &str, value: &JVal) -> Result<Payload, String> {
                 link_previous: j_str(value, "link_previous")?,
             })
         }
+        "finding_severity" => {
+            let severity = j_str(value, "severity")?;
+            Ok(Payload::Severity {
+                finding: j_str(value, "finding")?,
+                severity: parse_severity(&severity)?,
+                score: match j_str_opt(value, "score")? {
+                    Some(raw) => Some(parse_score(&raw)?),
+                    None => None,
+                },
+            })
+        }
+        "finding_cwe" => {
+            let mut cwe = Vec::new();
+            for item in j_arr(value, "cwe")? {
+                let JVal::Str(text) = item else { return Err("CWE id must be text".into()); };
+                let id = parse_cwe_id(text)?;
+                if cwe.iter().any(|have| have == &id) {
+                    return Err(format!("CWE id {id} is repeated"));
+                }
+                cwe.push(id);
+            }
+            if cwe.is_empty() || cwe.len() > MAX_CWE {
+                return Err("CWE id must look like CWE-79".into());
+            }
+            Ok(Payload::Cwe { finding: j_str(value, "finding")?, cwe })
+        }
+        "finding_poc" => Ok(Payload::Poc {
+            finding: j_str(value, "finding")?,
+            request_digest: parse_proof_digest(&j_str(value, "request_digest")?)?,
+            response_digest: parse_proof_digest(&j_str(value, "response_digest")?)?,
+        }),
+        "finding_remediation" => Ok(Payload::Remediation {
+            finding: j_str(value, "finding")?,
+            steps: clean("Remediation", &j_str(value, "steps")?, MAX_TEXT)?,
+        }),
         other => Err(format!("Unknown findings entry kind {other}")),
     }
 }
@@ -1254,6 +1539,12 @@ pub struct ExportEvidence {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportPoc {
+    pub request_digest: String,
+    pub response_digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportFinding {
     pub id: String,
     pub title: String,
@@ -1261,6 +1552,11 @@ pub struct ExportFinding {
     pub status: String,
     pub history: Vec<ExportHistory>,
     pub evidence: Vec<ExportEvidence>,
+    pub severity: Option<String>,
+    pub score: Option<String>,
+    pub cwe: Vec<String>,
+    pub poc: Option<ExportPoc>,
+    pub remediation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1309,6 +1605,14 @@ pub fn export_view(book: &Book) -> ExportView {
                 reference: item.reference.clone(),
                 digest: item.digest.clone(),
             }).collect(),
+            severity: finding.severity.map(|item| item.as_str().to_string()),
+            score: finding.score.clone(),
+            cwe: finding.cwe.clone(),
+            poc: finding.poc.as_ref().map(|item| ExportPoc {
+                request_digest: item.request_digest.clone(),
+                response_digest: item.response_digest.clone(),
+            }),
+            remediation: finding.remediation.clone(),
         }).collect(),
         chains: book.chains.iter().map(|chain| ExportChain {
             id: chain.id.clone(),
@@ -1343,14 +1647,33 @@ fn export_value(view: &ExportView) -> JVal {
             ("reference".into(), JVal::Str(item.reference.clone())),
             ("digest".into(), JVal::Str(item.digest.clone())),
         ])).collect();
-        JVal::Obj(vec![
+        let mut fields = vec![
             ("id".into(), JVal::Str(finding.id.clone())),
             ("title".into(), JVal::Str(finding.title.clone())),
             ("summary".into(), JVal::Str(finding.summary.clone())),
             ("status".into(), JVal::Str(finding.status.clone())),
             ("history".into(), JVal::Arr(history)),
             ("evidence".into(), JVal::Arr(evidence)),
-        ])
+        ];
+        if let Some(severity) = &finding.severity {
+            fields.push(("severity".into(), JVal::Str(severity.clone())));
+        }
+        if let Some(score) = &finding.score {
+            fields.push(("score".into(), JVal::Str(score.clone())));
+        }
+        if !finding.cwe.is_empty() {
+            fields.push(("cwe".into(), JVal::Arr(finding.cwe.iter().map(|id| JVal::Str(id.clone())).collect())));
+        }
+        if let Some(poc) = &finding.poc {
+            fields.push(("poc".into(), JVal::Obj(vec![
+                ("request_digest".into(), JVal::Str(poc.request_digest.clone())),
+                ("response_digest".into(), JVal::Str(poc.response_digest.clone())),
+            ])));
+        }
+        if let Some(steps) = &finding.remediation {
+            fields.push(("remediation".into(), JVal::Str(steps.clone())));
+        }
+        JVal::Obj(fields)
     }).collect();
     let chains = view.chains.iter().map(|chain| {
         let steps = chain.steps.iter().map(|step| JVal::Obj(vec![
@@ -1397,6 +1720,28 @@ pub fn export_markdown(book: &Book) -> String {
         out.push_str(finding.status.as_str());
         out.push_str("\n- Summary: ");
         out.push_str(&flat(&finding.summary));
+        if let Some(severity) = &finding.severity {
+            out.push_str("\n- Severity: ");
+            out.push_str(severity.as_str());
+            if let Some(score) = &finding.score {
+                out.push(' ');
+                out.push_str(score);
+            }
+        }
+        if !finding.cwe.is_empty() {
+            out.push_str("\n- CWE: ");
+            out.push_str(&finding.cwe.join(", "));
+        }
+        if let Some(poc) = &finding.poc {
+            out.push_str("\n- Proof of concept request digest: ");
+            out.push_str(&poc.request_digest);
+            out.push_str("\n- Proof of concept response digest: ");
+            out.push_str(&poc.response_digest);
+        }
+        if let Some(steps) = &finding.remediation {
+            out.push_str("\n- Remediation: ");
+            out.push_str(&flat(steps));
+        }
         out.push_str("\n\n### History\n\n");
         for item in &finding.history {
             out.push_str("- ");
@@ -1510,6 +1855,36 @@ pub fn import_export(text: &str) -> Result<ExportView, String> {
         if Status::parse(&status).is_none() {
             return Err(format!("Unknown status {status}"));
         }
+        let severity = match j_str_opt(item, "severity")? {
+            None => None,
+            Some(text) => Some(parse_severity(&text)?.as_str().to_string()),
+        };
+        let score = match j_str_opt(item, "score")? {
+            None => None,
+            Some(text) => Some(parse_score(&text)?),
+        };
+        let mut cwe = Vec::new();
+        if let Some(items) = j_arr_opt(item, "cwe")? {
+            for entry in items {
+                let JVal::Str(text) = entry else { return Err("CWE id must be text".into()); };
+                let id = parse_cwe_id(text)?;
+                if cwe.iter().any(|have| have == &id) {
+                    return Err(format!("CWE id {id} is repeated"));
+                }
+                cwe.push(id);
+            }
+        }
+        let poc = match obj_opt(item, "poc")? {
+            None | Some(JVal::Null) => None,
+            Some(value) => Some(ExportPoc {
+                request_digest: parse_proof_digest(&j_str(value, "request_digest")?)?,
+                response_digest: parse_proof_digest(&j_str(value, "response_digest")?)?,
+            }),
+        };
+        let remediation = match j_str_opt(item, "remediation")? {
+            None => None,
+            Some(text) => Some(clean("Remediation", &text, MAX_TEXT)?),
+        };
         findings.push(ExportFinding {
             id: j_str(item, "id")?,
             title: j_str(item, "title")?,
@@ -1517,6 +1892,11 @@ pub fn import_export(text: &str) -> Result<ExportView, String> {
             status,
             history: j_arr(item, "history")?.iter().map(history_from).collect::<Result<Vec<_>, _>>()?,
             evidence: j_arr(item, "evidence")?.iter().map(evidence_from).collect::<Result<Vec<_>, _>>()?,
+            severity,
+            score,
+            cwe,
+            poc,
+            remediation,
         });
     }
     let mut chains = Vec::new();
@@ -1759,5 +2139,179 @@ mod tests {
         assert!(evidence_kind("exploit").unwrap_err().contains("closed by design"));
         assert!(step_kind("payload").unwrap_err().contains("never executes"));
         assert_eq!(entries, entries_before);
+    }
+
+    fn hex_digest(byte: u8) -> String {
+        format!("{byte:02x}").repeat(32)
+    }
+
+    #[test]
+    fn set_and_get_schema_fields() {
+        let mut entries = Vec::new();
+        let book = report(&mut entries, "Open admin route", "The page answers without a session");
+        let id = book.findings[0].id.clone();
+        assert!(book.findings[0].severity.is_none());
+        assert!(book.findings[0].cwe.is_empty());
+        assert!(book.findings[0].poc.is_none());
+        assert!(book.findings[0].remediation.is_none());
+
+        let book = drive(
+            &mut entries,
+            Payload::Severity { finding: id.clone(), severity: Severity::High, score: Some("7.5".into()) },
+            &[],
+            &[],
+        ).unwrap();
+        assert_eq!(book.findings[0].severity, Some(Severity::High));
+        assert_eq!(book.findings[0].score.as_deref(), Some("7.5"));
+
+        let book = drive(
+            &mut entries,
+            Payload::Severity { finding: id.clone(), severity: Severity::Critical, score: Some("10".into()) },
+            &[],
+            &[],
+        ).unwrap();
+        assert_eq!(book.findings[0].severity, Some(Severity::Critical));
+        assert_eq!(book.findings[0].score.as_deref(), Some("10.0"));
+
+        let book = drive(
+            &mut entries,
+            Payload::Cwe { finding: id.clone(), cwe: vec!["CWE-79".into(), "CWE-352".into()] },
+            &[],
+            &[],
+        ).unwrap();
+        assert_eq!(book.findings[0].cwe, vec!["CWE-79".to_string(), "CWE-352".to_string()]);
+
+        let request = hex_digest(0x11);
+        let response = hex_digest(0x22);
+        let book = drive(
+            &mut entries,
+            Payload::Poc { finding: id.clone(), request_digest: request.clone(), response_digest: response.clone() },
+            &[],
+            &[],
+        ).unwrap();
+        let poc = book.findings[0].poc.as_ref().unwrap();
+        assert_eq!(poc.request_digest, request);
+        assert_eq!(poc.response_digest, response);
+
+        let book = drive(
+            &mut entries,
+            Payload::Remediation { finding: id.clone(), steps: "Require a session before the admin page renders.".into() },
+            &[],
+            &[],
+        ).unwrap();
+        assert_eq!(
+            book.findings[0].remediation.as_deref(),
+            Some("Require a session before the admin page renders.")
+        );
+        assert_eq!(book.finding(&id).unwrap().severity, Some(Severity::Critical));
+
+        let before = entries.clone();
+        let refused = push(
+            &mut entries,
+            Payload::Poc { finding: id, request_digest: "GET /admin HTTP/1.1".into(), response_digest: response },
+            &[],
+            &[],
+        );
+        assert!(refused.unwrap_err().contains("64 hex"));
+        assert_eq!(entries, before);
+        assert!(!SCHEMA_WRITE_CREATES_PENDING);
+    }
+
+    #[test]
+    fn export_contains_cwe_poc_and_remediation() {
+        let mut entries = Vec::new();
+        let book = report(&mut entries, "Open admin route", "The page answers without a session");
+        let id = book.findings[0].id.clone();
+        let request = hex_digest(0xab);
+        let response = hex_digest(0xcd);
+        let steps = "Require a session before the admin page renders.";
+        drive(&mut entries, Payload::Severity { finding: id.clone(), severity: Severity::High, score: Some("7.5".into()) }, &[], &[]).unwrap();
+        drive(&mut entries, Payload::Cwe { finding: id.clone(), cwe: parse_cwe_list("CWE-79,CWE-352").unwrap() }, &[], &[]).unwrap();
+        drive(&mut entries, Payload::Poc { finding: id.clone(), request_digest: request.clone(), response_digest: response.clone() }, &[], &[]).unwrap();
+        let book = drive(&mut entries, Payload::Remediation { finding: id, steps: steps.into() }, &[], &[]).unwrap();
+
+        let json = export_json(&book);
+        let markdown = export_markdown(&book);
+        assert!(json.contains("CWE-79"));
+        assert!(json.contains("CWE-352"));
+        assert!(json.contains("\"poc\""));
+        assert!(json.contains(&request));
+        assert!(json.contains(&response));
+        assert!(json.contains(steps));
+        assert!(json.contains("\"severity\":\"high\""));
+        assert!(json.contains("\"score\":\"7.5\""));
+        assert!(markdown.contains("CWE: CWE-79, CWE-352"));
+        assert!(markdown.contains("Proof of concept request digest"));
+        assert!(markdown.contains(&request));
+        assert!(markdown.contains("Proof of concept response digest"));
+        assert!(markdown.contains(&response));
+        assert!(markdown.contains("Remediation:"));
+        assert!(markdown.contains(steps));
+        assert!(markdown.contains("Severity: high 7.5"));
+
+        let restored = import_export(&json).unwrap();
+        assert_eq!(restored, export_view(&book));
+        assert_eq!(restored.findings[0].cwe, vec!["CWE-79".to_string(), "CWE-352".to_string()]);
+        assert_eq!(restored.findings[0].poc.as_ref().unwrap().request_digest, request);
+        assert_eq!(restored.findings[0].remediation.as_deref(), Some(steps));
+
+        let bare = report(&mut Vec::new(), "Plain", "No schema yet");
+        let bare_json = export_json(&bare);
+        assert!(!bare_json.contains("\"cwe\""));
+        assert!(!bare_json.contains("\"poc\""));
+        assert!(!bare_json.contains("\"remediation\""));
+        assert!(!export_markdown(&bare).contains("Remediation:"));
+        assert_eq!(import_export(&bare_json).unwrap(), export_view(&bare));
+    }
+
+    #[test]
+    fn illegal_cwe_format_refused() {
+        let mut entries = Vec::new();
+        let book = report(&mut entries, "Parser gap", "Two forms are accepted");
+        let id = book.findings[0].id.clone();
+        let before = entries.clone();
+        for raw in ["79", "cwe-79", "CWE-079", "CWE-0", "CWE-", "CWE-79a", "CWE-100000", "CWE-79,cwe-80", ""] {
+            let error = parse_cwe_list(raw).unwrap_err();
+            assert!(error.contains("CWE"), "{raw}: {error}");
+            let payload = Payload::Cwe { finding: id.clone(), cwe: vec![raw.to_string()] };
+            if raw.is_empty() {
+                assert!(parse_cwe_list(raw).is_err());
+            }
+            let refused = push(&mut entries, payload, &[], &[]);
+            assert!(refused.is_err(), "{raw} was accepted");
+            assert_eq!(entries, before, "{raw} changed the journal");
+        }
+        let book = drive(&mut entries, Payload::Cwe { finding: id, cwe: parse_cwe_list("CWE-22").unwrap() }, &[], &[]).unwrap();
+        assert_eq!(book.findings[0].cwe, vec!["CWE-22".to_string()]);
+    }
+
+    #[test]
+    fn yolo_stands_down_for_mutating_schema_writes() {
+        for action in ["set_severity", "set_cwe", "set_poc", "set_remediation"] {
+            assert!(schema_action_mutates(action), "{action}");
+        }
+        assert!(!schema_action_mutates("export"));
+        assert!(!schema_action_mutates("replay_chain"));
+        assert!(yolo_stands_down("yolo", false));
+        assert!(!yolo_stands_down("review", false));
+        assert!(!yolo_stands_down("limited", false));
+        assert!(!yolo_stands_down("yolo", true));
+        assert!(!SCHEMA_WRITE_CREATES_PENDING);
+
+        let mut entries = Vec::new();
+        let book = report(&mut entries, "Recorded weakness", "Schema write only");
+        let id = book.findings[0].id.clone();
+        let book = drive(
+            &mut entries,
+            Payload::Severity { finding: id, severity: Severity::Low, score: None },
+            &[],
+            &[],
+        ).unwrap();
+        assert_eq!(book.findings[0].severity, Some(Severity::Low));
+        assert!(book.findings[0].score.is_none());
+        assert!(entries.last().unwrap().verify());
+        let (_, integrity) = fold(&entries);
+        assert!(integrity.verified());
+        assert!(!SCHEMA_WRITE_CREATES_PENDING);
     }
 }

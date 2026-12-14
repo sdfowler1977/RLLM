@@ -1,7 +1,8 @@
-//! Findings lifecycle and evidence-chain replay.
+//! Findings lifecycle, evidence-chain replay, and schema fields.
 //!
 //! Writes append to one journal. Reads fold that journal. Replay checks recorded
 //! digests, campaign fact ids, and step order. It does not run a command or open a socket.
+//! Schema fields record severity, weakness ids, proof digests, and remediation text.
 
 use super::*;
 
@@ -11,7 +12,7 @@ mod model;
 use model::{EvidenceKind, Outcome, Status, StepKind, MAX_LIST, MAX_NAME, MAX_NOTE, MAX_PATH, MAX_TEXT, MAX_TITLE};
 
 pub(super) const TOOL: &str = "findings";
-pub(super) const REFERENCE: &str = "findings(action,...) keeps one findings journal and reads it through a typed model. Status moves only from open to triaged, triaged to confirmed, confirmed to fixed, and fixed to retested. false_positive is terminal from open, triaged, or confirmed. Any other transition is refused and the journal is unchanged. action report_finding takes title and summary. action list_findings takes optional status and limit. action update_finding takes finding, status and optional note. Retested is not a status write. action bind_evidence takes finding, kind fact|file|traffic, and reference. A fact reference is a campaign fact id and is stored as fact:<id>; the fact must exist in the campaign journal. A file reference is a path plus digest, 64 hex characters of bytes already measured by the caller. A traffic reference is an id. When captured_traffic is present, that id must be in the list. action record_retest_result takes finding, outcome holds|fails, and optional note. holds moves a fixed finding to retested. fails leaves it fixed and appends the result. action open_chain takes name and optional finding. action add_step takes chain, kind fact|file|traffic|finding, and reference, plus digest when kind is file. Steps stay in record order. action replay_chain takes chain and re-verifies each step digest, the previous step digest, and that a referenced campaign fact still exists with the same text digest. It reports which links hold. Replay never executes exploits, payloads, shells or network attacks. Offensive C2, webshell and exploit surfaces stay closed by design. action export takes format json, markdown or both. Every read reports journal integrity. A broken journal does not block listing or export.";
+pub(super) const REFERENCE: &str = "findings(action,...) keeps one findings journal and reads it through a typed model. Status moves only from open to triaged, triaged to confirmed, confirmed to fixed, and fixed to retested. false_positive is terminal from open, triaged, or confirmed. Any other transition is refused and the journal is unchanged. action report_finding takes title and summary. action list_findings takes optional status and limit. action update_finding takes finding, status and optional note. Retested is not a status write. action bind_evidence takes finding, kind fact|file|traffic, and reference. A fact reference is a campaign fact id and is stored as fact:<id>; the fact must exist in the campaign journal. A file reference is a path plus digest, 64 hex characters of bytes already measured by the caller. A traffic reference is an id. When captured_traffic is present, that id must be in the list. action record_retest_result takes finding, outcome holds|fails, and optional note. holds moves a fixed finding to retested. fails leaves it fixed and appends the result. action open_chain takes name and optional finding. action add_step takes chain, kind fact|file|traffic|finding, and reference, plus digest when kind is file. Steps stay in record order. action replay_chain takes chain and re-verifies each step digest, the previous step digest, and that a referenced campaign fact still exists with the same text digest. It reports which links hold. Replay never executes exploits, payloads, shells or network attacks. Offensive C2, webshell and exploit surfaces stay closed by design. action set_severity takes finding, severity none|info|low|medium|high|critical, and optional score from 0.0 through 10.0. action set_cwe takes finding and cwe, a comma-separated list of ids such as CWE-79. An id that is not CWE- plus a number from 1 through 99999 is refused and the journal is unchanged. action set_poc takes finding, request_digest and response_digest, each 64 hex characters of bytes the caller already measured. The digests are evidence references. The action does not send a request or run a payload. action set_remediation takes finding and remediation, the steps text. action export takes format json, markdown or both. JSON and Markdown include severity, score, cwe, poc and remediation when they are set. Every read reports journal integrity. A broken journal does not block listing or export.";
 
 const KEY: &str = "findings_journal";
 const SCHEMA: &str = "1";
@@ -125,7 +126,36 @@ pub(super) fn validate(args: &Json) -> Result<()> {
             }
             &["action", "format"]
         }
-        _ => return Err("Choose report_finding, list_findings, update_finding, bind_evidence, record_retest_result, open_chain, add_step, replay_chain or export for findings".into()),
+        "set_severity" => {
+            text_field(args, "finding", 64)?;
+            let severity = text_field(args, "severity", 16)?;
+            model::parse_severity(&severity)?;
+            if fields.contains_key("score") {
+                let score = text_field(args, "score", 8)?;
+                model::parse_score(&score)?;
+            }
+            &["action", "finding", "severity", "score"]
+        }
+        "set_cwe" => {
+            text_field(args, "finding", 64)?;
+            let cwe = text_field(args, "cwe", 512)?;
+            model::parse_cwe_list(&cwe)?;
+            &["action", "finding", "cwe"]
+        }
+        "set_poc" => {
+            text_field(args, "finding", 64)?;
+            let request = text_field(args, "request_digest", 64)?;
+            let response = text_field(args, "response_digest", 64)?;
+            model::parse_proof_digest(&request)?;
+            model::parse_proof_digest(&response)?;
+            &["action", "finding", "request_digest", "response_digest"]
+        }
+        "set_remediation" => {
+            text_field(args, "finding", 64)?;
+            text_field(args, "remediation", MAX_TEXT)?;
+            &["action", "finding", "remediation"]
+        }
+        _ => return Err("Choose report_finding, list_findings, update_finding, bind_evidence, record_retest_result, open_chain, add_step, replay_chain, set_severity, set_cwe, set_poc, set_remediation or export for findings".into()),
     };
     if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err("Unexpected findings arguments".into());
@@ -213,14 +243,33 @@ fn evidence_json(item: &model::Evidence) -> Json {
 }
 
 fn finding_json(finding: &model::Finding) -> Json {
-    obj(vec![
+    let mut fields = vec![
         ("id", s(&finding.id)),
         ("title", s(&finding.title)),
         ("summary", s(&finding.summary)),
         ("status", s(finding.status.as_str())),
         ("history", Arr(finding.history.iter().map(history_json).collect())),
         ("evidence", Arr(finding.evidence.iter().map(evidence_json).collect())),
-    ])
+    ];
+    if let Some(severity) = finding.severity {
+        fields.push(("severity", s(severity.as_str())));
+    }
+    if let Some(score) = &finding.score {
+        fields.push(("score", s(score)));
+    }
+    if !finding.cwe.is_empty() {
+        fields.push(("cwe", Arr(finding.cwe.iter().map(|id| s(id)).collect())));
+    }
+    if let Some(poc) = &finding.poc {
+        fields.push(("poc", obj(vec![
+            ("request_digest", s(&poc.request_digest)),
+            ("response_digest", s(&poc.response_digest)),
+        ])));
+    }
+    if let Some(steps) = &finding.remediation {
+        fields.push(("remediation", s(steps)));
+    }
+    obj(fields)
 }
 
 fn step_json(step: &model::Step) -> Json {
@@ -431,6 +480,55 @@ pub(super) fn execute(st: &mut Json, args: &Json, origin: bool) -> Result<String
             ]);
             Ok(document.string())
         }
+        "set_severity" => {
+            let finding = text_field(args, "finding", 64)?;
+            let severity = model::parse_severity(&text_field(args, "severity", 16)?)?;
+            let score = match optional_text(args, "score", 8)? {
+                Some(raw) => Some(model::parse_score(&raw)?),
+                None => None,
+            };
+            append(st, model::Payload::Severity { finding: finding.clone(), severity, score }, &[])?;
+            let (book, integrity) = model::fold(&journal(st));
+            let document = obj(vec![
+                ("finding", book.finding(&finding).map(finding_json).unwrap_or(Null)),
+                ("journal", integrity_json(&journal(st), &integrity)),
+            ]);
+            Ok(document.string())
+        }
+        "set_cwe" => {
+            let finding = text_field(args, "finding", 64)?;
+            let cwe = model::parse_cwe_list(&text_field(args, "cwe", 512)?)?;
+            append(st, model::Payload::Cwe { finding: finding.clone(), cwe }, &[])?;
+            let (book, integrity) = model::fold(&journal(st));
+            let document = obj(vec![
+                ("finding", book.finding(&finding).map(finding_json).unwrap_or(Null)),
+                ("journal", integrity_json(&journal(st), &integrity)),
+            ]);
+            Ok(document.string())
+        }
+        "set_poc" => {
+            let finding = text_field(args, "finding", 64)?;
+            let request_digest = model::parse_proof_digest(&text_field(args, "request_digest", 64)?)?;
+            let response_digest = model::parse_proof_digest(&text_field(args, "response_digest", 64)?)?;
+            append(st, model::Payload::Poc { finding: finding.clone(), request_digest, response_digest }, &[])?;
+            let (book, integrity) = model::fold(&journal(st));
+            let document = obj(vec![
+                ("finding", book.finding(&finding).map(finding_json).unwrap_or(Null)),
+                ("journal", integrity_json(&journal(st), &integrity)),
+            ]);
+            Ok(document.string())
+        }
+        "set_remediation" => {
+            let finding = text_field(args, "finding", 64)?;
+            let steps = text_field(args, "remediation", MAX_TEXT)?;
+            append(st, model::Payload::Remediation { finding: finding.clone(), steps }, &[])?;
+            let (book, integrity) = model::fold(&journal(st));
+            let document = obj(vec![
+                ("finding", book.finding(&finding).map(finding_json).unwrap_or(Null)),
+                ("journal", integrity_json(&journal(st), &integrity)),
+            ]);
+            Ok(document.string())
+        }
         "export" => {
             let format = if get(args, "format") == &Null { "both".to_string() } else { text_field(args, "format", 16)? };
             let json = model::export_json(&book);
@@ -450,7 +548,7 @@ pub(super) fn execute(st: &mut Json, args: &Json, origin: bool) -> Result<String
                 }
             }
         }
-        _ => Err("Choose report_finding, list_findings, update_finding, bind_evidence, record_retest_result, open_chain, add_step, replay_chain or export for findings".into()),
+        _ => Err("Choose report_finding, list_findings, update_finding, bind_evidence, record_retest_result, open_chain, add_step, replay_chain, set_severity, set_cwe, set_poc, set_remediation or export for findings".into()),
     }
 }
 
@@ -519,6 +617,27 @@ mod wiring_tests {
         let review = obj(vec![("permission_mode", s("review"))]);
         assert!(!harness_rules::review_required(&review, &pending));
         assert!(!permissions::stands_down(&review, &pending));
+    }
+
+    #[test]
+    fn yolo_stands_down_for_mutating_schema_writes() {
+        let digest = "ab".repeat(32);
+        for args in [
+            obj(vec![("action", s("set_severity")), ("finding", s("0123456789ab")), ("severity", s("high")), ("score", s("7.5"))]),
+            obj(vec![("action", s("set_cwe")), ("finding", s("0123456789ab")), ("cwe", s("CWE-79"))]),
+            obj(vec![("action", s("set_poc")), ("finding", s("0123456789ab")), ("request_digest", s(&digest)), ("response_digest", s(&digest))]),
+            obj(vec![("action", s("set_remediation")), ("finding", s("0123456789ab")), ("remediation", s("Require a session."))]),
+        ] {
+            assert!(!read_only(&args));
+            assert!(model::schema_action_mutates(text(&args, "action").as_str()));
+            let pending = obj(vec![("tool", s(TOOL)), ("args", args)]);
+            let yolo = obj(vec![("permission_mode", s("yolo"))]);
+            assert!(!harness_rules::review_required(&yolo, &pending));
+            assert!(permissions::stands_down(&yolo, &pending));
+            let review = obj(vec![("permission_mode", s("review"))]);
+            assert!(!permissions::stands_down(&review, &pending));
+            assert!(!model::SCHEMA_WRITE_CREATES_PENDING);
+        }
     }
 }
 
