@@ -1463,7 +1463,7 @@ fn routing_state_for_request(st: &Json) -> Json {
     if boolean(st, "parallel_lane") {
         let own = number(st, "parallel_lane_index");
         for (index, lane) in array(get(st, "consult_batch"), "lanes").iter().enumerate() {
-            if index == own || matches!(text(lane, "status").as_str(), "done" | "failed" | "error_ready") {
+            if index == own || matches!(text(lane, "status").as_str(), "done" | "failed" | "error_ready" | "interrupted") {
                 continue;
             }
             if get(lane, "connection") != &Null {

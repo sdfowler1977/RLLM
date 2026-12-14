@@ -1,11 +1,13 @@
-//! Reads of the live run book, and a stop that calls the existing interrupt.
+//! Reads of the live run book, and a stop of one named work id.
 //!
 //! The typed model projects `task_run`, `delegation_stack`, and `consult_batch`.
-//! It does not keep a second registry. `kill_work` on a stoppable id calls
-//! `run_steer` action `interrupt` and returns that recorded outcome. The call
-//! does not set pending or an ask dialog. Risk labels stay on the advisory
-//! check that already runs for every tool. This module does not turn a label
-//! into an error or a prompt.
+//! It does not keep a second registry. `kill_work` stops the named id.
+//! The active run goes through `run_steer` action `interrupt`. A parallel lane
+//! that is not the live index is marked interrupted in `consult_batch`, and the
+//! active run keeps its phase. A finished or suspended id is not cancelable.
+//! The call does not set pending or an ask dialog. Risk labels stay on the
+//! advisory check that already runs for every tool. This module does not turn
+//! a label into an error or a prompt.
 
 use super::*;
 
@@ -22,7 +24,7 @@ pub(super) const LIST_REFERENCE: &str = "list_worker_traces(limit?) lists live r
 pub(super) const OUTPUT_REFERENCE: &str = "get_worker_output(id, limit?) returns the captured output for one live work id. Lane output is preferred. Otherwise the last trail step is used. The text is capped. The result reports the full byte count and whether the text was cut.";
 pub(super) const TRACE_REFERENCE: &str = "get_worker_trace(id, limit?) returns the newest retained steps for one live work id. Each step has kind, text, and at. Step text is capped. The result reports how many steps exist and whether the page was cut.";
 pub(super) const SEARCH_REFERENCE: &str = "search_all_worker_traces(query, field?, limit?) finds a substring across live work ids, status, output, task, started, updated, and step text. field limits the match to one of those names. The hit count is capped and reports the match total and whether the page was cut.";
-pub(super) const KILL_REFERENCE: &str = "kill_work(id) asks the existing interrupt to stop one active work id and returns that recorded outcome. The transcript stays. A finished or suspended id is not cancelable and does not interrupt a different run. The call does not create a pending review or an ask dialog.";
+pub(super) const KILL_REFERENCE: &str = "kill_work(id) stops the named work id. The active run, the live parallel lane or the active task when no lane is live, is stopped through the existing interrupt and the transcript stays. A parallel lane that is not the live run is marked interrupted in the batch, and the active run keeps its phase. A finished or suspended id is not cancelable and does not pause another run. The result status is that id after the call. The call does not create a pending review or an ask dialog.";
 
 const STORED_TEXT: usize = 8192;
 
@@ -391,23 +393,247 @@ fn search_document(page: &model::SearchPage) -> Json {
     ])
 }
 
+enum Class {
+    Active,
+    Lane(usize),
+    Suspended,
+    Elsewhere,
+}
+
+/// The same id order `project` uses, so the stop hits the row the book named.
+fn classify(st: &Json, id: &str) -> Class {
+    let stack = array(st, "delegation_stack");
+    let chat = text(st, "active");
+    for (index, frame) in stack.iter().enumerate() {
+        if get(frame, "run") == &Null {
+            continue;
+        }
+        if id == format!("task:{chat}:depth:{index}") {
+            return Class::Suspended;
+        }
+    }
+    let batch = get(st, "consult_batch");
+    let batch_id = text(batch, "id");
+    let live_lane = boolean(st, "parallel_lane") && !batch_id.is_empty() && get(st, "task_run") != &Null;
+    let live_index = number(st, "parallel_lane_index");
+    if batch != &Null && !batch_id.is_empty() {
+        for (index, _) in array(batch, "lanes").iter().enumerate() {
+            if id == format!("{batch_id}:{index}") {
+                if live_lane && index == live_index {
+                    return Class::Active;
+                }
+                return Class::Lane(index);
+            }
+        }
+    }
+    if get(st, "task_run") != &Null && !live_lane {
+        let active_id = format!("task:{chat}:depth:{}", stack.len());
+        if id == active_id {
+            return Class::Active;
+        }
+    }
+    Class::Elsewhere
+}
+
+fn release_lane_seat(st: &mut Json, lane: &mut Json) {
+    let id = get(lane, "route_seat_id").clone();
+    if let Num(raw) = id {
+        if let Ok(parsed) = raw.parse::<u64>() {
+            if harness_rules::release_model_seat(st, parsed) {
+                put(st, "harness_route_seat_released", Bool(true));
+            }
+        }
+    }
+    put(lane, "route_seat_id", Null);
+}
+
+fn mark_lane_interrupted(st: &mut Json, index: usize) {
+    let mut batch = get(st, "consult_batch").clone();
+    let mut lanes = array(&batch, "lanes");
+    if let Some(lane) = lanes.get_mut(index) {
+        release_lane_seat(st, lane);
+        put(lane, "status", s("interrupted"));
+    }
+    put(&mut batch, "lanes", Arr(lanes));
+    put(st, "consult_batch", batch);
+}
+
 fn kill_document(st: &mut Json, book: &model::Book, id: &str, mode: model::Mode, model_flag: bool) -> Result<Json> {
     let stop = book.kill(id, mode)?;
-    let recorded = if stop.via == model::INTERRUPT_ACTION {
-        let args = obj(vec![("action", s(model::INTERRUPT_ACTION))]);
-        let text = interrupt_steer::execute(st, &args, model_flag)?;
-        s(&text)
+    let mut recorded = Null;
+    let touched = if stop.outcome == model::INTERRUPT_ACTION {
+        match classify(st, id) {
+            Class::Active => {
+                let args = obj(vec![("action", s(model::INTERRUPT_ACTION))]);
+                let text = interrupt_steer::execute(st, &args, model_flag)?;
+                recorded = s(&text);
+                true
+            }
+            Class::Lane(index) => {
+                mark_lane_interrupted(st, index);
+                true
+            }
+            Class::Suspended | Class::Elsewhere => false,
+        }
     } else {
-        Null
+        false
     };
+    let after = project(st);
+    let prior = book.works.iter().find(|work| work.id == id).map(|work| work.status.clone());
+    let status = after
+        .works
+        .iter()
+        .find(|work| work.id == id)
+        .map(|work| work.status.clone())
+        .or(prior)
+        .unwrap_or_default();
+    let stopped = touched && status == "interrupted";
+    let outcome = if stopped { model::INTERRUPT_ACTION } else { "not_cancelable" };
+    let via = if stopped { model::INTERRUPT_ACTION } else { "" };
     Ok(obj(vec![
         ("id", s(&stop.id)),
-        ("status", s(&stop.status)),
-        ("outcome", s(&stop.outcome)),
-        ("via", s(&stop.via)),
+        ("status", s(&status)),
+        ("outcome", s(outcome)),
+        ("via", s(via)),
         ("pending", Bool(false)),
         ("ask", Bool(false)),
         ("kept_events", Num(stop.kept_events.to_string())),
         ("recorded", recorded),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lane(status: &str, task: &str) -> Json {
+        obj(vec![
+            ("status", s(status)),
+            ("task", s(task)),
+            ("output", s("")),
+            ("run", obj(vec![("task", s(task)), ("tool_trail", Arr(vec![]))])),
+        ])
+    }
+
+    fn phase_of(st: &Json) -> String {
+        text(get(st, "run_steer"), "phase")
+    }
+
+    fn lane_status(st: &Json, index: usize) -> String {
+        text(&array(get(st, "consult_batch"), "lanes")[index], "status")
+    }
+
+    #[test]
+    fn per_id_stop() {
+        let mut st = obj(vec![
+            ("permission_mode", s("yolo")),
+            ("active", s("c1")),
+            ("parallel_lane", Bool(true)),
+            ("parallel_lane_index", Num("0".into())),
+            ("task_run", obj(vec![("task", s("Live lane task")), ("tool_trail", Arr(vec![]))])),
+            ("run_steer", obj(vec![
+                ("phase", s("running")),
+                ("active", Bool(true)),
+                ("notes", Arr(vec![])),
+                ("transcript_len", Num("1".into())),
+            ])),
+            ("consult_batch", obj(vec![
+                ("id", s("batch-7")),
+                ("lanes", Arr(vec![
+                    lane("active", "Live lane task"),
+                    lane("waiting", "Waiting lane task"),
+                    lane("done", "Finished lane task"),
+                ])),
+            ])),
+            ("delegation_stack", Arr(vec![obj(vec![
+                ("run", obj(vec![("task", s("Parent task")), ("tool_trail", Arr(vec![]))])),
+            ])])),
+            ("chats", Arr(vec![obj(vec![
+                ("id", s("c1")),
+                ("messages", Arr(vec![obj(vec![("role", s("user")), ("content", s("Live lane task"))])])),
+            ])])),
+        ]);
+
+        let waiting = execute(&mut st, KILL, &obj(vec![("id", s("batch-7:1"))]), false).unwrap();
+        assert!(waiting.contains("\"id\":\"batch-7:1\""), "{waiting}");
+        assert!(waiting.contains("\"status\":\"interrupted\""), "{waiting}");
+        assert!(waiting.contains("\"outcome\":\"interrupt\""), "{waiting}");
+        assert!(waiting.contains("\"recorded\":null"), "{waiting}");
+        assert!(waiting.contains("\"pending\":false"), "{waiting}");
+        assert!(waiting.contains("\"ask\":false"), "{waiting}");
+        assert_eq!(lane_status(&st, 1), "interrupted");
+        assert_eq!(lane_status(&st, 0), "active");
+        assert_eq!(lane_status(&st, 2), "done");
+        assert_eq!(phase_of(&st), "running");
+        assert_eq!(text(get(&st, "task_run"), "task"), "Live lane task");
+        assert_eq!(get(&st, "pending"), &Null);
+        assert!(text(&st, "dialog").is_empty());
+
+        let finished = execute(&mut st, KILL, &obj(vec![("id", s("batch-7:2"))]), false).unwrap();
+        assert!(finished.contains("\"status\":\"done\""), "{finished}");
+        assert!(finished.contains("\"outcome\":\"not_cancelable\""), "{finished}");
+        assert!(!finished.contains("\"status\":\"interrupted\""), "{finished}");
+        assert_eq!(lane_status(&st, 2), "done");
+        assert_eq!(phase_of(&st), "running");
+
+        let suspended = execute(&mut st, KILL, &obj(vec![("id", s("task:c1:depth:0"))]), false).unwrap();
+        assert!(suspended.contains("\"status\":\"suspended\""), "{suspended}");
+        assert!(suspended.contains("\"outcome\":\"not_cancelable\""), "{suspended}");
+        assert!(!suspended.contains("\"status\":\"interrupted\""), "{suspended}");
+        assert_eq!(phase_of(&st), "running");
+        assert_eq!(text(get(&array(&st, "delegation_stack")[0], "run"), "task"), "Parent task");
+
+        let missing = execute(&mut st, KILL, &obj(vec![("id", s("missing-id"))]), false);
+        assert!(missing.unwrap_err().contains("not in the current book"));
+        assert_eq!(phase_of(&st), "running");
+        assert_eq!(lane_status(&st, 1), "interrupted");
+
+        let active = execute(&mut st, KILL, &obj(vec![("id", s("batch-7:0"))]), false).unwrap();
+        assert!(active.contains("\"id\":\"batch-7:0\""), "{active}");
+        assert!(active.contains("\"status\":\"interrupted\""), "{active}");
+        assert!(active.contains("\"outcome\":\"interrupt\""), "{active}");
+        assert!(active.contains("interrupted"), "{active}");
+        assert_eq!(phase_of(&st), "interrupted");
+        assert_eq!(lane_status(&st, 0), "active");
+        assert_eq!(lane_status(&st, 1), "interrupted");
+        assert_eq!(text(get(&st, "task_run"), "task"), "Live lane task");
+        assert_eq!(get(&st, "pending"), &Null);
+        assert!(text(&st, "dialog").is_empty());
+
+        let mut solo = obj(vec![
+            ("permission_mode", s("yolo")),
+            ("active", s("c1")),
+            ("task_run", obj(vec![("task", s("Solo task")), ("tool_trail", Arr(vec![]))])),
+            ("run_steer", obj(vec![
+                ("phase", s("running")),
+                ("active", Bool(true)),
+                ("notes", Arr(vec![])),
+                ("transcript_len", Num("1".into())),
+            ])),
+            ("delegation_stack", Arr(vec![])),
+            ("chats", Arr(vec![obj(vec![
+                ("id", s("c1")),
+                ("messages", Arr(vec![])),
+            ])])),
+        ]);
+        let solo_stop = execute(&mut solo, KILL, &obj(vec![("id", s("task:c1:depth:0"))]), false).unwrap();
+        assert!(solo_stop.contains("\"status\":\"interrupted\""), "{solo_stop}");
+        assert_eq!(phase_of(&solo), "interrupted");
+        assert_eq!(text(get(&solo, "task_run"), "task"), "Solo task");
+        assert_eq!(get(&solo, "pending"), &Null);
+
+        let proposal = obj(vec![
+            ("tool", s(KILL)),
+            ("args", obj(vec![("id", s("batch-7:1"))])),
+        ]);
+        let mut mode_state = obj(vec![("permission_mode", s("yolo"))]);
+        assert!(super::super::permissions::stands_down(&mode_state, &proposal));
+        put(&mut mode_state, "permission_mode", s("review"));
+        assert!(!super::super::permissions::stands_down(&mode_state, &proposal));
+        put(&mut mode_state, "permission_mode", s("limited"));
+        assert!(!super::super::permissions::stands_down(&mode_state, &proposal));
+        assert!(model::stands_down(model::Mode::Yolo, true));
+        assert!(!model::stands_down(model::Mode::Limited, true));
+        assert!(!model::stands_down(model::Mode::Review, true));
+    }
 }
