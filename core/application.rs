@@ -20,6 +20,7 @@ use super::workspace_command;
 #[path="connection_migration.rs"] pub(super) mod connection_migration;
 #[path="connection_transfer.rs"] pub(super) mod connection_transfer;
 #[path="approval_rules.rs"] mod approval_rules;
+#[path="risk_guard.rs"] mod risk_guard;
 #[path="permissions.rs"] mod permissions;
 pub(crate) use permissions::stands_down;
 #[path="answer_mode.rs"] mod answer_mode;

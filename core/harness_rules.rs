@@ -81,6 +81,7 @@ pub(super) fn decision(st:&Json,t:&str,a:&Json)->(String,Json){
 pub(super) fn check(st:&Json,t:&str,a:&Json,model_origin:bool)->Result<()>{
  version(st,false)?;
  permissions::check(st,t)?;
+ risk_guard::gate(st,t,a)?;
   if model_origin&&normalize_role_binding_read(&text(&active(st),"role"),&text(&active(st),"sub_role")).0=="auditor"&&!readonly(t,a)&&t!="model"{return Err("This subagent has a user-configured auditor role; this operation is not read-only".into());}
  if ["inspect","compare"].contains(&t)&&text(a,"content")=="complete_digest"{for k in if t=="compare"{vec!["path","other"]}else{vec!["path"]}{check(st,"read",&obj(vec![("path",get(a,k).clone())]),model_origin)?;}} if t=="reconstruct"{let source=reconstruction::web_authority(st,a,model_origin)?;if source!=Null{check(st,&text(&source,"tool"),get(&source,"args"),model_origin)?;}else{check(st,"read",&obj(vec![("path",get(a,"path").clone())]),model_origin)?;}check(st,"write",&obj(vec![("path",get(a,"output").clone())]),model_origin)?;}let(d,r)=decision(st,t,a);if d=="deny"{return Err(format!("Harness rule {} denies {t}: {}",text(&r,"id"),text(&r,"text")));}if t=="web_read"&&get(a,"capture")!=&Null{check(st,"capture",get(a,"capture"),model_origin)?;}if matches!(t,"device_shell_connect"|"device_shell_pair"){harness::device_shell_host_args(st,t,a)?;}Ok(())
 }
