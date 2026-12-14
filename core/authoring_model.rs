@@ -966,7 +966,7 @@ mod tests {
         let endpoint_secret = ServerDraft {
             name: "beta".into(),
             transport: "http".into(),
-            endpoint: "https://user:secret-material@example.test/mcp".into(),
+            endpoint: "https://name@example.test/mcp".into(),
             allow: vec!["search".into()],
             tools: vec![],
             secret_ref: String::new(),
