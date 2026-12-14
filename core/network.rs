@@ -188,7 +188,7 @@ pub fn credential_header(name:&str,prefix:&str,key:&str)->Result<(String,String)
         ||prefix.len()>64||key.chars().chain(prefix.chars()).any(char::is_control){return Err("Invalid authentication header or prefix".into());}
     Ok((name.into(),if prefix.is_empty(){key.into()}else{format!("{prefix} {key}")}))
 }
-pub(crate) fn bearer_token(token:&str)->bool{let base=token.trim_end_matches('=');!base.is_empty()&&base.bytes().all(|b|b.is_ascii_alphanumeric()||b"-._~+/".contains(&b))}
+pub(crate) fn bearer_token(token:&str)->bool{!token.is_empty()&&token.bytes().all(|b|b.is_ascii_alphanumeric()||b"-._~+/=".contains(&b))}
 fn strip_prefix_ci<'a>(value:&'a str,prefix:&str)->Option<&'a str>{
  let bytes=value.as_bytes();
  if bytes.len()<prefix.len()||!bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()){return None;}
@@ -222,8 +222,9 @@ fn bearer_scheme<'a>(value:&'a str,header_line:bool)->Option<&'a str>{
 ///
 /// A pasted credential arrives in the shapes a clipboard or a copied header
 /// line produces: bare, padded, quoted, scheme-prefixed, or prefixed with the
-/// header name itself. The normaliser returns the bare RFC 6750 b64token that
-/// every MCP request then carries, or no credential at all. A value that cannot
+/// header name itself. The normaliser returns the bare token every MCP request
+/// then carries. '=' may sit anywhere in that token. Control characters,
+/// whitespace and other punctuation are still refused. A value that cannot
 /// be a token is refused here instead of being sent. A blank value is no
 /// credential, not a malformed one.
 pub(crate) fn mcp_bearer_token(raw:&str)->Result<Option<String>>{

@@ -367,9 +367,15 @@ mod sys {
     }
 
     unsafe fn rename_noreplace(from_dir: i32, from: *const c_char, to_dir: i32, to: *const c_char) -> i32 {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         unsafe {
             return renameat2(from_dir, from, to_dir, to, 1);
+        }
+        // The minimum platform C library does not export renameat2. The seal
+        // still has to refuse a replacement, so the kernel call is issued here.
+        #[cfg(target_os = "android")]
+        unsafe {
+            return android_rename_noreplace(from_dir, from, to_dir, to);
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         unsafe {
@@ -377,13 +383,72 @@ mod sys {
         }
     }
 
+    #[cfg(target_os = "android")]
+    unsafe fn android_rename_noreplace(from_dir: i32, from: *const c_char, to_dir: i32, to: *const c_char) -> i32 {
+        #[cfg(target_arch = "aarch64")]
+        const SYS_RENAMEAT2: usize = 276;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: usize = 316;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        compile_error!("android renameat2 supports aarch64 and x86_64");
+        let rc = unsafe {
+            android_syscall(SYS_RENAMEAT2, from_dir as usize, from as usize, to_dir as usize, to as usize, 1)
+        };
+        if rc < 0 {
+            unsafe { *__errno() = (-rc) as i32; }
+            -1
+        } else {
+            rc as i32
+        }
+    }
+
+    #[cfg(all(target_os = "android", target_arch = "x86_64"))]
+    unsafe fn android_syscall(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> isize {
+        let rc: isize;
+        unsafe {
+            std::arch::asm!(
+                "syscall",
+                inlateout("rax") number => rc,
+                in("rdi") a,
+                in("rsi") b,
+                in("rdx") c,
+                in("r10") d,
+                in("r8") e,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        rc
+    }
+
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    unsafe fn android_syscall(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> isize {
+        let rc: isize;
+        unsafe {
+            std::arch::asm!(
+                "svc #0",
+                in("x8") number,
+                inlateout("x0") a => rc,
+                in("x1") b,
+                in("x2") c,
+                in("x3") d,
+                in("x4") e,
+                options(nostack),
+            );
+        }
+        rc
+    }
+
     unsafe extern "C" {
         fn openat(fd: i32, path: *const c_char, flags: i32, ...) -> i32;
         fn mkdirat(fd: i32, path: *const c_char, mode: u32) -> i32;
         fn fchmod(fd: i32, mode: u32) -> i32;
         fn unlinkat(fd: i32, path: *const c_char, flags: i32) -> i32;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         fn renameat2(oldfd: i32, old: *const c_char, newfd: i32, new: *const c_char, flags: u32) -> i32;
+        #[cfg(target_os = "android")]
+        fn __errno() -> *mut i32;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         fn renameatx_np(oldfd: i32, old: *const c_char, newfd: i32, new: *const c_char, flags: u32) -> i32;
     }

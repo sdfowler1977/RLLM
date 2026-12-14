@@ -1962,6 +1962,7 @@ const HYPHEN_PAIRS: &[&str] = &[
     "mcp_images",
     "mcp_continuation",
     "mcp_history",
+    "mcp_connection_save",
     "self_rebuild",
     "rrsi_loop",
     "release_numbering",
