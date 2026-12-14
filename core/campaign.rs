@@ -435,7 +435,7 @@ fn journal_json(entries: &[Entry], integrity: &Integrity) -> Json {
     obj(vec![
         ("entries", Num(integrity.entries.to_string())),
         ("verified_entries", Num(integrity.verified_entries.to_string())),
-        ("head", s(entries.last().map(|entry| entry.digest.clone()).unwrap_or_else(|| model::GENESIS.to_string()))),
+        ("head", s(&entries.last().map(|entry| entry.digest.clone()).unwrap_or_else(|| model::GENESIS.to_string()))),
         ("integrity", s(integrity.status())),
         ("broken_at", integrity.broken_at.map(|seq| Num(seq.to_string())).unwrap_or(Null)),
         ("drift_at", integrity.drift_at.map(|seq| Num(seq.to_string())).unwrap_or(Null)),
@@ -631,7 +631,7 @@ pub(super) fn execute(st: &mut Json, args: &Json, model: bool) -> Result<String>
                     return Err(format!("No campaign fact has the id {id}"));
                 }
             }
-            append(st, Payload::GoalProven { goal, evidence })?;
+            append(st, Payload::GoalProven { goal: goal.clone(), evidence })?;
             let (campaign, integrity) = model::fold(&journal(st));
             let record = campaign.goal(&goal).map(goal_json).unwrap_or(Null);
             let document = obj(vec![
@@ -647,7 +647,7 @@ pub(super) fn execute(st: &mut Json, args: &Json, model: bool) -> Result<String>
             if campaign.goal(&goal).is_none() {
                 return Err(format!("No campaign goal has the id {goal}"));
             }
-            append(st, Payload::GoalMet { goal })?;
+            append(st, Payload::GoalMet { goal: goal.clone() })?;
             let (campaign, integrity) = model::fold(&journal(st));
             let record = campaign.goal(&goal).map(goal_json).unwrap_or(Null);
             let document = obj(vec![
