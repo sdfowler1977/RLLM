@@ -1,5 +1,16 @@
 # Build and signing
 
+## Feature reference set (RLLM gap closure)
+
+RLLM closes harness gaps against these official references (1:1 tools and claimed functions, tested and present in RLLM). REA-only refs stay in \`/home/shawn/REA/docs/GAP.md\` and are not built here.
+
+1. **ARTEX-Ultra** — https://github.com/markmini1234/ARTEX-Ultra — local clone \`bloat/refs/ARTEX-Ultra\`
+2. **CyberStrikeAI (claims)** — https://www.orcarouter.ai/pod/cyberstrikeai — hosted Go console claims; local code mirror \`bloat/refs/CyberStrikeAI\` when available (upstream GitHub often 404)
+3. **CyberStrike (code)** — https://github.com/CyberStrikeus/CyberStrike — AGPL npm/TypeScript harness; **code-level 1:1** for actual tools/agents/engines; local clone \`bloat/refs/CyberStrike\`
+
+Inventory and P/U/M/X status: \`docs/CYBERSTRIKE-CLAIMS-20261213.md\`. Daily classification: \`docs/GAP-CLASSIFICATION-*.md\` (local mirrors under \`bloat/docs/\`).
+
+
 ## RLLM package
 
 `package.sh` defaults to `com.local.client.lab` with the RLLM launcher name. The user authorized the retained replacement signing identity. Both preflight and the signed APK certificate are checked against that fixed identity. The current update retains the existing installed package.
