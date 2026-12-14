@@ -377,6 +377,7 @@ pub fn parse_scope(raw: &str) -> Result<ScopeEntry, String> {
     Ok(ScopeEntry::Name(normalize_hostname(raw)?))
 }
 
+#[cfg(test)]
 pub fn prefix_contains(cidr: &str, address: &str) -> Result<bool, String> {
     let entry = parse_scope(cidr)?;
     let address = address.trim();
