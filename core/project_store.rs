@@ -1,4 +1,5 @@
 #[path="transfer.rs"] mod transfer;
+#[path="spool_seal.rs"] mod spool_seal;
 // Recoverable binary project snapshots with source-bound asynchronous replies.
 use super::*;
 const PREFIX:&str="project_transfer:";
@@ -309,20 +310,6 @@ fn spool_file(ticket:&str)->Result<std::path::PathBuf>{
  }
  Ok(spool_dir().join(ticket))
 }
-#[cfg(unix)]
-fn native_dir_nofollow()->i32{
- #[cfg(any(target_os="linux",target_os="android"))]
- {
-  #[cfg(any(target_arch="aarch64",target_arch="arm",target_arch="powerpc",target_arch="powerpc64"))]
-  {return 0x4000|0x8000;}
-  #[cfg(not(any(target_arch="aarch64",target_arch="arm",target_arch="powerpc",target_arch="powerpc64")))]
-  {return 0x10000|0x20000;}
- }
- #[cfg(any(target_os="macos",target_os="ios",target_os="tvos",target_os="watchos",target_os="visionos"))]
- {return 0x100000|0x100;}
- #[cfg(not(any(target_os="linux",target_os="android",target_os="macos",target_os="ios",target_os="tvos",target_os="watchos",target_os="visionos")))]
- {0}
-}
 #[cfg(windows)]
 fn restrict_to_owner(path:&Path)->Result<()>{
  use std::os::windows::ffi::OsStrExt;
@@ -355,60 +342,21 @@ fn restrict_to_owner(path:&Path)->Result<()>{
 }
 fn open_private_dir(path:&Path)->Result<std::fs::File>{
  if path.starts_with(std::env::temp_dir()){return Err("Pending payload could not be retained".into());}
- if let Ok(meta)=std::fs::symlink_metadata(path){
-  if meta.file_type().is_symlink()||!meta.is_dir(){return Err("Pending payload could not be retained".into());}
- }else{
-  std::fs::create_dir_all(path).map_err(|e|e.to_string())?;
- }
- #[cfg(unix)]
- {
-  use std::os::unix::fs::{OpenOptionsExt,PermissionsExt};
-  let meta=std::fs::symlink_metadata(path).map_err(|e|e.to_string())?;
-  if meta.file_type().is_symlink()||!meta.is_dir(){return Err("Pending payload could not be retained".into());}
-  let mut perms=meta.permissions();
-  perms.set_mode(0o700);
-  std::fs::set_permissions(path,perms).map_err(|e|e.to_string())?;
-  return std::fs::OpenOptions::new().read(true).custom_flags(native_dir_nofollow()).open(path).map_err(|e|e.to_string());
- }
+ let directory=spool_seal::open_dir(path)?;
  #[cfg(windows)]
- {
-  use std::os::windows::fs::OpenOptionsExt;
-  restrict_to_owner(path)?;
-  return std::fs::OpenOptions::new().read(true).custom_flags(0x0200_0000|0x0020_0000).open(path).map_err(|e|e.to_string());
- }
+ {restrict_to_owner(path)?;}
+ Ok(directory)
 }
 fn owner_only(path:&Path)->Result<()>{
  #[cfg(unix)]
- {
-  use std::os::unix::fs::PermissionsExt;
-  let meta=std::fs::symlink_metadata(path).map_err(|e|e.to_string())?;
-  if meta.file_type().is_symlink(){return Err("Pending payload could not be retained".into());}
-  let mut perms=meta.permissions();
-  perms.set_mode(if meta.is_dir(){0o700}else{0o600});
-  std::fs::set_permissions(path,perms).map_err(|e|e.to_string())?;
- }
+ {spool_seal::tighten(path)}
  #[cfg(windows)]
- {restrict_to_owner(path)?;}
- Ok(())
-}
-fn move_aside(dir_path:&Path,name:&str){
- let path=dir_path.join(name);
- if std::fs::symlink_metadata(&path).is_err(){return;}
- let review=dir_path.join("review");
- if open_private_dir(&review).is_err(){return;}
- let _=std::fs::rename(&path,review.join(format!("{name}-{}-{}",now(),SERIAL.fetch_add(1,std::sync::atomic::Ordering::Relaxed))));
-}
-fn create_private_file(dir:&std::fs::File,dir_path:&Path,name:&str)->Result<std::fs::File>{
- let created=crate::host_fs::open_at(dir,name.as_bytes(),create_snapshot_flags());
- let file=match created{
-  Ok(file)=>file,
-  Err(_)=>{
-   move_aside(dir_path,name);
-   crate::host_fs::open_at(dir,name.as_bytes(),create_snapshot_flags()).map_err(|e|format!("Pending payload could not be retained: {e}"))?
+ {
+  if std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink()).unwrap_or(false){
+   return Err("Pending payload could not be retained".into());
   }
- };
- owner_only(&dir_path.join(name))?;
- Ok(file)
+  restrict_to_owner(path)
+ }
 }
 fn read_spool_key(dir:&std::fs::File)->Result<[u8;32]>{
  use std::io::Read;
@@ -436,22 +384,9 @@ fn spool_key(dir:&std::fs::File,dir_path:&Path)->Result<[u8;32]>{
 }
 fn retire_spool(ticket:&str){
  let Ok(path)=spool_file(ticket) else{return;};
- if std::fs::symlink_metadata(&path).is_err(){return;}
- move_aside(path.parent().unwrap_or(Path::new(".")),path.file_name().and_then(|name|name.to_str()).unwrap_or(ticket));
-}
-fn write_sealed(dir:&std::fs::File,dir_path:&Path,name:&str,sealed:&[u8],deadline:std::time::Instant)->Result<()>{
- use std::io::Write;
- let mut file=create_private_file(dir,dir_path,name)?;
- let mut offset=0usize;
- while offset<sealed.len(){
-  ensure_running(deadline)?;
-  let n=(sealed.len()-offset).min(65536);
-  let end=offset.checked_add(n).ok_or("Project snapshot offset overflow")?;
-  file.write_all(&sealed[offset..end]).map_err(|e|format!("Pending payload could not be retained: {e}"))?;
-  offset=end;
- }
- file.sync_all().map_err(|e|e.to_string())?;
- Ok(())
+ let Some(parent)=path.parent() else{return;};
+ let Some(name)=path.file_name().and_then(|name| name.to_str()) else{return;};
+ let _=spool_seal::discard(parent,name);
 }
 fn write_spool(ticket:&str,bytes:&[u8])->Result<()>{
  let path=spool_file(ticket)?;
@@ -462,16 +397,17 @@ fn write_spool(ticket:&str,bytes:&[u8])->Result<()>{
  let key=spool_key(&dir,parent)?;
  let sealed=crate::state_crypto::seal(bytes,&key)?;
  if sealed.len() as u64>seal_len{return Err("Pending payload exceeds the memory budget".into());}
- let partial=format!("{ticket}.partial");
  let deadline=snapshot_deadline(bytes.len() as u64);
- write_sealed(&dir,parent,&partial,&sealed,deadline)?;
- if path.exists()||std::fs::symlink_metadata(&path).is_ok(){retire_spool(ticket);}
- std::fs::rename(parent.join(&partial),&path).map_err(|e|e.to_string())?;
+ spool_seal::write_spool(parent,ticket,&sealed,|| ensure_running(deadline))?;
  owner_only(&path)?;
  Ok(())
 }
 fn read_private(dir:&std::fs::File,name:&str,limit:u64)->Result<ChargedBytes>{
  use std::io::Read;
+ match spool_seal::classify(dir,name){
+  Ok(spool_seal::Kind::File)|Ok(spool_seal::Kind::Absent)=>{}
+  _=>return Err("Parked bytes were not retained across restart".into()),
+ }
  let mut file=crate::host_fs::open_at(dir,name.as_bytes(),read_snapshot_flags()).map_err(|_| "Parked bytes were not retained across restart".to_string())?;
  let meta=file.metadata().map_err(|e|e.to_string())?;
  if !meta.is_file()||meta.len()>limit||meta.len()<28{return Err("Parked bytes were not retained across restart".into());}
