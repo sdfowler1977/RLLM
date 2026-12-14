@@ -60,3 +60,11 @@ pub fn discover(a:&Json)->Result<Json>{
     let ssdp=if target.is_empty()||get(a,"ssdp")==&Bool(true)||!peers.is_empty(){ssdp(timeout,"ssdp:all",&peers)}else{vec![]};
     Ok(obj(vec![("target",s(target)),("ports_tested",n(tested)),("services",Arr(rows)),("ssdp",Arr(ssdp)),("next",s("Use discovered SSH or ADB management transport for software, process, firmware and persistence census. Banners and SSDP identify candidate services; collection receipts establish the device software."))]))
 }
+/// Address, port and service name from a discover() document.
+/// Does not open a socket and does not change discover, scan or ssdp.
+/// Banners stay out of the copy an inventory insert stores.
+pub fn inventory_rows(document:&Json)->Json{
+    let services:Vec<Json>=arr(get(document,"services")).iter().map(|row|obj(vec![("address",s(text(row,"address"))),("port",n(num(row,"port"))),("service",s(text(row,"service")))])).collect();
+    let peers:Vec<Json>=arr(get(document,"ssdp")).iter().map(|row|obj(vec![("peer",s(text(row,"peer")))])).collect();
+    obj(vec![("target",s(text(document,"target"))),("services",Arr(services)),("ssdp",Arr(peers))])
+}
