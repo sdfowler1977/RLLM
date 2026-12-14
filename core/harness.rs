@@ -4,9 +4,9 @@ use super::*;
 mod builtin_skills;
 #[path="starter_agents.rs"]
 mod starter_agents;
-const TOOLS:&[&str]=&["service","delegate",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,"list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_phone","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
+const TOOLS:&[&str]=&["service","delegate",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,"list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_phone","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
 // Tools introduced after the legacy default, in the order they were added.
-const ADDED_AFTER_LEGACY:&[&str]=&[skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL];
+const ADDED_AFTER_LEGACY:&[&str]=&[skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL];
 pub(super) fn known_tool(name:&str)->bool{name=="rea"||TOOLS.contains(&name)}
 pub(super) fn tool_names()->&'static [&'static str]{TOOLS}
 // The reference text is the single source for the web tool descriptions; the
@@ -1218,6 +1218,7 @@ fn admit_tool(st:&Json,tool:&str,args:&Json)->Result<()>{
  if tool==traffic_map::TOOL{traffic_map::check(st,args)?;}
  if tool==progressive_skills::TOOL{progressive_skills::check(st,args)?;}
  if tool==interrupt_steer::TOOL{interrupt_steer::check(st,args)?;}
+ if tool==findings_rag::TOOL{findings_rag::check(st,args)?;}
  match harness_rules::check(st,tool,args,true){
   Ok(())=>Ok(()),
   Err(reason) if read_catalog(tool)&&reason.contains("not read-only")=>{
@@ -1490,6 +1491,7 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   (traffic_map::TOOL,traffic_map::REFERENCE),
   (progressive_skills::TOOL,progressive_skills::REFERENCE),
   (interrupt_steer::TOOL,interrupt_steer::REFERENCE),
+  (findings_rag::TOOL,findings_rag::REFERENCE),
   ("device_phone","device_phone(session,action) uses the paired phone with root disabled. ui_tree reads controls and omits password field values. screen delivers a current image and accepts the foreground app's package. Use screen for games and other canvases. Zoom performs a centered two-finger gesture in the foreground app. Pass package and direction in or out, then check the new screen. For a search in Chrome, browser_search takes plain query text and accepts an optional browser package. open_app requires package. email_compose opens an installed mail editor using the optional package. Use its compose UI for the requested draft or message. calendar_draft opens the selected calendar editor with title and local_start in YYYY-MM-DDTHH:MM phone time. Inspect the editor and verify the outcome of a requested save. recent_app identifies the latest standard Android app other than RLLM. Actions info, foreground, apps, recent_app and ui_tree take only the session. tap and long_press need x and y. long_press accepts duration_ms. swipe needs x, y, to_x, to_y and duration_ms. Aiming visually, use coordinates normalized with integer x and y from 0 to 1000 across the visible frame. For measured pixels set coordinates to image. UI tree bounds are already display pixels. press needs key: back, home, enter, tab, up, down, left or right. type_text needs printable ASCII text. Have the user enter credentials directly. Verify the screen after a change."),
   ("device_shell_list","device_shell_list(session,path) lists one device directory through the open session."),
   ("device_shell_stat","device_shell_stat(session,path) reports one device file through the open session."),
