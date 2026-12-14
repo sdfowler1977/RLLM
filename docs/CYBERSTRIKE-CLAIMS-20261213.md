@@ -213,3 +213,13 @@ Already present on main (from recent gap merges): campaign journal, risk_guard+v
 - https://deepwiki.com/Ed1s0nZ/CyberStrikeAI (tool config / attack-chain pages)
 - https://github.com/Sycun/CyberStrikeAI-upstream-fork
 - Local: `/home/shawn/RLLM/bloat/refs/CyberStrike`, `/home/shawn/RLLM/bloat/refs/CyberStrikeAI`
+
+---
+
+## G. Build-lane hard rules (Bob — inherit on every CyberStrike/ARTEX gap build)
+
+When turning this inventory into RLLM build items / lanes:
+
+1. **Follow ALL R-rules + the ceiling check.** Every lane prompt and audit must carry the full R-rules; fail on any R-rule violation. Run the ceiling check before claiming SOTA or "done."
+2. **NO default permission gates.** New features must not inject approval prompts and must not default any permission to "ask." RLLM core tools (including anything REA-shaped) must respect RLLM's own permission settings/mode. Never set "ask for everything." A past regression made REA prompt for everything so RLLM on YOLO still asked questions — defeating YOLO. Do not repeat it. **Every gate must honor the configured mode: YOLO = zero prompts.**
+3. **Rust white-room only for real gaps.** Build in Rust where possible, white-room novel code, **only** for features CyberStrike / ARTEX-Ultra have that RLLM lacks. Do not port AGPL/CyberStrike source; do not copy recipes; invent equivalent behavior under RLLM's architecture and policy exclusions (WebShell/C2/live-exploit packs stay X).
