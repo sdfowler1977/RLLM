@@ -16,7 +16,7 @@ The core is built from the REA tree and is not part of this repository:
 
 ## When the core is not linked
 
-`core/rea_native_stub.rs` builds as `rea_native` and answers every request with a
+`core/rea_cabi_stub.rs` builds as `rea_native` and answers every request with a
 JSON-RPC error that says no core is linked. The build scripts link it only when
 `$REA_CORE` is absent. The product then reports the REA capability as unavailable:
 `configured()` probes the core and returns false, so the `rea` tool is not advertised.

@@ -3,6 +3,9 @@ extern crate self as rea_native;
 include!("../core/lib.rs");
 pub fn exchange(_: &std::path::Path, _: &str) -> String { String::new() }
 
+#[path = "twin/check_report.rs"]
+mod check_report;
+
 use std::path::PathBuf;
 
 fn fx_u16(b:&mut Vec<u8>,v:u16,le:bool){if le{b.extend_from_slice(&v.to_le_bytes())}else{b.extend_from_slice(&v.to_be_bytes())}}
@@ -67,11 +70,11 @@ fn fx_field<'a>(cmd:&'a Json,kind:&str)->Option<&'a Json>{
     rea_owned::arr(rea_owned::get(cmd,"fields")).iter().find(|f|rea_owned::text(f,"kind")==kind)
 }
 
-struct Checks{bad:Vec<String>}
+struct Checks{bad:Vec<String>, passed:usize}
 impl Checks{
-    fn ok(&mut self,c:bool,m:&str){if !c{self.bad.push(m.to_string());}}
+    fn ok(&mut self,c:bool,m:&str){if c{self.passed+=1;}else{self.bad.push(m.to_string());}}
     fn eq<S:PartialEq+std::fmt::Debug>(&mut self,a:S,b:S,m:&str){
-        if a!=b{self.bad.push(format!("{m}: got {a:?} expected {b:?}"));}
+        if a!=b{self.bad.push(format!("{m}: got {a:?} expected {b:?}"));}else{self.passed+=1;}
     }
 }
 
@@ -83,7 +86,7 @@ fn main(){
         None=>std::env::temp_dir().join("rllm_usb_inference"),
     };
     std::fs::create_dir_all(&dir).unwrap();
-    let mut t=Checks{bad:Vec::new()};
+    let mut t=Checks{bad:Vec::new(), passed:0};
 
     // ---------- capture A: constant | counter | flag | level | pad | crc16_modbus, a signed
     // reading, and a background poll stream on the same endpoint as the fan command.
@@ -315,6 +318,7 @@ fn main(){
     println!("REPORT {}",report_a.display());
     if t.bad.is_empty(){
         println!("ALL_CHECKS_PASSED");
+        check_report::publish_count("usb_inference", t.passed);
     } else {
         for m in &t.bad{println!("FAIL {m}");}
         std::process::exit(1);

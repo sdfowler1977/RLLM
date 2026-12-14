@@ -73,11 +73,42 @@
       "permission_modes": 27,
       "self_rebuild": 12,
       "rrsi_loop": 23,
-      "turn_runtime": 13
+      "turn_runtime": 13,
+      "parallel_mode": 0,
+      "agent_mode": 5,
+      "assets": 5,
+      "authoring": 7,
+      "binary_decode": 66,
+      "campaign_journal": 6,
+      "collection_process": 10,
+      "deep_assess": 7,
+      "evidence_gates": 8,
+      "exploration": 11,
+      "findings_chain": 9,
+      "finding_schema": 9,
+      "findings_rag": 5,
+      "intel": 14,
+      "interrupt_steer": 5,
+      "owned_driver": 2,
+      "program_graph": 37,
+      "progressive_skills": 6,
+      "rea_catalog_shadow": 13,
+      "rea_core_gate": 70,
+      "rea_diagnostics": 40,
+      "risk_guard": 13,
+      "samsung_wss_live": 4,
+      "spool_seal": 3,
+      "subsystem_tools": 56,
+      "tool_continuation": 8,
+      "traffic_map": 7,
+      "tuya_local": 95,
+      "update_cleanup": 23,
+      "usb_inference": 35,
+      "wstg_routing": 4
     },
-    "total_executed": 4517,
-    "groups_passed": 71,
-    "groups": 73,
+    "total_executed": 5100,
+    "groups_passed": 101,
+    "groups": 104,
     "unavailable": [
       {
         "name": "binary_flow",
@@ -92,7 +123,7 @@
         "recorded_as": 0
       }
     ],
-    "zero_count_disclosure": "binary_flow, history_migration are recorded as 0 because those groups produced no positive check count. A 0 is not a pass and not a harvested check total."
+    "zero_count_disclosure": "binary_flow, history_migration, parallel_mode are recorded as 0 because those groups produced no positive check count. A 0 is not a pass and not a harvested check total. parallel_mode exited 101 on this run because output/desktop/RLLM-Desktop.exe is missing, so it contributed no checks."
   },
   "selected_rust_cases": null,
   "selected_rust_runs": [],
@@ -5551,11 +5582,11 @@
   "live_service_endpoints_tested": false,
   "live_model_NAS_tested": false,
   "full_rust_suite": {
-    "cases": 513,
-    "passed": 513,
-    "isolated_application_cases": 55,
+    "cases": 466,
+    "passed": 466,
+    "isolated_application_cases": 0,
     "failures": [],
-    "binary_sha256": "b621eccf4208dd46279c1d1cef62a01501fa923767a3817f6113c8e53c03d0be"
+    "binary_sha256": "820de6cf7041c1524705eeb0de403cdb4fa40328db90fc5219c8645c17974233"
   },
   "selected_rust_filters": [
     "a2a::tests::",

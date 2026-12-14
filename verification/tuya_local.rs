@@ -8,12 +8,15 @@
 //! the JSON the client produced and answers with its own encrypted body.
 #![allow(dead_code, unused_imports, unused_variables, unused_mut)]
 extern crate self as rea_native;
-#[path = "../core/rea_native_stub.rs"]
-mod rea_native_stub;
+#[path = "../core/rea_cabi_stub.rs"]
+mod rea_cabi_stub;
 include!("../core/lib.rs");
 pub fn exchange(root: &std::path::Path, line: &str) -> String {
-    rea_native_stub::exchange(root, line)
+    rea_cabi_stub::exchange(root, line)
 }
+
+#[path = "twin/check_report.rs"]
+mod check_report;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -52,6 +55,7 @@ impl Report {
         if !self.failed.is_empty() {
             std::process::exit(1);
         }
+        check_report::publish_count(name, self.passed);
     }
 }
 

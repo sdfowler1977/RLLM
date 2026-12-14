@@ -26,10 +26,19 @@ for source in "${twins[@]}"; do
   # The runner prefers a built twin, so a failed compile must not leave the
   # previous binary in place to be mistaken for a pass of the new source.
   rm -f "$output/$name"
+  # These twins keep their checks behind the test attribute. A normal binary
+  # drops those functions, so the runner would execute an empty main. --test
+  # keeps the functions and runs them. The runner counts that result.
+  extra=()
+  case "$name" in
+    agent_mode|assets|authoring|campaign_journal|deep_assess|evidence_gates|finding_schema|findings_chain|findings_rag|intel|interrupt_steer|progressive_skills|risk_guard|spool_seal|traffic_map|wstg_routing)
+      extra=(--test)
+      ;;
+  esac
   LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
     "$CLIENT_RUST/bin/rustc" --edition=2021 --crate-name "$name" \
     --remap-path-prefix "$project_dir=RLLM" -C opt-level=2 -C codegen-units=1 \
-    -C linker-features=-lld "$source" -o "$output/$name"
+    -C linker-features=-lld "${extra[@]}" "$source" -o "$output/$name"
   printf 'twin: %s\n' "$output/$name"
 done
 

@@ -1967,6 +1967,36 @@ const HYPHEN_PAIRS: &[&str] = &[
     "release_numbering",
     "turn_runtime",
     "parallel_mode",
+    "agent_mode",
+    "assets",
+    "authoring",
+    "binary_decode",
+    "campaign_journal",
+    "collection_process",
+    "deep_assess",
+    "evidence_gates",
+    "exploration",
+    "findings_chain",
+    "finding_schema",
+    "findings_rag",
+    "intel",
+    "interrupt_steer",
+    "owned_driver",
+    "program_graph",
+    "progressive_skills",
+    "rea_catalog_shadow",
+    "rea_core_gate",
+    "rea_diagnostics",
+    "risk_guard",
+    "samsung_wss_live",
+    "spool_seal",
+    "subsystem_tools",
+    "tool_continuation",
+    "traffic_map",
+    "tuya_local",
+    "update_cleanup",
+    "usb_inference",
+    "wstg_routing",
 ];
 
 // The report file every runner group publishes.
@@ -2370,7 +2400,7 @@ const TOOL_PYTHON: &[ToolPython] = &[];
 
 // Both ceilings are the measured verification/ totals after every Python leg
 // that a native twin replaced was retired. Measured against the runner's own
-// inventory: 73 groups in GROUPS, and none of them with a verification/<name>.py
+// inventory: 104 groups in GROUPS, and none of them with a verification/<name>.py
 // left. The last two legs were retired to bloat/retired-python-legs/ as .leg
 // files, one wired group (history_migration) and one helper (live_web), so the
 // tree now carries 0 verification Python files and 0 verification Python lines

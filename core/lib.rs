@@ -1,4 +1,7 @@
 mod application;
+// campaign_model.rs is compiled both inside application::campaign and as a
+// root module of the campaign twin. This use puts the hash helper at the crate root for both.
+use application::harness_rules;
 mod release_update;
 #[cfg(target_os="android")]
 mod release_https;

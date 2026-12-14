@@ -1,11 +1,30 @@
 #![allow(dead_code, unused_imports, unused_variables, unused_mut)]
 extern crate self as rea_native;
-#[path = "../core/rea_native_stub.rs"]
-mod rea_native_stub;
+#[path = "../core/rea_cabi_stub.rs"]
+mod rea_cabi_stub;
 include!("../core/lib.rs");
 #[path = "../core/tls_client.rs"]
 mod tlsc;
-pub fn exchange(root: &std::path::Path, line: &str) -> String { rea_native_stub::exchange(root, line) }
+pub fn exchange(root: &std::path::Path, line: &str) -> String { rea_cabi_stub::exchange(root, line) }
+
+#[path = "twin/check_report.rs"]
+mod check_report;
+
+fn offline_checks() {
+    let raw = r#"{"event":"ed.installedApp.get","token":"super-secret-token"}"#;
+    let out = redact(raw);
+    assert!(out.contains("\"token\":\"<redacted len="), "{out}");
+    assert!(!out.contains("super-secret-token"), "{out}");
+    assert!(out.contains("ed.installedApp.get"), "{out}");
+    let plain = r#"{"event":"ms.channel.connect"}"#;
+    assert_eq!(redact(plain), plain);
+    check_report::publish("samsung_wss_live", &[
+        "a token field is replaced",
+        "the token value is not kept",
+        "the surrounding payload stays",
+        "a payload with no token is unchanged",
+    ]);
+}
 use std::io::{Read as _R, Write as _W};
 fn frame_text(c: &mut tlsc::Client) -> std::result::Result<String, String> {
     let mut h = [0u8; 2];
@@ -23,10 +42,13 @@ fn redact(s: &str) -> String {
     s.to_string()
 }
 fn main() {
-    
-    
-    let host = std::env::args().nth(1).unwrap_or("192.168.4.28".into());
-    let pem = std::fs::read(std::env::args().nth(2).expect("pem path")).expect("pem");
+    let pem_arg = std::env::args().nth(2);
+    let Some(pem_path) = pem_arg else {
+        offline_checks();
+        return;
+    };
+    let host = std::env::args().nth(1).unwrap_or_else(|| "192.168.4.28".into());
+    let pem = std::fs::read(pem_path).expect("pem");
     let addr = format!("{host}:8002");
     let s = std::net::TcpStream::connect(&addr).expect("tcp");
     match tlsc::Client::open_with_anchor(s, &host, &pem) { Ok(_) => println!("OPEN_WITH_ANCHOR=ok"), Err(e) => println!("OPEN_WITH_ANCHOR=err: {e}") }

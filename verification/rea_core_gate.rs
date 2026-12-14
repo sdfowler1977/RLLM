@@ -1,20 +1,23 @@
 //! The REA core gate and the REA subject families, exercised with no REA core linked.
 //!
-//! `headless.sh` and `tools/build-units.sh` link `core/rea_native_stub.rs` as the
+//! `headless.sh` and `tools/build-units.sh` link `core/rea_cabi_stub.rs` as the
 //! crate `rea_native` when REA_CORE names no REA tree. This fixture links that same
 //! stand-in, so every assertion here is what a build without the core reports: the
 //! REA capability is unavailable, no catalogue is invented in its place, and the
 //! route and offload behaviour that does not need the core still holds.
 #![allow(dead_code, unused_imports, unused_variables, unused_mut)]
 extern crate self as rea_native;
-#[path = "../core/rea_native_stub.rs"]
-mod rea_native_stub;
+#[path = "../core/rea_cabi_stub.rs"]
+mod rea_cabi_stub;
 include!("../core/lib.rs");
 
 /// The core entry point the application core calls, answering as the stand-in does.
 pub fn exchange(root: &std::path::Path, line: &str) -> String {
-    rea_native_stub::exchange(root, line)
+    rea_cabi_stub::exchange(root, line)
 }
+
+#[path = "twin/check_report.rs"]
+mod check_report;
 
 struct GateReport {
     passed: usize,
@@ -29,6 +32,7 @@ impl GateReport {
         println!("{name}: {} checks passed, {} failed", self.passed, self.failed.len());
         for line in &self.failed { println!("FAILED: {line}"); }
         assert!(self.failed.is_empty(), "{} check(s) failed", self.failed.len());
+        check_report::publish_count(name, self.passed);
     }
 }
 

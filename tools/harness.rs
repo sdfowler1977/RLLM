@@ -38,6 +38,11 @@ const GROUPS: &[&str] = &[
     "capture_lifecycle", "scene", "apk_alignment", "release_numbering", "audio_route", "state_sealing",
     "desktop_runtime", "turn_background", "permission_modes", "self_rebuild", "rrsi_loop",
     "turn_runtime", "parallel_mode",
+    "agent_mode", "assets", "authoring", "binary_decode", "campaign_journal", "collection_process",
+    "deep_assess", "evidence_gates", "exploration", "findings_chain", "finding_schema", "findings_rag",
+    "intel", "interrupt_steer", "owned_driver", "program_graph", "progressive_skills", "rea_catalog_shadow",
+    "rea_core_gate", "rea_diagnostics", "risk_guard", "samsung_wss_live", "spool_seal", "subsystem_tools",
+    "tool_continuation", "traffic_map", "tuya_local", "update_cleanup", "usb_inference", "wstg_routing",
 ];
 
 // Scripts under verification/ that are not runner groups. A file outside these
@@ -2496,6 +2501,46 @@ fn project_root() -> PathBuf {
     std::env::current_dir().unwrap_or(root)
 }
 
+// The rustc test runner prints one `test <name> ... ok` line per passing
+// test and one summary line. Both have to agree before the count is real.
+fn rustc_test_report(stdout: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let mut names = Vec::new();
+    let mut summary = None;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r').trim();
+        // The summary also begins with "test ", so it has to be taken
+        // before the per-test line. Otherwise the count never matches.
+        if let Some(rest) = line.strip_prefix("test result: ok. ") {
+            let mut parts = rest.split(';');
+            let passed = parts.next()?.split_whitespace().next()?.parse::<usize>().ok()?;
+            let failed = parts.next()?.trim().split_whitespace().next()?.parse::<usize>().ok()?;
+            summary = Some((passed, failed));
+        } else if let Some(rest) = line.strip_prefix("test ") {
+            if let Some(name) = rest.strip_suffix(" ... ok") {
+                if !name.is_empty() && !name.contains(' ') {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    let (passed, failed) = summary?;
+    if failed != 0 || passed == 0 || passed != names.len() {
+        return None;
+    }
+    let mut body = String::from("{\n  \"passed\": [");
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            body.push_str(", ");
+        }
+        body.push('"');
+        body.push_str(&json_escape(name));
+        body.push('"');
+    }
+    body.push_str("]\n}\n");
+    Some(body)
+}
+
 fn sweep_one(root: &Path, name: &'static str, opts: &SweepOpts, seconds: u64) -> SweepRow {
     let (source, language) = leg_source(root, name);
     let missing: Vec<Input> = required_inputs(root, &source, language)
@@ -2532,6 +2577,10 @@ fn sweep_one(root: &Path, name: &'static str, opts: &SweepOpts, seconds: u64) ->
     let (code, stdout, elapsed) = sweep_run(root, name, &arguments, seconds);
     let printed = name == "response_fields" || name == "chunk_fields";
     let fresh = file_is_fresh(&report, started_at);
+    // A twin built with --test runs its test functions and prints the
+    // rustc result line instead of writing the check file. Count that line
+    // only when every listed test passed and the names match the summary.
+    let test_report = if code == 0 && !printed && !fresh { rustc_test_report(&stdout) } else { None };
     let counted = if printed {
         if code == 0 {
             persist_printed_json(root, name, &stdout)
@@ -2540,6 +2589,8 @@ fn sweep_one(root: &Path, name: &'static str, opts: &SweepOpts, seconds: u64) ->
         }
     } else if fresh {
         executed_count_of(&read(&report)).map(|counted| counted.count).map_err(|err| err.to_string())
+    } else if let Some(body) = &test_report {
+        executed_count_of(body).map(|counted| counted.count).map_err(|err| err.to_string())
     } else {
         Err(format!("no fresh {}", group_report_file(name)))
     };
@@ -2553,7 +2604,7 @@ fn sweep_one(root: &Path, name: &'static str, opts: &SweepOpts, seconds: u64) ->
             Err(_) => None,
         }
     } else {
-        None
+        test_report
     };
     let checks = match &counted {
         Ok(count) => Some(*count),

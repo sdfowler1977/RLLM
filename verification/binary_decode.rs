@@ -458,6 +458,9 @@ impl Report {
     }
 }
 
+#[path = "twin/check_report.rs"]
+mod check_report;
+
 fn main() {
     let output = match std::env::args().nth(1) {
         Some(directory) => std::path::PathBuf::from(directory),
@@ -622,4 +625,6 @@ fn main() {
     if !report.failed.is_empty() {
         std::process::exit(1);
     }
+    let names: Vec<&str> = report.passed.iter().map(String::as_str).collect();
+    check_report::publish("binary_decode", &names);
 }

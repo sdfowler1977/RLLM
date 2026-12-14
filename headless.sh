@@ -18,7 +18,7 @@ else
   LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
     "$CLIENT_RUST/bin/rustc" --edition=2021 --crate-name rea_native --crate-type rlib \
     --remap-path-prefix "$project_dir=RLLM" -C opt-level=2 -C codegen-units=1 \
-    -C linker-features=-lld "$project_dir/core/rea_native_stub.rs" -o "$rea_rlib"
+    -C linker-features=-lld "$project_dir/core/rea_cabi_stub.rs" -o "$rea_rlib"
 fi
 LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
   "$CLIENT_RUST/bin/rustc" --edition=2021 --crate-name client --crate-type bin \

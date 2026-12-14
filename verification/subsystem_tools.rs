@@ -6,6 +6,9 @@ extern crate self as rea_native;
 include!("../core/lib.rs");
 
 /// A core that answers, so the hybrid catalogue can be read.
+#[path = "twin/check_report.rs"]
+mod check_report;
+
 pub fn exchange(_: &std::path::Path, line: &str) -> String {
     use rea_owned::{get, text};
     let request = parse(line).unwrap();
@@ -31,6 +34,7 @@ impl ToolReport {
         println!("{name}: {} checks passed, {} failed", self.passed, self.failed.len());
         for line in &self.failed { println!("FAILED: {line}"); }
         assert!(self.failed.is_empty(), "{} check(s) failed", self.failed.len());
+        check_report::publish_count(name, self.passed);
     }
 }
 

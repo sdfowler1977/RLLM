@@ -5,10 +5,7 @@
 //! caller converts stored state into typed entries and receives typed results.
 
 fn digest_bytes(bytes: &[u8]) -> String {
-    #[cfg(campaign_twin)]
-    { return crate::harness_rules::sha256(bytes); }
-    #[cfg(not(campaign_twin))]
-    { super::super::harness_rules::sha256(bytes) }
+    crate::harness_rules::sha256(bytes)
 }
 
 pub const MAX_ENTRIES: usize = 512;

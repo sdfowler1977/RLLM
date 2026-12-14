@@ -845,9 +845,15 @@ mod checks {
   let body=std::fs::read_to_string(restored.join("notes.txt")).expect("restored notes");
   assert_eq!(body,"snapshot-body");
   let pick=super::super::event(&obj(vec![("state",super::super::blank()),("action",s("project_import")),("inputs",obj(vec![])),("root",s(&root)),("defer_policy_commit",Bool(true))])).unwrap();
-  assert_eq!(text(get(&pick,"effect"),"kind"),"document_zip");
-  assert_eq!(get(get(&pick,"state"),"busy"),&Bool(true));
-  assert!(!text(get(&pick,"state"),"notice").contains("Created"));
+  if host_archive_chooser(){
+   assert_eq!(text(get(&pick,"effect"),"kind"),"document_zip");
+   assert_eq!(get(get(&pick,"state"),"busy"),&Bool(true));
+   assert!(!text(get(&pick,"state"),"notice").contains("Created"));
+  }else{
+   assert_eq!(get(&pick,"effect"),&Null);
+   assert!(text(get(&pick,"state"),"notice").contains("archive path"),"{}",text(get(&pick,"state"),"notice"));
+   assert_ne!(get(get(&pick,"state"),"busy"),&Bool(true));
+  }
   let unsaved=super::super::event(&obj(vec![("state",super::super::blank()),("action",s("project_save")),("inputs",obj(vec![])),("root",s(&root)),("defer_policy_commit",Bool(true))])).unwrap();
   assert_eq!(get(&unsaved,"effect"),&Null);
   let save_notice=text(get(&unsaved,"state"),"notice");

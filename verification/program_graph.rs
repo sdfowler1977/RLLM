@@ -6,6 +6,9 @@ pub fn exchange(_: &std::path::Path, _line: &str) -> String {
     String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}")
 }
 
+#[path = "twin/check_report.rs"]
+mod check_report;
+
 struct Pool {
     entries: Vec<Vec<u8>>,
     utf8: std::collections::BTreeMap<String, u16>,
@@ -1017,5 +1020,7 @@ fn main() {
         passed.len(),
         passed.join("; ")
     );
+    let names: Vec<&str> = passed.iter().map(String::as_str).collect();
+    check_report::publish("program_graph", &names);
 }
 

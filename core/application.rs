@@ -37,7 +37,7 @@ use super::workspace_command;
 pub(crate) use permissions::stands_down;
 #[path="answer_mode.rs"] mod answer_mode;
 #[path="phone_calendar.rs"] mod phone_calendar;
-#[path="harness_rules.rs"] mod harness_rules;
+#[path="harness_rules.rs"] pub(crate) mod harness_rules;
 #[path="operation.rs"] mod operation;
 #[path="tool_format.rs"] pub(crate) mod tool_format;
 #[path="reasoning_text.rs"] mod reasoning_text;
