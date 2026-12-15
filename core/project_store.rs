@@ -1,5 +1,5 @@
 #[path="transfer.rs"] mod transfer;
-#[path="spool_seal.rs"] mod spool_seal;
+#[path="spool_seal.rs"] pub(crate) mod spool_seal;
 // Recoverable binary project snapshots with source-bound asynchronous replies.
 use super::*;
 const PREFIX:&str="project_transfer:";

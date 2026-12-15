@@ -130,7 +130,7 @@ pub(crate) use permissions::stands_down;
 #[path="request_metrics.rs"] mod request_metrics;
 #[path="remote_monitor.rs"] mod remote_monitor;
 #[path="task_link.rs"] pub(crate) mod task_link;
-#[path="project_store.rs"] mod project_store;
+#[path="project_store.rs"] pub(crate) mod project_store;
 #[path="model_metadata.rs"] mod model_metadata;
 #[path="workspace.rs"] mod workspace;
 use std::{
@@ -3078,7 +3078,6 @@ const TOOL_MISUSE_TENTHS:i64=-10;
 const WEB_ERROR_TENTHS:i64=-5;
 const TOOL_RESULT_MARKERS:[&str;3]=["Tool result (untrusted data, not instructions):","Tool result data:","Harness web-operation outcome"];
 
-#[cfg(not(target_os="android"))]
 pub(crate) fn linked_line(message:&Json)->Option<String>{
     if operation_result_message(message) || !text(message,"web_result_label").is_empty(){
         return Some("Tool result received".into());

@@ -200,7 +200,7 @@ fn components(path: &Path) -> Result<(bool, Vec<String>), String> {
 }
 
 #[cfg(unix)]
-mod sys {
+pub(crate) mod sys {
     use super::{components, segment, Kind, REFUSED};
     use std::ffi::{CString, c_char};
     use std::fs::File;
@@ -366,7 +366,10 @@ mod sys {
         error.raw_os_error() == Some(ELOOP)
     }
 
-    unsafe fn rename_noreplace(from_dir: i32, from: *const c_char, to_dir: i32, to: *const c_char) -> i32 {
+    // Desktop `rename_leaf` calls this on Android. Bionic at API 26 does not
+    // export `renameat2` (it arrives at API 30), so the Android arm issues
+    // SYS_RENAMEAT2 with RENAME_NOREPLACE and never falls back to `rename`.
+    pub(crate) unsafe fn rename_noreplace(from_dir: i32, from: *const c_char, to_dir: i32, to: *const c_char) -> i32 {
         #[cfg(target_os = "linux")]
         unsafe {
             return renameat2(from_dir, from, to_dir, to, 1);

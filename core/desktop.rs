@@ -5162,12 +5162,23 @@ fn rename_leaf(src_dir: &std::fs::File, src: &[u8], dst_dir: &std::fs::File, dst
         use std::os::fd::AsRawFd;
         let src_c = std::ffi::CString::new(src).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path segment"))?;
         let dst_c = std::ffi::CString::new(dst).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path segment"))?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         let status = {
             unsafe extern "C" {
                 fn renameat2(oldfd: i32, old: *const std::ffi::c_char, newfd: i32, new: *const std::ffi::c_char, flags: u32) -> i32;
             }
             unsafe { renameat2(src_dir.as_raw_fd(), src_c.as_ptr(), dst_dir.as_raw_fd(), dst_c.as_ptr(), 1) }
+        };
+        // API 26 Bionic has no renameat2 symbol. The seal helper issues the
+        // syscall (flag 1) and stores the kernel errno for last_os_error.
+        #[cfg(target_os = "android")]
+        let status = unsafe {
+            application::project_store::spool_seal::sys::rename_noreplace(
+                src_dir.as_raw_fd(),
+                src_c.as_ptr(),
+                dst_dir.as_raw_fd(),
+                dst_c.as_ptr(),
+            )
         };
         #[cfg(target_os = "macos")]
         let status = {
@@ -8450,6 +8461,17 @@ mod window;
 mod window;
 #[cfg(windows)]
 mod secure;
+// lib.rs already declares these for the Android staticlib. include! brings
+// that declaration into this crate, so a second one is only valid off Android.
+#[cfg(not(target_os = "android"))]
 mod tls_client;
+#[cfg(not(target_os = "android"))]
 mod release_https;
+// The staticlib is not linked with rea_native and keeps these modules off
+// Android, dispatching rea to rea_owned. This binary links rea_native, so the
+// harness call stays on the in-process gateway.
+#[cfg(target_os = "android")]
+mod rea_tool;
+#[cfg(target_os = "android")]
+mod rea_route;
 mod desktop_update;
