@@ -133,6 +133,210 @@ fn original_name(name: &str) -> String {
 fn io(e: std::io::Error) -> String {
     e.to_string()
 }
+
+fn lock_note(message: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let bytes = message.as_bytes();
+        let count = bytes.len().min(900);
+        let mut buffer = [0u8; 901];
+        buffer[..count].copy_from_slice(&bytes[..count]);
+        let priority = if message.contains("failed") || message.contains("would block") { 6 } else { 4 };
+        unsafe extern "C" {
+            fn __android_log_write(priority: i32, tag: *const u8, text: *const u8) -> i32;
+        }
+        unsafe { __android_log_write(priority, b"RLLM\0".as_ptr(), buffer.as_ptr()); }
+    }
+    #[cfg(not(target_os = "android"))]
+    { let _ = message; }
+}
+
+fn lock_failure(path: &Path, error: &std::fs::TryLockError) -> String {
+    let detail = match error {
+        std::fs::TryLockError::WouldBlock => "file lock would block".to_owned(),
+        std::fs::TryLockError::Error(cause) => match cause.raw_os_error() {
+            Some(code) => format!("{cause} (os error {code})"),
+            None => format!("{cause} ({:?})", cause.kind()),
+        },
+    };
+    // Only a real non-blocking refusal is another check. Permission, unsupported
+    // locking, and I/O failures keep their own cause.
+    if matches!(error, std::fs::TryLockError::WouldBlock) {
+        format!("Another update check is in progress: {detail} ({})", path.display())
+    } else {
+        format!("Update lock failed at {}: {detail}", path.display())
+    }
+}
+
+fn locking_unsupported(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(38 | 95))
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
+        let pid = pid as i32;
+        if pid <= 0 { return false; }
+        if unsafe { kill(pid, 0) } == 0 { return true; }
+        return std::io::Error::last_os_error().raw_os_error() == Some(1);
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        if pid == 0 { return false; }
+        let handle = unsafe { OpenProcess(0x1000, 0, pid) };
+        if handle == 0 { return std::io::Error::last_os_error().raw_os_error() == Some(5); }
+        unsafe { CloseHandle(handle); }
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = pid; true }
+}
+
+// Guards currently reserving or holding update.lock in this process.
+// A WouldBlock with none of them is a descriptor leaked past Drop, not a live check.
+fn held_locks() -> &'static std::sync::atomic::AtomicU32 {
+    static HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    &HELD
+}
+
+#[cfg(unix)]
+fn reclaim_same_process(path: &Path, own: i32) -> usize {
+    let Ok(entries) = fs::read_dir("/proc/self/fd") else { return 0 };
+    let wanted = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut fds = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(number) = entry.file_name().to_string_lossy().parse::<i32>() else { continue };
+        if number == own { continue; }
+        let Ok(linked) = fs::read_link(entry.path()) else { continue };
+        let same = linked == path || linked == wanted || fs::canonicalize(&linked).ok().as_ref() == Some(&wanted);
+        if same { fds.push(number); }
+    }
+    unsafe extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
+    let mut released = 0usize;
+    for fd in fds {
+        // LOCK_UN releases this open-file description even when a duplicate remains.
+        if unsafe { flock(fd, 8) } == 0 { released += 1; }
+    }
+    released
+}
+
+pub struct UpdateLock {
+    path: PathBuf,
+    file: Option<fs::File>,
+    held: bool,
+}
+impl UpdateLock {
+    fn release(&mut self) {
+        let Some(file) = self.file.take() else { return };
+        if self.held {
+            self.held = false;
+            let _ = file.unlock();
+            held_locks().fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            lock_note(&format!("Update lock released {}", self.path.display()));
+        }
+    }
+    /// Drop the exclusive lock for the duration of a network transfer.
+    pub fn pause(&mut self) { self.release(); }
+    pub fn resume(&mut self) -> Result<()> {
+        if self.file.is_some() { return Ok(()); }
+        let (file, held) = acquire_lock(&self.path)?;
+        self.file = Some(file);
+        self.held = held;
+        Ok(())
+    }
+}
+impl Drop for UpdateLock {
+    fn drop(&mut self) { self.release(); }
+}
+
+fn acquire_lock(path: &Path) -> Result<(fs::File, bool)> {
+    let file = match fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            let message = format!("Update lock open: {} ({error})", path.display());
+            lock_note(&message);
+            return Err(message);
+        }
+    };
+    // Count this attempt before try_lock so a peer does not treat the winner as a leak.
+    held_locks().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    match file.try_lock() {
+        Ok(()) => {
+            lock_note(&format!("Update lock acquired {}", path.display()));
+            Ok((file, true))
+        }
+        Err(ref error) => {
+            held_locks().fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if let std::fs::TryLockError::Error(cause) = error {
+                if locking_unsupported(cause) {
+                    let message = format!("Update lock unavailable at {}: {cause}; check continues", path.display());
+                    lock_note(&message);
+                    return Ok((file, false));
+                }
+            }
+            let message = lock_failure(path, error);
+            lock_note(&message);
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                if matches!(error, std::fs::TryLockError::WouldBlock) && held_locks().load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    let released = reclaim_same_process(path, file.as_raw_fd());
+                    if released > 0 {
+                        lock_note(&format!(
+                            "Update lock released {released} same-process holder(s) at {} after file lock would block",
+                            path.display()
+                        ));
+                        held_locks().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        match file.try_lock() {
+                            Ok(()) => {
+                                lock_note(&format!("Update lock acquired {}", path.display()));
+                                return Ok((file, true));
+                            }
+                            Err(again) => {
+                                held_locks().fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                let message = lock_failure(path, &again);
+                                lock_note(&message);
+                                return Err(message);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(message)
+        }
+    }
+}
+
+fn without_lock<T>(lock: &mut UpdateLock, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    lock.pause();
+    let outcome = body();
+    if let Err(error) = lock.resume() {
+        lock_note(&format!("Update lock resume failed: {error}"));
+        if outcome.is_ok() { return Err(error); }
+    }
+    outcome
+}
+
+fn partial_path(directory: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TICK: AtomicU64 = AtomicU64::new(0);
+    let tick = TICK.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    directory.join(format!("download.{}.{nanos}.{tick}.part", std::process::id()))
+}
+
+fn stale_partial(name: &str) -> bool {
+    if matches!(name, "download.part" | "record.part") { return true; }
+    let Some(rest) = name.strip_prefix("download.").and_then(|s| s.strip_suffix(".part")) else { return false };
+    let Some((pid, _)) = rest.split_once('.') else { return false };
+    let Ok(pid) = pid.parse::<u32>() else { return false };
+    !process_alive(pid)
+}
 fn hash_file(path: &Path, size: u64) -> Result<String> {
     let mut file = fs::File::open(path).map_err(io)?;
     if file.metadata().map_err(io)?.len() != size {
@@ -157,18 +361,15 @@ pub struct Cache<'a> {
     pub version: u64,
 }
 impl Cache<'_> {
-    pub fn lock(&self) -> Result<fs::File> {
-        fs::create_dir_all(self.directory).map_err(io)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.directory.join("update.lock"))
-            .map_err(io)?;
-        lock.try_lock()
-            .map_err(|_| "Another update check is in progress".to_string())?;
-        Ok(lock)
+    pub fn lock(&self) -> Result<UpdateLock> {
+        if let Err(error) = fs::create_dir_all(self.directory) {
+            let message = format!("Update lock directory: {} ({error})", self.directory.display());
+            lock_note(&message);
+            return Err(message);
+        }
+        let path = self.directory.join("update.lock");
+        let (file, held) = acquire_lock(&path)?;
+        Ok(UpdateLock { path, file: Some(file), held })
     }
     fn record(&self) -> PathBuf {
         self.directory.join("ready.json")
@@ -238,7 +439,7 @@ impl Cache<'_> {
                         _ => false,
                     }
             });
-            if owned || matches!(name, "download.part" | "record.part") {
+            if owned || stale_partial(name) {
                 fs::remove_file(entry.path()).map_err(io)?;
             }
         }
@@ -246,9 +447,10 @@ impl Cache<'_> {
     }
     pub fn stage(
         &self,
+        lock: &mut UpdateLock,
         download: impl FnMut(&str, u64, &mut dyn Write) -> Result<()>,
     ) -> Result<String> {
-        self.stage_with_downloads(download, None)
+        self.stage_with_downloads(lock, download, None)
     }
     fn obsolete_downloads(&self, directory: &Path, assets: &[Release]) -> Result<()> {
         let (older, current_or_newer): (Vec<_>, Vec<_>) = assets.iter()
@@ -283,10 +485,15 @@ impl Cache<'_> {
         Ok(())
     }
     pub fn stage_with_downloads(
-        &self, mut download: impl FnMut(&str, u64, &mut dyn Write) -> Result<()>, downloads: Option<&Path>,
+        &self, lock: &mut UpdateLock, mut download: impl FnMut(&str, u64, &mut dyn Write) -> Result<()>, downloads: Option<&Path>,
     ) -> Result<String> {
-        let mut feed = Vec::new();
-        download(FEED, META_LIMIT, &mut feed)?;
+        // The feed and the asset are transferred with the lock released. A stalled
+        // read must not leave every later check reporting that one is still running.
+        let feed = without_lock(lock, || {
+            let mut feed = Vec::new();
+            download(FEED, META_LIMIT, &mut feed)?;
+            Ok(feed)
+        })?;
         let assets = releases(&feed)?;
         let cleanup = downloads.filter(|d| d.is_dir()).and_then(|dir| self.obsolete_downloads(dir, &assets).err());
         let message = |status: &str| match &cleanup {
@@ -312,20 +519,25 @@ impl Cache<'_> {
         {
             return Ok(message("Update ready for next opening"));
         }
-        let partial = self.directory.join("download.part");
-        let mut output = fs::File::create(&partial).map_err(io)?;
-        download(
-            &format!("{PREFIX}{}/{}", asset.tag, asset.name),
-            asset.size,
-            &mut output,
-        )?;
-        output.sync_all().map_err(io)?;
-        drop(output);
-        if hash_file(&partial, asset.size)? != asset.digest {
+        let partial = partial_path(self.directory);
+        let url = format!("{PREFIX}{}/{}", asset.tag, asset.name);
+        let size = asset.size;
+        let fetched = without_lock(lock, || {
+            let mut output = fs::File::create(&partial).map_err(io)?;
+            download(&url, size, &mut output)?;
+            output.sync_all().map_err(io)?;
+            Ok(())
+        });
+        if let Err(error) = fetched {
+            let _ = fs::remove_file(&partial);
+            return Err(error);
+        }
+        if hash_file(&partial, size)? != asset.digest {
+            let _ = fs::remove_file(&partial);
             return Err("Downloaded update failed SHA-256 verification".into());
         }
         let path = self.payload(&asset);
-        fs::rename(partial, path).map_err(io)?;
+        fs::rename(&partial, path).map_err(io)?;
         let record = self.directory.join("record.part");
         fs::write(&record, asset.json().string()).map_err(io)?;
         fs::rename(record, self.record()).map_err(io)?;
@@ -336,6 +548,17 @@ impl Cache<'_> {
 
 #[cfg(target_os = "android")]
 pub fn android(request: &Json) -> Result<Json> {
+    match android_check(request) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            lock_note(&format!("Update: {error}"));
+            Err(error)
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_check(request: &Json) -> Result<Json> {
     let dir = Path::new(request.get("directory")?.text()?);
     let version = request
         .get("version")?
@@ -349,7 +572,7 @@ pub fn android(request: &Json) -> Result<Json> {
         floor: "",
         version,
     };
-    let _lock = cache.lock()?;
+    let mut held = cache.lock()?;
     match request.get("action")?.text()? {
         "clean" => { cache.clean()?; Ok(Json::Null) }
         "ready" => Ok(match cache.ready()? {
@@ -361,7 +584,9 @@ pub fn android(request: &Json) -> Result<Json> {
                 let _ = fs::remove_file(dir.join("offered"));
             }
             let downloads = request.get("downloads").ok().and_then(|v| v.text().ok()).map(Path::new);
-            Ok(super::s(&cache.stage_with_downloads(crate::release_https::download, downloads)?))
+            let status = cache.stage_with_downloads(&mut held, crate::release_https::download, downloads)?;
+            lock_note(&format!("Update status: {status}"));
+            Ok(super::s(&status))
         }
         "accepted" => {
             if let Some((_, asset)) = cache.ready()? {

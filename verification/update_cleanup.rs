@@ -26,11 +26,11 @@ fn main() {
     ] {
         let directory = root.join(os);
         let c = Cache { directory: &directory, os, arch: "x86_64", floor: "", version: 99 };
-        let _lock = c.lock().unwrap();
-        let stage = |name: &str, stamp: &str, payload: &[u8]| {
+        let mut held = c.lock().unwrap();
+        let mut stage = |name: &str, stamp: &str, payload: &[u8]| {
             let digest = rea_owned::digest(payload);
             let feed = format!(r#"[{{"draft":false,"prerelease":false,"tag_name":"RLLM__{prefix}__{stamp}","assets":[{{"name":"{name}","size":{},"digest":"sha256:{digest}"}}]}}]"#, payload.len());
-            c.stage(|url, _, sink| sink.write_all(if url == FEED { feed.as_bytes() } else { payload }).map_err(|e| e.to_string())).unwrap();
+            c.stage(&mut held, |url, _, sink| sink.write_all(if url == FEED { feed.as_bytes() } else { payload }).map_err(|e| e.to_string())).unwrap();
             c.ready().unwrap().unwrap()
         };
         let user_file = directory.join(first);
@@ -41,6 +41,7 @@ fn main() {
         assert!(old.is_file(), "installation was only offered");
         checks += 1;
         let (next, next_release) = stage(second, "2026-12-02__00-00-00Z", b"second payload");
+        drop(stage);
         assert!(!old.exists() && next.is_file());
         checks += 1;
         c.accepted(&next_release).unwrap();
@@ -56,7 +57,7 @@ fn main() {
         fs::write(downloads.join(&duplicate), b"first payload").unwrap();
         fs::write(downloads.join(first), b"other payload").unwrap();
         let feed = format!(r#"[{{"draft":false,"prerelease":false,"tag_name":"{}","assets":[{{"name":"{}","size":{},"digest":"sha256:{}"}}]}}]"#,old_release.tag,first,old_release.size,old_release.digest);
-        installed.stage_with_downloads(|url,_,sink| {
+        installed.stage_with_downloads(&mut held, |url,_,sink| {
             assert_eq!(url, FEED);
             checks += 1;
             sink.write_all(feed.as_bytes()).map_err(|e| e.to_string())

@@ -74,7 +74,13 @@ fn background() {
     std::thread::spawn(|| {
         let dir = directory();
         let c = cache(&dir);
-        let Ok(_lock) = c.lock() else { return };
+        let mut held = match c.lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                report(&dir, &format!("Update check: {error}"));
+                return;
+            }
+        };
         if !ENABLED.load(Ordering::Acquire) {
             return;
         }
@@ -83,7 +89,7 @@ fn background() {
             return;
         }
         report(&dir, "Checking for updates…");
-        match c.stage_with_downloads(release_https::download, downloads().as_deref()) {
+        match c.stage_with_downloads(&mut held, release_https::download, downloads().as_deref()) {
             Ok(status) => report(&dir, &status),
             Err(e) => report(&dir, &format!("Update check: {e}")),
         }
@@ -93,24 +99,30 @@ pub fn opening(enabled: bool) {
     let dir = directory();
     if dir.is_dir() {
         let c = cache(&dir);
-        if let Ok(_lock) = c.lock() {
-            if let Err(e) = c.clean() { report(&dir, &format!("Update cleanup: {e}")); }
+        match c.lock() {
+            Ok(_held) => {
+                if let Err(e) = c.clean() { report(&dir, &format!("Update cleanup: {e}")); }
+            }
+            Err(e) => report(&dir, &format!("Update cleanup: {e}")),
         }
     }
     if !enabled { return; }
     ENABLED.store(true, Ordering::Release);
     let c = cache(&dir);
-    if let Ok(_lock) = c.lock() {
-        match c.ready() {
-            Ok(Some((file, asset))) => {
-                if let Err(e) = install(&c, &file, &asset) {
-                    report(&dir, &format!("Update installation: {e}"));
-                    return;
+    match c.lock() {
+        Ok(_held) => {
+            match c.ready() {
+                Ok(Some((file, asset))) => {
+                    if let Err(e) = install(&c, &file, &asset) {
+                        report(&dir, &format!("Update installation: {e}"));
+                        return;
+                    }
                 }
+                Err(e) => report(&dir, &e),
+                Ok(None) => {}
             }
-            Err(e) => report(&dir, &e),
-            Ok(None) => {}
         }
+        Err(e) => report(&dir, &format!("Update check: {e}")),
     }
     background();
 }

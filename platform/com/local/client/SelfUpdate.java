@@ -6,6 +6,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import android.util.Log;
 import java.io.File;
 import java.io.FileInputStream;
 import java.util.concurrent.ExecutorService;
@@ -40,8 +41,12 @@ final class SelfUpdate {
     }
     private void check(boolean opening){
         try{
+            if(opening) Log.i("RLLM","Update opening check enabled="+enabled);
             if(opening && new File(activity.getNoBackupFilesDir(),"release-updates").isDirectory())request("clean","");
-            if(!enabled)return;
+            if(!enabled){
+                if(opening) Log.i("RLLM","Update: automatic updates are off");
+                return;
+            }
             Object staged=opening?request("ready",""):null;
             if(staged instanceof String && enabled){
                 File apk=new File((String)staged);
@@ -68,8 +73,15 @@ final class SelfUpdate {
                 request("accepted",apk.getName().substring(0,64));
                 status("Update submitted to Android.");return;
             }
-            if(enabled)status(String.valueOf(request(opening?"stage":"enable","")));
-        }catch(Exception error){status("Update: "+error.getMessage());}
+            if(enabled){
+                String value=String.valueOf(request(opening?"stage":"enable",""));
+                Log.i("RLLM","Update status: "+value);
+                status(value);
+            }
+        }catch(Exception error){
+            Log.e("RLLM","Update: "+String.valueOf(error.getMessage()),error);
+            status("Update: "+error.getMessage());
+        }
     }
     void resumed(){
         if(waitingForSource){waitingForSource=false;if(enabled && activity.getPackageManager().canRequestPackageInstalls())worker.execute(()->check(true));}

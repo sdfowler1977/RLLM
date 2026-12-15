@@ -1,32 +1,108 @@
-# GAP-4 parity
+# Update check lock
 
-Two items were missing and are built as advisory behavior. The fold still succeeds, the scope write still returns, and neither path opens a dialog or a pending review. The installed phone package was left unchanged: both changes are in-process library behavior.
+## What the installed phone did first
 
-Host execution used `rustc 1.100.1` on the real module sources. `core/adb_client.rs` was compiled with `rustc --test`. `core/assets.rs`, `core/cold_digest.rs`, and `core/deep_assess.rs` were compiled the same way through a temporary driver because `core/console.rs` imports Unix filesystem APIs and does not link on this Windows host. After rebase, `rustc --target aarch64-unknown-linux-gnu --test --emit=metadata core/console.rs` stops in `core/activity_chain.rs` (eight `E0308` borrow errors). That file arrived on origin/main in `80bd405`. None of the eight errors are in this lane's files.
+The hang sentence was not on the device. Cold start of the installed lab package `com.local.client.lab` (version code 2026121501, version name 0.1-lab.2026121501, lastUpdateTime 2026-12-14 22:28:47, minSdk 26, targetSdk 35) finished the check:
 
-| V# | Verdict | RLLM file + symbol | Commit or owner-rule reason | Test log |
-| --- | --- | --- | --- | --- |
-| V1 | PRESENT | `core/campaign.rs` `execute` action `add_intents` | Already on origin/main. An open direction with the same normalized summary and the same parent is refused locally. An unverified journal skips the check. The intent record has no asset list; the parent is the share key. | Not re-executed here. The refusal tests live in `core/campaign.rs` (`repeat_direction_tests`). |
-| V2 | BUILT | `core/assets.rs` `execute` action `add_scope`; `core/adb_client.rs` `platform_endpoints` | `f2d72899ac70dd0dec806dc179a686cad0dab5e2` Advisory only. A configured device-debugging endpoint is left out of scope. Other entries in the same call are stored. A poisoned endpoint book returns nothing, so the write proceeds. A bare host is still a target. | `a_recorded_endpoint_is_listed_until_it_is_released` ok; `an_empty_host_or_a_zero_port_is_not_recorded` ok; `a_configured_debugging_endpoint_is_an_advisory_and_is_not_stored` ok; `an_unlisted_endpoint_keeps_the_ordinary_scope_check` ok. Pending stays null and the dialog stays empty. |
-| V3 | EXCLUDED | No profile lister added | Credential trio. Secret profile fields stay closed. | Not built. |
-| V4 | PRESENT | `core/traffic_map.rs` `surface_params` | Already on origin/main. Valid names are kept from a partial query or form body. | Not re-executed here. The function is on origin/main. The module tests do not call it. |
-| V5 | PRESENT | `core/traffic_map.rs` `decode_body` / `inflate_raw`; `core/png_inflate.rs` `decode_raw_bounded` | Already on origin/main. Identity comparison accepts a headerless deflate body. | Not re-executed here. The decode path is on origin/main. |
-| V6 | PRESENT | `core/repeat_watch.rs` `observe` | Already on origin/main. Signature is the inner tool name plus canonical JSON arguments. Repeat and failure streaks default to 3. The row is advisory and does not pause or prompt. | Not re-executed here. Tests `three_identical_calls_with_the_same_response_log_one_advisory`, `a_changed_response_or_argument_resets_the_repeat_streak`, and `three_failures_log_a_failure_advisory_under_the_inner_server_tool_name` live in `core/repeat_watch.rs`. |
-| V7 | EXCLUDED | `core/generation_controls.rs` `extra_body` already merges a non-secret object for the responses protocol | Owner rule: no model-profile registry, credential basis. Existing code was left in place. | Not extended. |
-| V8 | EXCLUDED | None | Infra and no-sandbox. Filesystem isolation policy was not built. | Not built. |
-| V9 | BUILT | `core/cold_digest.rs` `output_cap` / `fold`; `core/cold_digest_model.rs` `plan_for_cap` | `e3453ca9be4f0da971a7c1d33d3491e5c0049f8e` The journal already refused a digest body past 240 bytes. A smaller compaction-connection output cap now tightens the summary and sets `advisory`. A larger cap stays inside that journal limit. A missing or unreadable cap keeps the journal limit and does not refuse the fold. `ask` and `pending` stay false. | `a_tighter_summary_cap_shortens_the_body_and_a_wider_cap_keeps_it` ok; `a_profile_output_cap_shortens_the_fold_and_marks_it` ok; `an_unreadable_cap_keeps_the_journal_limit` ok; `a_wider_output_cap_stays_inside_the_journal_body_limit` ok; `fold_cold_nodes_and_expand_restores_one` ok. |
-| V10 | EXCLUDED | None | Gate. There is no target-approval layer to skip. | Not built. |
-| V11 | PRESENT | `core/risk_guard_model.rs` `target_supplied_execution_signal` | Already on origin/main. Four advisory signal ids: `target_supplied_loader`, `startup_hook`, `install_from_target`, `command_helper`. `core/risk_guard.rs` `gate` returns Ok. | Not re-executed here. The signals are logged and do not ask or deny. |
-| V12 | EXCLUDED | None | Gate. There is no target-approval lifecycle. | Not built. |
-| V13 | EXCLUDED | None | Gate and UI. | Not built. |
-| V14 | MISSING-N/A | None | No notification queue with severity labels. | Not built. |
-| V15 | MISSING-N/A | None | Same basis as V14. No quiet burst limiter. | Not built. |
-| V16 | EXCLUDED | None | Infra. Worker memory for a container runtime. | Not built. |
-| V17 | EXCLUDED | None | Infra. In-flight container removal. | Not built. |
-| V18 | EXCLUDED | None | Infra. Chart tests. | Not built. |
-| V19 | EXCLUDED | None | Infra. Root isolation self-test and key directory. | Not built. |
-| V20 | EXCLUDED | None | UI. No web panel. | Not built. |
-| V21 | EXCLUDED | None | UI. No findings panel of that kind. | Not built. |
-| V22 | EXCLUDED | None | Infra and UI. No task-archive stream. | Not built. |
-| V23 | EXCLUDED | None | No planner progress store. `core/work_trace.rs` is a live run book. `core/resource_plan.rs` is page resource planning. | Not built. |
-| V24 | EXCLUDED | None | Info. Dependency bumps are not parity. | Not built. |
+```text
+12-14 23:42:35.978 23180 23296 I RLLM    : Update opening check enabled=true
+12-14 23:42:35.979 23180 23296 I RLLM    : Update lock acquired
+12-14 23:42:35.980 23180 23296 I RLLM    : Update lock acquired
+12-14 23:42:35.980 23180 23296 I RLLM    : Update lock acquired
+12-14 23:42:39.351 23180 23296 I RLLM    : Update status: Up to date
+```
+
+That build logs the acquire and does not log a release. The check still reached "Up to date". No log line was "Another update check is in progress".
+
+## Root cause
+
+`Cache::lock` turned every `try_lock` failure into the one sentence "Another update check is in progress". A permission error, a missing lock primitive, and a real conflict all looked like a stuck check, and the underlying error was discarded.
+
+The same exclusive lock was held across the release feed and the asset download. A slow or stalled read kept the lock until the read finished or timed out. The 2026121501 process held it for the whole download (23:54:00.016 acquire, 23:54:30.379 status). A second check in that window failed the lock and could only report the collapsed sentence.
+
+Closing the guard does not unlock a duplicated descriptor, so a leaked fd in the same process keeps the lock after the guard is gone. The desktop background check returned without writing a status when the lock failed, which left the placeholder "Checking for updates…". The Unix launcher blocked on `File::lock` for the whole download.
+
+## Surfaced error
+
+The phone runs did not hit a lock failure, so there is no device line that is only the old sentence. The installed 2026121502 build logs the path on acquire and release. A real conflict now reads `Another update check is in progress: file lock would block (<path>)`. Any other lock error reads `Update lock failed at <path>: <detail>` and includes the OS error. An unsupported flock is logged and the check continues.
+
+Device buffer after that build was installed (`adb logcat -d -s RLLM:I`):
+
+```text
+12-15 00:00:20.044   696   842 I RLLM    : Update opening check enabled=true
+12-15 00:00:20.046   696   842 I RLLM    : Update lock acquired /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:00:20.047   696   842 I RLLM    : Update lock released /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:00:20.047   696   842 I RLLM    : Update lock acquired /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:00:20.047   696   842 I RLLM    : Update lock released /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:00:20.048   696   842 I RLLM    : Update lock acquired /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:00:20.048   696   842 I RLLM    : Update lock released /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:00:23.226   696   842 I RLLM    : Update lock acquired /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:00:23.234   696   842 I RLLM    : Update status: Up to date
+12-15 00:00:23.234   696   842 I RLLM    : Update lock released /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:00:23.234   696   842 I RLLM    : Update status: Up to date
+```
+
+The gap from 00:00:20.048 to 00:00:23.226 is the feed read with the lock released. "Up to date" is the check result after 2026121502 was already installed. It is not the self-update.
+
+## Fix
+
+The lock is paused for the feed and for the asset write into a unique partial (`download.<pid>.<nanos>.<tick>.part`), then taken again for the hash, rename, and record. Same-process leaked descriptors are unlocked with `LOCK_UN` only when this process has no live guard. Other processes are not stolen. Desktop and launcher lock failures are written out instead of dropped or blocked across the download. Signing was not changed. Package signer SHA-256 is `ba3d016eb002221f6305378f9efe9b7dd9531a525bad8044cedd2cf63a3dbbd5`.
+
+## Phone self-update
+
+`REQUEST_INSTALL_PACKAGES` for `com.local.client.lab` was set to allow so the app's own installer session could be committed. The update was not installed with `adb install`.
+
+First opening of 2026121501 after the lab release existed downloaded it:
+
+```text
+12-14 23:54:00.015 25480 25528 I RLLM    : Update opening check enabled=true
+12-14 23:54:00.016 25480 25528 I RLLM    : Update lock acquired
+12-14 23:54:00.016 25480 25528 I RLLM    : Update lock acquired
+12-14 23:54:00.017 25480 25528 I RLLM    : Update lock acquired
+12-14 23:54:30.379 25480 25528 I RLLM    : Update status: Update ready for next opening
+```
+
+Next opening submitted the app's installer:
+
+```text
+12-14 23:54:33.428 26108 26153 I RLLM    : Update opening check enabled=true
+12-14 23:54:33.428 26108 26153 I RLLM    : Update lock acquired
+12-14 23:54:33.429 26108 26153 I RLLM    : Update lock acquired
+12-14 23:54:33.515  1854  2520 I PackageInstaller: getting through the check
+12-14 23:54:33.515  1854  2520 I PackageInstaller: UserManager.DISALLOW_NON_MARKET_APP_BY_KNOX : false
+12-14 23:54:33.558  1854  3348 I PackageInstallerSession: START COMMIT SESSION: id{1721845152}
+12-14 23:54:33.559 26108 26153 I RLLM    : Update lock acquired
+```
+
+Play Protect held session 1721845152 until Scan app reported the package safe and Install was tapped. The session then completed:
+
+```text
+12-14 23:59:48.597  1854  2106 D PackageInstallerSession: Marking session 1721845152 as applied
+12-14 23:59:48.599  1854  2296 I PackageInstallerSession: result of session: 1{1721845152}, Session installed
+versionCode=2026121502 minSdk=26 targetSdk=35
+versionName=0.1-lab.2026121502
+lastUpdateTime=2026-12-14 23:59:48
+```
+
+The release used by that update is tag `RLLM__Android-Lab__2026-12-15__04-53-08Z`, asset `RLLM-Lab-2026121502.apk`, 14121030 bytes, digest `sha256:c3cb758f6ee5b49b6a05ef3e941a5a6b55376742c31d08f59a14b3e0d7211126`.
+
+## Installer self-update
+
+Host is Windows on ARM64. The desktop binary was compiled with floor `2026-12-01__00-00-00Z` so the published Windows stamp `2026-12-13__17-39-57Z` is newer. Data directory was a temporary `LOCALAPPDATA`. The user's Downloads entries were unchanged (`RLLM-full-2026-11-18T05-46-12Z.zip` and `RLLM-Lab-2026121303.apk` before and after).
+
+Stdio `{"action":"toggle_auto_updates","inputs":null}` on pid 25236:
+
+```text
+2026-12-15T00:08:11 STATUS alive=True text=Checking for updates… files=download.25236.1797311288274161300.0.part=125501656,status=23,update.lock=0
+2026-12-15T00:08:15 STATUS alive=True text=Update ready for next opening files=2a026c9ccc8236e809d8bde0de3e57d37421e31a509abdff2e7b267a08585533-RLLM-Setup.exe=125501656,ready.json=171,status=29,update.lock=0
+```
+
+`ready.json`:
+
+```json
+{"digest":"2a026c9ccc8236e809d8bde0de3e57d37421e31a509abdff2e7b267a08585533","name":"RLLM-Setup.exe","size":125501656,"tag":"RLLM__Windows-Desktop__2026-12-13__17-39-57Z"}
+```
+
+SHA-256 of the staged file is `2a026c9ccc8236e809d8bde0de3e57d37421e31a509abdff2e7b267a08585533`, the same as the published asset.
+
+The next opening (pid 30904) started that file. The setup process was pid 30520, path ending in `release-updates\2a026c9ccc8236e809d8bde0de3e57d37421e31a509abdff2e7b267a08585533-RLLM-Setup.exe`. Its window was class `#32770`, title `RLLM Setup`. The confirm dialog was closed without installing, so this PC's installed copy was not replaced. The desktop process exited 0. `offered` is the same digest. The Unix launcher was changed to `try_lock` and to drop the lock during download; this host cannot run that Unix program.

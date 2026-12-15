@@ -471,17 +471,23 @@ fn update() -> i32 {
     };
     let directory = app_dir();
     fs::create_dir_all(&directory).unwrap_or_else(|error| fail(error.to_string()));
-    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(directory.join("update.lock")).unwrap_or_else(|error| fail(error.to_string()));
-    lock.lock().unwrap_or_else(|error| fail(error.to_string()));
+    let lock_path = directory.join("update.lock");
+    let mut lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(&lock_path).unwrap_or_else(|error| fail(format!("Update lock open: {error} ({})", lock_path.display())));
+    if let Err(error) = lock.try_lock() {
+        fail(format!("Update lock failed at {}: {error}", lock_path.display()));
+    }
     let stamp = format!("{tag} {digest}\n");
     if fs::read(harness_path()).is_ok_and(|bytes| hex_digest(&sha256(&bytes)).eq_ignore_ascii_case(digest)) {
         if fs::read_to_string(stamp_path()).ok().as_deref() != Some(stamp.as_str()) {
             write_install_file(&stamp_path(), stamp.as_bytes(), InstallFile::Version).unwrap_or_else(|error| fail(error));
         }
+        let _ = lock.unlock();
         println!("RLLM is already up to date ({tag}).");
         return 0;
     }
+    // A stalled download must not keep this process holding the lock.
+    let _ = lock.unlock();
     println!("Downloading {wanted} from {tag} ...");
     let response = match https_get(&download) {
         Some(response) if response.status == 200 => response,
@@ -491,8 +497,12 @@ fn update() -> i32 {
     if !hex_digest(&sha256(&response.body)).eq_ignore_ascii_case(digest) {
         fail("downloaded build does not match the published digest".into());
     }
+    if let Err(error) = lock.try_lock() {
+        fail(format!("Update lock failed at {}: {error}", lock_path.display()));
+    }
     write_install_file(&harness_path(), &response.body, InstallFile::Desktop).unwrap_or_else(|error| fail(error));
     write_install_file(&stamp_path(), stamp.as_bytes(), InstallFile::Version).unwrap_or_else(|error| fail(error));
+    let _ = lock.unlock();
     println!("RLLM updated to {tag}.");
     0
 }
