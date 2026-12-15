@@ -35,7 +35,10 @@ if not defined CLIENT_NDK set "CLIENT_NDK=%project_dir%\tooling\windows\android-
 if not defined CLIENT_SIGNING_DIR set "CLIENT_SIGNING_DIR=%project_dir%\private"
 set "PATH=%CLIENT_JDK%\bin;%PATH%"
 set "JAVA_HOME=%CLIENT_JDK%"
-set "tools=%project_dir%\output\windows-tools"
+rem Each run links its helper tools in its own temp directory. Two rustc
+rem processes writing one output\windows-tools\alignment.exe race the linker
+rem (LNK1104) and the loser deletes that exe, so the other run cannot use it.
+set "tools=%PKG_TMP%\tools"
 
 call :fingerprint "%PKG_TMP%\rllm-build-inputs-before.txt"
 if not exist "%tools%" mkdir "%tools%"
@@ -106,6 +109,13 @@ if %CLIENT_VERSION_CODE% LEQ %baseline% (
   echo Version code %CLIENT_VERSION_CODE% is not above the release floor %baseline% of package %variant_package%; a release must carry a higher code.
   goto :refused
 )
+rem Held until this run advances the floor. A higher code waits for it, so
+rem the shared record is not asked to move downward while both are in flight.
+if not exist "%project_dir%\output" mkdir "%project_dir%\output"
+set "inflight_dir=%project_dir%\output\inflight-%variant_package%-%CLIENT_VERSION_CODE%"
+if not exist "%inflight_dir%" mkdir "%inflight_dir%"
+set "inflight=%inflight_dir%\run-%RANDOM%%RANDOM%"
+>"%inflight%" echo inflight
 
 if not defined RLLM_ANDROID_OUT set "RLLM_ANDROID_OUT=%project_dir%\output"
 set "out=%RLLM_ANDROID_OUT%\android-%CLIENT_VARIANT%-%CLIENT_VERSION_CODE%"
@@ -298,7 +308,9 @@ findstr /x /c:"Signer #1 certificate SHA-256 digest: %expected_certificate%" "%o
 )
 "%CLIENT_TOOLS%\zipalign.exe" -c -P 16 4 "%out%\RLLM.apk"
 if errorlevel 1 goto :failed
-"%tools%\apk.exe" --advance-baseline %CLIENT_VERSION_CODE% --root "%project_dir%" --package "%variant_package%"
+rem One advance at a time. Concurrent writers share one temp file and can
+rem replace the publication record with a stale floor or fail the rename.
+call :advance_baseline
 if errorlevel 1 (
   echo The release floor of package %variant_package% could not be advanced to %CLIENT_VERSION_CODE%.
   goto :refused
@@ -320,7 +332,44 @@ endlocal & exit /b 1
 call :cleanup_pkg_tmp
 endlocal & exit /b 2
 
+:advance_baseline
+set /a "baseline_wait=0"
+:advance_wait_lower
+set "lower_inflight="
+for /d %%d in ("%project_dir%\output\inflight-%variant_package%-*") do call :note_lower_inflight "%%~d"
+if not defined lower_inflight goto :advance_baseline_lock
+set /a "baseline_wait+=1"
+if !baseline_wait! GEQ 21600 exit /b 1
+ping -n 2 127.0.0.1 >nul
+goto :advance_wait_lower
+:advance_baseline_lock
+set "baseline_lock=%project_dir%\output\release-baseline.lockdir"
+set /a "baseline_wait=0"
+:advance_baseline_spin
+mkdir "%baseline_lock%" 2>nul
+if not errorlevel 1 goto :advance_baseline_held
+set /a "baseline_wait+=1"
+if !baseline_wait! GEQ 600 exit /b 1
+ping -n 2 127.0.0.1 >nul
+goto :advance_baseline_spin
+:advance_baseline_held
+"%tools%\apk.exe" --advance-baseline %CLIENT_VERSION_CODE% --root "%project_dir%" --package "%variant_package%"
+set "adv_rc=!errorlevel!"
+rd /s /q "%baseline_lock%" >nul 2>&1
+exit /b !adv_rc!
+
+:note_lower_inflight
+set "got=%~nx1"
+set "gotcode=!got:inflight-%variant_package%-=!"
+if "!gotcode!"=="!got!" exit /b 0
+echo(!gotcode!| findstr /r /x "[0-9][0-9]*" >nul || exit /b 0
+if !gotcode! GEQ %CLIENT_VERSION_CODE% exit /b 0
+if exist "%~1\*" set "lower_inflight=1"
+exit /b 0
+
 :cleanup_pkg_tmp
+if defined inflight del /q "%inflight%" >nul 2>&1
+if defined inflight_dir rd "%inflight_dir%" >nul 2>&1
 if not defined PKG_TMP exit /b 0
 rd /s /q "%PKG_TMP%" >nul 2>&1
 exit /b 0
