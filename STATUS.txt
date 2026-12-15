@@ -1,2 +1,1 @@
-DONE f2d72899ac70dd0dec806dc179a686cad0dab5e2 e3453ca9be4f0da971a7c1d33d3491e5c0049f8e
-Post-rebase Linux metadata typecheck of core/console.rs stops in core/activity_chain.rs (80bd405, eight E0308 borrow errors). That file is outside this lane. Host tests of the two built features passed after rebase.
+DONE 921b56c7bc6b91cf2b83d006661045d84ed3d079

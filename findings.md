@@ -106,3 +106,21 @@ Stdio `{"action":"toggle_auto_updates","inputs":null}` on pid 25236:
 SHA-256 of the staged file is `2a026c9ccc8236e809d8bde0de3e57d37421e31a509abdff2e7b267a08585533`, the same as the published asset.
 
 The next opening (pid 30904) started that file. The setup process was pid 30520, path ending in `release-updates\2a026c9ccc8236e809d8bde0de3e57d37421e31a509abdff2e7b267a08585533-RLLM-Setup.exe`. Its window was class `#32770`, title `RLLM Setup`. The confirm dialog was closed without installing, so this PC's installed copy was not replaced. The desktop process exited 0. `offered` is the same digest. The Unix launcher was changed to `try_lock` and to drop the lock during download; this host cannot run that Unix program.
+
+## Retest after rebase
+
+The updater sources are unchanged from the build that is installed. After rebase onto current `origin/main`, a fresh cold start of the installed package still finishes the check. versionCode stays 2026121502, lastUpdateTime 2026-12-14 23:59:48.
+
+```text
+12-15 00:14:20.392  5897  5947 I RLLM    : Update opening check enabled=true
+12-15 00:14:20.392  5897  5947 I RLLM    : Update lock acquired /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:14:20.393  5897  5947 I RLLM    : Update lock released /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:14:20.393  5897  5947 I RLLM    : Update lock acquired /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:14:20.393  5897  5947 I RLLM    : Update lock released /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:14:20.393  5897  5947 I RLLM    : Update lock acquired /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:14:20.393  5897  5947 I RLLM    : Update lock released /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:14:23.518  5897  5947 I RLLM    : Update lock acquired /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:14:23.526  5897  5947 I RLLM    : Update status: Up to date
+12-15 00:14:23.526  5897  5947 I RLLM    : Update lock released /data/user/0/com.local.client.lab/no_backup/release-updates/update.lock
+12-15 00:14:23.526  5897  5947 I RLLM    : Update status: Up to date
+```
