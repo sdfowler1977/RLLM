@@ -1,1 +1,1 @@
-DONE 288f3a8ae44704f20d87b4a9e9d68a210b55cbba already present
+DONE 80bd405056c795bc93928af0ac456c5995cb507b 89c110c40979f22e11835317138bebcf455c649f 7fa351326cd383b28e56bb595ce5558f250f75d5 66d396ab7c0e12150e066c3d41525b8ef9b88074 | PARTIAL no interval dialer for intake sources; the feed marker is local only | REFUSED none | BLOCKED none
