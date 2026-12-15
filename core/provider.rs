@@ -620,6 +620,7 @@ pub fn normalized(p: &Json) -> Result<Json> {
     hosted_search::validate(&out)?;
     if out.get("oauth_enabled")==Ok(&Bool(true)){application::oauth::validate_profile(&out)?;}else{authorization(&out)?;}
     application::generation::validate(&out)?;
+    application::generation::extra_body(&out)?;
     Ok(out)
 }
 /// Per-field fill-defaults normalizer for migration: fills every field the
@@ -695,6 +696,7 @@ pub(super) fn normalize_ondevice(protocol: &str, p: &Json, model: String) -> Res
         fields.insert("streams".into(),Num(count.to_string()));
     }
     application::generation::validate(&out)?;
+    application::generation::extra_body(&out)?;
     Ok(out)
 }
 pub(super) fn normalize_aicore(p: &Json) -> Result<Json> {

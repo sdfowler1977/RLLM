@@ -97,7 +97,22 @@ pub(super) fn validate(args: &Json) -> Result<()> {
             &["action", "host", "path"]
         }
         "export" => &["action"],
-        "import" => {
+        "surface_params" => {
+            let input = required_text(args, "input")?;
+            if input.len() > 64 * 1024 {
+                return Err("Parameter input is limited to 65536 bytes".into());
+            }
+            &["action", "input"]
+        }
+        "compare_identity" => {
+            for key in ["left", "right"] {
+                let value = required_text(args, key)?;
+                if value.len() > 2 * 1024 * 1024 {
+                    return Err("Each compared body is limited to 2 MiB of hex".into());
+                }
+            }
+            &["action", "left", "right", "left_encoding", "right_encoding"]
+        }        "import" => {
             let document = required_text(args, "document")?;
             if document.is_empty() {
                 return Err("Import document is empty".into());
@@ -105,7 +120,7 @@ pub(super) fn validate(args: &Json) -> Result<()> {
             model::import_json(&document)?;
             &["action", "document"]
         }
-        _ => return Err("Choose ingest, label, link, list, search, query, export or import for the session map".into()),
+        _ => return Err("Choose ingest, label, link, list, search, query, export, import, surface_params or compare_identity for the session map".into()),
     };
     if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err("Unexpected session map arguments".into());
@@ -222,6 +237,114 @@ fn filter_endpoints(map: &model::Map, host: &str, path: &str) -> Result<Vec<mode
     Ok(rows)
 }
 
+/// Parameter names carried by a recorded request target, query, or form body.
+/// A URL or path uses the part after `?`. Each `&`-separated or `;`-separated
+/// pair contributes the text before its first `=`, or the whole pair when it
+/// has no `=`. A pair whose name is empty, or holds a character that cannot be
+/// part of a name (whitespace, quotes, brackets, control bytes), is skipped,
+/// and the other valid names are kept. A cut-off final pair still yields its
+/// name when the name itself is complete. Percent escapes are kept as written.
+fn surface_params(input: &str) -> Vec<String> {
+    let mut body = input.trim();
+    if let Some((_, query)) = body.split_once('?') {
+        body = query;
+    }
+    if let Some((query, _)) = body.split_once('#') {
+        body = query;
+    }
+    let mut names: Vec<String> = Vec::new();
+    for pair in body.split(['&', ';']) {
+        let name = pair.split_once('=').map(|(name, _)| name).unwrap_or(pair).trim();
+        if name.is_empty() || name.len() > 256 {
+            continue;
+        }
+        let valid = name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%' | b'[' | b']' | b':' | b'+')
+        });
+        if !valid {
+            continue;
+        }
+        if !names.iter().any(|have| have == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+struct DecodedBody {
+    bytes: Vec<u8>,
+    coding: &'static str,
+}
+
+fn hex_bytes(value: &str) -> Result<Vec<u8>> {
+    let value = value.trim();
+    if value.len() % 2 != 0 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("A compared body must be an even-length hex string".into());
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (pair[1] as char).to_digit(16).unwrap_or(0) as u8;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+const IDENTITY_LIMIT: usize = 8 * 1024 * 1024;
+
+fn inflate_raw(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut work = 128 * 1024 * 1024usize;
+    png_inflate::decode_raw_bounded(bytes, IDENTITY_LIMIT, &mut work)
+        .map(|(out, _)| out)
+        .map_err(|e| format!("Raw deflate body did not decode: {e}"))
+}
+
+fn zlib_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 2
+        && bytes[0] & 0x0f == 8
+        && ((bytes[0] as usize) << 8 | bytes[1] as usize) % 31 == 0
+        && bytes[1] & 0x20 == 0
+}
+
+/// Decode one recorded body for an identity comparison. The encoding may be
+/// named (`identity`, `gzip`, `deflate`, `raw-deflate`); otherwise it is read
+/// from the bytes. HTTP `deflate` is a zlib stream, but some servers send a
+/// headerless raw deflate stream, so `deflate` tries zlib first and then raw.
+fn decode_body(hex: &str, encoding: &str) -> Result<DecodedBody> {
+    let bytes = hex_bytes(hex)?;
+    let encoding = encoding.trim().to_ascii_lowercase();
+    match encoding.as_str() {
+        "identity" => Ok(DecodedBody { bytes, coding: "identity" }),
+        "gzip" | "x-gzip" => http_content_coding::decode(&bytes, true, IDENTITY_LIMIT)
+            .map(|bytes| DecodedBody { bytes, coding: "gzip" }),
+        "raw-deflate" => inflate_raw(&bytes).map(|bytes| DecodedBody { bytes, coding: "raw-deflate" }),
+        "deflate" => {
+            if zlib_header(&bytes) {
+                if let Ok(out) = inflate_raw(&bytes[2..]) {
+                    return Ok(DecodedBody { bytes: out, coding: "deflate" });
+                }
+            }
+            inflate_raw(&bytes).map(|bytes| DecodedBody { bytes, coding: "raw-deflate" })
+        }
+        "" => {
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                return http_content_coding::decode(&bytes, true, IDENTITY_LIMIT)
+                    .map(|bytes| DecodedBody { bytes, coding: "gzip" });
+            }
+            if zlib_header(&bytes) {
+                if let Ok(out) = inflate_raw(&bytes[2..]) {
+                    return Ok(DecodedBody { bytes: out, coding: "deflate" });
+                }
+            }
+            if let Ok(out) = inflate_raw(&bytes) {
+                return Ok(DecodedBody { bytes: out, coding: "raw-deflate" });
+            }
+            Ok(DecodedBody { bytes, coding: "identity" })
+        }
+        other => Err(format!("Unknown body encoding {other}; use identity, gzip, deflate or raw-deflate")),
+    }
+}
 pub(super) fn execute(st: &mut Json, args: &Json, origin: bool) -> Result<String> {
     validate(args)?;
     harness_rules::check(st, TOOL, args, origin)?;
@@ -276,7 +399,26 @@ pub(super) fn execute(st: &mut Json, args: &Json, origin: bool) -> Result<String
             let row = map.exchanges.iter().find(|item| item.id == id).cloned();
             Ok(obj(vec![("id", s(&id)), ("exchange", row.as_ref().map(exchange_json).unwrap_or(Null))]).string())
         }
-        "import" => {
+        "surface_params" => {
+            let names = surface_params(&required_text(args, "input")?);
+            Ok(obj(vec![
+                ("parameters", Arr(names.iter().map(|name| s(name)).collect())),
+                ("count", Num(names.len().to_string())),
+            ])
+            .string())
+        }
+        "compare_identity" => {
+            let left = decode_body(&required_text(args, "left")?, &optional_text(args, "left_encoding"))?;
+            let right = decode_body(&required_text(args, "right")?, &optional_text(args, "right_encoding"))?;
+            Ok(obj(vec![
+                ("identical", Bool(left.bytes == right.bytes)),
+                ("left_coding", s(left.coding)),
+                ("right_coding", s(right.coding)),
+                ("left_bytes", Num(left.bytes.len().to_string())),
+                ("right_bytes", Num(right.bytes.len().to_string())),
+            ])
+            .string())
+        }        "import" => {
             let map = model::import_json(&required_text(args, "document")?)?;
             store(st, &map)?;
             Ok(model::export_json(&map))

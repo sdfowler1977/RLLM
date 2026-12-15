@@ -138,3 +138,82 @@ mod tests {
         assert_eq!(get(&request("local", "qwen3:8b", "off"), "think"), &Bool(false));
     }
 }
+
+/// Extra request fields a connection adds to every Responses-format request.
+/// The value is a JSON object, stored as an object or as its JSON text, of at
+/// most 4096 bytes. Fields the request builder controls are refused so the
+/// extra fields cannot replace the model, input, tools, stream, storage, or
+/// cache settings. An empty value adds nothing. Other API formats ignore it.
+const EXTRA_BODY_LIMIT: usize = 4096;
+const EXTRA_BODY_RESERVED: &[&str] = &[
+    "model", "input", "messages", "stream", "store", "prompt_cache_key", "tools", "tool_choice",
+    "instructions", "max_output_tokens", "include",
+];
+
+pub fn extra_body(p: &Json) -> Result<Option<Json>> {
+    let raw = get(p, "extra_body");
+    let value = match raw {
+        Null => return Ok(None),
+        Str(text) if text.trim().is_empty() => return Ok(None),
+        Str(text) => {
+            if text.len() > EXTRA_BODY_LIMIT {
+                return Err(format!("Extra request fields must be at most {EXTRA_BODY_LIMIT} bytes"));
+            }
+            parse(text.trim()).map_err(|_| "Extra request fields must be a JSON object".to_string())?
+        }
+        other => other.clone(),
+    };
+    let Obj(fields) = &value else {
+        return Err("Extra request fields must be a JSON object".into());
+    };
+    if value.string().len() > EXTRA_BODY_LIMIT {
+        return Err(format!("Extra request fields must be at most {EXTRA_BODY_LIMIT} bytes"));
+    }
+    for key in fields.keys() {
+        if EXTRA_BODY_RESERVED.contains(&key.as_str()) {
+            return Err(format!("Extra request fields cannot set {key}, which this connection controls"));
+        }
+    }
+    Ok(Some(value))
+}
+
+/// Merge the connection's extra request fields into a Responses-format body.
+pub fn apply_extra_body(body: &mut Json, p: &Json, protocol: &str) -> Result<()> {
+    if protocol != "responses" {
+        return Ok(());
+    }
+    let Some(extra) = extra_body(p)? else { return Ok(()) };
+    if let (Obj(target), Obj(fields)) = (&mut *body, &extra) {
+        for (key, value) in fields {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod extra_body_tests {
+    use super::*;
+
+    #[test]
+    fn extra_fields_merge_only_into_responses_requests() {
+        let p = obj(vec![("extra_body", s("{\"metadata\":{\"team\":\"lab\"},\"temperature\":0}"))]);
+        let mut body = obj(vec![("model", s("m")), ("input", Arr(vec![]))]);
+        apply_extra_body(&mut body, &p, "responses").unwrap();
+        assert_eq!(text(get(&body, "metadata"), "team"), "lab");
+        let mut chat = obj(vec![("model", s("m"))]);
+        apply_extra_body(&mut chat, &p, "chat").unwrap();
+        assert!(get(&chat, "metadata") == &Null);
+    }
+
+    #[test]
+    fn controlled_fields_non_objects_and_oversized_values_are_refused() {
+        let controlled = obj(vec![("extra_body", s("{\"store\":true}"))]);
+        assert!(extra_body(&controlled).unwrap_err().contains("store"));
+        let array = obj(vec![("extra_body", s("[1]"))]);
+        assert!(extra_body(&array).is_err());
+        let big = format!("{{\"a\":\"{}\"}}", "x".repeat(4100));
+        assert!(extra_body(&obj(vec![("extra_body", s(&big))])).is_err());
+        assert!(extra_body(&obj(vec![])).unwrap().is_none());
+    }
+}

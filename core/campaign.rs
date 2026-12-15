@@ -541,7 +541,46 @@ pub(super) fn execute(st: &mut Json, args: &Json, model: bool) -> Result<String>
                     }
                 }
             }
-            if entries.is_empty() {
+            // A direction that repeats an open direction is not recorded again.
+            // Two directions match when their summaries agree after trimming,
+            // lowercasing, and collapsing whitespace, and either neither names a
+            // parent or both name the same parent. Only open directions count: a
+            // direction that already has recorded facts is explored, so the same
+            // summary may be planned again. A journal whose chain does not verify
+            // is not trusted for this check, so the write proceeds as before.
+            if integrity.verified() {
+                let normalize = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+                let nodes = campaign.nodes();
+                let mut planned: Vec<(String, Option<String>)> = Vec::new();
+                for draft in &drafts {
+                    let key = normalize(&draft.summary);
+                    let same = |summary: &str, parent: &Option<String>| {
+                        normalize(summary) == key
+                            && match (parent, &draft.parent) {
+                                (None, None) => true,
+                                (Some(a), Some(b)) => a == b,
+                                _ => false,
+                            }
+                    };
+                    let existing = campaign.intents.iter().find(|intent| {
+                        let open = nodes.iter().any(|node| node.id == intent.id && node.status == model::NodeStatus::Open);
+                        open && same(&intent.summary, &intent.parent)
+                    });
+                    if let Some(intent) = existing {
+                        return Err(format!(
+                            "Direction '{}' repeats the open direction {} already in this campaign; nothing was recorded",
+                            draft.summary, intent.id
+                        ));
+                    }
+                    if planned.iter().any(|(summary, parent)| same(summary, parent)) {
+                        return Err(format!(
+                            "Direction '{}' is listed twice in this request; nothing was recorded",
+                            draft.summary
+                        ));
+                    }
+                    planned.push((draft.summary.clone(), draft.parent.clone()));
+                }
+            }            if entries.is_empty() {
                 let name = if get(args, "name") == &Null { "Campaign".to_string() } else { text_field(args, "name", MAX_NAME)? };
                 append(st, Payload::Opened { name })?;
             } else if get(args, "name") != &Null {
@@ -775,3 +814,57 @@ mod yolo_tests {
     }
 }
 
+
+#[cfg(test)]
+mod repeat_direction_tests {
+    use super::*;
+
+    fn add(st: &mut Json, rows: Vec<Json>) -> Result<String> {
+        execute(st, &obj(vec![("action", s("add_intents")), ("intents", Arr(rows))]), false)
+    }
+
+    #[test]
+    fn a_direction_that_repeats_an_open_direction_is_not_recorded_again() {
+        let mut st = obj(vec![]);
+        let first = add(&mut st, vec![obj(vec![("summary", s("Map the entry points"))])]).unwrap();
+        let id = text(&array(&parse(&first).unwrap(), "added")[0], "id").to_string();
+        let error = add(&mut st, vec![obj(vec![("summary", s("  map   the ENTRY points "))])]).unwrap_err();
+        assert!(error.contains("repeats the open direction"), "{error}");
+        let overview = execute(&mut st, &obj(vec![("action", s("overview"))]), false).unwrap();
+        assert!(overview.contains("\"intents\":1"), "{overview}");
+    }
+
+    #[test]
+    fn the_same_summary_under_a_different_parent_is_a_different_direction() {
+        let mut st = obj(vec![]);
+        let first = add(&mut st, vec![obj(vec![("summary", s("Map the entry points"))])]).unwrap();
+        let id = text(&array(&parse(&first).unwrap(), "added")[0], "id").to_string();
+        add(&mut st, vec![obj(vec![("summary", s("Map the entry points")), ("parent", s(&id))])]).unwrap();
+        let overview = execute(&mut st, &obj(vec![("action", s("overview"))]), false).unwrap();
+        assert!(overview.contains("\"intents\":2"), "{overview}");
+    }
+
+    #[test]
+    fn a_direction_listed_twice_in_one_request_records_nothing() {
+        let mut st = obj(vec![]);
+        let error = add(&mut st, vec![
+            obj(vec![("summary", s("Read the ledger"))]),
+            obj(vec![("summary", s("read the ledger"))]),
+        ])
+        .unwrap_err();
+        assert!(error.contains("listed twice"), "{error}");
+        assert!(journal(&st).is_empty());
+    }
+
+    #[test]
+    fn an_explored_direction_may_be_planned_again() {
+        let mut st = obj(vec![]);
+        let first = add(&mut st, vec![obj(vec![("summary", s("Map the entry points"))])]).unwrap();
+        let id = text(&array(&parse(&first).unwrap(), "added")[0], "id").to_string();
+        execute(&mut st, &obj(vec![("action", s("record_facts")), ("facts", Arr(vec![obj(vec![("text", s("Two forms")), ("node", s(&id))])]))]), false).unwrap();
+        let first = add(&mut st, vec![obj(vec![("summary", s("Map the entry points"))])]).unwrap();
+        let id = text(&array(&parse(&first).unwrap(), "added")[0], "id").to_string();
+        let overview = execute(&mut st, &obj(vec![("action", s("overview"))]), false).unwrap();
+        assert!(overview.contains("\"intents\":2"), "{overview}");
+    }
+}

@@ -44,6 +44,7 @@ use super::workspace_command;
 #[path="connection_transfer.rs"] pub(super) mod connection_transfer;
 #[path="approval_rules.rs"] mod approval_rules;
 #[path="risk_guard.rs"] mod risk_guard;
+#[path="repeat_watch.rs"] mod repeat_watch;
 #[path="permissions.rs"] mod permissions;
 pub(crate) use permissions::stands_down;
 #[path="answer_mode.rs"] mod answer_mode;
@@ -2000,6 +2001,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         super::hosted_search::bound_body(&body)?;
         hosted_budget(&p,&body,crate::generation::content_bytes(&messages)?)?;
     }
+    generation::apply_extra_body(&mut body,&p,&protocol)?;
     let body_snapshot=body.clone();
     let buffered_phone_reply = phone_app && boolean(get(st, "answer_turn"), "buffered_phone_reply");
     let streaming=!buffered_phone_reply && !boolean(st,"consult_plain") && !boolean(st,"parallel_lane") && !hosted && !evidence_only && !improvement::evaluating(st) && ["local","chat","messages","content"].contains(&protocol.as_str()) && get(&p,"stream")!=&Bool(false) && text(&p,"stream")!="false";
@@ -2728,6 +2730,7 @@ fn completed_tool_with_source(st:&mut Json,output:&str,index:Option<usize>,sourc
     let capped = tool_bound::cap_text(&spilled);
     let output = capped.as_str();
     inquiry::generic_result(st,output);
+    repeat_watch::observe_active(st, output, false);
     if let Some(effect)=delegation::verification_failure_result(st,output)?{return Ok(effect);}
     if let Some(effect)=match index{None=>harness::task_tool_result(st,output)?,Some(index)=>harness::task_tool_result_at(st,output,Some(index))?} {return Ok(effect);}
     if boolean(st, "agent_running") {
@@ -3023,6 +3026,8 @@ fn synchronous_result(st:&mut Json,mut next:Json,tool:&str,result:Result<String>
   Ok(output)=>output,
   Err(reason)=>{
    if !model{return Err(reason);}
+   let failed_args=get(get(st, "pending"), "args").clone();
+   repeat_watch::observe(st, tool, &failed_args, &reason, true);
    let owner=st.clone();put(st,"pending",Null);put(st,"dialog",Null);put(st,"agent_pending",Bool(false));put(st,"agent_running",Bool(true));put(st,"active_tool",Null);put(st,"steps",Num((steps+1).to_string()));
    if !array(st,"delegation_stack").is_empty(){return delegation::failure(st,&reason).map(|e|e.unwrap_or(Null));}
    return operation_failure_followup(st,&owner,tool,&reason,"failed");
@@ -3030,6 +3035,7 @@ fn synchronous_result(st:&mut Json,mut next:Json,tool:&str,result:Result<String>
  };
  let pending = get(st, "pending").clone();
  put(&mut next,"agent_running",Bool(model));put(&mut next,"agent_pending",Bool(false));put(&mut next,"steps",Num((steps+1).to_string()));put(&mut next,"pending",Null);put(&mut next,"dialog",Null);*st=next;
+ repeat_watch::observe(st, tool, get(&pending, "args"), &output, false);
  if interrupt_steer::take_resume(st) { put(st, "agent_running", Bool(true)); }
  if model && matches!(tool, "device_shell_connect" | "device_phone") {
      if let Some(effect) = phone_app_followup(st, &pending, &output)? { return Ok(effect); }
@@ -7009,6 +7015,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect=synchronous_result(&mut st,next,&active_tool,output,steps)?;
                     return Ok(());
                 }
+                put(&mut st,"active_tool_args",get(&pending,"args").clone());
                 effect = pending;
                 if active_tool == "device_phone" && direct_session {
                     put(&mut effect, "android_ui", Bool(true));
@@ -7039,6 +7046,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     put(&mut st,"phone_revision",revision);
                 }
                 put(&mut st,"active_tool",s(&active_tool));
+                
                 let agent = boolean(&st, "agent_pending");
                 put(&mut st, "agent_running", Bool(agent));
                 put(&mut st, "steps", Num((steps + 1).to_string()));

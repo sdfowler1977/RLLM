@@ -224,6 +224,55 @@ fn ioc_signal(blob: &str, iocs: &[String]) -> Option<Signal> {
     None
 }
 
+/// Command shapes that load or run code the target supplied, change how a
+/// language starts, install from the target, or redirect a helper command.
+/// Each match is one advisory signal in the verdict log. It labels the call
+/// and never refuses it.
+fn target_supplied_execution_signal(blob: &str) -> Option<Signal> {
+    const LOADERS: &[&str] = &[
+        "pickle.load", "pickle.loads", "joblib.load", "dill.load", "dill.loads", "torch.load",
+        "yaml.unsafeloader", "yaml.unsafe_load", "yaml.load(", "marshal.load",
+    ];
+    const STARTUP: &[&str] = &["sitecustomize", "usercustomize", "pythonpath=", "node_options=", "bash_env="];
+    const HELPERS: &[&str] = &["credential_process", "proxycommand", "kubeconfig=", "alias."];
+    for marker in LOADERS {
+        if blob.contains(marker) {
+            return Some(Signal {
+                id: "target_supplied_loader",
+                confidence: 0.74,
+                detail: format!("loads a serialized object through '{marker}'"),
+            });
+        }
+    }
+    for marker in STARTUP {
+        if blob.contains(marker) {
+            return Some(Signal {
+                id: "startup_hook",
+                confidence: 0.66,
+                detail: format!("changes interpreter startup through '{marker}'"),
+            });
+        }
+    }
+    let install = (blob.contains("pip install") || blob.contains("pip3 install") || blob.contains("npm install") || blob.contains("npm ci"))
+        && (blob.contains("git+") || blob.contains("--index-url") || blob.contains("--extra-index-url") || blob.contains("--registry") || blob.contains("./") || blob.contains(" -e "));
+    if install {
+        return Some(Signal {
+            id: "install_from_target",
+            confidence: 0.62,
+            detail: "installs packages from a local path, a repository, or a chosen index".into(),
+        });
+    }
+    for marker in HELPERS {
+        if blob.contains(marker) {
+            return Some(Signal {
+                id: "command_helper",
+                confidence: 0.6,
+                detail: format!("routes a command through a helper setting '{marker}'"),
+            });
+        }
+    }
+    None
+}
 pub fn collect_signals(call: &CallView, workspace_root: &str, iocs: &[String]) -> Vec<Signal> {
     let blob = call.blob();
     let mut signals = Vec::new();
@@ -243,6 +292,9 @@ pub fn collect_signals(call: &CallView, workspace_root: &str, iocs: &[String]) -
         signals.push(s);
     }
     if let Some(s) = ioc_signal(&blob, iocs) {
+        signals.push(s);
+    }
+    if let Some(s) = target_supplied_execution_signal(&blob) {
         signals.push(s);
     }
     signals
