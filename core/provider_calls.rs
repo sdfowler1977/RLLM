@@ -102,7 +102,10 @@ fn proposals(protocol: &str, body: &Json) -> Result<Vec<Json>> {
 
 pub(super) fn declare(body:&mut Json,protocol:&str,tools:&[String])->Result<()> {
     if tools.is_empty(){return Ok(());}
-    if tools.len()>64{return Err("Too many declared workspace operations".into());}
+    // One function lists every offered operation by name. The catalog is that
+    // list's bound, so a fully provisioned agent can declare each operation it
+    // is given, and a later catalog entry still fits.
+    if tools.len()>super::application::harness::tool_names().len(){return Err("Too many declared workspace operations".into());}
     let parameters=obj(vec![("type",s("object")),("properties",obj(vec![
         ("tool",obj(vec![("type",s("string")),("enum",Arr(tools.iter().map(|t|s(t)).collect()))])),
         ("arguments_json",obj(vec![("type",s("string")),("description",s("One JSON object containing the exact arguments of the selected operation, as documented in the system instructions. Not code or a sequence of operations."))]))
@@ -352,4 +355,97 @@ impl Fragment {
         if id.chars().any(char::is_control) {return Err("Invalid streamed tool identity".into());}
         Ok(obj(vec![("id",s(id)),("type",s("function")),("function",obj(vec![("name",s(&self.name)),("arguments",s(&self.input))]))]))
     }
+}
+
+#[cfg(test)]
+fn catalog() -> Vec<String> {
+    super::application::harness::tool_names().iter().map(|name| (*name).to_string()).collect()
+}
+
+#[cfg(test)]
+fn enum_of(entry: &Json, protocol: &str) -> Vec<String> {
+    let parameters = match protocol {
+        "messages" => entry.get("input_schema").unwrap(),
+        "content" => {
+            let declared = entry.get("functionDeclarations").unwrap().array().unwrap();
+            assert_eq!(declared.len(), 1);
+            return names(declared[0].get("parameters").unwrap());
+        }
+        _ => {
+            let function = entry.get("function").unwrap();
+            assert_eq!(field(function, "name").unwrap(), "workspace");
+            function.get("parameters").unwrap()
+        }
+    };
+    names(parameters)
+}
+
+#[cfg(test)]
+fn names(parameters: &Json) -> Vec<String> {
+    parameters.get("properties").unwrap().get("tool").unwrap().get("enum").unwrap().array().unwrap()
+        .iter().map(|item| item.text().unwrap().to_string()).collect()
+}
+
+#[cfg(test)]
+fn declared(protocol: &str, tools: &[String]) -> Vec<String> {
+    let mut body = obj(vec![]);
+    declare(&mut body, protocol, tools).unwrap();
+    let entries = body.get("tools").unwrap().array().unwrap();
+    assert_eq!(entries.len(), 1, "{protocol}");
+    enum_of(&entries[0], protocol)
+}
+
+#[cfg(test)]
+fn workspace_reply(protocol: &str, tool: &str) -> Json {
+    let wire = if super::ondevice::is_ondevice(protocol) { "chat" } else { protocol };
+    let arguments = format!(r#"{{"tool":"{tool}","arguments_json":"{{}}"}}"#);
+    let embedded = if wire == "chat" { s(&arguments).string() } else { arguments };
+    let body = match wire {
+        "chat" => format!(r#"{{"choices":[{{"message":{{"tool_calls":[{{"type":"function","function":{{"name":"workspace","arguments":{embedded}}}}}]}}}}]}}"#),
+        "local" => format!(r#"{{"message":{{"tool_calls":[{{"function":{{"name":"workspace","arguments":{embedded}}}}}]}}}}"#),
+        "messages" => format!(r#"{{"content":[{{"type":"tool_use","id":"call-1","name":"workspace","input":{embedded}}}]}}"#),
+        "content" => format!(r#"{{"candidates":[{{"content":{{"parts":[{{"functionCall":{{"name":"workspace","args":{embedded}}}}}]}}}}]}}"#),
+        other => unreachable!("{other}"),
+    };
+    parse(&body).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_declaration_lists_the_whole_catalog() {
+    let tools = catalog();
+    assert!(tools.iter().all(|name| !name.is_empty() && name.len() <= 64 && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')));
+    assert_eq!(tools.len(), tools.iter().collect::<std::collections::BTreeSet<_>>().len());
+    let mut protocols = vec!["chat", "local", "messages", "content"];
+    for row in super::ondevice::table() { protocols.push(row.protocol); }
+    for protocol in protocols {
+        assert_eq!(declared(protocol, &tools), tools, "{protocol}");
+        let proposal = proposal(protocol, &workspace_reply(protocol, tools.last().unwrap())).unwrap().unwrap();
+        assert_eq!(field(&proposal, "tool").unwrap(), tools.last().unwrap().as_str());
+        assert_eq!(proposal.get("args").unwrap(), &obj(vec![]));
+    }
+    let mut body = obj(vec![]);
+    declare(&mut body, "chat", &[]).unwrap();
+    assert!(body.get("tools").is_err());
+    let mut extra = tools.clone();
+    extra.push(tools[0].clone());
+    assert_eq!(declare(&mut obj(vec![]), "chat", &extra).unwrap_err(), "Too many declared workspace operations");
+    assert_eq!(declare(&mut obj(vec![]), "other", &tools).unwrap_err(), "Unknown structured proposal format");
+    let mut task = obj(vec![]);
+    declare_task_chat(&mut task, &tools, true).unwrap();
+    let task_tools = task.get("tools").unwrap().array().unwrap();
+    assert_eq!(field(task_tools[0].get("function").unwrap(), "name").unwrap(), super::workspace_command::TOOL);
+    let mut ordered = tools.clone();
+    ordered.sort();
+    assert_eq!(enum_of(&task_tools[1], "chat"), ordered);
+    let mut phone = obj(vec![]);
+    declare_phone_chat(&mut phone, "messages", &tools).unwrap();
+    assert_eq!(enum_of(&phone.get("tools").unwrap().array().unwrap()[0], "messages"), tools);
+    let mut direct = obj(vec![]);
+    declare_phone_chat(&mut direct, "chat", &tools).unwrap();
+    let direct_tools = direct.get("tools").unwrap().array().unwrap();
+    let held: Vec<String> = tools.iter().filter(|name| !matches!(name.as_str(), "device_phone" | "skill_library")).cloned().collect();
+    assert_eq!(enum_of(&direct_tools[0], "chat"), held);
+    assert_eq!(field(direct_tools[1].get("function").unwrap(), "name").unwrap(), "device_phone");
+    assert_eq!(field(direct_tools[2].get("function").unwrap(), "name").unwrap(), "skill_library");
 }
