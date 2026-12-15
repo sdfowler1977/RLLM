@@ -32,7 +32,15 @@ use super::workspace_command;
 #[path="safety_lab.rs"] mod safety_lab;
 #[path="detection_plan.rs"] mod detection_plan;
 #[path="result_mark.rs"] mod result_mark;
+#[cfg(not(test))]
 #[path="activity_chain.rs"] mod activity_chain;
+#[cfg(test)]
+mod activity_chain {
+    // Inline modules resolve #[path] under core/application/activity_chain/.
+    #[path = "../../activity_chain_model.rs"]
+    mod model;
+    include!("activity_chain_host.rs");
+}
 #[path="feed_mark.rs"] mod feed_mark;
 #[path="sealed_slot.rs"] mod sealed_slot;
 #[path="connection_menu.rs"] mod connection_menu;
