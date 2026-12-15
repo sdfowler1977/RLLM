@@ -6,7 +6,7 @@ use super::*;
 mod model;
 
 pub(super) const TOOL: &str = "image_facts";
-pub(super) const REFERENCE: &str = "image_facts(action:facts, path) reads one local PNG or JPEG and returns header facts: dimensions, color, bit depth, and uncompressed text. Compressed text chunks are counted and not decoded. Creator-identity keywords are omitted. action solve, or an intent that asks to solve a challenge or captcha, is refused and does not guess an answer. The read does not open a connection.";
+pub(super) const REFERENCE: &str = "image_facts(action:facts, path) reads one local PNG or JPEG and returns header facts: dimensions, color, bit depth, and uncompressed text. A relative path is resolved against the open workspace root before the file is read. An absolute path is read as given. Compressed text chunks are counted and not decoded. Creator-identity keywords are omitted. action solve, or an intent that asks to solve a challenge or captcha, is refused and does not guess an answer. The read does not open a connection.";
 
 pub(super) fn validate(args: &Json) -> Result<()> {
     let (action, intent, path) = parsed(args)?;
@@ -29,7 +29,8 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_call: bool) -> Result<St
     let (action, intent, path) = parsed(args)?;
     model::refuse_challenge(&action, &intent)?;
     harness_rules::check(st, TOOL, args, model_call)?;
-    let facts = model::facts_from_path(&path)?;
+    let path_on_disk = resolve_image_path(st, &path)?;
+    let facts = model::facts_from_path(&path_on_disk)?;
     let text = facts
         .text
         .iter()
@@ -74,6 +75,60 @@ fn bounded(args: &Json, key: &str) -> Result<String> {
         return Err(format!("Image {key} is too long or contains a control character"));
     }
     Ok(value.trim().to_string())
+}
+
+/// A relative image path is joined to the open workspace before any read.
+/// The process working directory is not a root. Parent segments and a
+/// symlink that leaves the workspace are refused. An absolute path is unchanged.
+fn resolve_image_path(st: &Json, path: &str) -> Result<String> {
+    let raw = std::path::Path::new(path);
+    if raw.is_absolute() {
+        return Ok(path.to_string());
+    }
+    if path.contains('\\') {
+        return Err("Image path must stay inside the workspace".into());
+    }
+    let root = text(st, "approval_root");
+    if root.is_empty() {
+        return Err("Open a workspace before reading a relative image path".into());
+    }
+    let root_path = std::path::Path::new(&root);
+    if !root_path.is_absolute() {
+        return Err("Workspace root is not an absolute directory".into());
+    }
+    let mut parts = Vec::new();
+    for component in raw.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                let name = part.to_string_lossy();
+                if name.is_empty() || name.contains('\0') || name == "." || name == ".." {
+                    return Err("Image path must stay inside the workspace".into());
+                }
+                parts.push(part.to_os_string());
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err("Image path must stay inside the workspace".into()),
+        }
+    }
+    if parts.is_empty() {
+        return Err("Image path is required".into());
+    }
+    let mut joined = root_path.to_path_buf();
+    for part in &parts {
+        joined.push(part);
+    }
+    let root_real = std::fs::canonicalize(root_path).map_err(|_| "Workspace root is not readable".to_string())?;
+    let mut ancestor = joined.clone();
+    while !ancestor.exists() {
+        if !ancestor.pop() {
+            return Err("Image file is not readable".into());
+        }
+    }
+    let ancestor_real = std::fs::canonicalize(&ancestor).map_err(|_| "Image file is not readable".to_string())?;
+    if ancestor_real != root_real && !ancestor_real.starts_with(&root_real) {
+        return Err("Image path must stay inside the workspace".into());
+    }
+    Ok(joined.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

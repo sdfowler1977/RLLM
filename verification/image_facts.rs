@@ -57,6 +57,11 @@ fn scratch_dir() -> String {
     }
 }
 
+fn absolute_dir(path: &str) -> String {
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::canonicalize(path).unwrap().to_string_lossy().into_owned()
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for byte in data {
@@ -79,10 +84,10 @@ fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     body
 }
 
-fn sample_png() -> Vec<u8> {
+fn png_size(width: u32, height: u32) -> Vec<u8> {
     let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&2u32.to_be_bytes());
-    ihdr.extend_from_slice(&3u32.to_be_bytes());
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
     let mut text = b"Label".to_vec();
     text.push(0);
@@ -93,6 +98,10 @@ fn sample_png() -> Vec<u8> {
     bytes.extend(chunk(b"zTXt", b"zip"));
     bytes.extend(chunk(b"IEND", &[]));
     bytes
+}
+
+fn sample_png() -> Vec<u8> {
+    png_size(2, 3)
 }
 
 #[test]
@@ -127,9 +136,8 @@ fn execute_returns_local_image_facts_and_refuses_challenge_solving() {
     .unwrap_err();
     assert!(intent.contains("Challenge solving is refused"));
     quiet(&st);
-    let dir = scratch_dir();
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = format!("{dir}/image_facts_execute.png");
+    let dir = absolute_dir(&scratch_dir());
+    let path = std::path::Path::new(&dir).join("image_facts_execute.png").to_string_lossy().into_owned();
     std::fs::write(&path, sample_png()).unwrap();
     let facts = image_facts::execute(
         &mut st,
@@ -148,6 +156,54 @@ fn execute_returns_local_image_facts_and_refuses_challenge_solving() {
     let _ = std::fs::remove_file(&path);
     risk_guard::gate(&st, image_facts::TOOL, &obj(vec![("action", s("facts")), ("path", s(&path))])).expect("the guard does not block");
     quiet(&st);
+}
+
+#[test]
+fn relative_path_is_read_from_the_workspace_root_not_the_working_directory() {
+    let scratch = absolute_dir(&scratch_dir());
+    let workspace = std::path::Path::new(&scratch).join("image_facts_workspace");
+    let working = std::path::Path::new(&scratch).join("image_facts_working");
+    std::fs::create_dir_all(workspace.join("pics")).unwrap();
+    std::fs::create_dir_all(working.join("pics")).unwrap();
+    let workspace_file = workspace.join("pics").join("mark.png");
+    let working_file = working.join("pics").join("mark.png");
+    std::fs::write(&workspace_file, png_size(1, 1)).unwrap();
+    std::fs::write(&working_file, png_size(9, 8)).unwrap();
+    let previous = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&working).unwrap();
+    let root = workspace.to_string_lossy().into_owned();
+    let mut st = obj(vec![
+        ("permission_mode", s("yolo")),
+        ("approval_root", s(&root)),
+    ]);
+    let facts = image_facts::execute(
+        &mut st,
+        &obj(vec![("action", s("facts")), ("path", s("pics/mark.png"))]),
+        false,
+    );
+    std::env::set_current_dir(&previous).unwrap();
+    let facts = facts.unwrap();
+    quiet(&st);
+    let doc = parse(&facts).unwrap();
+    assert_eq!(get(&doc, "width"), &Num("1".into()), "{facts}");
+    assert_eq!(get(&doc, "height"), &Num("1".into()), "{facts}");
+    let escaped = image_facts::execute(
+        &mut st,
+        &obj(vec![("action", s("facts")), ("path", s("../mark.png"))]),
+        false,
+    )
+    .unwrap_err();
+    assert!(escaped.contains("workspace"), "{escaped}");
+    let mut missing_root = obj(vec![("permission_mode", s("yolo"))]);
+    let no_root = image_facts::execute(
+        &mut missing_root,
+        &obj(vec![("action", s("facts")), ("path", s("pics/mark.png"))]),
+        false,
+    )
+    .unwrap_err();
+    assert!(no_root.contains("workspace"), "{no_root}");
+    let _ = std::fs::remove_file(&workspace_file);
+    let _ = std::fs::remove_file(&working_file);
 }
 
 #[test]
