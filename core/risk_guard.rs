@@ -88,10 +88,36 @@ fn verdict_json(v: &model::Verdict) -> Json {
     ])
 }
 
+fn enriched(st: &Json, tool: &str, args: &Json) -> model::Verdict {
+    let mut verdict = model::assess(&call_view(tool, args), &workspace_root(st), &ioc_list(st));
+    if result_mark::tainted(st) {
+        let detail = result_mark::taint_detail(st);
+        let detail = if detail.is_empty() {
+            "tool text contained an instruction-shaped phrase".to_string()
+        } else {
+            detail
+        };
+        verdict.signals.push(model::Signal {
+            id: "untrusted_instruction",
+            confidence: 0.55,
+            detail,
+        });
+        let (disposition, confidence) = model::decide(&verdict.signals);
+        verdict.disposition = disposition;
+        verdict.confidence = confidence;
+        verdict.explain = verdict
+            .signals
+            .iter()
+            .map(|sig| format!("{}({:.2}: {})", sig.id, sig.confidence, sig.detail))
+            .collect::<Vec<_>>()
+            .join("; ");
+    }
+    verdict
+}
+
 /// Assess a prospective tool call. Never executes the tool.
 pub(super) fn assess(st: &Json, tool: &str, args: &Json) -> Json {
-    let verdict = model::assess(&call_view(tool, args), &workspace_root(st), &ioc_list(st));
-    verdict_json(&verdict)
+    verdict_json(&enriched(st, tool, args))
 }
 
 static LOG: std::sync::OnceLock<std::sync::Mutex<(Vec<model::LogEntry>, u64)>> = std::sync::OnceLock::new();
@@ -115,8 +141,7 @@ fn entry_json(e: &model::LogEntry) -> Json {
 /// always returns Ok. Call sites hold a shared reference, so the buffer is moved
 /// into saved state by flush when the event finishes.
 pub(super) fn gate(st: &Json, tool: &str, args: &Json) -> Result<()> {
-    let view = call_view(tool, args);
-    let verdict = model::assess(&view, &workspace_root(st), &ioc_list(st));
+    let verdict = enriched(st, tool, args);
     if let Ok(mut guard) = log_buffer().lock() {
         let (log, seq) = &mut *guard;
         model::record(log, seq, tool, &verdict);

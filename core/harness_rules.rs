@@ -79,6 +79,11 @@ pub(super) fn readonly(t:&str,a:&Json)->bool{
  if t==domain_coverage::TOOL {return domain_coverage::read_only(a);}
  if t==honeypot_assess::TOOL {return honeypot_assess::read_only(a);}
  if t==image_facts::TOOL {return image_facts::read_only(a);}
+ if t==permit_window::TOOL {return permit_window::read_only(a);}
+ if t==egress_policy::TOOL {return egress_policy::read_only(a);}
+ if t==safety_lab::TOOL {return safety_lab::read_only(a);}
+ if t==detection_plan::TOOL {return detection_plan::read_only(a);}
+ if t==result_mark::TOOL {return result_mark::read_only(a);}
  if t=="device_phone" {return matches!(text(a,"action").as_str(),"info"|"foreground"|"apps"|"recent_app"|"ui_tree"|"screen");}
  ["list","read","search","inspect","compare","web_search","phone_list","phone_read","phone_stat","phone_search","drive_list","drive_read","script_check","observation","observations","import","device_shell_status","device_shell_list","device_shell_stat","device_shell_read"].contains(&t)||t=="hypotheses"||t=="experiments"||(t=="web_read"&&get(a,"capture")==&Null)
 }
@@ -98,7 +103,8 @@ fn applies(r:&Json,t:&str,a:&Json)->bool{
  if !yes{return false;}let target=text(r,"target");target.is_empty()||["path","other","font","output","url","endpoint"].iter().any(|key|target_match(&target,&text(a,key)))||["font","output"].iter().any(|key|target_match(&target,&text(get(a,"capture"),key)))
 }
 pub(super) fn decision(st:&Json,t:&str,a:&Json)->(String,Json){
- for key in ["rules","decisions"]{for r in rows(st,key){if applies(&r,t,a){let d=text(&r,"decision");if ["allow","ask","deny"].contains(&d.as_str()){return(d,r);}}}}
+ for key in ["rules","decisions"]{for r in rows(st,key){if applies(&r,t,a){let d=text(&r,"decision");if d=="allow"&&!permit_window::allow_still_live(&r){continue;}if ["allow","ask","deny"].contains(&d.as_str()){return(d,r);}}}}
+ if let Some(grant)=permit_window::live_grant(st,t,a){return("allow".into(),grant);}
  (String::new(),Null)
 }
 pub(super) fn check(st:&Json,t:&str,a:&Json,model_origin:bool)->Result<()>{

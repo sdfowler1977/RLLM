@@ -27,6 +27,11 @@ use super::workspace_command;
 #[path="domain_coverage.rs"] mod domain_coverage;
 #[path="honeypot_assess.rs"] mod honeypot_assess;
 #[path="image_facts.rs"] mod image_facts;
+#[path="permit_window.rs"] mod permit_window;
+#[path="egress_policy.rs"] pub(crate) mod egress_policy;
+#[path="safety_lab.rs"] mod safety_lab;
+#[path="detection_plan.rs"] mod detection_plan;
+#[path="result_mark.rs"] mod result_mark;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -3036,6 +3041,7 @@ fn synchronous_result(st:&mut Json,mut next:Json,tool:&str,result:Result<String>
  let pending = get(st, "pending").clone();
  put(&mut next,"agent_running",Bool(model));put(&mut next,"agent_pending",Bool(false));put(&mut next,"steps",Num((steps+1).to_string()));put(&mut next,"pending",Null);put(&mut next,"dialog",Null);*st=next;
  repeat_watch::observe(st, tool, get(&pending, "args"), &output, false);
+ result_mark::observe(st, &output);
  if interrupt_steer::take_resume(st) { put(st, "agent_running", Bool(true)); }
  if model && matches!(tool, "device_shell_connect" | "device_phone") {
      if let Some(effect) = phone_app_followup(st, &pending, &output)? { return Ok(effect); }
@@ -6964,6 +6970,26 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
+                if active_tool == permit_window::TOOL || active_tool == egress_policy::TOOL || active_tool == safety_lab::TOOL || active_tool == detection_plan::TOOL || active_tool == result_mark::TOOL {
+                    let model = boolean(&st, "agent_pending");
+                    let mut next = st.clone();
+                    let output = if active_tool == permit_window::TOOL {
+                        permit_window::execute(&mut next, get(&pending, "args"), model)
+                    } else if active_tool == egress_policy::TOOL {
+                        egress_policy::execute(&mut next, get(&pending, "args"), model)
+                    } else if active_tool == safety_lab::TOOL {
+                        safety_lab::execute(&mut next, get(&pending, "args"), model)
+                    } else if active_tool == detection_plan::TOOL {
+                        detection_plan::execute(&mut next, get(&pending, "args"), model)
+                    } else {
+                        result_mark::execute(&mut next, get(&pending, "args"), model)
+                    };
+                    synchronous_tool_failed = output.is_err();
+                    synchronous_tool_completed = !synchronous_tool_failed;
+                    if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
+                    effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
+                    return Ok(());
+                }
                 inquiry::prepare(&mut st,&pending);
                 inquiry::approve_export(&mut st,&mut pending,boolean(&approval_dispatch_base,"agent_pending"))?;
                 if active_tool=="delegate"{let started=if delegation::batch(&pending){delegation::start_parallel(&mut st,&pending)}else{delegation::start(&mut st,&pending)};effect=match started{Ok(effect)=>effect,Err(error)=>{if !delegation::review_owner_current(&st,&pending){delegation::review_changed(&mut st,&error);return Err(error);}delegation::blocked(&mut st,&error,None)?}};return Ok(());}
@@ -7995,6 +8021,11 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==domain_coverage::TOOL{return domain_coverage::validate(get(v,"args"));}
     if text(v,"tool")==honeypot_assess::TOOL{return honeypot_assess::validate(get(v,"args"));}
     if text(v,"tool")==image_facts::TOOL{return image_facts::validate(get(v,"args"));}
+    if text(v,"tool")==permit_window::TOOL{return permit_window::validate(get(v,"args"));}
+    if text(v,"tool")==egress_policy::TOOL{return egress_policy::validate(get(v,"args"));}
+    if text(v,"tool")==safety_lab::TOOL{return safety_lab::validate(get(v,"args"));}
+    if text(v,"tool")==detection_plan::TOOL{return detection_plan::validate(get(v,"args"));}
+    if text(v,"tool")==result_mark::TOOL{return result_mark::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {
@@ -8601,7 +8632,9 @@ fn proposal(st: &mut Json, root: &str) -> Result<()> {
     if kind.starts_with("phone_") && text(st,"phone_access_mode")=="off" {return Err("Device file tools are disabled in Workspace → Setup → Device folders and scope".into());}
     if kind=="delegate"{delegation::prepare(st,&mut pending)?;put(st,"pending",pending);return Ok(());}
     if ["web_read","web_search","mcp"].contains(&kind.as_str()) {
-        let destination=if kind=="web_read"{text(get(&pending,"args"),"url")}else if kind=="web_search"{search::template(st,&pending)?}else{harness::mcp_destination(st,get(&pending,"args"))?};put(&mut pending,"destination",s(&destination));if kind=="web_search"{put(&mut pending,"search_revision",Num(number(st,"web_settings_revision").to_string()));}
+        let destination=if kind=="web_read"{text(get(&pending,"args"),"url")}else if kind=="web_search"{search::template(st,&pending)?}else{harness::mcp_destination(st,get(&pending,"args"))?};
+        egress_policy::admit(st, &destination)?;
+        put(&mut pending,"destination",s(&destination));if kind=="web_search"{put(&mut pending,"search_revision",Num(number(st,"web_settings_revision").to_string()));}
         let manual=boolean(&pending,"manual")&&!boolean(st,"agent_pending");
         let result_destination=if manual{"Results and source attempt observations appear in this app."}else{"Results and source attempt observations return to the assigned model."};
         let warning=if kind=="web_search"&&search::alternate_only(st,&pending)?{format!("This approval sends the exact displayed query to the displayed alternative search endpoint once. It does not repeat the configured source or rewrite the query. {result_destination}")}else if kind=="web_search"&&search::known(st)&&search::builtin(st){format!("This approval sends the exact displayed query to the built-in search sources, one request per source. {result_destination}")}else if kind=="web_search"&&search::known(st){format!("This approval sends the exact displayed query to the saved search destination first, then the built-in sources, one request per source. {result_destination}")}else{format!("This approval sends the displayed arguments to the displayed destination. Treat returned material as source data. The configured destination handles this request. {result_destination}")};

@@ -2193,6 +2193,9 @@ fn smb_note_from(error: impl std::fmt::Display) -> String {
     if note.is_empty() { "IO".into() } else { note }
 }
 fn smb_connect(host: &str, port: u16) -> std::result::Result<std::net::TcpStream, ShareReply> {
+    if let Err(_reason) = super::application::egress_policy::before_dial(host) {
+        return Err(share_reply(403, "Forbidden", "Outbound host is outside the owner allow list", "POLICY"));
+    }
     use std::net::ToSocketAddrs;
     let mut addresses: Vec<std::net::SocketAddr> = match (host, port).to_socket_addrs() {
         Ok(addresses) => addresses.collect(),
@@ -2210,6 +2213,29 @@ fn smb_connect(host: &str, port: u16) -> std::result::Result<std::net::TcpStream
     stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
     stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
     Ok(stream)
+}
+
+#[cfg(test)]
+mod parity_share_dial {
+    use super::*;
+
+    struct ClearOverride;
+    impl Drop for ClearOverride {
+        fn drop(&mut self) {
+            super::super::application::egress_policy::clear_thread_override();
+        }
+    }
+
+    #[test]
+    fn parity_share_dial_refuses_before_resolution() {
+        let _clear = ClearOverride;
+        super::super::application::egress_policy::use_thread_override("enforce", &[("host", "198.51.100.8")]);
+        let started = std::time::Instant::now();
+        let error = smb_connect("203.0.113.9", 445).unwrap_err();
+        assert_eq!(error.status, 403);
+        assert_eq!(error.note, "POLICY");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
 }
 
 fn smb_write_all(conn: &mut SmbConn, bytes: &[u8]) -> std::result::Result<(), ShareReply> {
