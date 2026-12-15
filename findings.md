@@ -212,4 +212,6 @@ Compiler: rustc 1.100.1, `--edition 2021 --test core/lib.rs`, linked with `--ext
 
 `saved_catalog_missing_trailing_new_tools_gets_them_appended` passed on the same binary. The previous eleven catalog names stay immediately before the five new tools.
 
+After rebase onto `92d560a`, the same 7 parity tests and the catalog migration test passed again.
+
 `verification/` was not edited. `GAP.md` was not edited.
