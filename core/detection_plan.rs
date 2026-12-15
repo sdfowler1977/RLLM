@@ -8,7 +8,7 @@ use super::*;
 mod model;
 
 pub(super) const TOOL: &str = "detection_plan";
-pub(super) const REFERENCE: &str = "detection_plan(action,...) stores an authorized detection plan and computes rates from imported observations. action create takes name, owner_label, window_start, window_end, scope, and stop_text. action approve takes id. action stop takes id and reason. action import takes id and rows of case_id, detected, false_positive, latency_ms, and evidence. Import requires an approved plan that has not been stopped. A bad row names its index and stores nothing. action rates takes id and returns counts plus thousandths of cases. A plan with no rows reports no rate. The call does not dial and does not add a dialog.";
+pub(super) const REFERENCE: &str = "detection_plan(action,...) stores an authorized detection plan and computes rates from imported observations. action create takes name, owner_label, window_start, window_end, scope, and stop_text. action approve takes id. action stop takes id and reason. action import takes id and rows of case_id, detected, false_positive, latency_ms, and evidence. Import requires an approved plan that has not been stopped. A bad row names its index and stores nothing. action import_text takes id, format csv, jsonl, or syslog, and document. A bad line names its number and stores nothing. action rates takes id and returns counts plus thousandths of cases. A plan with no rows reports no rate. The call does not dial and does not add a dialog.";
 
 const KEY: &str = "detection_plan";
 
@@ -158,7 +158,8 @@ fn allowed_keys(action: &str) -> Result<&'static [&'static str]> {
         "approve" | "rates" => &["action", "id"],
         "stop" => &["action", "id", "reason"],
         "import" => &["action", "id", "rows"],
-        _ => return Err("Choose list, create, approve, stop, import, or rates for the detection plan".into()),
+        "import_text" => &["action", "id", "format", "document"],
+        _ => return Err("Choose list, create, approve, stop, import, import_text, or rates for the detection plan".into()),
     })
 }
 
@@ -176,7 +177,7 @@ pub(super) fn validate(args: &Json) -> Result<()> {
         model::accept_label(&text(args, "stop_text"), model::MAX_TEXT, "stop_text")?;
         model::accept_window(unix_field(args, "window_start")?, unix_field(args, "window_end")?)?;
     }
-    if matches!(action.as_str(), "approve" | "stop" | "import" | "rates") && text(args, "id").is_empty() {
+    if matches!(action.as_str(), "approve" | "stop" | "import" | "import_text" | "rates") && text(args, "id").is_empty() {
         return Err("id must name a plan".into());
     }
     if action == "stop" {
@@ -184,6 +185,9 @@ pub(super) fn validate(args: &Json) -> Result<()> {
     }
     if action == "import" {
         rows_of(args)?;
+    }
+    if action == "import_text" {
+        model::parse_rows(&text(args, "format"), &text(args, "document"))?;
     }
     Ok(())
 }
@@ -269,6 +273,20 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
             save(st, next, &plans);
             obj(vec![("action", s("import")), ("id", s(&text(args, "id"))), ("rows", Num(count.to_string())), ("prompt", Bool(false))])
         }
+        "import_text" => {
+            let rows = model::parse_rows(&text(args, "format"), &text(args, "document"))?;
+            let plan = find_mut(&mut plans, &text(args, "id"))?;
+            if !plan.approved {
+                return Err("plan is not approved".into());
+            }
+            if plan.stopped.is_some() {
+                return Err("plan is stopped".into());
+            }
+            plan.rows = rows;
+            let count = plan.rows.len();
+            save(st, next, &plans);
+            obj(vec![("action", s("import_text")), ("id", s(&text(args, "id"))), ("rows", Num(count.to_string())), ("prompt", Bool(false))])
+        }
         "rates" => {
             let plan = find_mut(&mut plans, &text(args, "id"))?;
             let rates = plan.rates();
@@ -279,7 +297,7 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
                 ("prompt", Bool(false)),
             ])
         }
-        _ => return Err("Choose list, create, approve, stop, import, or rates for the detection plan".into()),
+        _ => return Err("Choose list, create, approve, stop, import, import_text, or rates for the detection plan".into()),
     };
     let _ = now_unix();
     Ok(document.string())
