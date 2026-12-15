@@ -216,6 +216,9 @@ pub struct Session {
     io_timeout: Duration,
     reconnect_options: Option<ConnectOptions>,
     discover_local_on_reconnect: bool,
+    /// Host and port of the debugging service this session was opened against.
+    /// A scope target is a different value: this pair is the platform endpoint.
+    platform_endpoint: (String, u16),
     deadline: Instant,
     shell_hold: Option<ShellHold>,
     read_hold: Option<ReadHold>,
@@ -276,31 +279,87 @@ impl<T> SlotMap<T> {
         Ok(value)
     }
 
-    fn restore(&mut self, id: String, value: T) {
+    /// Puts a checked-out session back. Returns true when the session was
+    /// discarded, so the caller can drop its platform endpoint.
+    fn restore(&mut self, id: String, value: T) -> bool {
         match self.out.remove(&id) {
-            Some(true) => drop(value),
+            Some(true) => true,
             Some(false) => {
                 self.live.insert(id, value);
+                false
             }
             None if self.occupied() < MAX_SESSIONS => {
                 self.live.insert(id, value);
+                false
             }
-            None => drop(value),
+            None => true,
         }
     }
 
-    fn close(&mut self, id: &str) -> Result<(), String> {
-        if self.live.remove(id).is_some() {
-            return Ok(());
+    /// Removes a live session and returns it. A session that is checked out is
+    /// marked so restore discards it, and this returns None.
+    fn close(&mut self, id: &str) -> Result<Option<T>, String> {
+        if let Some(session) = self.live.remove(id) {
+            return Ok(Some(session));
         }
         match self.out.get_mut(id) {
             Some(flag) => {
                 *flag = true;
-                Ok(())
+                Ok(None)
             }
             None => Err("there is no device session with that name".into()),
         }
     }
+}
+
+struct PlatformEndpoint {
+    host: String,
+    port: u16,
+    count: u32,
+}
+
+fn endpoint_book() -> &'static Mutex<Vec<PlatformEndpoint>> {
+    static BOOK: OnceLock<Mutex<Vec<PlatformEndpoint>>> = OnceLock::new();
+    BOOK.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Remember one debugging-service endpoint. A poisoned book is left alone:
+/// later reads then fail open and do not refuse a scope value.
+pub fn remember_platform_endpoint(host: &str, port: u16) {
+    if host.is_empty() || port == 0 {
+        return;
+    }
+    let Ok(mut book) = endpoint_book().lock() else {
+        return;
+    };
+    if let Some(row) = book.iter_mut().find(|row| row.host.eq_ignore_ascii_case(host) && row.port == port) {
+        row.count = row.count.saturating_add(1);
+        return;
+    }
+    book.push(PlatformEndpoint { host: host.to_string(), port, count: 1 });
+}
+
+pub fn release_platform_endpoint(host: &str, port: u16) {
+    let Ok(mut book) = endpoint_book().lock() else {
+        return;
+    };
+    let Some(index) = book.iter().position(|row| row.host.eq_ignore_ascii_case(host) && row.port == port) else {
+        return;
+    };
+    if book[index].count <= 1 {
+        book.remove(index);
+    } else {
+        book[index].count -= 1;
+    }
+}
+
+/// Configured debugging-service endpoints. A poisoned book is a read failure
+/// and returns nothing, so a scope write is not refused.
+pub fn platform_endpoints() -> Vec<(String, u16)> {
+    let Ok(book) = endpoint_book().lock() else {
+        return Vec::new();
+    };
+    book.iter().map(|row| (row.host.clone(), row.port)).collect()
 }
 
 fn sessions() -> &'static Mutex<SlotMap<Session>> {
@@ -497,7 +556,9 @@ pub fn call(tool: &str, arguments: &str) -> Result<String, String> {
         }
         "device_shell_close" => {
             let id = required_str(&args, "session")?;
-            lock_sessions().close(&id)?;
+            if let Some(session) = lock_sessions().close(&id)? {
+                release_platform_endpoint(&session.platform_endpoint.0, session.platform_endpoint.1);
+            }
             Ok("{\"closed\":true}".to_string())
         }
         _ => Err("unknown device service request".into()),
@@ -513,7 +574,10 @@ fn ensure_session_slot(id: &str) -> Result<(), String> {
 }
 
 fn insert_session(id: String, session: Session) -> Result<(), String> {
-    lock_sessions().insert(id, session)
+    let endpoint = session.platform_endpoint.clone();
+    lock_sessions().insert(id, session)?;
+    remember_platform_endpoint(&endpoint.0, endpoint.1);
+    Ok(())
 }
 
 fn take_session(id: &str) -> Result<Session, String> {
@@ -521,7 +585,10 @@ fn take_session(id: &str) -> Result<Session, String> {
 }
 
 fn restore_session(id: String, session: Session) {
-    lock_sessions().restore(id, session);
+    let endpoint = session.platform_endpoint.clone();
+    if lock_sessions().restore(id, session) {
+        release_platform_endpoint(&endpoint.0, endpoint.1);
+    }
 }
 
 fn file_mode(args: &HashMap<String, Json>) -> Result<u32, String> {
@@ -593,6 +660,7 @@ pub fn connect(options: &ConnectOptions) -> Result<Session, String> {
         io_timeout: timeout,
         discover_local_on_reconnect: false,
         reconnect_options: (secure && paired && !options.opt_in_root).then(|| options.clone()),
+        platform_endpoint: (options.host.clone(), options.port),
         deadline,
         shell_hold: None,
         read_hold: None,
@@ -6343,7 +6411,8 @@ mod shell_eof_tests {
             identity_confirmed: true, root_wrap: false, root_note: String::new(),
             key: adb_tls::PrivateKey::generate(512).unwrap(), public_line: String::new(),
             sync_local: 0, sync_remote: 0, sync_buf: Vec::new(), io_timeout: timeout,
-            discover_local_on_reconnect: false, reconnect_options: None, deadline: Instant::now() + timeout,
+            discover_local_on_reconnect: false, reconnect_options: None,
+            platform_endpoint: (String::new(), 0), deadline: Instant::now() + timeout,
             shell_hold: None, read_hold: None, write_hold: None, install_hold: None, link: None,
         };
         let result = session.shell_raw("echo ready").unwrap();
@@ -6351,5 +6420,44 @@ mod shell_eof_tests {
         assert_eq!(result.exit_code, Some(0));
         assert!(!result.partial);
         peer.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod platform_endpoint_tests {
+    use super::*;
+
+    struct Noted {
+        host: &'static str,
+        port: u16,
+    }
+
+    impl Noted {
+        fn new(host: &'static str, port: u16) -> Self {
+            remember_platform_endpoint(host, port);
+            Self { host, port }
+        }
+    }
+
+    impl Drop for Noted {
+        fn drop(&mut self) {
+            release_platform_endpoint(self.host, self.port);
+        }
+    }
+
+    #[test]
+    fn a_recorded_endpoint_is_listed_until_it_is_released() {
+        let noted = Noted::new("127.0.0.1", 40121);
+        assert!(platform_endpoints().iter().any(|(host, port)| host == "127.0.0.1" && *port == 40121));
+        release_platform_endpoint(noted.host, noted.port);
+        assert!(!platform_endpoints().iter().any(|(host, port)| host == "127.0.0.1" && *port == 40121));
+        remember_platform_endpoint(noted.host, noted.port);
+    }
+
+    #[test]
+    fn an_empty_host_or_a_zero_port_is_not_recorded() {
+        remember_platform_endpoint("", 40124);
+        remember_platform_endpoint("127.0.0.1", 0);
+        assert!(!platform_endpoints().iter().any(|(host, port)| host.is_empty() || *port == 0 || *port == 40124));
     }
 }

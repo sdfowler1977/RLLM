@@ -9,7 +9,7 @@ use super::*;
 mod model;
 
 pub(super) const TOOL: &str = "assets";
-pub(super) const REFERENCE: &str = "assets(action,...) keeps an inventory of the owner's own devices in application state. Each asset has host, ip, mac, name, kind, services, first_seen, last_seen, tested and source. action insert_assets takes assets:[{host?,ip?,mac?,name?,kind?,services?:[{name?,port?}|\"port/name\"],seen_at?,tested?,source?}] or discovery from a discover_device_services result and merges rows by MAC, then by host, then by IP. action list_assets returns every asset. action list_untested_assets returns assets whose tested flag is false. action add_scope takes entry or entries, each a host or CIDR prefix the owner allows. action delete_assets_by_host takes host and removes rows with that host or IP. action test_target takes host and marks matching rows tested. Insert and test_target refuse any target outside the owned scope. The default scope is private IPv4, IPv4 link-local, IPv6 unique-local and IPv6 link-local. A public address, or any other address, needs an explicit scope entry. Listing does not modify the inventory.";
+pub(super) const REFERENCE: &str = "assets(action,...) keeps an inventory of the owner's own devices in application state. Each asset has host, ip, mac, name, kind, services, first_seen, last_seen, tested and source. action insert_assets takes assets:[{host?,ip?,mac?,name?,kind?,services?:[{name?,port?}|\"port/name\"],seen_at?,tested?,source?}] or discovery from a discover_device_services result and merges rows by MAC, then by host, then by IP. action list_assets returns every asset. action list_untested_assets returns assets whose tested flag is false. action add_scope takes entry or entries, each a host or CIDR prefix the owner allows. A value that is a configured device-debugging endpoint is not stored: the result carries an advisory and the other entries in the same call are still stored. If that endpoint list cannot be read, the call proceeds without that refusal. action delete_assets_by_host takes host and removes rows with that host or IP. action test_target takes host and marks matching rows tested. Insert and test_target refuse any target outside the owned scope. The default scope is private IPv4, IPv4 link-local, IPv6 unique-local and IPv6 link-local. A public address, or any other address, needs an explicit scope entry. Listing does not modify the inventory.";
 
 const KEY: &str = "owned_assets";
 const SCHEMA: &str = "1";
@@ -327,6 +327,40 @@ fn scope_json(inventory: &model::Inventory) -> Json {
     Arr(inventory.scope.iter().map(|entry| s(&entry.canonical())).collect())
 }
 
+/// Host and port of a `host:port` or `[host]:port` value. A bare host is not
+/// an endpoint. An unreadable value is not an endpoint, so the caller fails open.
+fn endpoint_parts(value: &str) -> Option<(String, u16)> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 256 {
+        return None;
+    }
+    let (host, port_text) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        (host, tail.strip_prefix(':')?)
+    } else {
+        let (host, port_text) = value.rsplit_once(':')?;
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        (host, port_text)
+    };
+    if host.is_empty() || port_text.is_empty() || !port_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_text.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+fn is_platform_endpoint(value: &str, configured: &[(String, u16)]) -> bool {
+    let Some((host, port)) = endpoint_parts(value) else {
+        return false;
+    };
+    configured.iter().any(|(have, have_port)| have.eq_ignore_ascii_case(&host) && *have_port == port)
+}
+
 fn list_json(rows: &[model::Asset], inventory: &model::Inventory) -> Json {
     obj(vec![
         ("assets", Arr(rows.iter().map(asset_json).collect())),
@@ -365,11 +399,33 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_call: bool) -> Result<St
         }
         "add_scope" => {
             let entries = scope_entries(args)?;
-            let next = model::add_scope(&inventory, &entries)?;
-            store(st, &next)?;
+            let configured = crate::adb_client::platform_endpoints();
+            let mut accepted = Vec::new();
+            let mut advisories = Vec::new();
+            for entry in entries {
+                if is_platform_endpoint(&entry, &configured) {
+                    advisories.push(obj(vec![
+                        ("advisory", Bool(true)),
+                        ("kind", s("platform_endpoint")),
+                        ("value", s(&entry)),
+                        ("reason", s("This value is a configured device-debugging endpoint, not a target, so it was not added to scope")),
+                    ]));
+                } else {
+                    accepted.push(entry);
+                }
+            }
+            let next = if accepted.is_empty() {
+                inventory
+            } else {
+                let next = model::add_scope(&inventory, &accepted)?;
+                store(st, &next)?;
+                next
+            };
             let document = obj(vec![
                 ("scope", scope_json(&next)),
                 ("count", Num(next.scope.len().to_string())),
+                ("advisories", Arr(advisories.clone())),
+                ("advisory", Bool(!advisories.is_empty())),
             ]);
             Ok(document.string())
         }
@@ -433,6 +489,62 @@ mod wiring_tests {
         call(&mut st, vec![("action", s("add_scope")), ("entry", s("8.8.8.8/32"))]).unwrap();
         call(&mut st, vec![("action", s("insert_assets")), ("assets", Arr(vec![asset("remote", "8.8.8.8")]))]).unwrap();
         assert!(call(&mut st, vec![("action", s("list_assets"))]).unwrap().contains("8.8.8.8"));
+    }
+
+    struct Noted {
+        host: &'static str,
+        port: u16,
+    }
+
+    impl Noted {
+        fn new(host: &'static str, port: u16) -> Self {
+            crate::adb_client::remember_platform_endpoint(host, port);
+            Self { host, port }
+        }
+    }
+
+    impl Drop for Noted {
+        fn drop(&mut self) {
+            crate::adb_client::release_platform_endpoint(self.host, self.port);
+        }
+    }
+
+    #[test]
+    fn a_configured_debugging_endpoint_is_an_advisory_and_is_not_stored() {
+        let _noted = Noted::new("127.0.0.1", 40123);
+        let mut st = obj(vec![("permission_mode", s("yolo"))]);
+        let output = call(
+            &mut st,
+            vec![
+                ("action", s("add_scope")),
+                ("entries", Arr(vec![s("10.1.2.0/24"), s("127.0.0.1:40123")])),
+            ],
+        )
+        .unwrap();
+        let document = parse(&output).unwrap();
+        let scope = array(&document, "scope");
+        assert_eq!(get(&document, "advisory"), &Bool(true));
+        assert!(scope.iter().any(|item| item.text().unwrap() == "10.1.2.0/24"), "{output}");
+        assert!(scope.iter().all(|item| !item.text().unwrap().contains(":40123")), "{output}");
+        assert_eq!(array(&document, "advisories").len(), 1);
+        assert_eq!(text(&array(&document, "advisories")[0], "kind"), "platform_endpoint");
+        assert_eq!(get(&st, "pending"), &Null);
+        assert!(text(&st, "dialog").is_empty());
+        let only = call(&mut st, vec![("action", s("add_scope")), ("entry", s("127.0.0.1:40123"))]).unwrap();
+        let only_doc = parse(&only).unwrap();
+        assert_eq!(get(&only_doc, "advisory"), &Bool(true));
+        assert!(array(&only_doc, "scope").iter().any(|item| item.text().unwrap() == "10.1.2.0/24"), "{only}");
+        let host = call(&mut st, vec![("action", s("add_scope")), ("entry", s("127.0.0.1"))]).unwrap();
+        assert!(array(&parse(&host).unwrap(), "scope").iter().any(|item| item.text().unwrap() == "127.0.0.1/32"), "{host}");
+        assert_eq!(get(&parse(&host).unwrap(), "advisory"), &Bool(false));
+    }
+
+    #[test]
+    fn an_unlisted_endpoint_keeps_the_ordinary_scope_check() {
+        let mut st = obj(vec![]);
+        let error = call(&mut st, vec![("action", s("add_scope")), ("entry", s("192.0.2.10:40199"))]).unwrap_err();
+        assert!(!error.contains("device-debugging"), "{error}");
+        assert!(get(&st, KEY) == &Null, "{error}");
     }
 
     #[test]
