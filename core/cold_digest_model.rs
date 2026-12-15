@@ -63,6 +63,13 @@ pub fn clip(value: &str, max: usize) -> String {
 }
 
 pub fn plan(nodes: &[NodeView]) -> Result<FoldPlan, String> {
+    Ok(plan_for_cap(nodes, BODY_MAX)?.0)
+}
+
+/// Fold body limited to `summary_cap` bytes. Zero uses the built-in body limit.
+/// The bool is true when the body was shortened to fit. The fold still returns
+/// the members; the cap never refuses the fold by itself.
+pub fn plan_for_cap(nodes: &[NodeView], summary_cap: usize) -> Result<(FoldPlan, bool), String> {
     let mut chosen: Vec<&NodeView> = nodes.iter().filter(|node| low_activity(node)).collect();
     chosen.sort_by(|left, right| left.id.cmp(&right.id));
     if chosen.len() < MIN_FOLD {
@@ -76,11 +83,16 @@ pub fn plan(nodes: &[NodeView]) -> Result<FoldPlan, String> {
         .map(|node| format!("{}:{}", node.id, clip(&node.label, LABEL_CLIP)))
         .collect::<Vec<_>>()
         .join(";");
-    let body = clip(&format!("cold {}|{parts}", chosen.len()), BODY_MAX);
-    Ok(FoldPlan {
-        body,
-        members: chosen.iter().map(|node| node.id.clone()).collect(),
-    })
+    let natural = format!("cold {}|{parts}", chosen.len());
+    let cap = if summary_cap == 0 { BODY_MAX } else { summary_cap };
+    let advisory = natural.len() > cap;
+    Ok((
+        FoldPlan {
+            body: clip(&natural, cap),
+            members: chosen.iter().map(|node| node.id.clone()).collect(),
+        },
+        advisory,
+    ))
 }
 
 pub fn full_content(label: &str, notes: &[String]) -> String {
@@ -139,6 +151,29 @@ mod tests {
             }
         }
         assert!(plan(&covered).is_err());
+    }
+
+    #[test]
+    fn a_tighter_summary_cap_shortens_the_body_and_a_wider_cap_keeps_it() {
+        let mut nodes = Vec::new();
+        for index in 0..8 {
+            nodes.push(node(
+                &format!("n-{index:02}"),
+                "a label long enough that eight cold nodes pass the built-in body limit",
+                true,
+                false,
+            ));
+        }
+        let (wide, wide_note) = plan_for_cap(&nodes, 4000).unwrap();
+        let (tight, tight_note) = plan_for_cap(&nodes, 24).unwrap();
+        let built_in = plan(&nodes).unwrap();
+        assert!(wide.body.len() > BODY_MAX);
+        assert!(!wide_note);
+        assert!(tight_note);
+        assert!(tight.body.len() <= 24);
+        assert_eq!(tight.members, wide.members);
+        assert!(built_in.body.len() <= BODY_MAX);
+        assert!(built_in.body.starts_with("cold 8|"));
     }
 
     #[test]

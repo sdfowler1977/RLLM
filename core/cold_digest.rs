@@ -11,7 +11,7 @@ use super::*;
 mod model;
 
 pub(super) const TOOL: &str = "cold_digest";
-pub(super) const REFERENCE: &str = "cold_digest(action,...) folds cold explore nodes already stored in the assessment journal and restores one on demand. It does not open a second journal. action fold selects cold explore nodes that are not already folded, writes one digest entry into the assessment journal, and returns a compact body plus the member ids. At least two cold nodes are required. action expand takes node and returns that node's full label and receipt notes, then marks the node hot again so the journal view shows the full label. action list reads the digests and does not write. The call does not create a pending review or an ask dialog.";
+pub(super) const REFERENCE: &str = "cold_digest(action,...) folds cold explore nodes already stored in the assessment journal and restores one on demand. It does not open a second journal. action fold selects cold explore nodes that are not already folded, writes one digest entry into the assessment journal, and returns a compact body plus the member ids. At least two cold nodes are required. When the compaction connection has an output cap smaller than the journal body limit, the body is limited to that many bytes and the result sets advisory when the body was shortened. A larger cap stays inside the journal body limit. No output cap keeps that journal limit. A missing or unreadable cap does not refuse the fold. action expand takes node and returns that node's full label and receipt notes, then marks the node hot again so the journal view shows the full label. action list reads the digests and does not write. The call does not create a pending review or an ask dialog.";
 
 pub(super) fn read_only(args: &Json) -> bool {
     text(args, "action") == "list"
@@ -87,8 +87,34 @@ fn views(assessment: &deep_assess::Assessment) -> Vec<model::NodeView> {
         .collect()
 }
 
+/// Output cap of the compaction connection, in bytes equal to its output token
+/// count. Missing, zero, or unreadable settings return None so the fold keeps
+/// the built-in body limit.
+fn output_cap(st: &Json) -> Option<usize> {
+    let route = text(get(st, "routing"), "compaction");
+    let index = if route.is_empty() || route == "primary" {
+        super::harness::chat_connection(st)?
+    } else {
+        route.parse::<usize>().ok()?
+    };
+    let profiles = array(st, "profiles");
+    let profile = profiles.get(index)?;
+    let raw = text(profile, "output_tokens");
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.parse::<usize>() {
+        Ok(cap) if cap > 0 => Some(cap),
+        _ => None,
+    }
+}
+
 fn fold(st: &mut Json) -> Result<Json> {
-    let plan = model::plan(&views(&deep_assess::folded(st).0))?;
+    let requested = output_cap(st).unwrap_or(model::BODY_MAX);
+    // The journal refuses a digest body past its own limit. A larger output
+    // cap cannot widen that store. A smaller cap tightens the summary.
+    let cap = requested.min(model::BODY_MAX);
+    let (plan, advisory) = model::plan_for_cap(&views(&deep_assess::folded(st).0), cap)?;
     deep_assess::commit(
         st,
         deep_assess::Request::FoldDigest {
@@ -104,6 +130,8 @@ fn fold(st: &mut Json) -> Result<Json> {
         ("body", s(&digest.body)),
         ("members", Arr(members)),
         ("member_count", Num(digest.members.len().to_string())),
+        ("summary_cap", Num(cap.to_string())),
+        ("advisory", Bool(advisory)),
         ("pending", Bool(false)),
         ("ask", Bool(false)),
     ]))
@@ -252,5 +280,106 @@ mod tests {
         assert!(yolo_probe("limited", "list"));
         assert!(!yolo_probe("review", "expand"));
         assert!(!yolo_probe("review", "list"));
+    }
+
+    fn archive_explore(st: &mut Json, labels: &[&str]) -> Vec<String> {
+        open_assessment(st);
+        for label in labels {
+            deep_assess::execute(
+                st,
+                &obj(vec![
+                    ("action", s("add_node")),
+                    ("kind", s("explore")),
+                    ("label", s(label)),
+                ]),
+                false,
+            )
+            .unwrap();
+        }
+        let ids = deep_assess::folded(st).0.nodes.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
+        for id in &ids {
+            deep_assess::execute(st, &obj(vec![("action", s("archive_node")), ("node", s(id))]), false).unwrap();
+        }
+        ids
+    }
+
+    #[test]
+    fn a_profile_output_cap_shortens_the_fold_and_marks_it() {
+        let alpha = "ALPHA-FULL-CONTENT-the-ledger-margin-note-that-must-survive-the-fold";
+        let bravo = "BRAVO-FULL-CONTENT-the-second-cold-explore-record-kept-in-the-journal";
+        let charlie = "CHARLIE-FULL-CONTENT-the-third-cold-explore-record-kept-in-the-journal";
+        let mut st = obj(vec![
+            ("permission_mode", s("yolo")),
+            ("selected", Num("0".into())),
+            ("routing", obj(vec![("compaction", s("primary"))])),
+            (
+                "profiles",
+                Arr(vec![obj(vec![("output_tokens", s("20")), ("protocol", s("chat"))])]),
+            ),
+        ]);
+        let ids = archive_explore(&mut st, &[alpha, bravo, charlie]);
+        let folded = execute(&mut st, &obj(vec![("action", s("fold"))]), false).unwrap();
+        let document = parse(&folded).unwrap();
+        let body = text(&document, "body");
+        assert!(body.len() <= 20, "{folded}");
+        assert_eq!(get(&document, "advisory"), &Bool(true));
+        assert_eq!(number(&document, "summary_cap"), 20);
+        assert_eq!(get(&document, "ask"), &Bool(false));
+        assert_eq!(get(&document, "pending"), &Bool(false));
+        assert_eq!(get(&st, "pending"), &Null);
+        assert!(text(&st, "dialog").is_empty());
+        let (view, integrity) = deep_assess::folded(&st);
+        assert!(integrity.verified());
+        assert_eq!(view.node(&ids[0]).unwrap().label, alpha);
+        assert!(view.hidden(&ids[0]));
+    }
+
+    #[test]
+    fn an_unreadable_cap_keeps_the_journal_limit() {
+        let mut st = obj(vec![("permission_mode", s("yolo")), ("profiles", s("nope"))]);
+        archive_explore(
+            &mut st,
+            &[
+                "ALPHA-FULL-CONTENT-the-ledger-margin-note-that-must-survive-the-fold",
+                "BRAVO-FULL-CONTENT-the-second-cold-explore-record-kept-in-the-journal",
+            ],
+        );
+        let folded = execute(&mut st, &obj(vec![("action", s("fold"))]), false).unwrap();
+        let document = parse(&folded).unwrap();
+        assert_eq!(get(&document, "advisory"), &Bool(false), "{folded}");
+        assert_eq!(number(&document, "summary_cap"), model::BODY_MAX);
+        assert!(text(&document, "body").starts_with("cold 2|"), "{folded}");
+        assert!(text(&document, "body").len() <= model::BODY_MAX);
+        assert_eq!(get(&document, "ask"), &Bool(false));
+        assert_eq!(get(&st, "pending"), &Null);
+    }
+
+    #[test]
+    fn a_wider_output_cap_stays_inside_the_journal_body_limit() {
+        let mut labels = Vec::new();
+        for index in 0..8 {
+            labels.push(format!("label-{index}-long-enough-that-eight-cold-nodes-pass-the-journal-body-limit"));
+        }
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let mut st = obj(vec![
+            ("permission_mode", s("yolo")),
+            ("selected", Num("0".into())),
+            ("routing", obj(vec![("compaction", s("0"))])),
+            (
+                "profiles",
+                Arr(vec![obj(vec![("output_tokens", s("4000")), ("protocol", s("chat"))])]),
+            ),
+        ]);
+        archive_explore(&mut st, &label_refs);
+        let folded = execute(&mut st, &obj(vec![("action", s("fold"))]), false).unwrap();
+        let document = parse(&folded).unwrap();
+        let body = text(&document, "body");
+        assert!(body.len() <= model::BODY_MAX, "{folded}");
+        assert_eq!(number(&document, "summary_cap"), model::BODY_MAX);
+        assert_eq!(get(&document, "advisory"), &Bool(true), "{folded}");
+        assert_eq!(get(&document, "ask"), &Bool(false));
+        assert_eq!(get(&document, "pending"), &Bool(false));
+        assert_eq!(get(&st, "pending"), &Null);
+        assert!(text(&st, "dialog").is_empty());
     }
 }
