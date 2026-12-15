@@ -9,6 +9,11 @@ set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 call :check_toolchain
 if errorlevel 1 exit /b 1
 if /i "%~1"=="--check-toolchain" exit /b 0
+rem A private directory so concurrent runs do not share the input snapshot
+rem or the release baseline. This is created while TEMP is still the process
+rem temp; the per-build TEMP override happens only after the output directory exists.
+call :make_pkg_tmp
+if errorlevel 1 goto :failed
 if not defined CLIENT_VARIANT set "CLIENT_VARIANT=lab"
 if /i not "%CLIENT_VARIANT%"=="lab" if /i not "%CLIENT_VARIANT%"=="main" (
   echo Only the existing main or Lab application can be built.
@@ -32,7 +37,7 @@ set "PATH=%CLIENT_JDK%\bin;%PATH%"
 set "JAVA_HOME=%CLIENT_JDK%"
 set "tools=%project_dir%\output\windows-tools"
 
-call :fingerprint "%TEMP%\rllm-build-inputs-before.txt"
+call :fingerprint "%PKG_TMP%\rllm-build-inputs-before.txt"
 if not exist "%tools%" mkdir "%tools%"
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" arm64 >nul
 if errorlevel 1 goto :failed
@@ -86,13 +91,13 @@ if %CLIENT_VERSION_CODE% GTR 2100000000 (
   goto :refused
 )
 set "baseline="
-"%tools%\apk.exe" --release-baseline --root "%project_dir%" --package "%variant_package%" > "%TEMP%\rllm-release-baseline.txt"
+"%tools%\apk.exe" --release-baseline --root "%project_dir%" --package "%variant_package%" > "%PKG_TMP%\rllm-release-baseline.txt"
 if errorlevel 1 (
   echo The release floor cannot be derived for package %variant_package%.
   goto :refused
 )
-set /p baseline=<"%TEMP%\rllm-release-baseline.txt"
-del /q "%TEMP%\rllm-release-baseline.txt" >nul 2>&1
+set /p baseline=<"%PKG_TMP%\rllm-release-baseline.txt"
+del /q "%PKG_TMP%\rllm-release-baseline.txt" >nul 2>&1
 echo(%baseline%| findstr /r /x "[0-9][0-9]*" >nul || (
   echo The release floor cannot be derived for package %variant_package%.
   goto :refused
@@ -275,7 +280,7 @@ if errorlevel 1 (
 if /i "%CLIENT_UNSIGNED%"=="1" (
   copy /y "%out%\aligned.apk" "%out%\RLLM-unsigned.apk" >nul
   echo %out%\RLLM-unsigned.apk
-  exit /b 0
+  goto :succeeded
 )
 call "%CLIENT_TOOLS%\apksigner.bat" sign --ks "%CLIENT_KEYSTORE%" --ks-key-alias %CLIENT_KEY_ALIAS% --ks-pass env:CLIENT_KEY_PASSWORD --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "%out%\signing.apk" "%out%\aligned.apk"
 if errorlevel 1 goto :failed
@@ -299,15 +304,35 @@ if errorlevel 1 (
   goto :refused
 )
 echo %out%\RLLM.apk
+goto :succeeded
+
+:succeeded
+call :cleanup_pkg_tmp
 exit /b 0
 
 rem A failure inside a parenthesized block or loop leaves through these labels,
 rem because cmd can discard an exit code set from inside such a block.
 :failed
+call :cleanup_pkg_tmp
 endlocal & exit /b 1
 
 :refused
+call :cleanup_pkg_tmp
 endlocal & exit /b 2
+
+:cleanup_pkg_tmp
+if not defined PKG_TMP exit /b 0
+rd /s /q "%PKG_TMP%" >nul 2>&1
+exit /b 0
+
+:make_pkg_tmp
+set "PKG_TMP=%TEMP%\rllm-pkg-%RANDOM%%RANDOM%-%RANDOM%"
+if exist "%PKG_TMP%" goto :make_pkg_tmp
+mkdir "%PKG_TMP%" 2>nul
+if not errorlevel 1 exit /b 0
+if exist "%PKG_TMP%" goto :make_pkg_tmp
+echo Could not create a private temp directory.
+exit /b 1
 
 :fingerprint
 if not defined BEFORE set "BEFORE=%~1"
