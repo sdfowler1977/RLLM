@@ -32,6 +32,7 @@ use super::workspace_command;
 #[path="safety_lab.rs"] mod safety_lab;
 #[path="detection_plan.rs"] mod detection_plan;
 #[path="result_mark.rs"] mod result_mark;
+#[path="activity_chain.rs"] mod activity_chain;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -3042,6 +3043,7 @@ fn synchronous_result(st:&mut Json,mut next:Json,tool:&str,result:Result<String>
  put(&mut next,"agent_running",Bool(model));put(&mut next,"agent_pending",Bool(false));put(&mut next,"steps",Num((steps+1).to_string()));put(&mut next,"pending",Null);put(&mut next,"dialog",Null);*st=next;
  repeat_watch::observe(st, tool, get(&pending, "args"), &output, false);
  result_mark::observe(st, &output);
+ activity_chain::note_settled(st, tool, output.len() as u64);
  if interrupt_steer::take_resume(st) { put(st, "agent_running", Bool(true)); }
  if model && matches!(tool, "device_shell_connect" | "device_phone") {
      if let Some(effect) = phone_app_followup(st, &pending, &output)? { return Ok(effect); }
@@ -6970,7 +6972,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
-                if active_tool == permit_window::TOOL || active_tool == egress_policy::TOOL || active_tool == safety_lab::TOOL || active_tool == detection_plan::TOOL || active_tool == result_mark::TOOL {
+                if active_tool == permit_window::TOOL || active_tool == egress_policy::TOOL || active_tool == safety_lab::TOOL || active_tool == detection_plan::TOOL || active_tool == result_mark::TOOL || active_tool == activity_chain::TOOL {
                     let model = boolean(&st, "agent_pending");
                     let mut next = st.clone();
                     let output = if active_tool == permit_window::TOOL {
@@ -6981,8 +6983,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         safety_lab::execute(&mut next, get(&pending, "args"), model)
                     } else if active_tool == detection_plan::TOOL {
                         detection_plan::execute(&mut next, get(&pending, "args"), model)
-                    } else {
+                    } else if active_tool == result_mark::TOOL {
                         result_mark::execute(&mut next, get(&pending, "args"), model)
+                    } else {
+                        activity_chain::execute(&mut next, get(&pending, "args"), model)
                     };
                     synchronous_tool_failed = output.is_err();
                     synchronous_tool_completed = !synchronous_tool_failed;
@@ -8026,6 +8030,7 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==safety_lab::TOOL{return safety_lab::validate(get(v,"args"));}
     if text(v,"tool")==detection_plan::TOOL{return detection_plan::validate(get(v,"args"));}
     if text(v,"tool")==result_mark::TOOL{return result_mark::validate(get(v,"args"));}
+    if text(v,"tool")==activity_chain::TOOL{return activity_chain::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {
