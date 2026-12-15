@@ -34,6 +34,7 @@ use super::workspace_command;
 #[path="result_mark.rs"] mod result_mark;
 #[path="activity_chain.rs"] mod activity_chain;
 #[path="feed_mark.rs"] mod feed_mark;
+#[path="sealed_slot.rs"] mod sealed_slot;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -6973,7 +6974,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
-                if active_tool == permit_window::TOOL || active_tool == egress_policy::TOOL || active_tool == safety_lab::TOOL || active_tool == detection_plan::TOOL || active_tool == result_mark::TOOL || active_tool == activity_chain::TOOL || active_tool == feed_mark::TOOL {
+                if active_tool == permit_window::TOOL || active_tool == egress_policy::TOOL || active_tool == safety_lab::TOOL || active_tool == detection_plan::TOOL || active_tool == result_mark::TOOL || active_tool == activity_chain::TOOL || active_tool == feed_mark::TOOL || active_tool == sealed_slot::TOOL {
                     let model = boolean(&st, "agent_pending");
                     let mut next = st.clone();
                     let output = if active_tool == permit_window::TOOL {
@@ -6988,8 +6989,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         result_mark::execute(&mut next, get(&pending, "args"), model)
                     } else if active_tool == activity_chain::TOOL {
                         activity_chain::execute(&mut next, get(&pending, "args"), model)
-                    } else {
+                    } else if active_tool == feed_mark::TOOL {
                         feed_mark::execute(&mut next, get(&pending, "args"), model)
+                    } else {
+                        sealed_slot::execute(&mut next, get(&pending, "args"), model)
                     };
                     synchronous_tool_failed = output.is_err();
                     synchronous_tool_completed = !synchronous_tool_failed;
@@ -8035,6 +8038,7 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==result_mark::TOOL{return result_mark::validate(get(v,"args"));}
     if text(v,"tool")==activity_chain::TOOL{return activity_chain::validate(get(v,"args"));}
     if text(v,"tool")==feed_mark::TOOL{return feed_mark::validate(get(v,"args"));}
+    if text(v,"tool")==sealed_slot::TOOL{return sealed_slot::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {
