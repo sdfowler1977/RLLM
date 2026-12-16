@@ -51,15 +51,32 @@ impl Drop for Group {
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    // The process-wide flag is the product signal. Parallel tests each set it,
+    // so a test thread keeps its own view and does not observe another test's cancel.
+    static CANCEL_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 pub fn reset() {
     CANCEL.store(false, Ordering::SeqCst);
+    #[cfg(test)]
+    CANCEL_LOCAL.with(|slot| slot.set(false));
 }
 pub fn cancelled() -> bool {
-    CANCEL.load(Ordering::SeqCst)
+    #[cfg(test)]
+    { return CANCEL_LOCAL.with(|slot| slot.get()); }
+    #[cfg(not(test))]
+    { CANCEL.load(Ordering::SeqCst) }
 }
 pub fn cancel() {
     let _=CANCEL_GENERATION.try_update(Ordering::SeqCst,Ordering::SeqCst,|n|Some(if n<SCOPED_BIT-1{n+1}else{u64::MAX}));
     CANCEL.store(true, Ordering::SeqCst);
+    #[cfg(test)]
+    CANCEL_LOCAL.with(|slot| slot.set(true));
+}
+#[cfg(test)]
+pub(crate) fn clear_thread_cancel() {
+    CANCEL_LOCAL.with(|slot| slot.set(false));
 }
 const PROCESS_IDLE: Duration = Duration::from_secs(120);
 const SCRIPT_CAPTURE: usize = 32 * 1024 * 1024;

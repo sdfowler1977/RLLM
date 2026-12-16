@@ -201,9 +201,15 @@ fn base64_chars(len:usize)->Result<u64>{
 }
 struct BudgetLedger{reserved:u64,inflight:u64}
 static BUDGET_GATE:std::sync::Mutex<()>=std::sync::Mutex::new(());
+#[cfg(not(test))]
 static BUDGET_LEDGER:std::sync::Mutex<BudgetLedger>=std::sync::Mutex::new(BudgetLedger{reserved:0,inflight:0});
 fn budget_gate()->std::sync::MutexGuard<'static,()>{BUDGET_GATE.lock().unwrap_or_else(|poison|poison.into_inner())}
-fn budget_ledger()->std::sync::MutexGuard<'static,BudgetLedger>{BUDGET_LEDGER.lock().unwrap_or_else(|poison|poison.into_inner())}
+fn budget_ledger()->std::sync::MutexGuard<'static,BudgetLedger>{
+ #[cfg(test)]
+ {return LEDGER_TLS.with(|slot| test_mutex(slot,||BudgetLedger{reserved:0,inflight:0})).lock().unwrap_or_else(|poison|poison.into_inner());}
+ #[cfg(not(test))]
+ {BUDGET_LEDGER.lock().unwrap_or_else(|poison|poison.into_inner())}
+}
 #[derive(Debug)]
 struct BudgetHold{bytes:u64}
 impl BudgetHold{
@@ -298,6 +304,10 @@ fn private_spool_root()->std::path::PathBuf{
  std::env::current_exe().ok().and_then(|path|path.parent().map(|dir|dir.join("project-spool"))).unwrap_or_else(||std::path::PathBuf::from("project-spool"))
 }
 fn spool_dir()->std::path::PathBuf{
+ #[cfg(test)]
+ if let Some(path)=test_spool_override(){
+  if path.is_absolute()&&!path.starts_with(std::env::temp_dir())&&!path.components().any(|part|matches!(part,std::path::Component::ParentDir)){return path;}
+ }
  if let Ok(value)=std::env::var("RLLM_PROJECT_SPOOL"){
   let path=std::path::PathBuf::from(value);
   if path.is_absolute()&&!path.starts_with(std::env::temp_dir())&&!path.components().any(|part|matches!(part,std::path::Component::ParentDir)){return path;}
@@ -574,10 +584,16 @@ fn framed_request(connection:&Json,url:&str,method:&str,mime:&str,len:u64)->Resu
  }else{framing};
  Ok((network::url(url,plain)?,header.into_bytes()))
 }
-#[cfg(any(test, rllm_module_tests))]
+#[cfg(all(rllm_module_tests, not(test)))]
 static CONNECT_BLOCK_MS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(not(test))]
 static CONNECT_SLOTS:std::sync::OnceLock<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>>=std::sync::OnceLock::new();
-fn connect_slots()->&'static std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>{CONNECT_SLOTS.get_or_init(||std::sync::Mutex::new(Vec::new()))}
+fn connect_slots()->&'static std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>{
+ #[cfg(test)]
+ {return CONNECT_TLS.with(|slot| test_mutex(slot,||Vec::new()));}
+ #[cfg(not(test))]
+ {CONNECT_SLOTS.get_or_init(||std::sync::Mutex::new(Vec::new()))}
+}
 fn reap_connects(slots:&mut Vec<std::thread::JoinHandle<()>>){
  let pending=std::mem::take(slots);
  for handle in pending{
@@ -589,6 +605,30 @@ fn park_connect(handle:std::thread::JoinHandle<()>){
  reap_connects(&mut slots);
  slots.push(handle);
 }
+/// The caller's deadline is the connect's deadline. A timed-out attempt must
+/// leave the single slot instead of staying inside the operating system's
+/// untimed connect, which would refuse every later save until that call returned.
+fn connect_bounded(target:String,deadline:std::time::Instant,block_ms:u64)->std::io::Result<std::net::TcpStream>{
+ #[cfg(any(test, rllm_module_tests))]
+ if block_ms>0{std::thread::sleep(std::time::Duration::from_millis(block_ms));}
+ let _=block_ms;
+ let mut last=std::io::Error::new(std::io::ErrorKind::NotFound,"project connect address");
+ let mut saw=false;
+ for addr in std::net::ToSocketAddrs::to_socket_addrs(target.as_str())?{
+  saw=true;
+  if std::time::Instant::now()>=deadline{
+   return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"project connect deadline"));
+  }
+  let left=deadline.saturating_duration_since(std::time::Instant::now());
+  if left.is_zero(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"project connect deadline"));}
+  match std::net::TcpStream::connect_timeout(&addr,left){
+   Ok(stream)=>return Ok(stream),
+   Err(error)=>last=error,
+  }
+ }
+ if !saw{return Err(last);}
+ Err(last)
+}
 fn connect_until(host:&str,port:u16,deadline:std::time::Instant)->Result<std::net::TcpStream>{
  let target=if host.contains(':'){format!("[{host}]:{port}")}else{format!("{host}:{port}")};
  {
@@ -596,11 +636,13 @@ fn connect_until(host:&str,port:u16,deadline:std::time::Instant)->Result<std::ne
   reap_connects(&mut slots);
   if !slots.is_empty(){return Err("A previous connection attempt is still finishing; it was not reported as saved".into());}
  }
+ #[cfg(any(test, rllm_module_tests))]
+ let block_ms=connect_block_ms();
+ #[cfg(not(any(test, rllm_module_tests)))]
+ let block_ms=0u64;
  let (tx,rx)=std::sync::mpsc::channel();
  let handle=std::thread::Builder::new().name("project-connect".into()).spawn(move ||{
-  #[cfg(any(test, rllm_module_tests))]
-  {let ms=CONNECT_BLOCK_MS.load(std::sync::atomic::Ordering::Relaxed);if ms>0{std::thread::sleep(std::time::Duration::from_millis(ms));}}
-  let _=tx.send(std::net::TcpStream::connect(target));
+  let _=tx.send(connect_bounded(target,deadline,block_ms));
  }).map_err(|_| "Project destination was not reached; it was not reported as saved".to_string())?;
  loop{
   if let Err(error)=ensure_running(deadline){park_connect(handle);return Err(error);}
@@ -971,8 +1013,14 @@ fn payload_bytes(p:&Json,encoded:&str)->Result<ChargedBytes> {
  if !text(p,"stage_ticket").is_empty() && get(p,"bytes")!=&Num(bytes.len().to_string()){return Err("Saved payload size differs from its pinned metadata".into());}
  Ok(ChargedBytes{bytes,hold,plain:decoded_len})
 }
-static PARKED:std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<String,Vec<u8>>>>=std::sync::OnceLock::new();
-fn parked()->&'static std::sync::Mutex<std::collections::BTreeMap<String,Vec<u8>>>{PARKED.get_or_init(||std::sync::Mutex::new(std::collections::BTreeMap::new()))}
+#[cfg(not(test))]
+static PARKED:std::sync::Mutex<std::collections::BTreeMap<String,Vec<u8>>>=std::sync::Mutex::new(std::collections::BTreeMap::new());
+fn parked()->&'static std::sync::Mutex<std::collections::BTreeMap<String,Vec<u8>>>{
+ #[cfg(test)]
+ {return PARKED_TLS.with(|slot| test_mutex(slot,||std::collections::BTreeMap::new()));}
+ #[cfg(not(test))]
+ {&PARKED}
+}
 fn unpark_transfer(p:&Json){let ticket=text(p,"stage_ticket");if ticket.is_empty(){return;}if let Ok(mut slots)=parked().lock(){slots.remove(&ticket);}retire_spool(&ticket);}
 fn remember_parked(ticket:&str,charged:&mut ChargedBytes)->Result<()>{
  if ticket.is_empty()||ticket.len()>128{return Err("Invalid snapshot size or identity".into());}
@@ -1081,11 +1129,23 @@ fn request(st:&mut Json,phase:&str)->Result<Json>{
  put(st,"project_transfer",p);put(st,"busy",Bool(true));put(st,"notice",s("Snapshot pending destination verification"));Ok(e)
 }
 struct Payload {record:Json,bytes:Vec<u8>}
-static PAYLOADS:std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<u64,Payload>>>=std::sync::OnceLock::new();
-static RECEIPTS:std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<u64,Json>>>=std::sync::OnceLock::new();
-fn receipts()->&'static std::sync::Mutex<std::collections::BTreeMap<u64,Json>>{RECEIPTS.get_or_init(||std::sync::Mutex::new(std::collections::BTreeMap::new()))}
+#[cfg(not(test))]
+static PAYLOADS:std::sync::Mutex<std::collections::BTreeMap<u64,Payload>>=std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[cfg(not(test))]
+static RECEIPTS:std::sync::Mutex<std::collections::BTreeMap<u64,Json>>=std::sync::Mutex::new(std::collections::BTreeMap::new());
+fn receipts()->&'static std::sync::Mutex<std::collections::BTreeMap<u64,Json>>{
+ #[cfg(test)]
+ {return RECEIPT_TLS.with(|slot| test_mutex(slot,||std::collections::BTreeMap::new()));}
+ #[cfg(not(test))]
+ {&RECEIPTS}
+}
 static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
-fn payloads()->&'static std::sync::Mutex<std::collections::BTreeMap<u64,Payload>>{PAYLOADS.get_or_init(||std::sync::Mutex::new(std::collections::BTreeMap::new()))}
+fn payloads()->&'static std::sync::Mutex<std::collections::BTreeMap<u64,Payload>>{
+ #[cfg(test)]
+ {return PAYLOAD_TLS.with(|slot| test_mutex(slot,||std::collections::BTreeMap::new()));}
+ #[cfg(not(test))]
+ {&PAYLOADS}
+}
 pub(super) fn payload(v:&Json)->Result<Json>{
  let p=get(v,"record");let stored=get(v,"stored");
  if text(p,"stage_ticket").is_empty()||text(p,"purpose").is_empty(){return Err("Pending snapshot identity is missing".into());}
@@ -1245,6 +1305,93 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  })();match result{Ok(e)=>Ok(e),Err(e)=>{interrupt(st);put(st,"notice",s(&e));Ok(Null)}}
 }
 
+#[cfg(test)]
+thread_local! {
+ static LEDGER_TLS:std::cell::Cell<Option<&'static std::sync::Mutex<BudgetLedger>>>=const{std::cell::Cell::new(None)};
+ static PARKED_TLS:std::cell::Cell<Option<&'static std::sync::Mutex<std::collections::BTreeMap<String,Vec<u8>>>>>=const{std::cell::Cell::new(None)};
+ static PAYLOAD_TLS:std::cell::Cell<Option<&'static std::sync::Mutex<std::collections::BTreeMap<u64,Payload>>>>=const{std::cell::Cell::new(None)};
+ static RECEIPT_TLS:std::cell::Cell<Option<&'static std::sync::Mutex<std::collections::BTreeMap<u64,Json>>>>=const{std::cell::Cell::new(None)};
+ static CONNECT_TLS:std::cell::Cell<Option<&'static std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>>>=const{std::cell::Cell::new(None)};
+ static CONNECT_BLOCK_LOCAL:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
+ static SPOOL_OVERRIDE:std::cell::RefCell<Option<std::path::PathBuf>>=const{std::cell::RefCell::new(None)};
+}
+#[cfg(test)]
+fn test_mutex<T:Send+'static>(slot:&std::cell::Cell<Option<&'static std::sync::Mutex<T>>>,make:impl FnOnce()->T)->&'static std::sync::Mutex<T>{
+ if let Some(existing)=slot.get(){return existing;}
+ let created=Box::leak(Box::new(std::sync::Mutex::new(make())));
+ slot.set(Some(created));
+ created
+}
+#[cfg(any(test, rllm_module_tests))]
+fn set_connect_block(ms:u64){
+ #[cfg(test)]
+ {CONNECT_BLOCK_LOCAL.with(|slot|slot.set(ms));}
+ #[cfg(not(test))]
+ {CONNECT_BLOCK_MS.store(ms,std::sync::atomic::Ordering::Relaxed);}
+}
+#[cfg(any(test, rllm_module_tests))]
+fn connect_block_ms()->u64{
+ #[cfg(test)]
+ {CONNECT_BLOCK_LOCAL.with(|slot|slot.get())}
+ #[cfg(not(test))]
+ {CONNECT_BLOCK_MS.load(std::sync::atomic::Ordering::Relaxed)}
+}
+#[cfg(test)]
+fn test_spool_override()->Option<std::path::PathBuf>{SPOOL_OVERRIDE.with(|slot|slot.borrow().clone())}
+#[cfg(any(test, rllm_module_tests))]
+fn clear_test_spool(){
+ #[cfg(test)]
+ {if let Some(path)=test_spool_override(){if path.starts_with(private_spool_root()){let _=std::fs::remove_dir_all(&path);}}SPOOL_OVERRIDE.with(|slot|*slot.borrow_mut()=None);}
+}
+#[cfg(any(test, rllm_module_tests))]
+fn install_test_spool(){
+ #[cfg(test)]
+ {
+  clear_test_spool();
+  let dir=private_spool_root().join(format!("slot-{:?}-{}",std::thread::current().id(),now()));
+  let _=std::fs::create_dir_all(&dir);
+  SPOOL_OVERRIDE.with(|slot|*slot.borrow_mut()=Some(dir));
+ }
+}
+#[cfg(test)]
+fn settle_test_connects(){
+ let pending={let mut slots=connect_slots().lock().unwrap_or_else(|poison|poison.into_inner());std::mem::take(&mut *slots)};
+ for handle in pending{let _=handle.join();}
+}
+#[cfg(test)]
+fn reset_project_locals(){
+ crate::execution::clear_thread_cancel();
+ crate::archive::configure_project_budget(0);
+ set_connect_block(0);
+ LEDGER_TLS.with(|slot|slot.set(Some(Box::leak(Box::new(std::sync::Mutex::new(BudgetLedger{reserved:0,inflight:0}))))));
+ PARKED_TLS.with(|slot|slot.set(Some(Box::leak(Box::new(std::sync::Mutex::new(std::collections::BTreeMap::new()))))));
+ PAYLOAD_TLS.with(|slot|slot.set(Some(Box::leak(Box::new(std::sync::Mutex::new(std::collections::BTreeMap::new()))))));
+ RECEIPT_TLS.with(|slot|slot.set(Some(Box::leak(Box::new(std::sync::Mutex::new(std::collections::BTreeMap::new()))))));
+ CONNECT_TLS.with(|slot|slot.set(Some(Box::leak(Box::new(std::sync::Mutex::new(Vec::new()))))));
+ install_test_spool();
+}
+#[cfg(any(test, rllm_module_tests))]
+struct ProjectIsolate;
+#[cfg(any(test, rllm_module_tests))]
+impl Drop for ProjectIsolate{
+ fn drop(&mut self){
+  #[cfg(test)]
+  {
+   set_connect_block(0);
+   settle_test_connects();
+   crate::archive::configure_project_budget(0);
+   crate::execution::clear_thread_cancel();
+   clear_test_spool();
+  }
+ }
+}
+#[cfg(any(test, rllm_module_tests))]
+fn isolate_project_test()->ProjectIsolate{
+ #[cfg(test)]
+ {reset_project_locals();}
+ ProjectIsolate
+}
+
 #[cfg(any(test, rllm_module_tests))] mod tests {
  use super::*;
  #[cfg(rllm_module_tests)]
@@ -1283,6 +1430,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
   failed_android_large_admission_clears_prepare_and_next_action_runs();
  }
  #[cfg_attr(not(rllm_module_tests), test)] fn encrypted_pending_metadata_does_not_consume_history_capacity(){
+  let _isolate=isolate_project_test();
   let mut st=blank();put(&mut st,"drive",obj(vec![("phone_default",Bool(true))]));put(&mut st,"phone_uri",s("content://provider/tree/original"));put(&mut st,"history_fixture",s(&"h".repeat(5*1024*1024)));
   let e=artifact_start(&mut st,"binary.bin").unwrap();let size=5*1024*1024;let stored=record(get(&e,"prepare"),size).unwrap();
   let input=obj(vec![("ticket",get(&e,"ticket").clone()),("external",Bool(true)),("record",stored.clone())]);let pending=built(&mut st,&input,true).unwrap();assert_eq!(text(&pending,"kind"),"project_payload");assert!(st.string().len()<6*1024*1024);assert_eq!(get(get(&st,"project_transfer"),"archive"),&Null);
@@ -1292,6 +1440,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
   put(&mut st,"busy",Bool(true));put(&mut st,"request_record",s("unrelated model"));stage_event(&mut st,"project_cleared",&clear).unwrap();assert!(boolean(&st,"busy"));assert_eq!(get(&st,"project_transfer"),&Null);assert_eq!(text(&st,"request_record"),"unrelated model");
  }
  #[cfg_attr(not(rllm_module_tests), test)] fn pending_recovery_tombstones_and_receipts_are_identity_scoped(){
+  let _isolate=isolate_project_test();
   let mut st=blank();put(&mut st,"drive",obj(vec![("phone_default",Bool(true))]));put(&mut st,"phone_uri",s("content://provider/tree/original"));let e=artifact_start(&mut st,"binary.bin").unwrap();let stored=record(get(&e,"prepare"),3).unwrap();
   interrupt(&mut st);put(&mut st,"busy",Bool(true));recover(&mut st,&obj(vec![("project_record",stored.clone())]));assert!(boolean(&st,"busy"));assert_eq!(text(get(&st,"project_transfer"),"stage_ticket"),text(&stored,"stage_ticket"));
   put(&mut st,"busy",Bool(false));let pending=request(&mut st,"probe").unwrap();let forged=obj(vec![("purpose",get(&pending,"purpose").clone()),("stage_ticket",get(&stored,"stage_ticket").clone()),("found",Bool(true)),("verified",Bool(true))]);result(&mut st,"project_phone_result",&forged).unwrap();assert_ne!(get(&st,"project_transfer"),&Null);
@@ -1299,6 +1448,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
   recover(&mut st,&obj(vec![("project_cleared_ticket",get(&clear,"ticket").clone())]));assert_eq!(get(&st,"project_transfer"),&Null);
  }
  #[cfg_attr(not(rllm_module_tests), test)] fn artifact_binary_snapshot_rejects_escape_links_and_large_files(){
+  let _isolate=isolate_project_test();
   let root=std::env::temp_dir().join(format!("rllm-artifact-{}",now()));fs::create_dir_all(root.join("nested")).unwrap();fs::write(root.join("nested/file.bin"),[0,255,128,80,75]).unwrap();
   let call=|path:&str|file_snapshot(&obj(vec![("root",s(root.to_str().unwrap())),("path",s(path))]));
   assert_eq!(network::unbase64(&text(&call("nested/file.bin").unwrap(),"archive")).unwrap(),[0,255,128,80,75]);
@@ -1312,6 +1462,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
   #[cfg(unix)] {std::os::unix::fs::symlink(root.join("nested"),root.join("linked")).unwrap();std::os::unix::fs::symlink(root.join("nested/file.bin"),root.join("link.bin")).unwrap();assert!(call("linked/file.bin").is_err());assert!(call("link.bin").is_err());}
  }
  #[cfg_attr(not(rllm_module_tests), test)] fn artifact_pending_pins_bytes_type_and_target_without_replacing_another(){
+  let _isolate=isolate_project_test();
   let mut st=blank();put(&mut st,"drive",obj(vec![("url",s("https://nas.test/share/")),("user",s("original"))]));
   let e=artifact_start(&mut st,"nested/file Ω.bin").unwrap();assert_eq!(text(&e,"kind"),"artifact_file");
   put(&mut st,"drive",obj(vec![("url",s("https://other.test/")),("phone_default",Bool(true))]));
@@ -1322,6 +1473,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
   assert_eq!(payload_mime(&obj(vec![])).unwrap(),"application/zip");assert!(payload_mime(&obj(vec![("mime",s("x\r\nInjected: value"))])).is_err());
  }
  #[cfg_attr(not(rllm_module_tests), test)] fn phone_destination_accepts_content_tree_and_a_windows_path_only_on_windows(){
+  let _isolate=isolate_project_test();
   let mut st=blank();put(&mut st,"phone_uri",s("content://provider/tree/original"));
   let effect=start_destination(&mut st,true).unwrap();
   assert_eq!(text(&effect,"kind"),"archive_drive");
@@ -1374,6 +1526,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  #[cfg(windows)]
  #[cfg_attr(not(rllm_module_tests), test)]
  fn windows_file_snapshot_reads_a_regular_file_and_refuses_symlink_or_dotdot(){
+  let _isolate=isolate_project_test();
   let root=std::env::temp_dir().join(format!("rllm-win-snap-{}",now()));
   let outside=std::env::temp_dir().join(format!("rllm-win-out-{}",now()));
   fs::create_dir_all(root.join("nested")).unwrap();fs::create_dir_all(&outside).unwrap();
@@ -1393,6 +1546,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn native_folder_save_and_artifact_snapshot_finish_without_a_host(){
+  let _isolate=isolate_project_test();
   let root=std::env::temp_dir().join(format!("rllm-native-src-{}",now()));
   let dest=std::env::temp_dir().join(format!("rllm-native-dst-{}",now()));
   fs::create_dir_all(root.join("nested")).unwrap();fs::create_dir_all(&dest).unwrap();
@@ -1426,6 +1580,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn network_project_save_rejects_device_callback(){
+  let _isolate=isolate_project_test();
   let zip=stored_zip("a.txt",b"hi");
   let created=b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n";
   let http=|body:&[u8]|{
@@ -1464,6 +1619,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn project_zip_transfer_follows_archive_budget(){
+  let _isolate=isolate_project_test();
   crate::archive::configure_project_budget(0);
   if crate::archive::project_budget()>256*1024*1024{
    let artifact=obj(vec![("artifact",Bool(true)),("ticket",s("artifact-over-cap"))]);
@@ -1504,6 +1660,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn large_native_folder_save_verifies_completed_bytes(){
+  let _isolate=isolate_project_test();
   use std::io::Seek;
   let full=crate::archive::project_budget();
   if full>256*1024*1024{assert_eq!(native_readback_limit(),256*1024*1024);assert!(256*1024*1024+1>native_readback_limit());}
@@ -1543,6 +1700,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn missing_device_data_does_not_verify_empty_snapshot(){
+  let _isolate=isolate_project_test();
   let phone_empty=|st:&mut Json|->Json{
    put(st,"drive",obj(vec![("phone_default",Bool(true))]));
    put(st,"phone_uri",s("content://provider/tree/original"));
@@ -1583,6 +1741,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn parked_inline_bytes_are_delivered(){
+  let _isolate=isolate_project_test();
   crate::archive::configure_project_budget(12*1024*1024);
   let size=5*1024*1024+1;
   let body:Vec<u8>=(0..size).map(|i|(i%251) as u8).collect();
@@ -1624,6 +1783,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn cancelled_native_save_is_not_reported_saved(){
+  let _isolate=isolate_project_test();
   struct Clear;
   impl Drop for Clear{fn drop(&mut self){crate::execution::reset();}}
   let _clear=Clear;
@@ -1676,6 +1836,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn missing_archive_is_not_an_empty_save(){
+  let _isolate=isolate_project_test();
   let mut st=blank();put(&mut st,"drive",obj(vec![("url",s("https://nas.test/share/"))]));
   let effect=start(&mut st).unwrap();
   let ticket=get(&effect,"ticket").clone();
@@ -1690,6 +1851,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn large_project_save_reaches_the_network_folder(){
+  let _isolate=isolate_project_test();
   crate::archive::configure_project_budget(32*1024*1024);
   let size=5*1024*1024+1;
   let body=stored_zip("a.txt",&vec![0x11u8;size]);
@@ -1707,6 +1869,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn parked_bytes_survive_restart_or_stay_partial(){
+  let _isolate=isolate_project_test();
   crate::archive::configure_project_budget(1024*1024);
   let body=b"kept".to_vec();
   park_project_bytes("spool-1",body.clone(),0).unwrap();
@@ -1731,6 +1894,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  #[cfg(not(target_os="android"))]
  #[cfg_attr(not(rllm_module_tests), test)]
  fn large_artifact_snapshot_reaches_a_network_folder(){
+  let _isolate=isolate_project_test();
   crate::archive::configure_project_budget(8*1024*1024);
   let root=std::env::temp_dir().join(format!("rllm-art-large-{}",now()));
   fs::create_dir_all(&root).unwrap();
@@ -1808,6 +1972,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn directory_open_flags_stay_generic(){
+  let _isolate=isolate_project_test();
   let flags=directory_open_flags();
   assert_eq!(flags&0x10000,0x10000,"{flags:#x}");
   assert_eq!(flags&0x20000,0x20000,"{flags:#x}");
@@ -1820,6 +1985,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn importer_rejects_a_footer_without_members(){
+  let _isolate=isolate_project_test();
   let mut hostile=vec![0u8;64];
   hostile[..4].copy_from_slice(&0x04034b50u32.to_le_bytes());
   hostile[42..46].copy_from_slice(&0x06054b50u32.to_le_bytes());
@@ -1835,6 +2001,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn external_project_record_requires_a_real_zip(){
+  let _isolate=isolate_project_test();
   let mut st=blank();
   put(&mut st,"drive",obj(vec![("url",s("https://nas.test/share/"))]));
   let effect=start(&mut st).unwrap();
@@ -1860,12 +2027,15 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn spool_is_sealed_outside_the_system_temp(){
+  let _isolate=isolate_project_test();
+  clear_test_spool();
   let saved=std::env::var("RLLM_PROJECT_SPOOL").ok();
   std::env::remove_var("RLLM_PROJECT_SPOOL");
   assert!(!private_spool_root().starts_with(std::env::temp_dir()));
   std::env::set_var("RLLM_PROJECT_SPOOL",std::env::temp_dir());
   assert!(!spool_dir().starts_with(std::env::temp_dir()));
   match saved{Some(value)=>std::env::set_var("RLLM_PROJECT_SPOOL",value),None=>std::env::remove_var("RLLM_PROJECT_SPOOL")}
+  install_test_spool();
   crate::archive::configure_project_budget(1024*1024);
   let marker=b"PLAINTEXT-PROJECT-ARCHIVE-MARKER-0123456789".to_vec();
   park_project_bytes("sealed-1",marker.clone(),0).unwrap();
@@ -1903,6 +2073,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn budget_reservation_counts_inflight_delivery(){
+  let _isolate=isolate_project_test();
   crate::archive::configure_project_budget(2000);
   let first=admit_extra(1200).unwrap();
   let err=admit_extra(900).unwrap_err();
@@ -1921,16 +2092,17 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn cancelled_connect_does_not_accumulate_threads(){
+  let _isolate=isolate_project_test();
   struct Clear;
-  impl Drop for Clear{fn drop(&mut self){CONNECT_BLOCK_MS.store(0,std::sync::atomic::Ordering::Relaxed);crate::execution::reset();}}
+  impl Drop for Clear{fn drop(&mut self){set_connect_block(0);crate::execution::reset();}}
   let _clear=Clear;
-  CONNECT_BLOCK_MS.store(1500,std::sync::atomic::Ordering::Relaxed);
+  set_connect_block(1500);
   let err=connect_until("127.0.0.1",1,std::time::Instant::now()+std::time::Duration::from_millis(250)).unwrap_err();
   assert!(err.contains("time bound"),"{err}");
   assert!(!err.contains("verified"),"{err}");
   let err=connect_until("127.0.0.1",1,std::time::Instant::now()+std::time::Duration::from_millis(250)).unwrap_err();
   assert!(err.contains("still finishing"),"{err}");
-  CONNECT_BLOCK_MS.store(0,std::sync::atomic::Ordering::Relaxed);
+  set_connect_block(0);
   let started=std::time::Instant::now();
   let mut err=String::new();
   while started.elapsed()<std::time::Duration::from_secs(15){
@@ -1980,6 +2152,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn user_selected_snapshot_name_stays_and_staged_snapshot_is_retired(){
+  let _isolate=isolate_project_test();
   fn finish(root:&Path,source:&str,ticket:&str){
    let mut st=blank();
    put(&mut st,"approval_root",s(root.to_str().unwrap()));
@@ -2028,6 +2201,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn android_path_save_just_over_256_mib_is_not_refused(){
+  let _isolate=isolate_project_test();
   struct Reset;
   impl Drop for Reset{fn drop(&mut self){crate::archive::configure_project_budget(0);}}
   let _reset=Reset;
@@ -2044,6 +2218,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn large_https_upload_uses_native_tls_off_windows(){
+  let _isolate=isolate_project_test();
   let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
   let port=listener.local_addr().unwrap().port();
   std::thread::spawn(move||{
@@ -2061,6 +2236,7 @@ pub(super) fn result(st:&mut Json,action:&str,inputs:&Json)->Result<Json>{
  }
  #[cfg_attr(not(rllm_module_tests), test)]
  fn failed_android_large_admission_clears_prepare_and_next_action_runs(){
+  let _isolate=isolate_project_test();
   struct Reset;
   impl Drop for Reset{fn drop(&mut self){crate::archive::configure_project_budget(0);}}
   let _reset=Reset;
