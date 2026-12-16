@@ -164,7 +164,7 @@ pub fn next_intent(a: &Json) -> Result<Json> {
         ("intent", next),
         ("remaining", Num(frontier.len().to_string())),
         ("continue", Bool(true)),
-        ("instruction", s("Do not ask the user for an address, URL, or tool to install. Execute this intent with available discovery/probe/build tools, record facts, and call exploration_next again.")),
+        ("instruction", s("Do not ask the user for an address, URL, port, path, login, or tool to install. Call resolve to find the host, port, path, endpoint, or credential_ref. Record the attempt and call exploration_next again until a verdict or the budget.")),
     ]))
 }
 
@@ -176,6 +176,43 @@ pub fn goal_open() -> bool {
     let graph = load_graph();
     !jtext(&graph, "goal").trim().is_empty() && !jboolean(&graph, "verified")
 }
+
+fn attempt_count(graph: &Json) -> usize {
+    match jget(graph, "attempts") { Arr(v) => v.len(), _ => 0 }
+}
+
+/// Read the exploration record written under `dir`. A missing file is an empty graph.
+pub fn read_record(dir: &std::path::Path) -> Json {
+    let path = dir.join("graph.json");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(json) = parse(&raw) { return json; }
+    }
+    obj(vec![
+        ("nodes", Arr(vec![])),
+        ("edges", Arr(vec![])),
+        ("frontier", Arr(vec![])),
+        ("goal", Null),
+        ("verified", Bool(false)),
+        ("attempts", Arr(vec![])),
+    ])
+}
+
+/// Write the exploration record back as the run proceeds. `dir` must already
+/// exist and must not be a link. The bytes are the caller's record.
+pub fn write_record(dir: &std::path::Path, record: &Json) -> Result<()> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("Could not persist exploration graph: {e}"))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("exploration record directory must be a real directory".into());
+    }
+    let path = dir.join("graph.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("exploration record must be a regular file".into());
+        }
+    }
+    std::fs::write(&path, record.string()).map_err(|e| format!("Could not persist exploration graph: {e}"))
+}
+
 pub fn status(a: &Json) -> Result<Json> {
     let _ = a;
     let graph = load_graph();
@@ -184,6 +221,7 @@ pub fn status(a: &Json) -> Result<Json> {
         ("verified", jget(&graph, "verified").clone()),
         ("frontier_count", Num(frontier_of(&graph).len().to_string())),
         ("node_count", Num(nodes_of(&graph).len().to_string())),
+        ("attempt_count", Num(attempt_count(&graph).to_string())),
         ("store", s(&graph_path().display().to_string())),
     ]))
 }

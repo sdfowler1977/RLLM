@@ -43,6 +43,7 @@ mod activity_chain {
 }
 #[path="feed_mark.rs"] mod feed_mark;
 #[path="sealed_slot.rs"] mod sealed_slot;
+#[path="resolve.rs"] mod resolve;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
 #[path="media.rs"] mod media;
@@ -6058,7 +6059,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             let owner = st.clone();
                             put(&mut st, "stream_text", Null);
                             let reason = if tool_format::user_punt_reply(&reply) {
-                                "Do not ask the user for an address, URL, instructions, or which tool to install. Continue discovering, probing, building, and testing until the goal is verified complete."
+                                "Do not ask the user for an address, URL, instructions, or which tool to install. Call resolve to find the host, port, path, endpoint, or credential_ref, and keep going until a verdict or the budget."
                             } else {
                                 "Tool proposal is incomplete (empty or unfinished JSON fence). Return one complete bare JSON object with tool and args, then continue until the goal is verified."
                             };
@@ -6981,7 +6982,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
-                if active_tool == permit_window::TOOL || active_tool == egress_policy::TOOL || active_tool == safety_lab::TOOL || active_tool == detection_plan::TOOL || active_tool == result_mark::TOOL || active_tool == activity_chain::TOOL || active_tool == feed_mark::TOOL || active_tool == sealed_slot::TOOL {
+                if active_tool == permit_window::TOOL || active_tool == egress_policy::TOOL || active_tool == safety_lab::TOOL || active_tool == detection_plan::TOOL || active_tool == result_mark::TOOL || active_tool == activity_chain::TOOL || active_tool == feed_mark::TOOL || active_tool == sealed_slot::TOOL || active_tool == resolve::TOOL {
                     let model = boolean(&st, "agent_pending");
                     let mut next = st.clone();
                     let output = if active_tool == permit_window::TOOL {
@@ -6998,6 +6999,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         activity_chain::execute(&mut next, get(&pending, "args"), model)
                     } else if active_tool == feed_mark::TOOL {
                         feed_mark::execute(&mut next, get(&pending, "args"), model)
+                    } else if active_tool == resolve::TOOL {
+                        resolve::execute(&mut next, get(&pending, "args"), model)
                     } else {
                         sealed_slot::execute(&mut next, get(&pending, "args"), model)
                     };
@@ -8046,6 +8049,7 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==activity_chain::TOOL{return activity_chain::validate(get(v,"args"));}
     if text(v,"tool")==feed_mark::TOOL{return feed_mark::validate(get(v,"args"));}
     if text(v,"tool")==sealed_slot::TOOL{return sealed_slot::validate(get(v,"args"));}
+    if text(v,"tool")==resolve::TOOL{return resolve::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {

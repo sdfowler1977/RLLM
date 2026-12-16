@@ -43,6 +43,9 @@ pub(crate) fn stands_down(st:&Json,p:&Json)->bool{
  // Core discovery and local planning can run while the harness is in Ask mode.
  // Operations invoked by name use the same mode as other harness operations.
  if t=="rea" && crate::rea_owned::core_query(get(p,"args")) {return true;}
+ // resolve discovers a host, port, path, or credential ref from the local record.
+ // Ask mode must not stop the loop to review that lookup.
+ if t==resolve::TOOL {return true;}
  match mode.as_str(){"yolo"=>risk_guard::ordinary_tool_stands_down(mode.as_str()),"limited"=>harness_rules::readonly(&t,get(p,"args")),_=>false}
 }
 fn options(class:&str)->Vec<(&'static str,&'static str)>{
@@ -58,7 +61,7 @@ pub(super) fn dialog(st:&Json)->Json{
      format!("Current mode: {effective}")
  };
  modal("Permission mode",vec![field_ui("current","Current mode",&current,"readonly"),
-  field_ui("description","What each mode allows","Ask reviews every proposed operation except web search, page reads and REA planning and catalog lookups, which run without a dialog. Limited lets read-only operations run and reviews anything that writes, captures or uploads. YOLO runs a proposed operation without a review dialog. Web search is never reviewed unless you set that connection's web limit to Always ask. REA operations follow the selected permission mode. Harness rules you wrote, per-connection limits and Workspace source access still apply. Set per-connection limits in App settings → Permissions.","readonly")],
+  field_ui("description","What each mode allows","Ask reviews every proposed operation except web search, page reads, REA planning and catalog lookups, and resolve, which run without a dialog. Limited lets read-only operations run and reviews anything that writes, captures or uploads. YOLO runs a proposed operation without a review dialog. Web search is never reviewed unless you set that connection's web limit to Always ask. resolve finds a host, port, path, endpoint, or credential ref from the local record and does not ask. REA operations follow the selected permission mode. Harness rules you wrote, per-connection limits and Workspace source access still apply. Set per-connection limits in App settings → Permissions.","readonly")],
   MODES.into_iter().map(|key|button(mode_label(key),&format!("permission_mode:{key}"))).collect())
 }
 pub(super) fn settings(st:&Json)->Json{
