@@ -8461,10 +8461,9 @@ mod window;
 mod window;
 #[cfg(windows)]
 mod secure;
-// lib.rs already declares these for the Android staticlib. include! brings
-// that declaration into this crate, so a second one is only valid off Android.
-#[cfg(not(target_os = "android"))]
-mod tls_client;
+// tls_client is declared in lib.rs for every build, including this include!.
+// A second declaration here would be a duplicate module. release_https stays
+// here off Android; the staticlib declares it inside lib.rs.
 #[cfg(not(target_os = "android"))]
 mod release_https;
 // lib.rs declares rea_tool, rea_route, and rea_investigation for every target.

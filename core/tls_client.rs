@@ -13,6 +13,19 @@ const RECORD_LIMIT: usize = 16 * 1024;
 thread_local! {
     /// Set only for the duration of an open_pinned_leaf handshake on this thread.
     static PINNED_LEAF: std::cell::RefCell<Option<Vec<u8>>> = std::cell::RefCell::new(None);
+    /// Set only for the duration of an open_capture_leaf handshake on this thread.
+    /// A trust-anchor handshake refuses this path even if the flag leaks.
+    static CAPTURE_LAN_LEAF: std::cell::RefCell<bool> = std::cell::RefCell::new(false);
+    static CAPTURED_LEAF: std::cell::RefCell<Option<Vec<u8>>> = std::cell::RefCell::new(None);
+}
+
+struct LanCaptureGuard;
+
+impl Drop for LanCaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE_LAN_LEAF.with(|cell| *cell.borrow_mut() = false);
+        CAPTURED_LEAF.with(|cell| *cell.borrow_mut() = None);
+    }
 }
 const HANDSHAKE_LIMIT: usize = 256 * 1024;
 const CHAIN_LIMIT: usize = 8;
@@ -50,6 +63,12 @@ pub struct Client {
     tls13: bool,
     pending: Vec<u8>,
     key_updates: u16,
+}
+
+/// A completed LAN-television handshake and the exact leaf it presented.
+pub struct CapturedSession {
+    pub client: Client,
+    pub leaf_der: Vec<u8>,
 }
 
 impl std::fmt::Debug for Client {
@@ -127,6 +146,29 @@ pub fn open(stream: TcpStream, host: &str) -> Result<Client, String> {
         let result = handshake(stream, sni, &[pin]);
         PINNED_LEAF.with(|cell| *cell.borrow_mut() = None);
         result
+    }
+
+    /// First connection to one explicitly targeted LAN television.
+    ///
+    /// The presented leaf is returned only after the handshake signature proves
+    /// the peer holds the private key, and only when no trust anchor is in use.
+    /// Validity, key usage and extended key usage still apply. Host-name checks
+    /// do not, because these leaves carry no name. Later connections must use
+    /// open_pinned_leaf with the returned bytes. This is not a switch that
+    /// accepts arbitrary certificates for any other caller: Client::open keeps
+    /// system anchors and the host-name check, and a capture flag that leaks
+    /// into a trust-anchor handshake fails closed.
+    pub fn open_capture_leaf(stream: TcpStream, sni: &str) -> Result<CapturedSession, String> {
+        crypto_self_check()?;
+        if sni.is_empty() || sni.len() > 253 || sni.as_bytes().iter().any(|byte| *byte <= 32 || *byte >= 127) {
+            return Err("TLS host name is not usable".into());
+        }
+        CAPTURE_LAN_LEAF.with(|cell| *cell.borrow_mut() = true);
+        CAPTURED_LEAF.with(|cell| *cell.borrow_mut() = None);
+        let _guard = LanCaptureGuard;
+        let client = handshake(stream, sni, &[])?;
+        let leaf_der = CAPTURED_LEAF.with(|cell| cell.borrow().clone()).ok_or("LAN leaf was not captured")?;
+        Ok(CapturedSession { client, leaf_der })
     }
 
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
@@ -3897,11 +3939,7 @@ fn leap(year: i64) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
-fn verify_pinned_leaf(pin: &[u8], chain: &[Certificate]) -> Result<Certificate, String> {
-    let leaf = chain.first().ok_or("TLS server sent no certificate")?;
-    if leaf.raw.as_slice() != pin {
-        return Err("Presented certificate does not match the pinned certificate".into());
-    }
+fn leaf_may_sign(leaf: &Certificate) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|value| value.as_secs() as i64).unwrap_or(0);
     if now < leaf.not_before || now > leaf.not_after {
         return Err("Certificate is outside its validity window".into());
@@ -3916,12 +3954,37 @@ fn verify_pinned_leaf(pin: &[u8], chain: &[Certificate]) -> Result<Certificate, 
             return Err("Certificate is not allowed for this service".into());
         }
     }
+    Ok(())
+}
+
+fn verify_pinned_leaf(pin: &[u8], chain: &[Certificate]) -> Result<Certificate, String> {
+    let leaf = chain.first().ok_or("TLS server sent no certificate")?;
+    if leaf.raw.as_slice() != pin {
+        return Err("Presented certificate does not match the pinned certificate".into());
+    }
+    leaf_may_sign(leaf)?;
+    Ok(leaf.clone())
+}
+
+/// Same validity rules as a pin, with no byte match and no host-name check.
+/// Used only for the first handshake to an explicit LAN television.
+fn verify_unpinned_lan_leaf(chain: &[Certificate]) -> Result<Certificate, String> {
+    let leaf = chain.first().ok_or("TLS server sent no certificate")?;
+    leaf_may_sign(leaf)?;
     Ok(leaf.clone())
 }
 
 fn verify_chain(host: &str, anchors: &[Certificate], chain: &[Certificate]) -> Result<Certificate, String> {
     if let Some(pin) = PINNED_LEAF.with(|cell| cell.borrow().clone()) {
         return verify_pinned_leaf(&pin, chain);
+    }
+    if CAPTURE_LAN_LEAF.with(|cell| *cell.borrow()) {
+        if !anchors.is_empty() {
+            return Err("LAN leaf capture is not used for a trust-anchor handshake".into());
+        }
+        let leaf = verify_unpinned_lan_leaf(chain)?;
+        CAPTURED_LEAF.with(|cell| *cell.borrow_mut() = Some(leaf.raw.clone()));
+        return Ok(leaf);
     }
     if chain.is_empty() || chain.len() > CHAIN_LIMIT {
         return Err("Certificate chain is too long".into());
@@ -4755,6 +4818,7 @@ pub mod tests {
         signatures_cover_the_full_certificate_encoding();
         trust_anchor_is_selected_before_signatures();
         pinned_leaf_is_exact_match_only();
+        lan_leaf_capture_checks_validity_without_a_trust_anchor();
         path_constraints_key_use_and_names_are_enforced();
         certificate_verify_stops_at_the_certificate();
         key_usage_rejects_bits_declared_unused();
@@ -6120,5 +6184,209 @@ pub mod tests {
         write_plain(&mut server, 21, &[1, 0]);
         let err = next_handshake(&mut client, &mut Vec::new(), &mut Vec::new(), &mut 0, None, deadline()).expect_err("real close");
         assert!(err.contains("alert 0"), "{err}");
+    }
+
+    #[cfg_attr(not(rllm_module_tests), test)]
+    fn lan_leaf_capture_checks_validity_without_a_trust_anchor() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                CAPTURE_LAN_LEAF.with(|cell| *cell.borrow_mut() = false);
+                CAPTURED_LEAF.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        let _clear = Clear;
+        let name = dn("SyntheticLanTvA");
+        let der = certify(&name, &name, &[ku(0x80, 7), server_eku()]);
+        let cert = parse_certificate(&der).expect("leaf");
+        let err = verify_chain("synthetic.invalid", &[], &[cert.clone()]).expect_err("no capture");
+        assert!(err.contains("trust anchor"), "{err}");
+        CAPTURE_LAN_LEAF.with(|cell| *cell.borrow_mut() = true);
+        let captured = verify_chain("synthetic.invalid", &[], &[cert.clone()]).expect("capture");
+        assert_eq!(captured.raw, der);
+        let stashed = CAPTURED_LEAF.with(|cell| cell.borrow().clone()).expect("stashed");
+        assert_eq!(stashed, der);
+        let err = verify_chain("synthetic.invalid", &[cert.clone()], &[cert]).expect_err("anchors");
+        assert!(err.contains("trust-anchor"), "{err}");
+        PINNED_LEAF.with(|cell| assert!(cell.borrow().is_none()));
+    }
+
+    /// Test-only TLS 1.2 server for a self-issued P-256 leaf. The certificate is
+    /// generated here with private scalar 1 and is not a device certificate.
+    pub struct ServerConn {
+        stream: TcpStream,
+        read_keys: Traffic,
+        write_keys: Traffic,
+        incoming: Vec<u8>,
+        at: usize,
+        pub leaf: Vec<u8>,
+    }
+
+    impl ServerConn {
+        pub fn set_read_timeout(&self, timeout: Option<Duration>) {
+            self.stream.set_read_timeout(timeout).ok();
+        }
+    }
+
+    impl Read for ServerConn {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.at < self.incoming.len() {
+                let n = (self.incoming.len() - self.at).min(buf.len());
+                buf[..n].copy_from_slice(&self.incoming[self.at..self.at + n]);
+                self.at += n;
+                if self.at == self.incoming.len() {
+                    self.incoming.clear();
+                    self.at = 0;
+                }
+                return Ok(n);
+            }
+            let (kind, payload) = read_record(&mut self.stream, Some(&mut self.read_keys), None)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            if kind == 21 {
+                return Ok(0);
+            }
+            if kind != 23 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "TLS record was not application data"));
+            }
+            if payload.is_empty() {
+                return self.read(buf);
+            }
+            self.incoming = payload;
+            self.at = 0;
+            self.read(buf)
+        }
+    }
+
+    impl Write for ServerConn {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let end = buf.len().min(RECORD_LIMIT);
+            write_record(&mut self.stream, 23, &buf[..end], Some(&mut self.write_keys))
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            Ok(end)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.stream.flush()
+        }
+    }
+
+    fn one_handshake(payload: &[u8]) -> Result<Vec<u8>, String> {
+        if payload.len() < 4 || payload[0] == 0 {
+            return Err("TLS handshake message is truncated".into());
+        }
+        let len = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]) as usize;
+        let total = 4usize.checked_add(len).ok_or("TLS handshake message is too large")?;
+        if total != payload.len() {
+            return Err("TLS handshake record did not hold one message".into());
+        }
+        Ok(payload.to_vec())
+    }
+
+    pub fn accept_server(mut stream: TcpStream, common_name: &str) -> Result<ServerConn, String> {
+        stream.set_nodelay(true).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(8))).ok();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (kind, payload) = read_record(&mut stream, None, Some(deadline))?;
+        if kind != 22 {
+            return Err("TLS client hello was not received".into());
+        }
+        let client_hello = one_handshake(&payload)?;
+        if client_hello[0] != 1 {
+            return Err("TLS client hello was not received".into());
+        }
+        let body = message_body(&client_hello)?;
+        if body.len() < 34 {
+            return Err("TLS client hello is truncated".into());
+        }
+        let client_random = body[2..34].to_vec();
+        let mut server_random = [0x11u8; 32];
+        server_random[31] = 0x22;
+        let mut hello_body = vec![0x03, 0x03];
+        hello_body.extend_from_slice(&server_random);
+        hello_body.push(0);
+        hello_body.extend_from_slice(&0xc02bu16.to_be_bytes());
+        hello_body.push(0);
+        let server_hello = handshake_message(2, &hello_body);
+        let subject = dn(common_name);
+        let leaf = certify(&subject, &subject, &[ku(0x80, 7), server_eku()]);
+        let mut list = Vec::new();
+        list.extend_from_slice(&(leaf.len() as u32).to_be_bytes()[1..]);
+        list.extend_from_slice(&leaf);
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&(list.len() as u32).to_be_bytes()[1..]);
+        cert_body.extend_from_slice(&list);
+        let certificate = handshake_message(11, &cert_body);
+        let mut secret = [0u8; 32];
+        secret[0] = 9;
+        let server_public = x25519(&secret, &X25519_BASE);
+        let mut params = vec![3, 0x00, 0x1d, 32];
+        params.extend_from_slice(&server_public);
+        let mut signed = client_random.clone();
+        signed.extend_from_slice(&server_random);
+        signed.extend_from_slice(&params);
+        let signature = ecdsa_sign(&signed);
+        let mut exchange_body = params;
+        exchange_body.push(4);
+        exchange_body.push(3);
+        exchange_body.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+        exchange_body.extend_from_slice(&signature);
+        let key_exchange = handshake_message(12, &exchange_body);
+        let done = handshake_message(14, &[]);
+        let mut flight = Vec::new();
+        flight.extend_from_slice(&server_hello);
+        flight.extend_from_slice(&certificate);
+        flight.extend_from_slice(&key_exchange);
+        flight.extend_from_slice(&done);
+        write_record(&mut stream, 22, &flight, None)?;
+        let mut transcript = client_hello;
+        transcript.extend_from_slice(&server_hello);
+        transcript.extend_from_slice(&certificate);
+        transcript.extend_from_slice(&key_exchange);
+        transcript.extend_from_slice(&done);
+        let (kind, payload) = read_record(&mut stream, None, Some(deadline))?;
+        if kind != 22 {
+            return Err("TLS client key exchange was not received".into());
+        }
+        let client_exchange = one_handshake(&payload)?;
+        if client_exchange[0] != 16 {
+            return Err("TLS client key exchange was not received".into());
+        }
+        let exchange = message_body(&client_exchange)?;
+        if exchange.len() != 33 || exchange[0] != 32 {
+            return Err("TLS client key exchange is truncated".into());
+        }
+        let mut point = [0u8; 32];
+        point.copy_from_slice(&exchange[1..33]);
+        let shared = x25519_shared(&secret, &point)?;
+        transcript.extend_from_slice(&client_exchange);
+        let (ccs_kind, ccs) = read_record(&mut stream, None, Some(deadline))?;
+        if ccs_kind != 20 || ccs != [1] {
+            return Err("TLS client did not switch ciphers".into());
+        }
+        let (client_key, server_key, client_iv, server_iv) = key_block_12(HashKind::Sha256, &shared, &transcript, CipherKind::Aes128)?;
+        let mut read_keys = Traffic { kind: CipherKind::Aes128, key: pad_key(&client_key), key_len: client_key.len(), iv: client_iv, seq: 0, legacy: true };
+        let mut write_keys = Traffic { kind: CipherKind::Aes128, key: pad_key(&server_key), key_len: server_key.len(), iv: server_iv, seq: 0, legacy: true };
+        let master = master_12(HashKind::Sha256, &shared, &transcript)?;
+        let (fin_kind, fin_payload) = read_record(&mut stream, Some(&mut read_keys), Some(deadline))?;
+        if fin_kind != 22 {
+            return Err("TLS client finished was not received".into());
+        }
+        let client_finished = one_handshake(&fin_payload)?;
+        let got = message_body(&client_finished)?;
+        let expect = prf(HashKind::Sha256, &master, b"client finished", &hash_bytes(HashKind::Sha256, &transcript), 12)?;
+        if got != expect.as_slice() {
+            return Err("TLS client handshake finish did not match".into());
+        }
+        transcript.extend_from_slice(&client_finished);
+        write_record(&mut stream, 20, &[1], None)?;
+        let server_body = prf(HashKind::Sha256, &master, b"server finished", &hash_bytes(HashKind::Sha256, &transcript), 12)?;
+        let server_finished = handshake_message(20, &server_body);
+        write_record(&mut stream, 22, &server_finished, Some(&mut write_keys))?;
+        Ok(ServerConn { stream, read_keys, write_keys, incoming: Vec::new(), at: 0, leaf })
     }
 }

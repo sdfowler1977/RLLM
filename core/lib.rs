@@ -5,7 +5,6 @@ use application::harness_rules;
 mod release_update;
 #[cfg(target_os="android")]
 mod release_https;
-#[cfg(target_os="android")]
 mod tls_client;
 mod verifier;
 mod host_fs;
@@ -53,6 +52,8 @@ mod owner_software;
 mod owner_network;
 mod owner_control;
 mod samsung_tv;
+mod lg_tv;
+mod tv_lan;
 mod websocket;
 mod tuya_local;
 mod learned_tools;

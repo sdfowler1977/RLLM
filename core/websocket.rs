@@ -77,6 +77,10 @@ impl Socket {
         self.send(0x2, payload)
     }
 
+    pub fn send_text(&mut self, payload: &[u8]) -> Result<(), String> {
+        self.send(0x1, payload)
+    }
+
     pub fn recv(&mut self) -> Result<Option<Message>, String> {
         loop {
             let Some(frame) = self.read_frame(self.buf.len() == self.pos)? else {

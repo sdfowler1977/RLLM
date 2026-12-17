@@ -69,7 +69,7 @@ fn playbook_schema(name:&str)->Json{
     match name{
         "list_playbooks"=>obj(vec![("type",s("object")),("additionalProperties",Bool(false)),("properties",obj(vec![])),("required",Arr(vec![]))]),
         _=>obj(vec![("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(vec![
-            ("name",obj(vec![("type",s("string")),("description",s("Playbook id to install, for example tuya_local or samsung_tv"))])),
+            ("name",obj(vec![("type",s("string")),("description",s("Playbook id to install, for example tuya_local, samsung_tv or lg_tv"))])),
             ("description",obj(vec![("type",s("string")),("description",s("Optional description retained with the installation"))])),
         ])),("required",Arr(vec![s("name")]))]),
     }
@@ -290,9 +290,11 @@ fn input_schema(name: &str, shared: &Json) -> Json {
 
 pub fn definitions() -> Vec<Json> {
     let shared = shared_schema();
-    TOOLS.iter().map(|(name, description)| obj(vec![
+    let mut tools: Vec<Json> = TOOLS.iter().map(|(name, description)| obj(vec![
         ("name", s(name)), ("description", s(description)), ("inputSchema", input_schema(name, &shared)),
-    ])).collect()
+    ])).collect();
+    tools.extend(super::learned_tools::catalog());
+    tools
 }
 pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
     Some(match name {

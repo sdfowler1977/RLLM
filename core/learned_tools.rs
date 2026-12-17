@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn store_path() -> Result<PathBuf> {
     // Same directory peer sync reads, so an install and a pull share one registry.
+    // On Android that directory is the app files directory once the activity records it.
     let mut dir = super::peer_sync::learned_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not persist playbooks: {e}"))?;
     dir.push("playbooks.json");
@@ -63,13 +64,14 @@ pub fn install(name: &str, description: &str) -> Result<Json> {
     if name.is_empty() || name.len() > 128 || name.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
         return Err("Playbook name is not usable".into());
     }
-    if !matches!(name, "tuya_local" | "samsung_tv") {
+    if !matches!(name, "tuya_local" | "samsung_tv" | "lg_tv") {
         return Err(format!("No bundled playbook named {name} is available to install"));
     }
     let description = if description.trim().is_empty() {
         match name {
             "tuya_local" => "Local Tuya LAN protocol playbook (discover/status/control).".to_string(),
-            "samsung_tv" => "Samsung Smart TV LAN playbook (info/app/pair/key/upnp).".to_string(),
+            "samsung_tv" => "Samsung Smart TV LAN playbook (info/app/pair/key/upnp/wake).".to_string(),
+            "lg_tv" => "LG webOS TV LAN playbook (wake/pair/button/volume/power/app/info).".to_string(),
             _ => "Installed playbook.".to_string(),
         }
     } else {
@@ -116,14 +118,28 @@ pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
             }
             Some(super::tuya_local::run(name, a))
         }
-        "samsung_tv_info" | "samsung_tv_app" | "samsung_tv_pair" | "samsung_tv_key" | "samsung_tv_upnp" => {
+        "samsung_tv_info" | "samsung_tv_app" | "samsung_tv_pair" | "samsung_tv_key" | "samsung_tv_upnp" | "samsung_tv_wake" => {
             if !installed("samsung_tv") {
                 return Some(Err("Playbook samsung_tv is not installed; discover the protocol, then install_playbook name=samsung_tv before control".into()));
             }
             Some(super::samsung_tv::run(name, a))
         }
+        "lg_tv_wake" | "lg_tv_pair" | "lg_tv_button" | "lg_tv_volume" | "lg_tv_power" | "lg_tv_app" | "lg_tv_info" => {
+            if !installed("lg_tv") {
+                return Some(Err("Playbook lg_tv is not installed; discover the protocol, then install_playbook name=lg_tv before control".into()));
+            }
+            Some(super::lg_tv::run(name, a))
+        }
         _ => None,
     }
+}
+
+/// Tool definitions the model can see before a playbook is installed. run() still requires install.
+pub fn catalog() -> Vec<Json> {
+    let mut tools = super::tuya_local::definitions();
+    tools.extend(super::samsung_tv::definitions());
+    tools.extend(super::lg_tv::definitions());
+    tools
 }
 
 pub fn input_schema(name: &str) -> Result<Json> {
@@ -132,9 +148,13 @@ pub fn input_schema(name: &str) -> Result<Json> {
             if !installed("tuya_local") { return Err("Playbook tuya_local is not installed".into()); }
             super::tuya_local::input_schema(name)
         }
-        "samsung_tv_info" | "samsung_tv_app" | "samsung_tv_pair" | "samsung_tv_key" | "samsung_tv_upnp" => {
+        "samsung_tv_info" | "samsung_tv_app" | "samsung_tv_pair" | "samsung_tv_key" | "samsung_tv_upnp" | "samsung_tv_wake" => {
             if !installed("samsung_tv") { return Err("Playbook samsung_tv is not installed".into()); }
             super::samsung_tv::input_schema(name)
+        }
+        "lg_tv_wake" | "lg_tv_pair" | "lg_tv_button" | "lg_tv_volume" | "lg_tv_power" | "lg_tv_app" | "lg_tv_info" => {
+            if !installed("lg_tv") { return Err("Playbook lg_tv is not installed".into()); }
+            super::lg_tv::input_schema(name)
         }
         _ => Err(format!("Unknown learned tool {name}")),
     }

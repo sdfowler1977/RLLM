@@ -51,13 +51,42 @@ fn channel_path(name: &str, token: &str) -> String {
     path
 }
 
-fn open_channel(host: &str, port: u16, name: &str, token: &str, timeout: Duration) -> Result<Socket> {
+struct Opened {
+    socket: Socket,
+    secure: bool,
+    pin_saved: bool,
+    pin_reused: bool,
+    pin_error: String,
+}
+
+/// secure true uses TLS, defaulting to port 8002. Port 8002 is TLS even when secure is omitted.
+fn channel_endpoint(a: &Json) -> (bool, u16) {
+    let given = num(a, "port");
+    let port_given = given > 0 && given <= 65535;
+    let secure = matches!(a.get("secure"), Ok(Bool(true)));
+    if secure {
+        return (true, if port_given { given as u16 } else { 8002 });
+    }
+    if port_given && given == 8002 {
+        return (true, 8002);
+    }
+    (false, if port_given { given as u16 } else { API_PORT })
+}
+
+fn open_channel(host: &str, port: u16, secure: bool, name: &str, token: &str, timeout: Duration) -> Result<Opened> {
     let stream = TcpStream::connect((host, port)).map_err(|e| format!("{host}:{port}: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let io: Box<dyn ByteStream> = Box::new(stream);
+    let _ = stream.set_nodelay(true);
+    let (io, pin_saved, pin_reused, pin_error): (Box<dyn ByteStream>, bool, bool, String) = if secure {
+        let wrap = super::tv_lan::wrap_tls(stream, host, "samsung")?;
+        (wrap.io, wrap.pin_saved, wrap.pin_reused, wrap.save_error)
+    } else {
+        (Box::new(stream), false, false, String::new())
+    };
     let path = channel_path(name, token);
-    Socket::open(io, host, port, &path, &[]).map_err(|e| format!("{host}:{port}: {e}"))
+    let socket = Socket::open(io, host, port, &path, &[]).map_err(|e| format!("{host}:{port}: {e}"))?;
+    Ok(Opened { socket, secure, pin_saved, pin_reused, pin_error })
 }
 
 fn collect(socket: &mut Socket, wait: Duration) -> Vec<Json> {
@@ -192,15 +221,26 @@ fn app(a: &Json) -> Result<Json> {
 /// Open the remote channel and read what the set says about this client.
 fn channel(a: &Json, send: bool) -> Result<Json> {
     let host = host_of(a)?;
-    let port = port_of(a, API_PORT);
+    let (secure, port) = channel_endpoint(a);
     let connect_timeout = timeout_of(a, "timeout_ms", 8000);
     let wait = timeout_of(a, "wait_ms", 2500);
     let name = client_name(a);
-    let token = text(a, "token").to_string();
-    if matches!(a.get("secure"), Ok(Bool(true))) {
-        return Err("This build frames the remote channel over a plaintext socket. The secure channel on port 8002 needs a TLS transport this host does not supply; refusing to downgrade silently.".into());
+    let argument = text(a, "token").trim().to_string();
+    let token_supplied = !argument.is_empty();
+    let (token, token_reused) = if token_supplied {
+        (argument, false)
+    } else {
+        let saved = super::tv_lan::saved_token("samsung", &host);
+        let reused = !saved.is_empty();
+        (saved, reused)
+    };
+    let mac_text = text(a, "mac").trim().to_string();
+    if !mac_text.is_empty() {
+        let mac = super::tv_lan::parse_mac(&mac_text)?;
+        let _ = super::tv_lan::save_mac("samsung", &host, &mac);
     }
-    let mut socket = open_channel(&host, port, &name, &token, connect_timeout)?;
+    let opened = open_channel(&host, port, secure, &name, &token, connect_timeout)?;
+    let mut socket = opened.socket;
     let greeting = collect(&mut socket, wait);
     let refusal = refusal_of(&greeting);
     let received = token_of(&greeting);
@@ -253,13 +293,30 @@ fn channel(a: &Json, send: bool) -> Result<Json> {
     }
 
     let replies = if sent.is_empty() { Vec::new() } else { collect(&mut socket, wait) };
+    let mut token_saved = false;
+    let mut save_error = opened.pin_error;
+    if !received.is_empty() {
+        match super::tv_lan::save_token("samsung", &host, &received) {
+            Ok(()) => token_saved = true,
+            Err(error) => {
+                if !save_error.is_empty() { save_error.push_str("; "); }
+                save_error.push_str(&error);
+            }
+        }
+    }
     Ok(obj(vec![
         ("target", s(&host)),
         ("port", n(port)),
+        ("secure", Bool(opened.secure)),
         ("name", s(&name)),
         ("name_base64", s(&websocket::b64(name.as_bytes()))),
-        ("token_supplied", Bool(!token.is_empty())),
+        ("token_supplied", Bool(token_supplied)),
+        ("token_reused", Bool(token_reused)),
+        ("token_saved", Bool(token_saved)),
         ("token_received", s(&received)),
+        ("pin_saved", Bool(opened.pin_saved)),
+        ("pin_reused", Bool(opened.pin_reused)),
+        ("save_error", s(&save_error)),
         ("refusal", s(&refusal)),
         ("connect_frames", Arr(greeting)),
         ("sent", Arr(sent)),
@@ -399,17 +456,21 @@ fn upnp(a: &Json) -> Result<Json> {
 pub const TOOLS: &[(&str, &str)] = &[
     ("samsung_tv_info", "Read a Samsung Smart TV's own /api/v2/ description over the LAN: model, power state, resolution, MAC, token support and the full raw JSON. Sends nothing that changes the set and raises no prompt."),
     ("samsung_tv_app", "Launch, stop or read a DIAL application on a Samsung Smart TV through its /api/v2/applications endpoint. No pairing token is involved."),
-    ("samsung_tv_pair", "Open the Samsung remote-control WebSocket channel and report what the set answers: a ms.channel.connect event carrying the pairing token, or a refusal. Sends no key."),
-    ("samsung_tv_key", "Send remote keys and text to a Samsung Smart TV over its remote-control WebSocket channel, reporting every frame sent and every frame received with their digests."),
+    ("samsung_tv_pair", "Open the Samsung remote-control channel and report what the set answers: a ms.channel.connect event carrying the pairing token, or ms.channel.unauthorized, ms.channel.timeOut or ms.channel.clientDenied. Port 8001 is plaintext. Port 8002, or secure true, is wss with the television's pinned leaf. A received token is saved and reused when token is omitted. Sends no key."),
+    ("samsung_tv_key", "Send remote keys and text to a Samsung Smart TV over its remote-control channel, plaintext on 8001 or wss on 8002, reporting every frame sent and every frame received with their digests."),
+    ("samsung_tv_wake", "Wake a Samsung TV with a Wake-on-LAN magic packet: 6 bytes of 0xFF followed by the MAC 16 times, sent by UDP broadcast to ports 9 and 7. The MAC is the mac argument or the one saved for target."),
     ("samsung_tv_upnp", "Invoke one SOAP action on one service a Samsung Smart TV describes itself, over plain HTTP with no pairing token: RenderingControl for volume and mute, AVTransport for playback. Sends exactly the arguments given and never invents one."),
 ];
 
 fn properties() -> Json {
     obj(vec![
         ("target", obj(vec![("type", s("string")), ("description", s("IPv4 address or host name of the television"))])),
-        ("port", obj(vec![("type", s("integer")), ("description", s("API port; defaults to 8001"))])),
+        ("port", obj(vec![("type", s("integer")), ("description", s("8001 is the plaintext remote channel. 8002, or secure true with no port, opens wss. Other tools still default to 8001."))])),
         ("name", obj(vec![("type", s("string")), ("description", s("Client name shown in the set's pairing prompt and trusted-device list; defaults to RLLM"))])),
-        ("token", obj(vec![("type", s("string")), ("description", s("Pairing token from an earlier ms.channel.connect event; omit to raise the prompt"))])),
+        ("token", obj(vec![("type", s("string")), ("description", s("Pairing token from an earlier ms.channel.connect event. Omit it to reuse the token saved for this television, or to raise the prompt when none is saved."))])),
+        ("mac", obj(vec![("type", s("string")), ("description", s("Ethernet MAC for Wake-on-LAN. Saved for target when both are given."))])),
+        ("udp_port", obj(vec![("type", s("integer")), ("description", s("Send the magic packet to udp_host on this port instead of broadcast ports 9 and 7"))])),
+        ("udp_host", obj(vec![("type", s("string")), ("description", s("Host for udp_port. Defaults to 127.0.0.1"))])),
         ("key", obj(vec![("type", s("string")), ("description", s("One remote key name, for example KEY_POWER or KEY_VOLUP"))])),
         ("keys", obj(vec![("type", s("array")), ("items", obj(vec![("type", s("string"))])), ("description", s("Several remote key names, sent in order"))])),
         ("cmd", obj(vec![("type", s("string")), ("description", s("Click, Press or Release; defaults to Click"))])),
@@ -423,7 +484,7 @@ fn properties() -> Json {
         ("arguments", obj(vec![("type", s("array")), ("items", obj(vec![("type", s("object"))])), ("description", s("Ordered list of {name, value} pairs, sent exactly in that order; an object is accepted but its keys arrive sorted, which this set rejects"))])),
         ("timeout_ms", obj(vec![("type", s("integer")), ("description", s("Connect and request timeout; defaults to 8000"))])),
         ("wait_ms", obj(vec![("type", s("integer")), ("description", s("How long to read frames after connecting or sending; defaults to 2500"))])),
-        ("secure", obj(vec![("type", s("boolean")), ("description", s("Refuses rather than downgrading: this build frames the channel over a plaintext socket"))])),
+        ("secure", obj(vec![("type", s("boolean")), ("description", s("Open the remote channel as wss over TLS on port 8002 when true. Omit it on port 8001 for the plaintext channel. Port 8002 selects TLS even when this is omitted."))])),
     ])
 }
 
@@ -434,6 +495,7 @@ pub fn input_schema(name: &str) -> Result<Json> {
         "samsung_tv_app" => vec![s("target"), s("app_id")],
         "samsung_tv_pair" => vec![s("target")],
         "samsung_tv_key" => vec![s("target")],
+        "samsung_tv_wake" => vec![],
         "samsung_tv_upnp" => vec![s("target"), s("service"), s("action")],
         _ => return Err(format!("Unknown Samsung TV operation {name}")),
     };
@@ -465,7 +527,139 @@ pub fn run(name: &str, a: &Json) -> Result<Json> {
         "samsung_tv_app" => app(a),
         "samsung_tv_pair" => channel(a, false),
         "samsung_tv_key" => channel(a, true),
+        "samsung_tv_wake" => super::tv_lan::wake("samsung", a),
         "samsung_tv_upnp" => upnp(a),
         _ => Err(format!("Unknown Samsung TV operation {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait_path(log: &std::sync::Arc<std::sync::Mutex<crate::tv_lan::MockLog>>, needle: &str) {
+        let start = Instant::now();
+        loop {
+            let paths = log.lock().expect("log").paths.clone();
+            if paths.iter().any(|path| path.contains(needle)) {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(4) {
+                panic!("missing {needle} in {paths:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_frame(log: &std::sync::Arc<std::sync::Mutex<crate::tv_lan::MockLog>>, needle: &str) {
+        let start = Instant::now();
+        loop {
+            let frames = log.lock().expect("log").frames.clone();
+            if frames.iter().any(|frame| frame.contains(needle)) {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(4) {
+                panic!("missing {needle} in {frames:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn channel_path_includes_the_token() {
+        let path = channel_path("Synthetic", "synthetic-token-1");
+        assert!(path.starts_with("/api/v2/channels/samsung.remote.control?name="));
+        assert!(path.contains("&token=synthetic-token-1"));
+        assert!(!channel_path("Synthetic", "").contains("token="));
+    }
+
+    #[test]
+    fn pairing_token_is_saved_and_reused() {
+        let _dir = crate::tv_lan::TestDir::enter();
+        super::super::tv_lan::save_token("samsung", "127.0.0.1", "synthetic-token-1").expect("save");
+        assert_eq!(super::super::tv_lan::saved_token("samsung", "127.0.0.1"), "synthetic-token-1");
+        assert!(super::super::tv_lan::saved_token("samsung", "10.0.0.1").is_empty());
+    }
+
+    #[test]
+    fn plaintext_remote_channel_still_pairs() {
+        let _dir = crate::tv_lan::TestDir::enter();
+        let mock = crate::tv_lan::mock_server(crate::tv_lan::MockScript::Samsung, false);
+        let result = run("samsung_tv_pair", &obj(vec![
+            ("port", n(mock.port)),
+            ("target", s("127.0.0.1")),
+            ("timeout_ms", n(3000)),
+            ("wait_ms", n(600)),
+            ("name", s("Synthetic")),
+        ])).expect("pair");
+        assert_eq!(get(&result, "secure"), &Bool(false));
+        assert_eq!(text(&result, "token_received"), "synthetic-token-1");
+        assert_eq!(get(&result, "token_saved"), &Bool(true));
+        assert!(result.string().contains("ms.channel.connect"));
+    }
+
+    #[test]
+    fn tls_remote_channel_pins_the_leaf_reuses_the_token_and_refuses_a_changed_leaf() {
+        let _dir = crate::tv_lan::TestDir::enter();
+        let mock = crate::tv_lan::mock_server(crate::tv_lan::MockScript::Samsung, true);
+        let stream = std::net::TcpStream::connect(("127.0.0.1", mock.port)).expect("connect");
+        let err = crate::tls_client::Client::open(stream, "127.0.0.1").expect_err("general tls");
+        assert!(!err.contains("pinned"), "{err}");
+        let first = run("samsung_tv_pair", &obj(vec![
+            ("port", n(mock.port)),
+            ("secure", Bool(true)),
+            ("target", s("127.0.0.1")),
+            ("timeout_ms", n(4000)),
+            ("wait_ms", n(800)),
+            ("name", s("Synthetic")),
+        ])).expect("tls pair");
+        assert_eq!(get(&first, "secure"), &Bool(true));
+        assert_eq!(get(&first, "pin_saved"), &Bool(true));
+        assert_eq!(text(&first, "token_received"), "synthetic-token-1");
+        assert_eq!(get(&first, "token_saved"), &Bool(true));
+        let pin = crate::tv_lan::saved_pin("samsung", "127.0.0.1").expect("pin load").expect("pin");
+        let second = run("samsung_tv_key", &obj(vec![
+            ("port", n(mock.port)),
+            ("secure", Bool(true)),
+            ("target", s("127.0.0.1")),
+            ("timeout_ms", n(4000)),
+            ("wait_ms", n(800)),
+            ("key", s("KEY_HOME")),
+        ])).expect("key");
+        assert_eq!(get(&second, "token_reused"), &Bool(true));
+        assert_eq!(get(&second, "pin_reused"), &Bool(true));
+        wait_path(&mock.log, "token=synthetic-token-1");
+        wait_frame(&mock.log, "KEY_HOME");
+        *mock.cn.lock().expect("cn") = "SyntheticLanTvB".to_string();
+        let err = run("samsung_tv_pair", &obj(vec![
+            ("port", n(mock.port)),
+            ("secure", Bool(true)),
+            ("target", s("127.0.0.1")),
+            ("timeout_ms", n(4000)),
+            ("wait_ms", n(400)),
+        ])).expect_err("changed leaf");
+        assert!(err.contains("pinned"), "{err}");
+        let still = crate::tv_lan::saved_pin("samsung", "127.0.0.1").expect("pin load").expect("pin");
+        assert_eq!(still, pin);
+    }
+
+    #[test]
+    fn wake_sends_the_saved_mac_to_a_local_port() {
+        let _dir = crate::tv_lan::TestDir::enter();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+        let port = socket.local_addr().expect("addr").port();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        crate::tv_lan::save_mac("samsung", "127.0.0.1", &crate::tv_lan::parse_mac("02:00:00:00:00:01").expect("mac")).expect("save");
+        let result = run("samsung_tv_wake", &obj(vec![
+            ("target", s("127.0.0.1")),
+            ("udp_port", n(port)),
+        ])).expect("wake");
+        assert_eq!(get(&result, "packet_bytes"), &n(102));
+        assert_eq!(text(&result, "mac"), "02:00:00:00:00:01");
+        let mut buf = [0u8; 128];
+        let (nread, _) = socket.recv_from(&mut buf).expect("recv");
+        assert_eq!(nread, 102);
+        assert_eq!(&buf[..6], &[0xff; 6]);
     }
 }
