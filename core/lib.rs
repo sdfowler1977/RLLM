@@ -12,11 +12,8 @@ mod host_fs;
 #[path = "adb_client.rs"]
 mod adb_client;
 mod self_build;
-#[cfg(not(target_os = "android"))]
 mod rea_tool;
-#[cfg(not(target_os = "android"))]
 mod rea_route;
-#[cfg(not(target_os = "android"))]
 mod rea_investigation;
 mod rrsi;
 mod two_level;
@@ -1243,10 +1240,7 @@ fn operation(input: &str) -> Result<Json> {
         "self_commit" => self_build::commit(&v),
         "self_resume" => self_build::resume(&v),
         "self_chain" => self_build::chain(&v, &|| false).map(|text| s(&text)),
-        #[cfg(not(target_os = "android"))]
         "rea" => rea_tool::operation(&v),
-        #[cfg(target_os = "android")]
-        "rea" => rea_owned::operation(&v),
         "rea_builtin" => rea_owned::operation(&v),
         "two_level" => two_level_operation(&v),
         "turn" => turn_operation(&v),
@@ -1327,6 +1321,28 @@ pub unsafe extern "C" fn client_ondevice_capability() -> *mut c_char {
         Ok(value) => value.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
+}
+
+/// The app passes its private files directory before any REA call. The path is
+/// absolute and app-private; a relative directory is refused so Android never
+/// falls back to analysis-data.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "C" fn client_set_rea_data_dir(data: *const u8, len: usize) -> i32 {
+    if data.is_null() || len == 0 || len > 4096 {
+        return -1;
+    }
+    let bytes = std::slice::from_raw_parts(data, len);
+    let Ok(text) = std::str::from_utf8(bytes) else { return -1; };
+    if text.chars().any(|ch| ch.is_control()) {
+        return -1;
+    }
+    let path = std::path::PathBuf::from(text);
+    if !path.is_absolute() {
+        return -1;
+    }
+    std::env::set_var("REA_DATA_DIR", path);
+    0
 }
 
 #[cfg(target_os = "android")]

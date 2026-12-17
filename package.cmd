@@ -169,7 +169,22 @@ if /i not "%CLIENT_UNSIGNED%"=="1" (
 set "ndk_bin=%CLIENT_NDK%\toolchains\llvm\prebuilt\windows-x86_64\bin"
 for %%i in ("aarch64-linux-android arm64-v8a" "x86_64-linux-android x86_64") do (
   for /f "tokens=1,2" %%a in (%%i) do (
-    rustc --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort "%project_dir%\core\lib.rs" -o "%out%\lib-%%b.a"
+    rem The real in-process core is linked when REA_CORE names it and that
+    rem crate builds for this Android target. Otherwise the stand-in is
+    rem compiled into this staticlib only, so heavy local work can fall
+    rem through to offload and the built-in tools stay on the phone.
+    set "rea_flags=--cfg rllm_android_rea_stub"
+    set "rea_link=0"
+    if defined REA_CORE if exist "!REA_CORE!" set "rea_link=1"
+    if "!rea_link!"=="1" (
+      echo Linking the REA core into the %%b staticlib.
+      rustc --edition=2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort "!REA_CORE!" -o "%out%\librea-%%b.rlib"
+      if errorlevel 1 goto :failed
+      set "rea_flags=--extern rea_native=%out%\librea-%%b.rlib"
+    ) else (
+      echo REA_CORE is not set; compiling the REA stand-in into the %%b staticlib.
+    )
+    rustc --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort !rea_flags! "%project_dir%\core\lib.rs" -o "%out%\lib-%%b.a"
     if errorlevel 1 goto :failed
     call "%ndk_bin%\%%a26-clang.cmd" -shared -fPIC -Oz "%project_dir%\platform\jni\bridge.c" "%out%\lib-%%b.a" -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 -Wl,-z,relro,-z,now -ldl -lm -llog -o "%out%\stage\lib\%%b\libclient.so"
     if errorlevel 1 goto :failed

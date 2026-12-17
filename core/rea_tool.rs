@@ -3,10 +3,19 @@
 //! When a REA MCP server is configured (RLLM_REA_MCP_URL or `mcp-offload.json` in
 //! the REA data directory), `offload` routes work the local core cannot finish to
 //! that server and falls back to the local core whenever the server is absent.
+#![allow(unexpected_cfgs)]
 use super::{obj, parse, s, Json, JsonObject, Result};
 use super::Json::{Null, Obj, Str};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+/// Android staticlib builds that did not link librea_native.rlib compile the
+/// stand-in in this module. A local module named `rea_native` resolves before
+/// the extern crate, so that build does not pass `--extern rea_native`.
+/// Desktop and the unit binary keep the extern crate and do not set this cfg.
+#[cfg(rllm_android_rea_stub)]
+#[path = "rea_cabi_stub.rs"]
+mod rea_native;
 
 fn jget<'a>(v: &'a Json, k: &str) -> &'a Json {
     match v {
@@ -235,7 +244,16 @@ fn cached_catalog() -> Result<String> {
             guard.catalog.clone()
         } else { None }
     } else { None };
-    let raw = match cached { Some(raw)=>raw, None=>rpc("tools/list", obj(vec![]))? };
+    let raw = match cached {
+        Some(raw) => raw,
+        None => match rpc("tools/list", obj(vec![])) {
+            Ok(raw) => raw,
+            Err(error) => match catalog_without_core(&error) {
+                Some(raw) => return Ok(raw),
+                None => return Err(error),
+            },
+        },
+    };
     let mut value = parse(&raw)?;
     let mut shadowed: Vec<Json> = Vec::new();
     if let Obj(fields) = &mut value {
@@ -276,13 +294,16 @@ fn host() -> &'static Mutex<Host> {
 fn data_dir() -> PathBuf {
     if let Some(value) = std::env::var_os("REA_DATA_DIR") {
         let path = PathBuf::from(value);
-        if !path.as_os_str().is_empty() {
+        if acceptable_data_dir(&path) {
             return path;
         }
     }
     if let Ok(base) = std::env::var("XDG_DATA_HOME") {
         if !base.trim().is_empty() {
-            return PathBuf::from(base).join("rllm").join("rea");
+            let path = PathBuf::from(base).join("rllm").join("rea");
+            if acceptable_data_dir(&path) {
+                return path;
+            }
         }
     }
     #[cfg(windows)]
@@ -291,7 +312,53 @@ fn data_dir() -> PathBuf {
             return PathBuf::from(base).join("rllm").join("rea");
         }
     }
-    PathBuf::from("analysis-data")
+    #[cfg(not(target_os = "android"))]
+    { PathBuf::from("analysis-data") }
+    #[cfg(target_os = "android")]
+    { PathBuf::new() }
+}
+
+/// Android must not persist REA state in a relative analysis-data directory.
+/// The app passes an absolute private files path before the core runs.
+fn acceptable_data_dir(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "android")]
+    { path.is_absolute() }
+    #[cfg(not(target_os = "android"))]
+    { let _ = path; true }
+}
+
+fn prepare_data_dir(dir: &Path) -> Result<()> {
+    if !acceptable_data_dir(dir) {
+        return Err("REA data directory is not set to an absolute app-private path".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|error| format!("REA data directory was not created: {error}"))?;
+    restrict_private(dir);
+    Ok(())
+}
+
+/// Owner-only on Android. Other platforms keep the process umask.
+fn restrict_private(path: &Path) {
+    #[cfg(target_os = "android")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    let _ = path;
+}
+
+/// On Android the stand-in core is not a catalogue. Built-in tools still answer,
+/// so list, schema, and catalog report those tools instead of inventing core ones.
+fn catalog_without_core(error: &str) -> Option<String> {
+    #[cfg(target_os = "android")]
+    if error.contains("not linked") {
+        return Some(obj(vec![("tools", Json::Arr(super::rea_owned::definitions()))]).string());
+    }
+    let _ = error;
+    None
 }
 
 fn rpc(method: &str, params: Json) -> Result<String> {
@@ -302,7 +369,7 @@ fn rpc(method: &str, params: Json) -> Result<String> {
         guard.ready = false;
         guard.catalog = None;
     }
-    std::fs::create_dir_all(&guard.root).map_err(|error| format!("REA data directory was not created: {error}"))?;
+    prepare_data_dir(&guard.root)?;
     if !guard.ready {
         let id = guard.alloc();
         let init = obj(vec![
@@ -955,6 +1022,12 @@ mod offload {
         result.contains("\"isError\":true") && HANDOFF_MARKERS.iter().any(|marker| result.contains(marker))
     }
 
+    /// The stand-in core reports that it is not linked. That is a missing
+    /// capability, so a configured server can take the call.
+    fn core_not_linked(error: &str) -> bool {
+        error.contains("not linked")
+    }
+
     /// Adds `rllm_execution` to an object result so the model sees where it ran.
     fn tag(result: String, path: &str, remote: Option<&Remote>, note: &str) -> String {
         let mut meta = vec![("path", s(path))];
@@ -993,7 +1066,17 @@ mod offload {
                 Err(error) => local(params).map(|r| tag(r, "local", Some(&remote), &format!("REA MCP server unavailable, ran on this device: {error}"))),
             };
         }
-        let result = local(params.clone())?;
+        let result = match local(params.clone()) {
+            Ok(result) => result,
+            Err(error) if core_not_linked(&error) => {
+                return match call(&remote, "tools/call", &params) {
+                    Ok(remote_result) if !needs_handoff(&remote_result) => Ok(tag(remote_result, "remote", Some(&remote), "this device has no in-process REA core; offloaded to the REA MCP server")),
+                    Ok(_) => Err(error),
+                    Err(_) => Err(error),
+                };
+            }
+            Err(error) => return Err(error),
+        };
         if !needs_handoff(&result) {
             return Ok(result);
         }
@@ -1053,10 +1136,15 @@ mod offload {
         let timeout = match jget(args, "timeout_s") { Json::Num(n) => n.parse::<u64>().unwrap_or(0), _ => 0 };
         let mut fields = vec![("url", s(url.trim())), ("token", s(token.trim())), ("prefer", s(prefer))];
         if timeout > 0 { fields.push(("timeout_s", Json::Num(timeout.to_string()))); }
-        let path: PathBuf = dir.join(CONFIG_FILE);
-        if let Err(error) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, obj(fields).string())) {
+        if let Err(error) = super::prepare_data_dir(dir) {
             return format!("REA offload was not saved: {error}");
         }
+        let path: PathBuf = dir.join(CONFIG_FILE);
+        if let Err(error) = std::fs::write(&path, obj(fields).string()) {
+            return format!("REA offload was not saved: {error}");
+        }
+        super::restrict_private(dir);
+        super::restrict_private(&path);
         {
             let mut state = session().lock().unwrap_or_else(|poison| poison.into_inner());
             state.url.clear();

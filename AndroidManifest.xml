@@ -24,7 +24,7 @@
   <queries>
     <package android:name="com.google.android.aicore" />
   </queries>
-  <application android:requestLegacyExternalStorage="true" android:label="RLLM" android:icon="@drawable/icon" android:allowBackup="false" android:usesCleartextTraffic="true" android:networkSecurityConfig="@xml/network" android:supportsRtl="true" android:theme="@style/AppTheme" android:extractNativeLibs="true">
+  <application android:name=".App" android:requestLegacyExternalStorage="true" android:label="RLLM" android:icon="@drawable/icon" android:allowBackup="false" android:usesCleartextTraffic="true" android:networkSecurityConfig="@xml/network" android:supportsRtl="true" android:theme="@style/AppTheme" android:extractNativeLibs="true">
     <receiver android:name=".PackageInstall$ResultReceiver" android:exported="false" />
     <service android:name=".VoiceSession" android:exported="false" android:foregroundServiceType="microphone|mediaPlayback" />
     <service android:name=".OnDeviceControl" android:exported="true" android:label="@string/direct_control_name" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">

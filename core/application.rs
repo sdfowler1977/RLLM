@@ -7995,10 +7995,10 @@ fn phone_snapshot_result(st: &mut Json, output: &str) -> Result<Json> {
     Err("Conversation snapshot is not in a verifiable state. It is partial and is not reported as saved.".into())
 }
 fn validate_tool(v: &Json) -> Result<()> {
-    // Owned device tools skip rea_tool proposal validation (Android has no
-    // rea_tool path). Approval for every rea call is owned by permissions::stands_down.
+    // Built-in REA tools keep their own result shape. Other rea calls, including
+    // offload configuration, go through the in-process gateway. Approval for every
+    // rea call is owned by permissions::stands_down.
     if text(v,"tool")=="rea" && super::rea_owned::TOOLS.iter().any(|(name,_)|*name==text(get(v,"args"),"name")){return Ok(());}
-    #[cfg(not(target_os = "android"))]
     if text(v, "tool") == "rea" {
         return crate::rea_tool::validate_proposal(v);
     }
@@ -8360,7 +8360,6 @@ fn tool_access(v:&Json,inspection_access:operation::InspectionAccess)->Result<Js
     validate_tool(v)?;
     // Native device tools have their own result shape after the shared permission decision.
     if text(v,"tool")=="rea" && super::rea_owned::TOOLS.iter().any(|(name,_)|*name==text(get(v,"args"),"name")){return super::rea_owned::operation(get(v,"args")).map(|v|s(&v.string()));}
-    #[cfg(not(target_os = "android"))]
     if text(v, "tool") == "rea" {
         // Approval stored the state path here. Empty lets resolve use RLLM_REA_BIN.
         let output = crate::rea_tool::invoke(&text(v, "rea_binary"), get(v, "args"))?;

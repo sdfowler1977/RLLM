@@ -6,6 +6,7 @@
 extern char *client_process(const unsigned char *, size_t);
 extern void client_free(char *);
 extern char *client_ondevice_capability(void);
+extern int client_set_rea_data_dir(const unsigned char *, size_t);
 #ifdef __ANDROID__
 extern void client_aicore_on_token(int64_t, const uint16_t *, size_t, int32_t);
 static JavaVM *client_vm;
@@ -138,6 +139,15 @@ JNIEXPORT void JNICALL Java_com_local_client_AiCore_onToken(JNIEnv *env, jclass 
     (*env)->ReleaseStringChars(env, text, chars);
 }
 #endif
+
+JNIEXPORT void JNICALL Java_com_local_client_Core_setReaDataDir(JNIEnv *env, jclass clazz, jstring path) {
+    (void)clazz;
+    if (!path) return;
+    const char *chars = (*env)->GetStringUTFChars(env, path, NULL);
+    if (!chars) return;
+    client_set_rea_data_dir((const unsigned char *)chars, strlen(chars));
+    (*env)->ReleaseStringUTFChars(env, path, chars);
+}
 
 JNIEXPORT jbyteArray JNICALL Java_com_local_client_Core_process(JNIEnv *env, jclass clazz, jbyteArray input) {
     (void)clazz;

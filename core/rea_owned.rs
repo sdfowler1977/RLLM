@@ -311,8 +311,7 @@ pub(crate) fn core_query(args: &Json) -> bool {
     let action = text(args, "action");
     if get(args, "args") != &Null { return false; }
     matches!(action, "list" | "catalog" | "schema")
-        || (cfg!(not(target_os="android"))
-            && matches!(action, "route" | "offload_status")
+        || (matches!(action, "route" | "offload_status")
             && !TOOLS.iter().any(|(owned,_)| *owned==text(args,"name")))
 }
 

@@ -8467,11 +8467,7 @@ mod secure;
 mod tls_client;
 #[cfg(not(target_os = "android"))]
 mod release_https;
-// The staticlib is not linked with rea_native and keeps these modules off
-// Android, dispatching rea to rea_owned. This binary links rea_native, so the
-// harness call stays on the in-process gateway.
-#[cfg(target_os = "android")]
-mod rea_tool;
-#[cfg(target_os = "android")]
-mod rea_route;
+// lib.rs declares rea_tool, rea_route, and rea_investigation for every target.
+// include! brings those declarations into this crate, so a second one here
+// would be a duplicate. This binary still links rea_native.
 mod desktop_update;

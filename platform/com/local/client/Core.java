@@ -5,6 +5,20 @@ final class Core {
     static { System.loadLibrary("client"); }
     private static native byte[] process(byte[] input);
     private static native String onDeviceCapability();
+    private static native void setReaDataDir(String path);
+    /**
+     * Points REA at the app-private files directory before any core call.
+     * The saved offload file is getFilesDir()/rea/mcp-offload.json.
+     */
+    static void bindFiles(java.io.File files) {
+        if (files == null) return;
+        java.io.File dir = new java.io.File(files, "rea");
+        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) return;
+        dir.setReadable(true, true);
+        dir.setWritable(true, true);
+        dir.setExecutable(true, true);
+        setReaDataDir(dir.getAbsolutePath());
+    }
     static Object call(JSONObject input) throws Exception {
         byte[] bytes=process(input.toString().getBytes(StandardCharsets.UTF_8));
         if(bytes==null) throw new Exception("Unable to allocate core response");
