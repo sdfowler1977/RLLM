@@ -2834,6 +2834,7 @@ fn mcp_client_wire(st:&mut Json,method:&str,params:Json,purpose:&str,notificatio
  let serial=SERIAL.try_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|"MCP callback ticket exhausted")?;
  let ticket=format!("{purpose}:{}-{serial}",now());put(&mut e,"purpose",s(&ticket));put(st,"mcp_client_expected",s(&ticket));put(st,"mcp_client_request_id",request_id.clone());
  if method=="initialize"{put(&mut e,"limit",Num((48*1024).to_string()));}
+ if method=="tools/list"{put(&mut e,"limit",Num((2*1024*1024).to_string()));}
  if !notification{
   put(&mut e,"stream",Bool(true));put(&mut e,"stream_protocol",s("mcp"));
   let mut control=obj(vec![("endpoint",s(&endpoint)),("key",s(&key)),("version",s(&version)),("session",s(&text(st,"mcp_client_session"))),("owner",s(&ticket)),("request",s(method)),("request_binding",Num("2".into())),("request_id",request_id)]);
@@ -3235,4 +3236,186 @@ pub(super) fn mcp_client_tool_effect(st:&mut Json,args:&Json)->Result<Json>{
  let effect=mcp_client_initialize_with(&mut next,config)?;
  *st=next;
  Ok(effect)
+}
+
+#[cfg(test)]
+fn mcp_catalog_ready()->Json{
+ let config=obj(vec![("endpoint",s("http://127.0.0.1:9/mcp")),("key",s(""))]);
+ obj(vec![
+  ("mcp",config.clone()),
+  ("mcp_client_connection",config),
+  ("mcp_client_protocol",s("2025-11-25")),
+  ("mcp_client_tools_capability",Bool(true)),
+  ("mcp_client_request_id",s("client-1")),
+  ("mcp_client_session",s("")),
+ ])
+}
+#[cfg(test)]
+fn mcp_object_schema()->Json{obj(vec![("type",s("object"))])}
+#[cfg(test)]
+fn mcp_min_tool(name:&str)->Json{
+ obj(vec![("name",s(name)),("description",s("")),("inputSchema",mcp_object_schema())])
+}
+#[cfg(test)]
+fn mcp_listed_tool(name:&str,description:&str,input:Json)->Json{
+ obj(vec![
+  ("name",s(name)),
+  ("description",s(description)),
+  ("annotations",obj(vec![("title",s("tool")),("readOnlyHint",Bool(true))])),
+  ("inputSchema",input),
+  ("outputSchema",mcp_object_schema()),
+ ])
+}
+#[cfg(test)]
+fn mcp_tools_body(id:&str,tools:Vec<Json>,cursor:Option<&str>)->String{
+ let mut result=obj(vec![("tools",Arr(tools))]);
+ if let Some(cursor)=cursor{put(&mut result,"nextCursor",s(cursor));}
+ obj(vec![("jsonrpc",s("2.0")),("id",s(id)),("result",result)]).string()
+}
+#[cfg(test)]
+fn mcp_http_json(body:&str)->String{
+ format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len())
+}
+#[cfg(test)]
+fn mcp_ingest(st:&mut Json,id:&str,tools:Vec<Json>,cursor:Option<&str>)->Result<Json>{
+ let body=mcp_tools_body(id,tools,cursor);
+ let raw=mcp_http_json(&body);
+ mcp_client_result(st,"mcp_client_tools:test",&body,raw.as_bytes(),false)
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_tools_list_effect_limit_is_two_mebibytes(){
+ let mut st=mcp_catalog_ready();
+ let list=mcp_client_wire(&mut st,"tools/list",obj(vec![]),"mcp_client_tools",false).unwrap();
+ assert_eq!(number(&list,"limit"),2*1024*1024);
+ let init=mcp_client_wire(&mut st,"initialize",obj(vec![]),"mcp_client_init",false).unwrap();
+ assert_eq!(number(&init,"limit"),48*1024);
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_client_catalog_ingests_400_tools_over_600_kib(){
+ let pad="x".repeat(2500);
+ let tools=(0..400).map(|i| mcp_listed_tool(&format!("tool_{i:04}"),&format!("does thing {i}"),obj(vec![
+  ("type",s("object")),
+  ("properties",obj(vec![("note",obj(vec![("type",s("string")),("description",s(&pad))]))])),
+  ("required",Arr(vec![s("note")])),
+ ]))).collect::<Vec<_>>();
+ let mut st=mcp_catalog_ready();
+ let body=mcp_tools_body("client-1",tools,None);
+ let raw=mcp_http_json(&body);
+ assert!(raw.len()>1024*1024,"tools/list body is {} bytes",raw.len());
+ mcp_client_result(&mut st,"mcp_client_tools:test",&body,raw.as_bytes(),false).unwrap();
+ let catalog=array(&st,"mcp_client_catalog");
+ assert_eq!(catalog.len(),400);
+ let mut schema_bytes=0usize;
+ for (i,tool) in catalog.iter().enumerate(){
+  let name=format!("tool_{i:04}");
+  assert_eq!(text(tool,"name"),name);
+  let schema=get(tool,"inputSchema");
+  assert_eq!(text(schema,"type"),"object");
+  let note=text(get(get(schema,"properties"),"note"),"description");
+  assert_eq!(note,pad);
+  let required=get(schema,"required").array().unwrap();
+  assert_eq!(required.len(),1);
+  assert_eq!(required[0].text().unwrap(),"note");
+  schema_bytes+=schema.string().len();
+  check_mcp_name(&st,&name).unwrap();
+ }
+ assert!(schema_bytes>600*1024,"stored inputSchemas are {schema_bytes} bytes");
+ let display=text(&st,"mcp_client_tools");
+ assert!(display.len()<=65536,"display is {} bytes",display.len());
+ assert!(display.contains("tool_0000 \u{2014} does thing 0"));
+ assert!(display.contains("tool_0399 \u{2014} does thing 399"));
+ assert!(!display.contains(&pad));
+ assert!(super::super::mcp_schema::state_bytes(&st)<=6*1024*1024-8192);
+ let call=mcp_client_wire(&mut st,"tools/call",obj(vec![("name",s("tool_0000")),("arguments",obj(vec![]))]),"mcp_client_result",false);
+ assert!(call.is_ok(),"{call:?}");
+ let call=mcp_client_wire(&mut st,"tools/call",obj(vec![("name",s("tool_0399")),("arguments",obj(vec![]))]),"mcp_client_result",false);
+ assert!(call.is_ok(),"{call:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_client_catalog_publishes_1024_tools_on_one_page(){
+ let tools=(0..1024).map(|i| mcp_min_tool(&format!("t{i:04}"))).collect();
+ let mut st=mcp_catalog_ready();
+ mcp_ingest(&mut st,"client-1",tools,None).unwrap();
+ assert_eq!(array(&st,"mcp_client_catalog").len(),1024);
+ let display=text(&st,"mcp_client_tools");
+ assert!(display.contains("t0000\n{\"type\":\"object\"}"));
+ assert!(display.contains("t1023\n{\"type\":\"object\"}"));
+ assert!(!display.contains('\u{2014}'));
+ assert!(display.len()<=65536);
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_client_catalog_rejects_a_single_page_above_1024(){
+ let tools=(0..1025).map(|i| mcp_listed_tool(&format!("t{i:04}"),"",mcp_object_schema())).collect();
+ let mut st=mcp_catalog_ready();
+ let err=mcp_ingest(&mut st,"client-1",tools,None).unwrap_err();
+ assert!(err.contains("at most 1024"),"{err}");
+ assert!(array(&st,"mcp_client_catalog").is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_client_catalog_rejects_1024_plus_one_across_pages(){
+ let first=(0..1024).map(|i| mcp_listed_tool(&format!("t{i:04}"),"",mcp_object_schema())).collect();
+ let mut st=mcp_catalog_ready();
+ let effect=mcp_ingest(&mut st,"client-1",first,Some("page-2")).unwrap();
+ assert_eq!(text(&effect,"kind"),"network");
+ assert_eq!(number(&effect,"limit"),2*1024*1024);
+ let id=text(&st,"mcp_client_request_id");
+ assert!(!id.is_empty() && id!="client-1");
+ let err=mcp_ingest(&mut st,&id,vec![mcp_listed_tool("extra","",mcp_object_schema())],None).unwrap_err();
+ assert!(err.contains("exceeds1024"),"{err}");
+ assert!(array(&st,"mcp_client_catalog").is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_client_catalog_paginates_then_publishes_every_tool(){
+ let mut st=mcp_catalog_ready();
+ let effect=mcp_ingest(&mut st,"client-1",vec![mcp_listed_tool("alpha","one",mcp_object_schema())],Some("p2")).unwrap();
+ assert_eq!(number(&effect,"limit"),2*1024*1024);
+ let id=text(&st,"mcp_client_request_id");
+ mcp_ingest(&mut st,&id,vec![mcp_listed_tool("beta","two",mcp_object_schema())],None).unwrap();
+ let names=array(&st,"mcp_client_catalog").iter().map(|tool| text(tool,"name")).collect::<Vec<_>>();
+ assert_eq!(names,vec!["alpha".to_string(),"beta".to_string()]);
+ let display=text(&st,"mcp_client_tools");
+ assert!(display.contains("alpha\n{\"type\":\"object\"}"));
+ assert!(display.contains("beta\n{\"type\":\"object\"}"));
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_client_catalog_rejects_a_repeated_tool_name(){
+ let tools=vec![mcp_listed_tool("same","one",mcp_object_schema()),mcp_listed_tool("same","two",mcp_object_schema())];
+ let mut st=mcp_catalog_ready();
+ let err=mcp_ingest(&mut st,"client-1",tools,None).unwrap_err();
+ assert!(err.contains("repeated a tool name"),"{err}");
+ assert!(array(&st,"mcp_client_catalog").is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_client_catalog_rejects_a_non_object_input_schema(){
+ let tool=mcp_listed_tool("alpha","",obj(vec![("type",s("string"))]));
+ let mut st=mcp_catalog_ready();
+ let err=mcp_ingest(&mut st,"client-1",vec![tool],None).unwrap_err();
+ assert!(err.contains("schema type must be object"),"{err}");
+ assert!(array(&st,"mcp_client_catalog").is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_client_catalog_rejects_a_control_character_in_a_tool_name(){
+ let tool=mcp_listed_tool("bad\nname","",mcp_object_schema());
+ let mut st=mcp_catalog_ready();
+ let err=mcp_ingest(&mut st,"client-1",vec![tool],None).unwrap_err();
+ assert!(err.contains("Invalid MCP tool name"),"{err}");
+ assert!(array(&st,"mcp_client_catalog").is_empty());
 }

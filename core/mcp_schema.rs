@@ -5,6 +5,7 @@ pub(super) const PREFERRED: &str = "2025-11-25";
 fn modern(version: &str) -> bool { matches!(version, "2025-06-18" | "2025-11-25") }
 
 const CATALOG_LIMIT: usize = 65536;
+const PAGE_LIMIT: usize = 1024;
 
 // Android persistence quotes slashes and has short backspace/form-feed escapes.
 // Non-integral numbers reserve space for platform number normalization.
@@ -23,13 +24,16 @@ pub(super) fn state_bytes(value: &Json) -> usize {
 }
 
 // The renderer owns one bounded string; untrusted schemas never fetch references.
-struct CatalogText(String);
+// Overflow keeps walking every schema so a later invalid tool still fails closed.
+struct CatalogText { text: String, overflow: bool }
 impl CatalogText {
     fn push(&mut self, value: &str) -> Result<()> {
-        if value.len() > CATALOG_LIMIT.saturating_sub(self.0.len()) {
-            return Err("MCP tools exceed 64 KiB display limit".into());
+        if self.overflow { return Ok(()); }
+        if value.len() > CATALOG_LIMIT.saturating_sub(self.text.len()) {
+            self.overflow = true;
+            return Ok(());
         }
-        self.0.push_str(value); Ok(())
+        self.text.push_str(value); Ok(())
     }
     fn quoted(&mut self, value: &str) -> Result<()> {
         self.push("\"")?;
@@ -257,17 +261,76 @@ pub(super) fn result(version: &str, value: &Json) -> Result<()> {
     Ok(())
 }
 
+fn fits(len: usize, extra: usize) -> bool { extra <= CATALOG_LIMIT.saturating_sub(len) }
+fn compact_description(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if !fits(out.len(), c.len_utf8()) { break; }
+        out.push(c);
+    }
+    out
+}
+fn truncate_bytes(value: &str, max: usize) -> String {
+    if value.len() <= max { return value.to_string(); }
+    let mut end = max;
+    while end > 0 && !value.is_char_boundary(end) { end -= 1; }
+    value[..end].to_string()
+}
+// Full schemas stay in the catalog. This string is only the human/model display.
+fn render_compact(previous: &str, rows: &[(&str, &str)]) -> Option<String> {
+    if !fits(0, previous.len().saturating_add(1)) { return None; }
+    let mut out = String::with_capacity(previous.len().saturating_add(1));
+    out.push_str(previous);
+    out.push('\n');
+    for (i, (name, description)) in rows.iter().enumerate() {
+        if i != 0 {
+            if !fits(out.len(), 1) { return None; }
+            out.push('\n');
+        }
+        let line = format!("{name} \u{2014} {}", compact_description(description));
+        if !fits(out.len(), line.len()) { return None; }
+        out.push_str(&line);
+    }
+    Some(out)
+}
+fn bounded_summary(previous: &str, rows: &[(&str, &str)]) -> String {
+    let note = format!("\n{} tools validated. Full schemas stay in the tool list for inspection; this display was shortened to 64 KiB.\n", rows.len());
+    let note = truncate_bytes(&note, CATALOG_LIMIT);
+    let mut out = truncate_bytes(previous, CATALOG_LIMIT.saturating_sub(note.len()));
+    let room = CATALOG_LIMIT.saturating_sub(out.len());
+    out.push_str(&truncate_bytes(&note, room));
+    let mut shown = 0usize;
+    for (name, _) in rows {
+        let line = format!("{name}\n");
+        let rest = rows.len().saturating_sub(shown.saturating_add(1));
+        let tail = if rest > 0 { format!("… and {rest} more\n").len() } else { 0 };
+        if !fits(out.len(), line.len().saturating_add(tail)) { break; }
+        out.push_str(&line);
+        shown += 1;
+    }
+    if shown < rows.len() {
+        let more = format!("… and {} more\n", rows.len() - shown);
+        if fits(out.len(), more.len()) { out.push_str(&more); }
+    }
+    truncate_bytes(&out, CATALOG_LIMIT)
+}
+fn display_within_budget(previous: &str, rows: &[(&str, &str)]) -> String {
+    render_compact(previous, rows).unwrap_or_else(|| bounded_summary(previous, rows))
+}
+
 // Pure whole-page preflight. No partial catalog or cursor reaches application state.
 pub(super) fn catalog(version: &str, previous: &str, cursors: &[Json], result: &Json) -> Result<Catalog> {
     if !VERSIONS.contains(&version) {return Err("MCP catalog revision was not negotiated".into());}
-    let tools=match result.get("tools")? {Arr(v) if v.len()<=128=>v,_=>return Err("MCP tools page must contain at most 128 tools".into())};
+    let tools=match result.get("tools")? {Arr(v) if v.len()<=PAGE_LIMIT=>v,_=>return Err(format!("MCP tools page must contain at most {PAGE_LIMIT} tools"))};
     let next=match result.get("nextCursor") {Err(_)=>None,Ok(Str(v)) if v.is_empty()=>None,Ok(Str(v)) if v.len()<=2048=>Some(v.clone()),Ok(Str(_))=>return Err("MCP pagination cursor exceeds limit".into()),_=>return Err("Invalid MCP pagination cursor".into())};
     let mut staged_cursors=cursors.to_vec();
     if let Some(cursor)=&next {
         if cursors.len()>=8 || cursors.contains(&Str(cursor.clone())) {return Err("MCP tool pagination exceeded its limit or repeated a cursor".into());}
         staged_cursors.push(Str(cursor.clone()));
     }
-    let mut out=CatalogText(String::new());out.push(previous)?;out.push("\n")?;
+    let mut out=CatalogText{text:String::new(),overflow:false};out.push(previous)?;out.push("\n")?;
+    let mut rows=Vec::with_capacity(tools.len());
     for (i,tool) in tools.iter().enumerate() {
         let Obj(fields)=tool else {return Err("MCP tool definition must be an object".into());};
         let name=tool.get("name")?.text()?;
@@ -284,8 +347,199 @@ pub(super) fn catalog(version: &str, previous: &str, cursors: &[Json], result: &
         let input=tool.get("inputSchema")?;shape(input)?;
         let output=if modern(version) {fields.get("outputSchema")} else {None};
         if let Some(output)=output {shape(output)?;}
+        let description=match fields.get("description") {Some(Str(v))=>v.as_str(),_=>""};
+        rows.push((name, description));
         if i!=0 {out.push("\n\n")?;}out.push(name)?;out.push("\n")?;out.json(input,0)?;
         if let Some(output)=output {out.push("\nOutput schema (untrusted):\n")?;out.json(output,0)?;}
     }
-    Ok(Catalog{text:out.0,cursors:staged_cursors,next})
+    let text=if out.overflow {display_within_budget(previous, &rows)} else {out.text};
+    Ok(Catalog{text,cursors:staged_cursors,next})
+}
+
+#[cfg(test)]
+fn object_schema() -> Json { super::obj(vec![("type", super::s("object"))]) }
+#[cfg(test)]
+fn named_tool(name: &str, description: &str, input: Json) -> Json {
+    super::obj(vec![
+        ("name", super::s(name)),
+        ("description", super::s(description)),
+        ("inputSchema", input),
+    ])
+}
+#[cfg(test)]
+fn tools_result(tools: Vec<Json>) -> Json { super::obj(vec![("tools", Arr(tools))]) }
+#[cfg(test)]
+fn catalog_err(version: &str, previous: &str, cursors: &[Json], result: &Json) -> String {
+    match catalog(version, previous, cursors, result) {
+        Err(err) => err,
+        Ok(_) => panic!("expected catalog rejection"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_display_keeps_full_schemas_for_a_small_page() {
+    let alpha = super::obj(vec![
+        ("name", super::s("alpha")),
+        ("description", super::s("first")),
+        ("inputSchema", object_schema()),
+        ("outputSchema", object_schema()),
+    ]);
+    let beta = named_tool("beta", "", object_schema());
+    let page = catalog("2025-11-25", "prior", &[], &tools_result(vec![alpha, beta])).unwrap();
+    assert_eq!(
+        page.text,
+        "prior\nalpha\n{\"type\":\"object\"}\nOutput schema (untrusted):\n{\"type\":\"object\"}\n\nbeta\n{\"type\":\"object\"}"
+    );
+    assert!(page.next.is_none());
+    assert!(page.cursors.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_accepts_a_page_above_the_old_128_cap_with_full_schemas() {
+    let tools = (0..200).map(|i| named_tool(&format!("n{i:03}"), "short", object_schema())).collect();
+    let page = catalog("2025-11-25", "", &[], &tools_result(tools)).unwrap();
+    assert!(page.text.contains("n000\n{\"type\":\"object\"}"));
+    assert!(page.text.contains("n199\n{\"type\":\"object\"}"));
+    assert!(!page.text.contains('\u{2014}'));
+    assert!(page.text.len() <= CATALOG_LIMIT);
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_accepts_1024_tools_on_one_page() {
+    let tools = (0..1024).map(|i| named_tool(&format!("t{i:04}"), "", object_schema())).collect();
+    let page = catalog("2025-06-18", "", &[], &tools_result(tools)).unwrap();
+    assert!(page.text.contains("t0000\n{\"type\":\"object\"}"));
+    assert!(page.text.contains("t1023\n{\"type\":\"object\"}"));
+    assert!(page.text.len() <= CATALOG_LIMIT);
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_switches_to_compact_lines_when_full_schemas_exceed_64_kib() {
+    let pad = "p".repeat(2000);
+    let tools = (0..40).map(|i| {
+        let input = super::obj(vec![
+            ("type", super::s("object")),
+            ("properties", super::obj(vec![("note", super::obj(vec![
+                ("type", super::s("string")),
+                ("description", super::s(&pad)),
+            ]))])),
+        ]);
+        named_tool(&format!("wide_{i:02}"), &format!("row {i}"), input)
+    }).collect();
+    let page = catalog("2025-11-25", "", &[], &tools_result(tools)).unwrap();
+    assert!(page.text.len() <= CATALOG_LIMIT, "{}", page.text.len());
+    assert!(page.text.contains("wide_00 \u{2014} row 0"));
+    assert!(page.text.contains("wide_39 \u{2014} row 39"));
+    assert!(!page.text.contains(&pad));
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_bounds_the_summary_when_compact_lines_exceed_64_kib() {
+    let blob = "d".repeat(4000);
+    let tools = (0..20).map(|i| {
+        let input = super::obj(vec![
+            ("type", super::s("object")),
+            ("properties", super::obj(vec![("note", super::obj(vec![
+                ("type", super::s("string")),
+                ("description", super::s(&blob)),
+            ]))])),
+        ]);
+        named_tool(&format!("n{i:02}"), &blob, input)
+    }).collect();
+    let page = catalog("2025-11-25", "prior", &[], &tools_result(tools)).unwrap();
+    assert!(page.text.len() <= CATALOG_LIMIT, "{}", page.text.len());
+    assert!(page.text.contains("20 tools validated"));
+    assert!(page.text.contains("shortened to 64 KiB"));
+    assert!(!page.text.contains(&"d".repeat(100)));
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_still_rejects_a_later_invalid_schema_after_display_overflow() {
+    let pad = "z".repeat(70_000);
+    let huge = super::obj(vec![
+        ("type", super::s("object")),
+        ("properties", super::obj(vec![("note", super::obj(vec![
+            ("type", super::s("string")),
+            ("description", super::s(&pad)),
+        ]))])),
+    ]);
+    let bad = super::obj(vec![
+        ("name", super::s("bad")),
+        ("inputSchema", super::obj(vec![("type", super::s("string"))])),
+    ]);
+    let err = catalog_err("2025-11-25", "", &[], &tools_result(vec![named_tool("ok", "row", huge), bad]));
+    assert_eq!(err, "MCP tool schema type must be object");
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_rejects_a_page_above_1024_tools() {
+    let tools = (0..1025).map(|i| named_tool(&format!("t{i:04}"), "", object_schema())).collect();
+    let err = catalog_err("2025-11-25", "", &[], &tools_result(tools));
+    assert!(err.contains("at most 1024"), "{err}");
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_keeps_pagination_cursor_rules() {
+    let tool = named_tool("alpha", "", object_schema());
+    let numbered = super::obj(vec![
+        ("tools", Arr(vec![tool.clone()])),
+        ("nextCursor", Num("1".into())),
+    ]);
+    assert!(catalog_err("2025-11-25", "", &[], &numbered).contains("Invalid MCP pagination cursor"));
+    let long = "c".repeat(2049);
+    let oversized = super::obj(vec![
+        ("tools", Arr(vec![tool.clone()])),
+        ("nextCursor", super::s(&long)),
+    ]);
+    assert!(catalog_err("2025-11-25", "", &[], &oversized).contains("MCP pagination cursor exceeds limit"));
+    let repeated = super::obj(vec![
+        ("tools", Arr(vec![tool.clone()])),
+        ("nextCursor", super::s("page-2")),
+    ]);
+    let prior = [super::s("page-2")];
+    assert!(catalog_err("2025-11-25", "", &prior, &repeated).contains("exceeded its limit or repeated a cursor"));
+    let eight: Vec<Json> = (0..8).map(|i| super::s(&format!("c{i}"))).collect();
+    let fresh = super::obj(vec![
+        ("tools", Arr(vec![tool.clone()])),
+        ("nextCursor", super::s("fresh")),
+    ]);
+    assert!(catalog_err("2025-11-25", "", &eight, &fresh).contains("exceeded its limit or repeated a cursor"));
+    let page = catalog("2025-11-25", "", &[], &repeated).unwrap();
+    assert_eq!(page.next.as_deref(), Some("page-2"));
+    assert_eq!(page.cursors, vec![super::s("page-2")]);
+    let empty = super::obj(vec![
+        ("tools", Arr(vec![tool])),
+        ("nextCursor", super::s("")),
+    ]);
+    let page = catalog("2025-11-25", "", &[], &empty).unwrap();
+    assert!(page.next.is_none());
+    assert!(page.cursors.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_rejects_a_control_character_in_a_tool_name() {
+    let tool = named_tool("bad\nname", "", object_schema());
+    let err = catalog_err("2025-11-25", "", &[], &tools_result(vec![tool]));
+    assert_eq!(err, "Invalid MCP tool name");
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_rejects_a_non_object_output_schema() {
+    let tool = super::obj(vec![
+        ("name", super::s("alpha")),
+        ("inputSchema", object_schema()),
+        ("outputSchema", super::obj(vec![("type", super::s("string"))])),
+    ]);
+    let err = catalog_err("2025-11-25", "", &[], &tools_result(vec![tool]));
+    assert!(err.contains("type must be object"), "{err}");
 }

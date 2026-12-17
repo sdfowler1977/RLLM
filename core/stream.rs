@@ -4,7 +4,7 @@ use super::provider::{copy_document_text, parse_stream_document, serialize_strea
 use std::sync::{Mutex, OnceLock};
 
 const MCP_WIRE_LIMIT: usize = 2 * 1024 * 1024;
-const MCP_TEXT_LIMIT: usize = 1024 * 1024;
+const MCP_TEXT_LIMIT: usize = 2 * 1024 * 1024;
 const STREAM_MEMORY: &str = "Insufficient memory to decode the provider stream";
 const CHUNK_HEADER_TOO_LONG: &str = "Stream chunk header exceeds limit";
 
@@ -469,7 +469,7 @@ impl Transfer {
         if name == "data" {
             let value = value.strip_prefix(' ').unwrap_or(value);
             if self.mcp {
-                if self.event.len().saturating_add(value.len()).saturating_add(1)>MCP_TEXT_LIMIT {return Err("Stream event exceeds 1 MiB".into());}
+                if self.event.len().saturating_add(value.len()).saturating_add(1)>MCP_TEXT_LIMIT {return Err("Stream event exceeds 2 MiB".into());}
             } else {
                 let extra = value.len().checked_add(1).ok_or(STREAM_MEMORY)?;
                 self.event.try_reserve(extra).map_err(|_| STREAM_MEMORY)?;
@@ -509,7 +509,7 @@ impl Transfer {
                 if *byte==b'\r' || *byte==b'\n' {self.event_line()?;self.carriage=*byte==b'\r';}
                 else {
                     if self.mcp {
-                        if self.line.len()>=MCP_TEXT_LIMIT {return Err("Stream line exceeds 1 MiB".into());}
+                        if self.line.len()>=MCP_TEXT_LIMIT {return Err("Stream line exceeds 2 MiB".into());}
                     } else {
                         self.line.try_reserve(1).map_err(|_| STREAM_MEMORY)?;
                     }
@@ -1662,4 +1662,65 @@ chat:protocol!="local",mcp:protocol=="mcp"||protocol=="mcp_server",messages:prot
     if retain_failed_cleanup{if let Some(t)=sessions.entries.get_mut(&id){t.poisoned=true;}}
     else if result.is_err() || result.as_ref().map(|v|v.get("error").is_ok()).unwrap_or(false) || action == "stream_finish" { sessions.entries.remove(&id); }
     result
+}
+
+#[cfg(test)]
+struct StreamClose(Option<Json>);
+#[cfg(test)]
+impl Drop for StreamClose {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            let _ = operation(&obj(vec![("op", s("stream_close")), ("id", id)]));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_tools_list_sse_accepts_over_one_mebibyte() {
+    let pad = "x".repeat(1_200_000);
+    let record = obj(vec![
+        ("jsonrpc", s("2.0")),
+        ("id", s("client-stream")),
+        ("result", obj(vec![("tools", Arr(vec![])), ("pad", s(&pad))])),
+    ]);
+    let body = format!("data: {}\n\n", record.string());
+    let raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    assert!(raw.len() > 1024 * 1024, "{}", raw.len());
+    assert!(raw.len() < 2 * 1024 * 1024, "{}", raw.len());
+    let control = obj(vec![
+        ("endpoint", s("http://127.0.0.1:9/mcp")),
+        ("key", s("")),
+        ("version", s("2025-11-25")),
+        ("session", s("")),
+        ("owner", s("mcp-stream-test")),
+        ("request", s("tools/list")),
+        ("request_binding", Num("2".into())),
+        ("request_id", s("client-stream")),
+    ]);
+    let opened = operation(&obj(vec![
+        ("op", s("stream_open")),
+        ("protocol", s("mcp")),
+        ("mcp_control", control),
+    ])).unwrap();
+    let mut guard = StreamClose(Some(opened.clone()));
+    let fed = operation(&obj(vec![
+        ("op", s("stream_feed")),
+        ("id", opened.clone()),
+        ("data", s(&network::b64(raw.as_bytes()))),
+    ])).unwrap();
+    assert!(fed.get("error").is_err(), "{}", fed.string());
+    assert_eq!(fed.get("complete"), Ok(&Bool(true)));
+    let done = operation(&obj(vec![
+        ("op", s("stream_finish")),
+        ("id", opened),
+        ("eof", Bool(true)),
+    ])).unwrap();
+    guard.0 = None;
+    let text = String::from_utf8(network::unbase64(field(&done, "data").unwrap()).unwrap()).unwrap();
+    assert!(text.contains(&pad));
+    assert!(text.contains("\"tools\":[]") || text.contains("\"tools\": []"));
 }
