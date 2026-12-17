@@ -608,7 +608,25 @@ pub fn saved_devices_paths() -> Vec<std::path::PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() { bases.push(std::path::PathBuf::from(home).join(".local").join("share")); }
     }
-    bases.into_iter().map(|base| base.join("rllm").join("learned").join(SAVED_DEVICES_FILE)).collect()
+    let mut paths: Vec<_> = bases.into_iter().map(|base| base.join("rllm").join("learned").join(SAVED_DEVICES_FILE)).collect();
+    // The shared learned directory is already one of the candidates on desktop
+    // when LOCALAPPDATA, XDG_DATA_HOME, or HOME is set. Append it only when it
+    // is new, so that order stays put. On Android the app files directory is
+    // the one the inventory must be read from, so it leads the list.
+    if let Ok(learned) = super::peer_sync::learned_dir() {
+        let extra = learned.join(SAVED_DEVICES_FILE);
+        if let Some(index) = paths.iter().position(|path| path == &extra) {
+            if cfg!(target_os = "android") && index != 0 {
+                let path = paths.remove(index);
+                paths.insert(0, path);
+            }
+        } else if cfg!(target_os = "android") {
+            paths.insert(0, extra);
+        } else {
+            paths.push(extra);
+        }
+    }
+    paths
 }
 
 /// The saved device entries from the first inventory that exists.

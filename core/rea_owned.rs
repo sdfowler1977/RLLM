@@ -54,6 +54,12 @@ pub const TOOLS: &[(&str,&str)] = &[
     ("binary_diff","Compare two binaries structurally and report added, removed, changed and identical functions with a similarity score."),
     ("install_playbook","Install a previously figured-out device playbook into the recursive learned-tool registry so later turns can reuse it."),
     ("list_playbooks","List learned/installed device playbooks currently registered for this process."),
+    ("peer_sync_status","Report the learned directory, a count for each synced registry file, whether a sync token is set, whether this harness is serving, and the last sync time. Sync is optional. The result never includes the token, local keys, or device records."),
+    ("peer_sync_token","Create or set the shared peer-sync token. action create stores a new token and does not return it. action set stores the base64 32-byte token argument. The token is kept in the learned directory, owner-only where the platform supports it. The result reports only token_set."),
+    ("peer_sync_serve","Serve this harness's learned playbooks and saved local devices over HTTP on a chosen port, bound to a loopback, private LAN, or Tailscale IPv4 address. A stored token is required. Every request must send Authorization: Bearer with that token. A missing or wrong token gets 401 and an empty body. The bundle body is sealed with the token, so local keys are not sent in cleartext. The listener runs on a background thread. Public addresses are refused. The result is the address and port only."),
+    ("peer_sync_export","Write this harness's sync bundle to a file outside the learned directory. The file is sealed with the stored token and is not plaintext. The result is the path and the byte count."),
+    ("peer_sync_stop","Stop the background peer-sync listener."),
+    ("peer_sync_pull","Pull a sealed bundle from a peer URL (url plus token) or from an exported file (file plus token) and merge it into the local playbooks and device registries. Playbooks merge by name. Devices merge by device_id, or by name when there is no id. A newer updated timestamp wins. When timestamps are missing or equal, identical entries stay and a stable comparison picks one winner so both sides converge. A newer local entry is never replaced by an older remote one. Pulling the same bundle again changes nothing. A missing or wrong token is refused and changes nothing. The result never includes the token or local keys."),
     ("exploration_set_goal","Start an ARTEX-shaped persistent exploration goal. Seeds a frontier of discovery intents and refuses user-punt goals."),
     ("exploration_next","Planner step: return the next frontier intent, or report verified/exhausted. Continues until the goal is verified."),
     ("exploration_record","Record a fact/finding/hint on the exploration graph; set verified=true when the goal is proven."),
@@ -229,6 +235,9 @@ fn binary_schema(name: &str) -> Json {
 }
 
 fn input_schema(name: &str, shared: &Json) -> Json {
+    if let Some(schema) = super::peer_sync::tool_schema(name) {
+        return schema;
+    }
     let (fields, mandatory): (&[&str], &[&str]) = match name {
         "usb_mark" => (&["path", "action", "values", "frame", "timestamp"], &["path", "action"]),
         "usb_hid" => (&["hex", "path"], &[]),
@@ -301,6 +310,7 @@ pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
         "exploration_set_goal"|"exploration_next"|"exploration_record"|"exploration_status"=>super::artex::run(name,a),
         "install_playbook"=>super::learned_tools::install(&text(a,"name"), &text(a,"description")),
         "list_playbooks"=>Ok(obj(vec![("playbooks", super::learned_tools::list())])),
+        "peer_sync_status"|"peer_sync_token"|"peer_sync_serve"|"peer_sync_export"|"peer_sync_stop"|"peer_sync_pull"=>super::peer_sync::tool(name,a),
         other => match super::learned_tools::run(other,a) { Some(r)=>r, None=>return None },
         _=>return None,
     })

@@ -4,26 +4,20 @@
 //! figures out a protocol, the harness installs a playbook here and later runs reuse it.
 use super::{Json, Json::*, Result, obj, parse, s};
 use super::rea_owned::{text, get};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-fn store_path() -> PathBuf {
-    // Prefer the product data directory so installs survive process restarts.
-    let mut dir = if let Ok(base) = std::env::var("LOCALAPPDATA") {
-        if !base.is_empty() { PathBuf::from(base).join("rllm").join("learned") } else { PathBuf::from(".").join("learned") }
-    } else {
-        PathBuf::from(".").join("learned")
-    };
-    let _ = std::fs::create_dir_all(&dir);
+fn store_path() -> Result<PathBuf> {
+    // Same directory peer sync reads, so an install and a pull share one registry.
+    let mut dir = super::peer_sync::learned_dir()?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not persist playbooks: {e}"))?;
     dir.push("playbooks.json");
-    dir
+    Ok(dir)
 }
 
-fn load() -> Vec<(String, String)> {
-    let path = store_path();
-    let Ok(raw) = std::fs::read_to_string(&path) else { return Vec::new(); };
-    let Ok(json) = parse(&raw) else { return Vec::new(); };
+fn rows_of(json: &Json) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let rows = match get(&json, "playbooks") { Arr(values) => values.clone(), _ => Vec::new() };
+    let rows = match get(json, "playbooks") { Arr(values) => values.clone(), _ => Vec::new() };
     for row in rows {
         let name = text(&row, "name");
         let description = text(&row, "description");
@@ -32,13 +26,35 @@ fn load() -> Vec<(String, String)> {
     out
 }
 
-fn save(rows: &[(String, String)]) -> Result<()> {
-    let path = store_path();
-    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-    let playbooks = Arr(rows.iter().map(|(n,d)| obj(vec![("name", s(n)), ("description", s(d))])).collect());
-    let body = obj(vec![("playbooks", playbooks)]).string();
-    std::fs::write(&path, body).map_err(|e| format!("Could not persist playbooks: {e}"))?;
-    Ok(())
+/// Name and description pairs from a playbook file. Extra fields, including an
+/// absent `updated` timestamp, are ignored so an older file still loads.
+pub(crate) fn load_playbooks(path: &Path) -> Vec<(String, String)> {
+    let Ok(raw) = std::fs::read_to_string(path) else { return Vec::new(); };
+    let Ok(json) = parse(&raw) else { return Vec::new(); };
+    rows_of(&json)
+}
+
+fn load() -> Vec<(String, String)> {
+    store_path().map(|path| load_playbooks(&path)).unwrap_or_default()
+}
+
+fn now_stamp() -> Json {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    Num(secs.to_string())
+}
+
+fn load_document(path: &Path) -> Json {
+    let Ok(raw) = std::fs::read_to_string(path) else { return obj(vec![("playbooks", Arr(vec![]))]); };
+    match parse(&raw) {
+        Ok(value @ Obj(_)) => value,
+        _ => obj(vec![("playbooks", Arr(vec![]))]),
+    }
+}
+
+/// Replace the playbook list and keep every other field already on the file.
+fn save_document(path: &Path, doc: &Json) -> Result<()> {
+    super::peer_sync::atomic_write(path, doc.string().as_bytes())
+        .map_err(|e| format!("Could not persist playbooks: {e}"))
 }
 
 /// Install a previously figured-out playbook by name.
@@ -59,14 +75,29 @@ pub fn install(name: &str, description: &str) -> Result<Json> {
     } else {
         description.trim().chars().take(512).collect()
     };
-    let mut rows = load();
-    if let Some((_, d)) = rows.iter_mut().find(|(n, _)| n == name) {
-        *d = description.clone();
-    } else {
-        rows.push((name.to_string(), description.clone()));
+    let path = store_path()?;
+    let mut doc = load_document(&path);
+    let stamp = now_stamp();
+    let mut rows = match get(&doc, "playbooks") { Arr(values) => values.clone(), _ => Vec::new() };
+    let mut found = false;
+    for row in &mut rows {
+        if text(row, "name") == name {
+            if let Obj(fields) = row {
+                fields.insert("description".into(), s(&description));
+                fields.insert("updated".into(), stamp.clone());
+            }
+            found = true;
+            break;
+        }
     }
-    save(&rows)?;
-    Ok(obj(vec![("installed", Bool(true)), ("name", s(name)), ("description", s(&description)), ("store", s(&store_path().display().to_string()))]))
+    if !found {
+        rows.push(obj(vec![("name", s(name)), ("description", s(&description)), ("updated", stamp)]));
+    }
+    if let Obj(fields) = &mut doc {
+        fields.insert("playbooks".into(), Arr(rows));
+    }
+    save_document(&path, &doc)?;
+    Ok(obj(vec![("installed", Bool(true)), ("name", s(name)), ("description", s(&description)), ("store", s(&path.display().to_string()))]))
 }
 
 pub fn list() -> Json {

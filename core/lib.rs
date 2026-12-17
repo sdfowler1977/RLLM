@@ -56,6 +56,7 @@ mod samsung_tv;
 mod websocket;
 mod tuya_local;
 mod learned_tools;
+mod peer_sync;
 mod artex;
 mod dotnet_evidence;
 mod lifted_block;
@@ -1242,6 +1243,7 @@ fn operation(input: &str) -> Result<Json> {
         "self_chain" => self_build::chain(&v, &|| false).map(|text| s(&text)),
         "rea" => rea_tool::operation(&v),
         "rea_builtin" => rea_owned::operation(&v),
+        "peer_sync_files" => peer_sync::note_files_dir(&v),
         "two_level" => two_level_operation(&v),
         "turn" => turn_operation(&v),
         _ => Err("Unknown operation".into()),

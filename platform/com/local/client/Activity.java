@@ -175,7 +175,13 @@ public final class Activity extends android.app.Activity {
     private void documentSourceAccess(Uri uri)throws IOException {DocumentAccess.check(uri,phoneStorageAccess,cloudStorageAccess,false);}
     private void selectedDocumentAccess(Uri uri)throws IOException {DocumentAccess.check(uri,phoneStorageAccess,cloudStorageAccess,true);}
 
+    private void notePeerSyncFiles(){
+        String dir=getFilesDir().getAbsolutePath();
+        try{android.system.Os.setenv("RLLM_FILES_DIR",dir,true);}catch(Exception ignored){}
+        try{Core.call(new JSONObject().put("op","peer_sync_files").put("files_dir",dir));}catch(Exception ignored){}
+    }
     @Override public void onCreate(Bundle bundle){super.onCreate(bundle);
+        notePeerSyncFiles();
         AiCore.attach(this);
         DocumentAccess.prepareHolding(this);
         prepareWindow();

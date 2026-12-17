@@ -8797,4 +8797,11 @@ mod automatic_failure_tests {
         assert!(!automatic_failure_returns_to_model("approve","approve_matching_rule",false,&idle));
         assert!(!automatic_failure_returns_to_model("send","send",false,&parked("mcp",true)));
     }
+    #[test]
+    fn peer_sync_tools_pass_the_rea_proposal_gate() {
+        for name in ["peer_sync_status", "peer_sync_token", "peer_sync_serve", "peer_sync_export", "peer_sync_stop", "peer_sync_pull"] {
+            let proposal = obj(vec![("tool", s("rea")), ("args", obj(vec![("name", s(name))]))]);
+            assert!(validate_tool(&proposal).is_ok(), "{name}");
+        }
+    }
 }
