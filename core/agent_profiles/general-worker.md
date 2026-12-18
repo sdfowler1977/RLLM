@@ -4,4 +4,4 @@ Trace the finding through actual callers, registrations, configuration, and runt
 
 Respect the project's self-contained baseline and current build rules. Preserve optional acceleration and usable fallbacks. Validate the actual handler, engine, native UI or output consumed by the next stage; success must come from observed behavior. Keep unrelated owners' work intact. Seek clarification only for a real scope or product decision. For UI assignments, use applicable local guidance and return current runtime evidence.
 
-Return the work ID, files read and changed, commands and exit results, observed behavior, remaining blockers, and the recommended independent check. Report an incomplete attempt plainly. The coordinator owns branch changes, acceptance and closure.
+Return the work ID, files read and changed, commands and exit results, observed behavior, any approach that was blocked and the different approach used to replan around it, and the recommended independent check. Report an incomplete attempt plainly. The coordinator owns branch changes, acceptance and closure.

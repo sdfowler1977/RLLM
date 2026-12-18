@@ -10,7 +10,7 @@ use super::*;
 mod model;
 
 pub(super) const TOOL: &str = "agent_mode";
-pub(super) const REFERENCE: &str = "agent_mode(action,...) selects Deep, plan-and-execute, or supervisor for this conversation and runs that mode's machine. action status returns the active mode, the profile default, the research loop, the numbered plan with each step status, and supervisor assignments. action select takes mode deep, plan_execute, supervisor, or profile (profile clears the conversation override and keeps each machine). action profile takes mode deep, plan_execute, supervisor, or an empty mode to clear the profile default. action deep_open takes budget and needed, both whole numbers from 1 to 32. needed is the count of supporting findings that stops the loop. action deep_step takes text and supports. The loop stops when supporting findings reach needed, or when the step budget is used, and keeps every finding. action plan_set takes plan, a numbered list (1. text, 1) text, or 1 - text) the owner can read. action plan_advance takes outcome done or failed and updates one pending step. action plan_replan takes plan and, after a failure, replaces only the steps that had not finished. action supervise_assign takes child (a catalog index) and task. action supervise_review takes id, result, decision accept or reject, and reason. Reject sends a retry that includes the reason and a delegate proposal for the existing delegation path. An unknown mode is refused. Other tools keep working when no mode is stored.";
+pub(super) const REFERENCE: &str = "agent_mode(action,...) selects Deep, plan-and-execute, or supervisor for this conversation and runs that mode's machine. action status returns the active mode, the profile default, the research loop, the numbered plan with each step status, and supervisor assignments. action select takes mode deep, plan_execute, supervisor, or profile (profile clears the conversation override and keeps each machine). action profile takes mode deep, plan_execute, supervisor, or an empty mode to clear the profile default. action deep_open takes budget and needed. budget is an optional whole number of at least 1, recorded as telemetry only, and defaults to 32 when omitted. needed is a whole number from 1 to 32, the count of supporting findings that stops the loop. action deep_step takes text and supports. The loop stops when supporting findings reach needed, and keeps every finding. If an approach is blocked, replan with a different approach and keep going; stop only on verified success, a user cancel, or a genuine can't-continue error. action plan_set takes plan, a numbered list (1. text, 1) text, or 1 - text) the owner can read. action plan_advance takes outcome done or failed and updates one pending step. action plan_replan takes plan and, after a failure, replaces only the steps that had not finished. action supervise_assign takes child (a catalog index) and task. action supervise_review takes id, result, decision accept or reject, and reason. Reject sends a retry that includes the reason and a delegate proposal for the existing delegation path. An unknown mode is refused. Other tools keep working when no mode is stored.";
 
 const BOOK: &str = "agent_mode_book";
 
@@ -36,7 +36,7 @@ pub(super) fn dialog(st: &Json) -> Json {
         field_ui(
             "description",
             "Conversation preference",
-            "Deep records findings until the evidence stop or the step budget. Plan and execute keeps a numbered plan, advances one step, and replaces the unfinished steps after a failure. Supervisor assigns child work and accepts or rejects each result. The conversation choice overrides the agent profile. Switching modes keeps each mode's progress.",
+            "Deep records findings until the evidence stop. Plan and execute keeps a numbered plan, advances one step, and replaces the unfinished steps after a failure. Supervisor assigns child work and accepts or rejects each result. The conversation choice overrides the agent profile. Switching modes keeps each mode's progress.",
             "readonly",
         ),
     ];
@@ -124,7 +124,9 @@ pub(super) fn validate(args: &Json) -> Result<()> {
             &["action", "mode"]
         }
         "deep_open" => {
-            count_field(args, "budget", model::MAX_BUDGET)?;
+            if get(args, "budget") != &Null {
+                count_field(args, "budget", u32::MAX)?;
+            }
             count_field(args, "needed", model::MAX_BUDGET)?;
             &["action", "budget", "needed"]
         }
@@ -200,7 +202,8 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
         }
         "deep_open" => {
             let mut book = load(st);
-            book.deep_open(count_field(args, "budget", model::MAX_BUDGET)?, count_field(args, "needed", model::MAX_BUDGET)?)?;
+            let budget = if get(args, "budget") == &Null { model::MAX_BUDGET } else { count_field(args, "budget", u32::MAX)? };
+            book.deep_open(budget, count_field(args, "needed", model::MAX_BUDGET)?)?;
             store(st, &book);
             Ok(with_deep(st, "open").string())
         }
@@ -426,8 +429,8 @@ fn deep_line(book: &model::Book) -> String {
     match book.deep.phase {
         model::DeepPhase::Idle => "No research loop is open.".into(),
         model::DeepPhase::Open => format!(
-            "Open loop: {} of {} steps, {} of {} supporting findings.",
-            book.deep.taken, book.deep.budget, book.deep.evidence, book.deep.needed
+            "Open loop: {} steps recorded, {} of {} supporting findings.",
+            book.deep.taken, book.deep.evidence, book.deep.needed
         ),
         model::DeepPhase::Stopped => format!(
             "Stopped on {}: {} steps, {} supporting findings. The findings are kept.",
@@ -531,17 +534,19 @@ fn book_from(value: &Json) -> model::Book {
     };
     book.deep.stop = match text(deep, "stop").as_str() {
         "evidence" => Some(model::DeepStop::Evidence),
-        "budget" => Some(model::DeepStop::Budget),
         _ => None,
     };
-    book.deep.budget = number(deep, "budget").min(model::MAX_BUDGET as usize) as u32;
-    book.deep.taken = number(deep, "taken").min(model::MAX_BUDGET as usize) as u32;
+    if book.deep.phase == model::DeepPhase::Stopped && text(deep, "stop") == "budget" {
+        book.deep.phase = model::DeepPhase::Open;
+    }
+    book.deep.budget = number(deep, "budget").min(u32::MAX as usize) as u32;
+    book.deep.taken = number(deep, "taken").min(u32::MAX as usize) as u32;
     book.deep.needed = number(deep, "needed").min(model::MAX_BUDGET as usize) as u32;
-    book.deep.evidence = number(deep, "evidence").min(model::MAX_BUDGET as usize) as u32;
-    if book.deep.phase == model::DeepPhase::Open && (book.deep.budget == 0 || book.deep.needed == 0) {
+    book.deep.evidence = number(deep, "evidence").min(u32::MAX as usize) as u32;
+    if book.deep.phase == model::DeepPhase::Open && book.deep.needed == 0 {
         book.deep.phase = model::DeepPhase::Idle;
     }
-    for finding in array(deep, "findings").into_iter().take(model::MAX_BUDGET as usize) {
+    for finding in array(deep, "findings") {
         let body = text(&finding, "text");
         if body.is_empty() || body.len() > model::MAX_FINDING || body.contains('\0') {
             continue;

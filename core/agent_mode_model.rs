@@ -1,6 +1,6 @@
 //! Typed machines for Deep, plan-and-execute, and supervisor turns.
 //!
-//! The model owns mode selection, step budgets, numbered plans, and review
+//! The model owns mode selection, numbered plans, and review
 //! outcomes. It performs no I/O and never reads JSON. A missing record is an
 //! empty machine. An unknown mode name is refused and leaves stored progress
 //! unchanged.
@@ -297,8 +297,8 @@ impl Book {
 
     pub fn deep_open(&mut self, budget: u32, needed: u32) -> Result<(), String> {
         self.require(Kind::Deep)?;
-        if budget == 0 || budget > MAX_BUDGET {
-            return Err(format!("The deep step budget must be 1–{MAX_BUDGET}"));
+        if budget == 0 {
+            return Err("The recorded deep step count must be at least 1".into());
         }
         if needed == 0 || needed > MAX_BUDGET {
             return Err(format!("The deep evidence stop must be 1–{MAX_BUDGET} supporting findings"));
@@ -341,19 +341,10 @@ impl Book {
                 evidence: self.deep.evidence,
             });
         }
-        if self.deep.taken >= self.deep.budget {
-            self.deep.phase = DeepPhase::Stopped;
-            self.deep.stop = Some(DeepStop::Budget);
-            return Ok(DeepOutcome::Stopped {
-                why: DeepStop::Budget,
-                taken: self.deep.taken,
-                evidence: self.deep.evidence,
-            });
-        }
         Ok(DeepOutcome::Continue {
             taken: self.deep.taken,
             evidence: self.deep.evidence,
-            remaining: self.deep.budget - self.deep.taken,
+            remaining: self.deep.budget.saturating_sub(self.deep.taken),
         })
     }
 
@@ -617,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn deep_budget_exhaustion_stops_cleanly() {
+    fn deep_budget_is_telemetry_and_the_loop_continues() {
         let mut early = Book::new();
         early.select_conversation("deep").unwrap();
         early.deep_open(4, 1).unwrap();
@@ -636,18 +627,20 @@ mod tests {
             other => panic!("the first step should continue, got {other:?}"),
         }
         match book.deep_step("Still short of the evidence stop.", false).unwrap() {
-            DeepOutcome::Stopped { why: DeepStop::Budget, taken: 2, evidence: 1 } => {}
-            other => panic!("the budget should stop the loop cleanly, got {other:?}"),
+            DeepOutcome::Continue { taken: 2, evidence: 1, .. } => {}
+            other => panic!("the recorded budget is telemetry and must not stop the loop, got {other:?}"),
         }
-        assert_eq!(book.deep.stop, Some(DeepStop::Budget));
+        assert_eq!(book.deep.stop, None);
         assert_eq!(book.deep.findings.len(), 2);
-        let error = book.deep_step("This must not be recorded.", true).unwrap_err();
-        assert!(error.contains("stopped"), "{error}");
-        assert_eq!(book.deep.phase, DeepPhase::Stopped);
-        assert_eq!(book.deep.stop, Some(DeepStop::Budget));
-        assert_eq!(book.deep.taken, 2);
-        assert_eq!(book.deep.evidence, 1);
-        assert_eq!(book.deep.findings.len(), 2);
+        match book.deep_step("Past the recorded budget.", true).unwrap() {
+            DeepOutcome::Continue { taken: 3, evidence: 2, .. } => {}
+            other => panic!("the loop must keep going past the recorded budget, got {other:?}"),
+        }
+        assert_eq!(book.deep.phase, DeepPhase::Open);
+        assert_eq!(book.deep.stop, None);
+        assert_eq!(book.deep.taken, 3);
+        assert_eq!(book.deep.evidence, 2);
+        assert_eq!(book.deep.findings.len(), 3);
         assert_eq!(book.deep.findings[0].text, "A partial note.");
     }
 

@@ -9,7 +9,7 @@ pub(super) const ASSIST_IN_APP: &str = concat!(
     "verify the event after saving, and ask only for missing details that affect the event. ",
     "Let the person enter passwords, security codes and passkeys directly in the sign-in app. Explain where to do it and resume from a fresh observation once they say they are ready. ",
     "Do not ask for, type, or include credentials in a transcript or a skill. ",
-    "After a normal action verify the changed screen, and continue until the goal is reached or you can describe a concrete blocker. ",
+    "After a normal action verify the changed screen, and continue until the goal is reached and verified. If an approach is blocked, replan with a different approach and keep going; stop only on verified success, a user cancel, or a genuine can't-continue error. ",
     "For a repeated, difficult, or app-specific workflow, load a relevant saved skill if available. ",
     "Once the steps and outcome have been observed, create or revise a skill with the app, stable control labels, the verified steps, and how to recognize success. ",
     "Resolve positions from the current screen or accessibility bounds each time so the skill works with different layouts and display sizes. ",
@@ -114,7 +114,7 @@ pub(super) const GROUPS: &[(&str, &str, &[Skill])] = &[
         },
         Skill {
             id: "autopilot", name: "Prepare a pull request for merge",
-            instructions: "Inspect the current head, checks and unresolved review feedback. Address in-scope failures, rerun affected checks and verify the head again. Stop at a merge-ready state or a concrete blocker. Merge only when the user has authorized that action.",
+            instructions: "Inspect the current head, checks and unresolved review feedback. Address in-scope failures, rerun affected checks and verify the head again. Keep going until the pull request is verified merge-ready. If an approach is blocked, replan with a different approach and keep going; stop only on verified success, a user cancel, or a genuine can't-continue error. Merge only when the user has authorized that action.",
         },
         Skill {
             id: "split-to-prs", name: "Split changes into reviewable units",
@@ -139,12 +139,12 @@ pub(super) const GROUPS: &[(&str, &str, &[Skill])] = &[
             instructions: "Record the trigger, interval, target, allowed operations, output and stop condition. Test one bounded run. Register it only through a scheduler already available and authorized in this RLLM environment. If there is no scheduler, return a manually runnable routine with its prerequisites.",
         },
         Skill {
-            id: "goal", name: "Complete a bounded goal",
-            instructions: "Restate the desired end state as observable criteria. Break the work into verifiable steps and finish authorized independent work while a dependency is blocked. Stop when the criteria are met, when the user stops the work, or when a specific prerequisite prevents further progress.",
+            id: "goal", name: "Complete a goal",
+            instructions: "Restate the desired end state as observable criteria. Break the work into verifiable steps and finish authorized independent work while a dependency is blocked, then replan with a different approach for the blocked dependency. Stop only when the criteria are met and verified, when the user cancels the work, or on a genuine can't-continue error.",
         },
         Skill {
             id: "loop", name: "Monitor an active task",
-            instructions: "Establish a check that can distinguish progress, success and failure. Space checks according to the job and use the actual completion condition. Stop on success, cancellation or a blocker requiring the owner. Do not promise background checks after the active session ends without a configured scheduler.",
+            instructions: "Establish a check that can distinguish progress, success and failure. Space checks according to the job and use the actual completion condition. Stop only on verified success, a user cancel, or a genuine can't-continue error; when a check finds the task blocked, replan with a different approach and keep going. Do not promise background checks after the active session ends without a configured scheduler.",
         },
         Skill {
             id: "onboard", name: "Orient to an RLLM workspace",

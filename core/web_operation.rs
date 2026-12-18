@@ -37,7 +37,7 @@ pub(super) fn pending_step(st: &Json, reply: &str) -> Option<String> {
     let last = messages.last()?;
     if !boolean(last,"web_progress_retry") && text(last,"web_result_label").is_empty() &&
         !(boolean(last,"operation_result") && text(last,"content") == REPLAN) { return None; }
-    Some(format!("The last reply described a step but issued no operation. No request ran. Continue from the evidence already returned. If another page or search is needed, send one actual web_read or web_search call using the declared function or a bare JSON object with tool and args. Otherwise give the verified answer or the specific remaining blocker. Last progress update: {}", text_prefix(prose, 700)))
+    Some(format!("The last reply described a step but issued no operation. No request ran. Continue from the evidence already returned. If another page or search is needed, send one actual web_read or web_search call using the declared function or a bare JSON object with tool and args. Otherwise, if the answer is verified, give it. If an approach is blocked, replan with a different approach and keep going; stop only on verified success, a user cancel, or a genuine can't-continue error. Last progress update: {}", text_prefix(prose, 700)))
 }
 fn identity(st:&Json)->Json{
  let run=get(st,"task_run");let agent=if run==&Null{harness::active_agent(st)}else{get(run,"agent").clone()};

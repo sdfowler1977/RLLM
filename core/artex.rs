@@ -177,7 +177,7 @@ pub fn next_intent(a: &Json) -> Result<Json> {
         ("intent", next),
         ("remaining", Num(frontier.len().to_string())),
         ("continue", Bool(true)),
-        ("instruction", s("Do not ask the user for an address, URL, port, path, login, or tool to install. Call resolve to find the host, port, path, endpoint, or credential_ref. Record the attempt and call exploration_next again until a verdict or the budget.")),
+        ("instruction", s("Do not ask the user for an address, URL, port, path, login, or tool to install. Call resolve to find the host, port, path, endpoint, or credential_ref. Record the attempt and call exploration_next again until the goal is verified. If an approach is blocked, replan with a different approach and keep going; stop only on verified success, a user cancel, or a genuine can't-continue error.")),
     ]))
 }
 
