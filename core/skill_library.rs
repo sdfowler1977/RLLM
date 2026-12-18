@@ -481,10 +481,45 @@ pub(crate) fn execute(st: &mut Json, args: &Json) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDataDir {
+        path: PathBuf,
+    }
+
+    impl TestDataDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let path = base.join("skill-library-test-data").join(format!(
+                "{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn state(&self) -> Json {
+            obj(vec![("data_root", s(&self.path.to_string_lossy()))])
+        }
+    }
+
+    impl Drop for TestDataDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn verified_workflow_can_be_saved_searched_and_loaded_without_duplicates() {
-        let mut state = obj(vec![]);
+        let data_dir = TestDataDir::new("workflow");
+        let mut state = data_dir.state();
         let request = parse(r#"{"action":"save","name":"Check database migration","when":"Before deployment of a database migration","instructions":"Apply to test data and verify the row count."}"#).unwrap();
         let pending = obj(vec![("tool", s(TOOL)), ("args", request.clone())]);
         assert!(save_request(&pending));
@@ -504,7 +539,8 @@ mod tests {
 
     #[test]
     fn skill_revision_preserves_the_base_and_rejects_a_stale_candidate() {
-        let mut state = obj(vec![]);
+        let data_dir = TestDataDir::new("revision");
+        let mut state = data_dir.state();
         let candidate = parse(r#"{"action":"revise","name":"polytopia-single-player","base_revision":0,"when":"Playing a Polytopia match","instructions":"Verify the Workshop option from the visible upgrade screen.","evidence":"A city upgrade showed the Workshop choice after resource collection."}"#).unwrap();
         assert_eq!(get(&parse(&execute(&mut state, &candidate).unwrap()).unwrap(), "revision"), &Num("1".into()));
         assert_eq!(array(&state, "skill_revisions").len(), 1);
@@ -521,7 +557,8 @@ mod tests {
 
     #[test]
     fn initial_game_skill_with_evidence_has_a_portable_review() {
-        let mut state = obj(vec![]);
+        let data_dir = TestDataDir::new("game-skill");
+        let mut state = data_dir.state();
         let save = parse(r#"{"action":"save","name":"Solo chess","when":"Playing a solo chess match","instructions":"Verify legal moves and the actual terminal game result.","evidence":"The game displayed a draw after the same position occurred three times."}"#).unwrap();
         execute(&mut state, &save).unwrap();
         let review = parse(r#"{"action":"review","name":"Solo chess"}"#).unwrap();
