@@ -1,4 +1,3 @@
-//! On-demand MCP for saved connections, agent tasks, and package operations.
 use super::*;
 use std::io::Write;
 use std::sync::{mpsc, Arc, Mutex};
@@ -22,7 +21,6 @@ pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
     let tasks = Arc::new(Mutex::new(TaskRequests::default()));
     let reading = Arc::clone(&tasks);
     let (send, receive) = mpsc::sync_channel(8);
-    // Keep reading cancellation notifications while a provider request is in flight.
     std::thread::Builder::new().spawn(move || {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
@@ -212,7 +210,6 @@ fn tool_definitions() -> Vec<Json> {
             ("command_value", obj(vec![("type", s("string")), ("description", s("Control command value such as on"))])),
             ("workshop_host", obj(vec![("type", s("string")), ("description", s("Optional REA workshop loopback host"))])),
             ("workshop_port", obj(vec![("type", s("string")), ("description", s("Optional REA workshop loopback port"))])),
-            ("user_ceiling", obj(vec![("type", s("integer")), ("description", s("Optional explicit round ceiling; omit for no fixed cap"))])),
             ("goal_id", obj(vec![("type", s("string")), ("description", s("Persisted goal id for status/resume/record_outcome"))])),
             ("instructions", obj(vec![("type", s("string")), ("description", s("Candidate playbook instructions for record_outcome"))])),
             ("pass_rate", obj(vec![("type", s("number")), ("description", s("Measured pass rate for record_outcome"))])),
@@ -358,8 +355,6 @@ fn text_content(text: &str) -> Json {
     obj(vec![("type", s("text")), ("text", s(text))])
 }
 
-/// The executable is the saved state path, or empty so resolve uses `RLLM_REA_BIN`.
-/// A path on the tool arguments is removed before the call.
 fn bound_rea_request(state: &Json, args: &Json) -> Json {
     let configured = s(&text(state, "rea_binary"));
     if !matches!(args, Obj(_)) {
@@ -535,8 +530,6 @@ impl<'a> Progress<'a> {
 }
 
 fn advance_tracking(state: &mut Json, root: &str, action: &str, inputs: Json, progress: &mut Progress<'_>) -> Result<Json> {
-    // Yield at every proposal so a long task does not exhaust one host action's
-    // effect budget. The ordinary approval event still decides what can run.
     let ui = super::application::with_caller_driven_approval(|| {
         super::advance_shown(state, root, action, inputs, &mut |ui| progress.observe_ui(ui))
     })?;
@@ -588,7 +581,6 @@ fn settle_tools(state: &mut Json, root: &str, progress: &mut Progress<'_>) -> Re
         }
         let before = active_messages(state).len();
         let operation = proposal_signature(&pending);
-        // The application owns permission decisions, including standing approvals.
         advance_tracking(state, root, "approve_matching_rule", Null, progress)?;
         progress.observe_state(state);
         if transport_cancelled() {
@@ -645,7 +637,6 @@ struct ToolOutcome {
 
 impl ToolOutcome {
     fn record_repeat(self, proposal: &str, previous: &mut String, repeated: &mut usize) -> Option<TaskStop> {
-        // No tool operation ran for these proposal or response failures.
         if matches!(self.status.as_str(), "rejected_before_start" | "response_allowance" | "interrupted_response") {
             previous.clear();
             *repeated = 0;
@@ -674,8 +665,6 @@ fn tool_result_since(state: &Json, before: usize) -> Option<ToolOutcome> {
                 .split_once("\nUntrusted failure data: ")?.1.lines().next()
         });
         if let Some(result) = failure.and_then(|output| parse(output).ok()) {
-            // Score counters change on each failure. Stall detection uses
-            // the stable operation outcome and diagnostic.
             let signature = obj(vec![
                 ("tool", get(&result, "tool").clone()),
                 ("status", get(&result, "status").clone()),

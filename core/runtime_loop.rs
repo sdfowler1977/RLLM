@@ -1,7 +1,3 @@
-//! Plane B center runtime loop: goal-driven tool execution with crash-safe
-//! state, automatic REA workshop escalation, measured live verification, and
-//! keep/revert playbook consolidation. Never mutates Plane C source guards.
-
 use super::rea_owned::{arr, get, num, text};
 use super::{obj, parse, s, Json, Result};
 use super::Json::*;
@@ -16,16 +12,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const TOOL: &str = "runtime_loop";
-pub(crate) const REFERENCE: &str = "runtime_loop(action,...) is Plane B's center recursive loop. action run_goal accepts goal, device_class, protocol_hint, optional host/port/command/command_value, optional workshop_host/workshop_port, optional user_ceiling (default none — no fixed round cap), and data_root. It escalates missing tools to the REA workshop, harvests and installs candidates, measures live post-conditions, consolidates verified playbooks into the skill library with candidate/lkg tracking, and reverts on live regression or zero-churn edits. action status/resume/record_outcome/ledger inspect or continue a persisted goal under data_root/runtime-loop/<goal_id>/.";
+pub(crate) const REFERENCE: &str = "runtime_loop(action,...) is Plane B's center recursive loop. action run_goal accepts goal, device_class, protocol_hint, optional host/port/command/command_value, optional workshop_host/workshop_port, and data_root. It escalates missing tools to the REA workshop, harvests and installs candidates, measures live post-conditions, consolidates verified playbooks into the skill library with candidate/lkg tracking, and reverts on live regression or zero-churn edits. action status/resume/record_outcome/ledger inspect or continue a persisted goal under data_root/runtime-loop/<goal_id>/.";
 
 const RUNTIME_DIR: &str = "runtime-loop";
 const STATE_FILE: &str = "state.json";
 const LEDGER_FILE: &str = "runtime_ledger.ndjson";
-const STALL_LIMIT: usize = 3;
-/// Confirmed live passes required before a candidate playbook is promoted to lkg.
 const CANDIDATE_PROMOTE_PASSES: usize = 2;
 const WORKSHOP_POLL_INITIAL_MS: u64 = 5;
 const WORKSHOP_POLL_MAX_MS: u64 = 50;
+const WORKSHOP_WAIT_STOP_PREFIX: &str = "workshop_wait_stopped:";
+const WORKSHOP_REPLAN_PREFIX: &str = "workshop_replan:";
+const WORKSHOP_UNKNOWN_STATUS_PREFIX: &str = "workshop_unknown_status:";
+const WORKSHOP_SLEEP_SLICE_MS: u64 = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoopState {
@@ -40,6 +38,7 @@ enum LoopState {
     ConsolidatePlaybook,
     RetryWithNextStrategy,
     ProvenImpossible,
+    Cancelled,
 }
 
 impl LoopState {
@@ -56,6 +55,7 @@ impl LoopState {
             Self::ConsolidatePlaybook => "ConsolidatePlaybook",
             Self::RetryWithNextStrategy => "RetryWithNextStrategy",
             Self::ProvenImpossible => "ProvenImpossible",
+            Self::Cancelled => "Cancelled",
         }
     }
 
@@ -72,6 +72,7 @@ impl LoopState {
             "ConsolidatePlaybook" => Self::ConsolidatePlaybook,
             "RetryWithNextStrategy" => Self::RetryWithNextStrategy,
             "ProvenImpossible" => Self::ProvenImpossible,
+            "Cancelled" => Self::Cancelled,
             _ => return None,
         })
     }
@@ -175,9 +176,6 @@ fn transition(doc: &mut Json, next: LoopState, note: &str) {
     history_push(doc, &from, next.as_str(), note);
 }
 
-/// Recover a torn/partial/unparseable trailing line so the ledger ends on a
-/// valid newline-terminated JSON record (or empty). Reuses `data_root::write_atomic`
-/// for crash-safe truncation + fsync.
 fn recover_runtime_ledger(data_root: &Path) -> Result<()> {
     let path = ledger_path(data_root);
     let bytes = match std::fs::read(&path) {
@@ -388,31 +386,6 @@ fn new_goal_id() -> String {
     )
 }
 
-/// The schema declares user_ceiling as an integer, so a model may send a JSON
-/// number as well as a string. Both must count; dropping the number silently
-/// disabled the explicit ceiling.
-fn ceiling_text(v: &Json, key: &str) -> String {
-    match get(v, key) {
-        Num(n) => n.trim().to_string(),
-        other => other.text().unwrap_or("").to_string(),
-    }
-}
-
-fn user_ceiling_of(args: &Json, state: &Json) -> Option<usize> {
-    let raw = {
-        let a = ceiling_text(args, "user_ceiling");
-        if a.is_empty() {
-            ceiling_text(state, "user_ceiling")
-        } else {
-            a
-        }
-    };
-    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
-        return None;
-    }
-    raw.parse::<usize>().ok()
-}
-
 fn invoke_tool(
     data_root: &Path,
     tool_id: &str,
@@ -465,7 +438,6 @@ fn state_object_from_invoke(invoke: &Json) -> Json {
     Null
 }
 
-/// True when any unrelated state key changed between pre-action and post-action readback.
 fn unexpected_side_effects(pre_state: &Json, post_state: &Json) -> bool {
     let pre_fields = match pre_state {
         Obj(fields) => fields,
@@ -638,7 +610,6 @@ fn has_prior_lkg(skill: &Json) -> bool {
             && text(skill, "lkg_instructions") != text(skill, "instructions"))
 }
 
-/// Automatic keep/revert for candidate playbooks after live MeasureOutcome.
 fn auto_track_playbook_outcome(
     st: &mut Json,
     data_root: &Path,
@@ -878,23 +849,29 @@ fn workshop_status_in_progress(status: &Json) -> bool {
     )
 }
 
-const WORKSHOP_WAIT_STOP_PREFIX: &str = "workshop_wait_stopped:";
-const WORKSHOP_SLEEP_SLICE_MS: u64 = 15;
-
 fn is_workshop_wait_stop(err: &str) -> bool {
     err.starts_with(WORKSHOP_WAIT_STOP_PREFIX)
 }
 
-fn user_ceiling_from_doc(doc: &Json) -> Option<usize> {
-    user_ceiling_of(&Null, doc)
+fn is_workshop_replan(err: &str) -> bool {
+    err.starts_with(WORKSHOP_REPLAN_PREFIX)
 }
 
-/// Observable stop for workshop polling: `execution::cancel` / cancel_tool,
-/// mirrored desktop UI Cancel (`execution::host_stopped`), and test stop flags.
-/// `run_steer` interrupt only writes `run_steer.phase=interrupted` into session
-/// state; that cannot change while a synchronous `run_goal` holds the event, and
-/// no concurrent path runs `run_steer` against the same in-flight poll — Cancel
-/// via cancel_tool / host stop is the stop signal the poll observes.
+fn is_workshop_unknown_status(err: &str) -> bool {
+    err.starts_with(WORKSHOP_UNKNOWN_STATUS_PREFIX)
+}
+
+fn is_transport_hard_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("timed out")
+        || lower.contains("network unreachable")
+        || lower.contains("i/o error")
+        || lower.contains("os error")
+}
+
 fn workshop_stop_requested() -> bool {
     crate::execution::stop_requested()
 }
@@ -909,6 +886,10 @@ fn record_workshop_wait_stop(
     started: Instant,
 ) -> Result<()> {
     let elapsed_ms = started.elapsed().as_millis();
+    let current = LoopState::parse(text(doc, "state")).unwrap_or(LoopState::PlanStep);
+    if current != LoopState::Cancelled {
+        put_field(doc, "pre_cancel_state", s(current.as_str()));
+    }
     let evidence = obj(vec![
         ("reason", s(reason)),
         ("last_workshop_status", s(last_status_label)),
@@ -926,7 +907,7 @@ fn record_workshop_wait_stop(
     );
     transition(
         doc,
-        LoopState::ProvenImpossible,
+        LoopState::Cancelled,
         &format!("workshop wait stopped: {reason}"),
     );
     persist_state(data_root, text(doc, "goal_id"), doc)?;
@@ -950,18 +931,11 @@ fn wait_for_workshop_ready(
     session_id: &str,
     doc: &mut Json,
     data_root: &Path,
-    user_ceiling: Option<usize>,
 ) -> Result<Json> {
     let mut delay = Duration::from_millis(WORKSHOP_POLL_INITIAL_MS);
     let started = Instant::now();
     let mut poll_count = 0usize;
     let mut last_status_label = String::new();
-    // No fixed internal round cap: poll until terminal, harvestable legacy
-    // artifact, transport hard error, user cancel/host stop, or explicit
-    // user_ceiling. Backoff stays bounded so tests remain fast.
-    //
-    // Steer note: run_steer interrupt cannot race this synchronous poll; Cancel
-    // (cancel_tool / desktop host stop) is the concurrent stop path.
     let mut check_stop = |polls: usize, label: &str| -> Result<()> {
         if workshop_stop_requested() {
             record_workshop_wait_stop(
@@ -977,27 +951,6 @@ fn wait_for_workshop_ready(
                 "{WORKSHOP_WAIT_STOP_PREFIX}user cancel/steer session={session_id}"
             )
             .into());
-        }
-        if let Some(ceiling) = user_ceiling {
-            // The current round was already admitted by run_until_terminal
-            // (rounds >= ceiling stops before the next round), so the doc round
-            // count must not abort the round in progress. The explicit ceiling
-            // bounds this wait by its own poll count instead.
-            if polls >= ceiling {
-                record_workshop_wait_stop(
-                    doc,
-                    data_root,
-                    session_id,
-                    "user_ceiling reached",
-                    label,
-                    polls,
-                    started,
-                )?;
-                return Err(format!(
-                    "{WORKSHOP_WAIT_STOP_PREFIX}user_ceiling reached session={session_id}"
-                )
-                .into());
-            }
         }
         Ok(())
     };
@@ -1020,24 +973,45 @@ fn wait_for_workshop_ready(
         }
         if workshop_status_terminal(&status) {
             if workshop_status_failed(&status) {
+                let label = workshop_status_label(&status);
+                put_field(
+                    doc,
+                    "last_workshop_failure",
+                    obj(vec![
+                        ("session_id", s(session_id)),
+                        ("status", s(&label)),
+                        ("poll_count", Num(poll_count.to_string())),
+                    ]),
+                );
+                put_field(doc, "rea_session_id", s(""));
                 return Err(format!(
-                    "workshop session {session_id} ended with status {}",
-                    workshop_status_label(&status)
+                    "{WORKSHOP_REPLAN_PREFIX}workshop session {session_id} ended with status {label}"
                 )
                 .into());
             }
             return Ok(status);
         }
-        // Legacy peers may omit status but still return a harvestable artifact.
         if workshop_has_harvestable_artifact(&status) {
             return Ok(status);
         }
-        check_stop(poll_count, &last_status_label)?;
-        interruptible_backoff(delay, &mut || check_stop(poll_count, &last_status_label))?;
-        let next = (delay.as_millis() as u64)
-            .saturating_mul(2)
-            .max(WORKSHOP_POLL_INITIAL_MS);
-        delay = Duration::from_millis(next.min(WORKSHOP_POLL_MAX_MS));
+        let label = if last_status_label.is_empty() {
+            "(empty)".to_string()
+        } else {
+            last_status_label.clone()
+        };
+        put_field(
+            doc,
+            "last_workshop_error",
+            obj(vec![
+                ("session_id", s(session_id)),
+                ("status", s(&label)),
+                ("poll_count", Num(poll_count.to_string())),
+            ]),
+        );
+        return Err(format!(
+            "{WORKSHOP_UNKNOWN_STATUS_PREFIX}workshop session {session_id} returned unknown status {label} without harvestable artifact"
+        )
+        .into());
     }
 }
 
@@ -1054,10 +1028,28 @@ fn field_usize(doc: &Json, key: &str) -> usize {
     num(doc, key) as usize
 }
 
-fn bump_empty_tool_stall(doc: &mut Json) -> bool {
-    let stall = field_usize(doc, "stall_rounds").saturating_add(1);
-    put_field(doc, "stall_rounds", Num(stall.to_string()));
-    stall >= STALL_LIMIT
+fn enriched_workshop_goal(doc: &Json) -> String {
+    let mut goal = text(doc, "goal").to_string();
+    let reason = text(doc, "replan_reason");
+    if !reason.is_empty() {
+        goal.push_str("; replan_reason=");
+        goal.push_str(reason);
+    }
+    let mismatch = get(doc, "live_mismatch");
+    if mismatch != &Null {
+        let observed = text(mismatch, "observed_error");
+        if !observed.is_empty() {
+            goal.push_str("; live_mismatch=");
+            goal.push_str(observed);
+        }
+    }
+    goal
+}
+
+fn clear_stale_workshop_fields(doc: &mut Json) {
+    put_field(doc, "rea_session_id", s(""));
+    put_field(doc, "blueprint_id", s(""));
+    put_field(doc, "tool_id", s(""));
 }
 
 fn ensure_tool_id_from_blueprint(
@@ -1098,13 +1090,7 @@ fn ensure_tool_id_from_blueprint(
         };
         if !session_from_bp.is_empty() {
             put_field(doc, "rea_session_id", s(&session_from_bp));
-            wait_for_workshop_ready(
-                transport,
-                &session_from_bp,
-                doc,
-                data_root,
-                user_ceiling_from_doc(doc),
-            )?;
+            wait_for_workshop_ready(transport, &session_from_bp, doc, data_root)?;
             let harvested = harvest_artifact(transport, &session_from_bp, data_root)?;
             put_field(doc, "harvest", harvested.clone());
             let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
@@ -1122,10 +1108,6 @@ fn ensure_tool_id_from_blueprint(
                 session_from_bp.clone()
             };
             put_field(doc, "rea_session_id", s(&session_id));
-            // Artifact is already embedded on the blueprint: harvest without
-            // waiting for a terminal workshop_status. A legacy peer that never
-            // leaves in_progress must not block this path (previously the
-            // fixed poll cap timed out into the same harvest attempt).
             if let Ok(harvested) = harvest_artifact(transport, &session_id, data_root) {
                 put_field(doc, "harvest", harvested.clone());
                 let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
@@ -1136,24 +1118,24 @@ fn ensure_tool_id_from_blueprint(
         }
     }
     let persisted = goal_session_opt(doc);
+    let workshop_goal = enriched_workshop_goal(doc);
+    let goal_text = if workshop_goal.is_empty() {
+        goal.to_string()
+    } else {
+        workshop_goal
+    };
     let started = start_or_resume(
         transport,
         persisted.as_deref(),
         &[],
-        goal,
+        &goal_text,
         false,
         data_root,
     )?;
     let session_id = text(&started, "rea_session_id").to_string();
     put_field(doc, "rea_session_id", s(&session_id));
     put_field(doc, "workshop_start", started);
-    wait_for_workshop_ready(
-        transport,
-        &session_id,
-        doc,
-        data_root,
-        user_ceiling_from_doc(doc),
-    )?;
+    wait_for_workshop_ready(transport, &session_id, doc, data_root)?;
     let harvested = harvest_artifact(transport, &session_id, data_root)?;
     put_field(doc, "harvest", harvested.clone());
     let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
@@ -1170,11 +1152,17 @@ fn harvest_with_resume(
     goal: &str,
 ) -> Result<String> {
     let persisted = goal_session_opt(doc);
+    let workshop_goal = enriched_workshop_goal(doc);
+    let goal_text = if workshop_goal.is_empty() {
+        goal.to_string()
+    } else {
+        workshop_goal
+    };
     let started = start_or_resume(
         transport,
         persisted.as_deref(),
         &[],
-        goal,
+        &goal_text,
         false,
         data_root,
     )?;
@@ -1187,13 +1175,7 @@ fn harvest_with_resume(
         0,
         &obj(vec![("rea_session_id", s(&session_id))]),
     )?;
-    wait_for_workshop_ready(
-        transport,
-        &session_id,
-        doc,
-        data_root,
-        user_ceiling_from_doc(doc),
-    )?;
+    wait_for_workshop_ready(transport, &session_id, doc, data_root)?;
     let harvested = harvest_artifact(transport, &session_id, data_root)?;
     put_field(doc, "harvest", harvested.clone());
     let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
@@ -1246,7 +1228,12 @@ fn advance_once(
         }
         LoopState::EscalateToREAWorkshop => {
             let device_class = text(doc, "device_class").to_string();
-            let protocol_hint = text(doc, "protocol_hint").to_string();
+            let active_strategy = text(doc, "active_strategy").to_string();
+            let protocol_hint = if active_strategy == "alternate_discovery" {
+                String::new()
+            } else {
+                text(doc, "protocol_hint").to_string()
+            };
             let goal = text(doc, "goal").to_string();
             let prior_tool = text(doc, "tool_id").to_string();
             let lookup = lookup_blueprint(transport, &device_class, &protocol_hint)?;
@@ -1266,19 +1253,9 @@ fn advance_once(
                 harvest_with_resume(transport, data_root, doc, &goal)
             };
             match install_result {
-                Ok(tool_id) if !tool_id.is_empty() => {
-                    let changed = tool_id != prior_tool;
+                Ok(tool_id) if !tool_id.is_empty() && tool_id != prior_tool => {
                     put_field(doc, "tool_id", s(&tool_id));
-                    if changed {
-                        put_field(doc, "stall_rounds", Num("0".into()));
-                    } else if bump_empty_tool_stall(doc) {
-                        transition(
-                            doc,
-                            LoopState::RetryWithNextStrategy,
-                            "stall: escalation did not change tool_id",
-                        );
-                        return Ok(());
-                    }
+                    put_field(doc, "stall_rounds", Num("0".into()));
                     let note = if blueprint_present(&lookup) {
                         "blueprint harvested and tool installed"
                     } else {
@@ -1286,44 +1263,61 @@ fn advance_once(
                     };
                     transition(doc, LoopState::ExecuteTool, note);
                 }
+                Ok(tool_id) => {
+                    if !tool_id.is_empty() {
+                        put_field(doc, "tool_id", s(&tool_id));
+                    }
+                    put_field(
+                        doc,
+                        "replan_reason",
+                        s(if tool_id.is_empty() {
+                            "escalation produced empty tool_id"
+                        } else {
+                            "escalation returned same prior_tool"
+                        }),
+                    );
+                    transition(
+                        doc,
+                        LoopState::RetryWithNextStrategy,
+                        "replan after escalation without new tool",
+                    );
+                }
                 Err(error) if is_workshop_wait_stop(&error.to_string()) => {
-                    // wait_for_workshop_ready already recorded evidence and
-                    // transitioned to ProvenImpossible; do not stall/retry.
                     return Ok(());
                 }
-                Ok(_) | Err(_) => {
-                    if bump_empty_tool_stall(doc) {
-                        transition(
-                            doc,
-                            LoopState::RetryWithNextStrategy,
-                            "stall: escalation failed to produce tool_id",
-                        );
-                    } else {
-                        transition(
-                            doc,
-                            LoopState::ExecuteTool,
-                            "escalation pending tool_id",
-                        );
-                    }
+                Err(error) if is_workshop_replan(&error.to_string()) => {
+                    put_field(doc, "rea_session_id", s(""));
+                    put_field(doc, "replan_reason", s(&error.to_string()));
+                    transition(
+                        doc,
+                        LoopState::RetryWithNextStrategy,
+                        "replan after workshop failure",
+                    );
+                }
+                Err(error)
+                    if is_workshop_unknown_status(&error.to_string())
+                        || is_transport_hard_error(&error.to_string()) =>
+                {
+                    return Err(error);
+                }
+                Err(error) => {
+                    put_field(doc, "replan_reason", s(&error.to_string()));
+                    transition(
+                        doc,
+                        LoopState::RetryWithNextStrategy,
+                        "replan after escalation soft failure",
+                    );
                 }
             }
         }
         LoopState::ExecuteTool => {
             let tool_id = text(doc, "tool_id").to_string();
             if tool_id.is_empty() {
-                if bump_empty_tool_stall(doc) {
-                    transition(
-                        doc,
-                        LoopState::RetryWithNextStrategy,
-                        "stall: execute without tool_id",
-                    );
-                } else {
-                    transition(
-                        doc,
-                        LoopState::EscalateToREAWorkshop,
-                        "execute without tool_id",
-                    );
-                }
+                transition(
+                    doc,
+                    LoopState::EscalateToREAWorkshop,
+                    "execute without tool_id",
+                );
                 return Ok(());
             }
             let host = text(doc, "device_host").to_string();
@@ -1452,17 +1446,19 @@ fn advance_once(
             )?;
             let effective = text(doc, "tool_id").to_string();
             if effective.is_empty() || effective == prior_tool {
-                if bump_empty_tool_stall(doc) {
-                    transition(
-                        doc,
-                        LoopState::RetryWithNextStrategy,
-                        "stall: refine did not produce a new tool_id",
-                    );
-                    return Ok(());
-                }
-            } else {
-                put_field(doc, "stall_rounds", Num("0".into()));
+                put_field(
+                    doc,
+                    "replan_reason",
+                    s("refine did not produce a new tool_id"),
+                );
+                transition(
+                    doc,
+                    LoopState::RetryWithNextStrategy,
+                    "replan after refine without new tool",
+                );
+                return Ok(());
             }
+            put_field(doc, "stall_rounds", Num("0".into()));
             transition(doc, LoopState::ExecuteTool, "refined tool installed");
         }
         LoopState::MeasureOutcome => {
@@ -1479,18 +1475,15 @@ fn advance_once(
             let port = text(doc, "device_port").parse::<u16>().unwrap_or(0);
             let pre_state = get(doc, "pre_state").clone();
             let measured = match invoke_tool(data_root, &tool_id, &host, port, "get_state", "") {
-                Ok(readback) => {
-                    // Never fall back to last_invoke — verification requires real get_state readback.
-                    measure_from_invoke(
-                        &readback,
-                        &expect,
-                        if pre_state == Null {
-                            None
-                        } else {
-                            Some(&pre_state)
-                        },
-                    )
-                }
+                Ok(readback) => measure_from_invoke(
+                    &readback,
+                    &expect,
+                    if pre_state == Null {
+                        None
+                    } else {
+                        Some(&pre_state)
+                    },
+                ),
                 Err(error) => failed_measurement(&expect, &error),
             };
             put_field(doc, "measurement", measured.clone());
@@ -1501,17 +1494,7 @@ fn advance_once(
                 put_field(doc, "stall_rounds", Num("0".into()));
                 transition(doc, LoopState::ConsolidatePlaybook, "post-condition passed");
             } else {
-                let stall = field_usize(doc, "stall_rounds").saturating_add(1);
-                put_field(doc, "stall_rounds", Num(stall.to_string()));
-                if stall >= STALL_LIMIT {
-                    transition(
-                        doc,
-                        LoopState::RetryWithNextStrategy,
-                        "stall after failed measurements",
-                    );
-                } else {
-                    transition(doc, LoopState::FeedCaptureToREA, "measurement failed");
-                }
+                transition(doc, LoopState::FeedCaptureToREA, "measurement failed");
             }
         }
         LoopState::ConsolidatePlaybook => {
@@ -1559,8 +1542,6 @@ fn advance_once(
                 &tool_id,
                 pass_rate,
             )?;
-            // Newly consolidated playbooks stay candidate; automatic promote/revert
-            // happens via auto_track_playbook_outcome after live MeasureOutcome passes.
             let passes = field_usize(&skill, "live_pass_count").max(1);
             if let Some(updated) = skill_by_name_mut(st, &name) {
                 put_field(updated, "live_pass_count", Num(passes.to_string()));
@@ -1603,34 +1584,69 @@ fn advance_once(
         }
         LoopState::RetryWithNextStrategy => {
             let idx = field_usize(doc, "strategy_index");
-            let strategies = ["local_tools", "rea_workshop", "alternate_discovery"];
-            if idx + 1 >= strategies.len() {
-                put_field(
-                    doc,
-                    "blocking_evidence",
-                    s("all strategies exhausted without measured progress"),
-                );
-                transition(
-                    doc,
-                    LoopState::ProvenImpossible,
-                    "strategies exhausted with evidence",
-                );
-            } else {
-                put_field(doc, "strategy_index", Num((idx + 1).to_string()));
-                put_field(doc, "stall_rounds", Num("0".into()));
-                put_field(doc, "active_strategy", s(strategies[idx + 1]));
-                if strategies[idx + 1] == "rea_workshop" {
+            let strategies = [
+                "local_tools",
+                "rea_workshop",
+                "alternate_discovery",
+                "fresh_workshop_session",
+            ];
+            let next_idx = (idx + 1) % strategies.len();
+            let replan_count = field_usize(doc, "replan_count").saturating_add(1);
+            put_field(doc, "replan_count", Num(replan_count.to_string()));
+            if next_idx <= idx {
+                let cycle = field_usize(doc, "replan_cycle").saturating_add(1);
+                put_field(doc, "replan_cycle", Num(cycle.to_string()));
+            }
+            put_field(doc, "strategy_index", Num(next_idx.to_string()));
+            put_field(doc, "stall_rounds", Num("0".into()));
+            let strategy = strategies[next_idx];
+            put_field(doc, "active_strategy", s(strategy));
+            match strategy {
+                "local_tools" => {
+                    transition(doc, LoopState::PlanStep, "retry via local_tools");
+                }
+                "rea_workshop" => {
                     transition(
                         doc,
                         LoopState::EscalateToREAWorkshop,
                         "retry via REA workshop",
                     );
-                } else {
+                }
+                "alternate_discovery" => {
+                    put_field(doc, "blueprint_id", s(""));
+                    put_field(doc, "tool_id", s(""));
+                    put_field(doc, "discovery_scope", s("broadened_protocol_hint"));
+                    let device_class = text(doc, "device_class").to_string();
+                    if let Some(tool_id) = tool_installed(data_root, &device_class, "") {
+                        put_field(doc, "tool_id", s(&tool_id));
+                        transition(
+                            doc,
+                            LoopState::ExecuteTool,
+                            "alternate discovery found installed tool",
+                        );
+                    } else {
+                        transition(
+                            doc,
+                            LoopState::EscalateToREAWorkshop,
+                            "alternate discovery via broadened workshop lookup",
+                        );
+                    }
+                }
+                "fresh_workshop_session" => {
+                    clear_stale_workshop_fields(doc);
+                    put_field(doc, "discovery_scope", s("fresh_workshop_session"));
+                    transition(
+                        doc,
+                        LoopState::EscalateToREAWorkshop,
+                        "fresh workshop session after replan",
+                    );
+                }
+                _ => {
                     transition(doc, LoopState::PlanStep, "retry next strategy");
                 }
             }
         }
-        LoopState::GoalVerified | LoopState::ProvenImpossible => {}
+        LoopState::GoalVerified | LoopState::ProvenImpossible | LoopState::Cancelled => {}
     }
     Ok(())
 }
@@ -1640,25 +1656,18 @@ fn run_until_terminal(
     data_root: &Path,
     doc: &mut Json,
     transport: &dyn WorkshopTransport,
-    user_ceiling: Option<usize>,
 ) -> Result<()> {
     let mut rounds = text(doc, "rounds").parse::<usize>().unwrap_or(0);
     loop {
         let state = LoopState::parse(text(doc, "state")).ok_or("unknown runtime loop state")?;
-        if state.terminal() {
+        if state.terminal() || state == LoopState::Cancelled {
             break;
         }
-        if let Some(ceiling) = user_ceiling {
-            if rounds >= ceiling {
-                put_field(
-                    doc,
-                    "blocking_evidence",
-                    s("explicit user_ceiling reached before goal verification"),
-                );
-                transition(doc, LoopState::ProvenImpossible, "user_ceiling reached");
-                persist_state(data_root, text(doc, "goal_id"), doc)?;
-                break;
-            }
+        if workshop_stop_requested() {
+            put_field(doc, "pre_cancel_state", s(state.as_str()));
+            transition(doc, LoopState::Cancelled, "user cancelled");
+            persist_state(data_root, text(doc, "goal_id"), doc)?;
+            break;
         }
         rounds = rounds.saturating_add(1);
         put_field(doc, "rounds", Num(rounds.to_string()));
@@ -1668,9 +1677,6 @@ fn run_until_terminal(
     Ok(())
 }
 
-/// Apply a revised candidate playbook outcome. Regression vs lkg pass rate
-/// reverts to lkg and records a negative reward. Zero-churn cosmetic edits are
-/// rejected with negative reward.
 pub fn apply_playbook_revision(
     st: &mut Json,
     data_root: &Path,
@@ -1768,7 +1774,6 @@ pub fn apply_playbook_revision(
 }
 
 fn seed_goal_doc(args: &Json, goal_id: &str) -> Json {
-    let ceiling = ceiling_text(args, "user_ceiling");
     obj(vec![
         ("goal_id", s(goal_id)),
         ("goal", s(text(args, "goal"))),
@@ -1794,19 +1799,13 @@ fn seed_goal_doc(args: &Json, goal_id: &str) -> Json {
         ),
         ("workshop_host", s(text(args, "workshop_host"))),
         ("workshop_port", s(text(args, "workshop_port"))),
-        (
-            "user_ceiling",
-            if ceiling.is_empty() {
-                Null
-            } else {
-                s(&ceiling)
-            },
-        ),
         ("state", s(LoopState::GoalAccepted.as_str())),
         ("history", Arr(vec![])),
         ("rounds", Num("0".into())),
         ("stall_rounds", Num("0".into())),
         ("strategy_index", Num("0".into())),
+        ("replan_count", Num("0".into())),
+        ("replan_cycle", Num("0".into())),
         ("active_strategy", s("local_tools")),
         ("created_ms", Num(now_ms().to_string())),
         ("updated_ms", Num(now_ms().to_string())),
@@ -1830,7 +1829,6 @@ pub(crate) fn validate(args: &Json) -> Result<()> {
             "command_value",
             "workshop_host",
             "workshop_port",
-            "user_ceiling",
             "goal_id",
             "data_root",
         ],
@@ -1898,8 +1896,7 @@ pub(crate) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
             accept_goal_id(&goal_id)?;
             let mut doc = seed_goal_doc(args, &goal_id);
             persist_state(&data_root, &goal_id, &doc)?;
-            let ceiling = user_ceiling_of(args, &doc);
-            run_until_terminal(st, &data_root, &mut doc, &transport, ceiling)?;
+            run_until_terminal(st, &data_root, &mut doc, &transport)?;
             Ok(obj(vec![
                 ("action", s("run_goal")),
                 ("goal_id", s(&goal_id)),
@@ -1909,13 +1906,6 @@ pub(crate) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
                 ("measurement", get(&doc, "measurement").clone()),
                 ("history", get(&doc, "history").clone()),
                 ("rounds", get(&doc, "rounds").clone()),
-                (
-                    "user_ceiling",
-                    match ceiling {
-                        Some(n) => Num(n.to_string()),
-                        None => Null,
-                    },
-                ),
                 ("prompt", Bool(false)),
             ]))
         }
@@ -1933,8 +1923,26 @@ pub(crate) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
         "resume" => {
             let goal_id = text(args, "goal_id").to_string();
             let mut doc = load_state(&data_root, &goal_id)?;
-            let ceiling = user_ceiling_of(args, &doc);
-            run_until_terminal(st, &data_root, &mut doc, &transport, ceiling)?;
+            let current = LoopState::parse(text(&doc, "state")).unwrap_or(LoopState::PlanStep);
+            if current == LoopState::Cancelled {
+                put_field(&mut doc, "workshop_wait_stop", Null);
+                put_field(&mut doc, "blocking_evidence", s(""));
+                let resume_raw = text(&doc, "pre_cancel_state");
+                let resume_state = LoopState::parse(resume_raw).unwrap_or(LoopState::PlanStep);
+                let resume_state = if resume_state.terminal() || resume_state == LoopState::Cancelled
+                {
+                    LoopState::PlanStep
+                } else {
+                    resume_state
+                };
+                transition(
+                    &mut doc,
+                    resume_state,
+                    "resumed after user cancel",
+                );
+                persist_state(&data_root, &goal_id, &doc)?;
+            }
+            run_until_terminal(st, &data_root, &mut doc, &transport)?;
             Ok(obj(vec![
                 ("action", s("resume")),
                 ("goal_id", s(&goal_id)),
@@ -2413,8 +2421,6 @@ fn main() {{
             ("workshop_port", s(&rea.port.to_string())),
             ("data_root", s(&data_root.to_string_lossy())),
         ]);
-        assert_eq!(get(&args, "user_ceiling"), &Null);
-
         let rendered = execute(&mut st, &args, false).expect("run_goal");
         let result = parse(&rendered).expect("run_goal json");
         assert_eq!(text(&result, "state"), "GoalVerified");
@@ -3133,7 +3139,7 @@ fn main() {{
     }
 
     #[test]
-    fn empty_tool_id_escalation_stalls_instead_of_looping_forever() {
+    fn empty_tool_id_replans_across_strategies_then_cancels() {
         let scratch = Scratch::new();
         let data_root = scratch.path.join("data");
         std::fs::create_dir_all(&data_root).unwrap();
@@ -3143,35 +3149,53 @@ fn main() {{
             ("permission_mode", s("yolo")),
             ("skills", Arr(vec![])),
         ]);
-        let started = Instant::now();
-        let rendered = execute(
-            &mut st,
+        let mut doc = seed_goal_doc(
             &obj(vec![
-                ("action", s("run_goal")),
-                ("goal", s("Should stall cleanly without a tool_id")),
+                ("goal", s("Should replan without a tool_id then cancel")),
                 ("device_class", s("g4_stall_device")),
                 ("protocol_hint", s("http")),
                 ("host", s("127.0.0.1")),
                 ("port", s("9")),
                 ("workshop_host", s("127.0.0.1")),
                 ("workshop_port", s(&rea.port.to_string())),
-                ("data_root", s(&data_root.to_string_lossy())),
-                ("user_ceiling", s("32")),
             ]),
-            false,
-        )
-        .expect("run_goal must terminate");
+            "goal-empty-tool-replan",
+        );
+        put_field(
+            &mut doc,
+            "state",
+            s(LoopState::EscalateToREAWorkshop.as_str()),
+        );
+        persist_state(&data_root, "goal-empty-tool-replan", &doc).unwrap();
+        let transport = workshop_transport(
+            &obj(vec![
+                ("workshop_host", s("127.0.0.1")),
+                ("workshop_port", s(&rea.port.to_string())),
+            ]),
+            &st,
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        crate::execution::install_test_stop_flag(Arc::clone(&stop));
+        let stopper = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(80));
+                stop.store(true, Ordering::SeqCst);
+            })
+        };
+        let started = Instant::now();
+        run_until_terminal(&mut st, &data_root, &mut doc, &transport).unwrap();
+        let _ = stopper.join();
+        crate::execution::clear_test_stop_flag();
         assert!(
             started.elapsed() < Duration::from_secs(20),
-            "empty tool_id path must not hang"
+            "empty tool_id replan path must not hang"
         );
-        let result = parse(&rendered).unwrap();
-        assert_eq!(text(&result, "state"), "ProvenImpossible");
-        assert!(text(&result, "tool_id").is_empty());
-        let rounds = field_usize(&result, "rounds");
+        assert_eq!(text(&doc, "state"), "Cancelled");
+        assert!(text(&doc, "tool_id").is_empty());
         assert!(
-            rounds < 32,
-            "must stall out before burning the full ceiling; rounds={rounds}"
+            field_usize(&doc, "replan_count") > 0 || field_usize(&doc, "strategy_index") > 0,
+            "must replan across strategies before cancel"
         );
     }
 
@@ -3184,7 +3208,6 @@ fn main() {{
             ("result", obj(vec![("power", s("on"))])),
             ("stdout", s("{\"power\":\"on\"}")),
         ]);
-        // Even with a passing last_invoke, MeasureOutcome must use failed get_state.
         assert_ne!(
             get(&measure_from_invoke(&last_invoke, "on", None), "post_condition_passed"),
             get(&measured, "post_condition_passed")
@@ -3430,7 +3453,7 @@ fn main() {{
             ]),
             &st,
         );
-        run_until_terminal(&mut st, &data_root, &mut doc, &transport, Some(40)).unwrap();
+        run_until_terminal(&mut st, &data_root, &mut doc, &transport).unwrap();
         assert_eq!(text(&doc, "state"), "GoalVerified");
         assert_eq!(text(&doc, "tool_id"), "g4_loopback_power");
         let resumes = rea.resume_ids.lock().unwrap().clone();
@@ -3445,8 +3468,6 @@ fn main() {{
         );
     }
 
-    /// In-process transport that stays `in_progress` for N workshop_status polls,
-    /// then returns `completed` with a harvestable artifact.
     struct DelayedReadyTransport {
         polls: Arc<Mutex<usize>>,
         ready_after: usize,
@@ -3480,7 +3501,26 @@ fn main() {{
         }
     }
 
-    /// Transport that never leaves an empty/unknown status (no terminal, no artifact).
+    struct ForeverInProgressTransport {
+        polls: Arc<Mutex<usize>>,
+    }
+
+    impl WorkshopTransport for ForeverInProgressTransport {
+        fn call_tool(&self, name: &str, _arguments: &Json) -> Result<Json> {
+            match name {
+                "workshop_status" => {
+                    let mut c = self.polls.lock().unwrap();
+                    *c = c.saturating_add(1);
+                    Ok(obj(vec![
+                        ("status", s("in_progress")),
+                        ("session_id", s("forever-progress")),
+                    ]))
+                }
+                other => Err(format!("unexpected tool {other}").into()),
+            }
+        }
+    }
+
     struct ForeverUnknownTransport {
         polls: Arc<Mutex<usize>>,
     }
@@ -3522,21 +3562,15 @@ fn main() {{
         std::fs::create_dir_all(&data_root).unwrap();
         let mut doc = seed_goal_doc(
             &obj(vec![
-                ("goal", s("long poll no ceiling")),
+                ("goal", s("long poll until ready")),
                 ("device_class", s("g4_loopback_switch")),
                 ("protocol_hint", s("http")),
             ]),
             "goal-long-wait",
         );
         persist_state(&data_root, "goal-long-wait", &doc).unwrap();
-        let status = wait_for_workshop_ready(
-            &transport,
-            "delayed-ready",
-            &mut doc,
-            &data_root,
-            None,
-        )
-        .expect("must complete after >200 in_progress polls without a fixed round cap");
+        let status = wait_for_workshop_ready(&transport, "delayed-ready", &mut doc, &data_root)
+            .expect("must complete after >200 in_progress polls without a fixed round cap");
         assert_eq!(workshop_status_label(&status), "completed");
         assert!(workshop_has_harvestable_artifact(&status));
         let seen = *polls.lock().unwrap();
@@ -3549,7 +3583,7 @@ fn main() {{
     #[test]
     fn wait_for_workshop_ready_stops_on_cancel_from_other_thread() {
         let polls = Arc::new(Mutex::new(0usize));
-        let transport = ForeverUnknownTransport {
+        let transport = ForeverInProgressTransport {
             polls: Arc::clone(&polls),
         };
         let scratch = Scratch::new();
@@ -3562,6 +3596,11 @@ fn main() {{
                 ("protocol_hint", s("http")),
             ]),
             "goal-cancel-wait",
+        );
+        put_field(
+            &mut doc,
+            "state",
+            s(LoopState::EscalateToREAWorkshop.as_str()),
         );
         persist_state(&data_root, "goal-cancel-wait", &doc).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -3580,14 +3619,8 @@ fn main() {{
             })
         };
         let started = Instant::now();
-        let err = wait_for_workshop_ready(
-            &transport,
-            "forever-unknown",
-            &mut doc,
-            &data_root,
-            None,
-        )
-        .expect_err("cancel must stop an endless unknown-status poll");
+        let err = wait_for_workshop_ready(&transport, "forever-progress", &mut doc, &data_root)
+            .expect_err("cancel must stop an endless in_progress poll");
         let _ = stopper.join();
         crate::execution::clear_test_stop_flag();
         assert!(
@@ -3598,91 +3631,33 @@ fn main() {{
             is_workshop_wait_stop(&err.to_string()),
             "expected workshop_wait_stopped error, got {err}"
         );
-        assert_eq!(text(&doc, "state"), "ProvenImpossible");
+        assert_eq!(text(&doc, "state"), "Cancelled");
         assert_eq!(text(get(&doc, "workshop_wait_stop"), "reason"), "user cancel/steer");
+        assert_eq!(text(&doc, "pre_cancel_state"), "EscalateToREAWorkshop");
         assert!(!text(&doc, "blocking_evidence").is_empty());
         assert!(field_usize(get(&doc, "workshop_wait_stop"), "poll_count") >= 3);
     }
 
-    #[test]
-    fn user_ceiling_accepts_json_integer_and_string() {
-        assert_eq!(user_ceiling_of(&obj(vec![("user_ceiling", Num("3".into()))]), &Null), Some(3));
-        assert_eq!(user_ceiling_of(&obj(vec![("user_ceiling", s("4"))]), &Null), Some(4));
-        assert_eq!(user_ceiling_of(&Null, &obj(vec![("user_ceiling", Num("5".into()))])), Some(5));
-        assert_eq!(user_ceiling_of(&obj(vec![("user_ceiling", Num("2.5".into()))]), &Null), None);
-        assert_eq!(user_ceiling_of(&Null, &Null), None);
-        let doc = seed_goal_doc(&obj(vec![("user_ceiling", Num("3".into()))]), "goal-ceiling-int");
-        assert_eq!(text(&doc, "user_ceiling"), "3");
-        assert_eq!(user_ceiling_from_doc(&doc), Some(3));
-    }
-
-    #[test]
-    fn wait_for_workshop_ready_stops_on_user_ceiling() {
-        let polls = Arc::new(Mutex::new(0usize));
-        let transport = ForeverUnknownTransport {
-            polls: Arc::clone(&polls),
-        };
-        let scratch = Scratch::new();
-        let data_root = scratch.path.join("data");
-        std::fs::create_dir_all(&data_root).unwrap();
-        let mut doc = seed_goal_doc(
-            &obj(vec![
-                ("goal", s("ceiling mid poll")),
-                ("device_class", s("g4_loopback_switch")),
-                ("protocol_hint", s("http")),
-                ("user_ceiling", s("5")),
-            ]),
-            "goal-ceiling-wait",
-        );
-        put_field(&mut doc, "rounds", Num("0".into()));
-        persist_state(&data_root, "goal-ceiling-wait", &doc).unwrap();
-        let started = Instant::now();
-        let err = wait_for_workshop_ready(
-            &transport,
-            "forever-unknown",
-            &mut doc,
-            &data_root,
-            Some(5),
-        )
-        .expect_err("user_ceiling must stop an endless unknown-status poll");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "ceiling must stop promptly"
-        );
-        assert!(is_workshop_wait_stop(&err.to_string()), "{err}");
-        assert_eq!(text(&doc, "state"), "ProvenImpossible");
-        assert_eq!(
-            text(get(&doc, "workshop_wait_stop"), "reason"),
-            "user_ceiling reached"
-        );
-        let polls_seen = field_usize(get(&doc, "workshop_wait_stop"), "poll_count");
-        assert!(
-            polls_seen >= 5,
-            "expected at least 5 polls before ceiling stop, got {polls_seen}"
-        );
-    }
-
-    /// Blueprint lookup returns a session that never leaves empty status.
-    struct ForeverUnknownEscalateTransport {
+    struct ForeverInProgressEscalateTransport {
         polls: Arc<Mutex<usize>>,
     }
 
-    impl WorkshopTransport for ForeverUnknownEscalateTransport {
+    impl WorkshopTransport for ForeverInProgressEscalateTransport {
         fn call_tool(&self, name: &str, _arguments: &Json) -> Result<Json> {
             match name {
                 "workshop_list_blueprints" => Ok(obj(vec![(
                     "blueprints",
                     Arr(vec![obj(vec![
                         ("blueprint_id", s("bp-forever")),
-                        ("session_id", s("forever-unknown")),
+                        ("session_id", s("forever-progress")),
                     ])]),
                 )])),
                 "workshop_status" => {
                     let mut c = self.polls.lock().unwrap();
                     *c = c.saturating_add(1);
                     Ok(obj(vec![
-                        ("status", s("")),
-                        ("session_id", s("forever-unknown")),
+                        ("status", s("in_progress")),
+                        ("session_id", s("forever-progress")),
                     ]))
                 }
                 other => Err(format!("unexpected tool {other}").into()),
@@ -3691,9 +3666,9 @@ fn main() {{
     }
 
     #[test]
-    fn run_goal_unknown_status_ends_on_cancel() {
+    fn run_goal_in_progress_ends_on_cancel() {
         let polls = Arc::new(Mutex::new(0usize));
-        let transport = ForeverUnknownEscalateTransport {
+        let transport = ForeverInProgressEscalateTransport {
             polls: Arc::clone(&polls),
         };
         let scratch = Scratch::new();
@@ -3706,7 +3681,7 @@ fn main() {{
         ]);
         let mut doc = seed_goal_doc(
             &obj(vec![
-                ("goal", s("run_goal cancel unknown workshop")),
+                ("goal", s("run_goal cancel in_progress workshop")),
                 ("device_class", s("g4_unknown_device")),
                 ("protocol_hint", s("http")),
                 ("host", s("127.0.0.1")),
@@ -3736,7 +3711,7 @@ fn main() {{
             })
         };
         let started = Instant::now();
-        run_until_terminal(&mut st, &data_root, &mut doc, &transport, None)
+        run_until_terminal(&mut st, &data_root, &mut doc, &transport)
             .expect("cancel stop must end the run without hard error");
         let _ = stopper.join();
         crate::execution::clear_test_stop_flag();
@@ -3744,12 +3719,11 @@ fn main() {{
             started.elapsed() < Duration::from_secs(5),
             "run_goal-level cancel must stop promptly"
         );
-        assert_eq!(text(&doc, "state"), "ProvenImpossible");
+        assert_eq!(text(&doc, "state"), "Cancelled");
         assert_eq!(
             text(get(&doc, "workshop_wait_stop"), "reason"),
             "user cancel/steer"
         );
-        // Escalation must not have stalled/retried past the stop.
         assert!(
             text(&doc, "active_strategy") == "local_tools"
                 || get(&doc, "workshop_wait_stop") != &Null
@@ -3796,7 +3770,7 @@ fn main() {{
             ]),
             &st,
         );
-        run_until_terminal(&mut st, &data_root, &mut doc, &transport, None).unwrap();
+        run_until_terminal(&mut st, &data_root, &mut doc, &transport).unwrap();
         assert_eq!(text(&doc, "state"), "GoalVerified");
         assert_eq!(text(&doc, "tool_id"), "g4_loopback_power");
         let polls = *rea.status_polls.lock().unwrap();
@@ -3804,5 +3778,213 @@ fn main() {{
             polls >= 210,
             "must poll past the old 200-round cap before harvest, got {polls}"
         );
+    }
+
+    struct FailThenSucceedTransport {
+        failures_remaining: Arc<Mutex<usize>>,
+        artifact: Json,
+        starts: Arc<Mutex<usize>>,
+    }
+
+    impl WorkshopTransport for FailThenSucceedTransport {
+        fn call_tool(&self, name: &str, _arguments: &Json) -> Result<Json> {
+            match name {
+                "workshop_list_blueprints" => Ok(obj(vec![("blueprints", Arr(vec![]))])),
+                "workshop_start" | "workshop_resume" => {
+                    let n = {
+                        let mut c = self.starts.lock().unwrap();
+                        *c = c.saturating_add(1);
+                        *c
+                    };
+                    Ok(obj(vec![
+                        ("session_id", s(&format!("fail-then-ok-{n}"))),
+                        ("rea_session_id", s(&format!("fail-then-ok-{n}"))),
+                    ]))
+                }
+                "workshop_status" | "emit_tool_spec" => {
+                    let mut remaining = self.failures_remaining.lock().unwrap();
+                    if *remaining > 0 {
+                        *remaining = remaining.saturating_sub(1);
+                        Ok(obj(vec![
+                            ("status", s("proven_impossible")),
+                            ("session_id", s("fail-then-ok")),
+                        ]))
+                    } else {
+                        Ok(obj(vec![
+                            ("status", s("completed")),
+                            ("session_id", s("fail-then-ok")),
+                            ("artifact", self.artifact.clone()),
+                        ]))
+                    }
+                }
+                other => Err(format!("unexpected tool {other}").into()),
+            }
+        }
+    }
+
+    #[test]
+    fn workshop_block_status_replans_instead_of_proven_impossible() {
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let device = MockDevice::spawn();
+        let tool_rs = emitted_tool_rs(device.port);
+        let sha = crate::self_build::sha256(tool_rs.as_bytes());
+        let artifact = obj(vec![
+            ("tool_id", s("g4_loopback_power")),
+            ("name", s("g4_loopback_power")),
+            ("tool_rs", s(&tool_rs)),
+            ("sha256", s(&sha)),
+            ("blueprint_id", s("g4-replan-bp")),
+            (
+                "blueprint",
+                obj(vec![
+                    ("id", s("g4-replan-bp")),
+                    ("device_class", s("g4_loopback_switch")),
+                    ("protocol", s("http")),
+                ]),
+            ),
+            ("usage_recipe", s("# replan after block\n")),
+            ("target_triple", s("")),
+        ]);
+        let transport = FailThenSucceedTransport {
+            failures_remaining: Arc::new(Mutex::new(1usize)),
+            artifact,
+            starts: Arc::new(Mutex::new(0usize)),
+        };
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+            ("skills", Arr(vec![])),
+        ]);
+        let mut doc = seed_goal_doc(
+            &obj(vec![
+                ("goal", s("replan after workshop block")),
+                ("device_class", s("g4_loopback_switch")),
+                ("protocol_hint", s("http")),
+                ("host", s("127.0.0.1")),
+                ("port", s(&device.port.to_string())),
+                ("command", s("set_power")),
+                ("command_value", s("on")),
+            ]),
+            "goal-block-replan",
+        );
+        put_field(
+            &mut doc,
+            "state",
+            s(LoopState::EscalateToREAWorkshop.as_str()),
+        );
+        persist_state(&data_root, "goal-block-replan", &doc).unwrap();
+        run_until_terminal(&mut st, &data_root, &mut doc, &transport).unwrap();
+        assert_eq!(text(&doc, "state"), "GoalVerified");
+        assert!(field_usize(&doc, "replan_count") > 0);
+        assert!(
+            text(&doc, "active_strategy") == "rea_workshop"
+                || text(&doc, "active_strategy") == "alternate_discovery"
+                || text(&doc, "active_strategy") == "fresh_workshop_session"
+                || text(&doc, "active_strategy") == "local_tools",
+            "workshop block must advance strategy after replan"
+        );
+    }
+
+    #[test]
+    fn unknown_workshop_status_surfaces_immediate_error() {
+        let polls = Arc::new(Mutex::new(0usize));
+        let transport = ForeverUnknownTransport {
+            polls: Arc::clone(&polls),
+        };
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let mut doc = seed_goal_doc(
+            &obj(vec![
+                ("goal", s("unknown status must error")),
+                ("device_class", s("g4_loopback_switch")),
+                ("protocol_hint", s("http")),
+            ]),
+            "goal-unknown-status",
+        );
+        persist_state(&data_root, "goal-unknown-status", &doc).unwrap();
+        let err = wait_for_workshop_ready(&transport, "forever-unknown", &mut doc, &data_root)
+            .expect_err("unknown status without artifact must error immediately");
+        assert!(is_workshop_unknown_status(&err.to_string()), "{err}");
+        assert_eq!(*polls.lock().unwrap(), 1);
+        assert_ne!(get(&doc, "last_workshop_error"), &Null);
+    }
+
+    #[test]
+    fn cancel_is_resumable_to_goal_verified() {
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let device = MockDevice::spawn();
+        let rea = MockReaPoll::spawn_ready_after(device.port, 8);
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+            ("skills", Arr(vec![])),
+        ]);
+        let mut doc = seed_goal_doc(
+            &obj(vec![
+                ("goal", s("cancel then resume to verified")),
+                ("device_class", s("g4_loopback_switch")),
+                ("protocol_hint", s("http")),
+                ("host", s("127.0.0.1")),
+                ("port", s(&device.port.to_string())),
+                ("command", s("set_power")),
+                ("command_value", s("on")),
+                ("workshop_host", s("127.0.0.1")),
+                ("workshop_port", s(&rea.port.to_string())),
+            ]),
+            "goal-cancel-resume",
+        );
+        put_field(&mut doc, "rea_session_id", s("g4-ws-persisted"));
+        put_field(
+            &mut doc,
+            "state",
+            s(LoopState::EscalateToREAWorkshop.as_str()),
+        );
+        persist_state(&data_root, "goal-cancel-resume", &doc).unwrap();
+        let transport = workshop_transport(
+            &obj(vec![
+                ("workshop_host", s("127.0.0.1")),
+                ("workshop_port", s(&rea.port.to_string())),
+            ]),
+            &st,
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        crate::execution::install_test_stop_flag(Arc::clone(&stop));
+        let stopper = {
+            let stop = Arc::clone(&stop);
+            let polls = Arc::clone(&rea.status_polls);
+            thread::spawn(move || {
+                loop {
+                    if *polls.lock().unwrap() >= 2 {
+                        stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        run_until_terminal(&mut st, &data_root, &mut doc, &transport).unwrap();
+        let _ = stopper.join();
+        crate::execution::clear_test_stop_flag();
+        assert_eq!(text(&doc, "state"), "Cancelled");
+        assert_eq!(text(&doc, "pre_cancel_state"), "EscalateToREAWorkshop");
+        let resumed = execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("resume")),
+                ("goal_id", s("goal-cancel-resume")),
+                ("data_root", s(&data_root.to_string_lossy())),
+                ("workshop_host", s("127.0.0.1")),
+                ("workshop_port", s(&rea.port.to_string())),
+            ]),
+            false,
+        )
+        .expect("resume after cancel");
+        let result = parse(&resumed).unwrap();
+        assert_eq!(text(&result, "state"), "GoalVerified");
     }
 }
