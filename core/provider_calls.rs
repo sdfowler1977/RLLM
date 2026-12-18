@@ -1,5 +1,9 @@
 //! Provider tool proposals are data. The application still validates and reviews
 //! each proposed operation through its existing permission boundary.
+//!
+//! HTTP failure classification for the UTC-5 schedule-driven fallback chain also
+//! lives here so 429/5xx/timeout/empty-reply map onto `provider_routing` without
+//! rewriting existing user-facing error strings.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 fn value<'a>(v: &'a Json, k: &str) -> &'a Json { v.get(k).unwrap_or(&Null) }
@@ -9,6 +13,92 @@ pub(super) fn rejection(error: &str) -> Option<&str> {
     error.strip_prefix(REJECTED_PROPOSAL).or_else(|| {
         (error == "Tool proposal has no completed provider turn").then_some(error)
     })
+}
+
+/// Classify a provider transport / reply failure for schedule-driven fallback.
+/// Preserves the original error string for display; this only maps the class.
+pub(super) fn classify_routing_failure(error: &str) -> Option<crate::provider_routing::FailureClass> {
+    use crate::provider_routing::FailureClass;
+    if let Some(status) = network::http_error_status(error) {
+        if status == 429 {
+            return Some(FailureClass::Http429);
+        }
+        if (500..600).contains(&status) {
+            return Some(FailureClass::Http5xx);
+        }
+    }
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("did not finish within")
+        || lower.contains("deadline exceeded")
+    {
+        return Some(FailureClass::Timeout);
+    }
+    if error == crate::provider::EMPTY_REPLY
+        || error.strip_prefix(crate::provider::EMPTY_REPLY).is_some_and(|rest| rest.starts_with(": "))
+        || lower.contains("empty reply")
+        || lower.contains("empty response")
+        || lower.contains("empty work")
+        || lower.contains("no text response")
+    {
+        return Some(FailureClass::EmptyWork);
+    }
+    None
+}
+
+/// Given the current routing tier model id and a failure message, return the
+/// next schedule-driven tier (if any). Does not alter the error message.
+pub(super) fn routing_fallback_after_error(
+    current_model: &str,
+    error: &str,
+) -> Option<&'static str> {
+    let failure = classify_routing_failure(error)?;
+    crate::provider::schedule_routing_next(current_model, failure)
+}
+
+/// Classify from an error string, or from an HTTP status when the message lacks one.
+pub(super) fn classify_routing_failure_with_status(
+    error: &str,
+    status: usize,
+) -> Option<crate::provider_routing::FailureClass> {
+    use crate::provider_routing::FailureClass;
+    if let Some(class) = classify_routing_failure(error) {
+        return Some(class);
+    }
+    if status == 429 {
+        return Some(FailureClass::Http429);
+    }
+    if (500..600).contains(&status) {
+        return Some(FailureClass::Http5xx);
+    }
+    None
+}
+
+/// Pick the next saved profile index for schedule fallback at an explicit window.
+pub(super) fn select_schedule_fallback_profile(
+    profiles: &Json,
+    failed_index: usize,
+    window: crate::provider_routing::ScheduleWindow,
+    failure: crate::provider_routing::FailureClass,
+) -> Option<usize> {
+    let refs = crate::provider_routing::profile_refs_from_json(profiles);
+    crate::provider_routing::select_fallback_profile(&refs, failed_index, window, failure)
+}
+
+/// Peak mid-run switch target for an explicit window (DeepSeek → peak primary).
+pub(super) fn select_schedule_peak_switch_profile(
+    profiles: &Json,
+    current_index: usize,
+    window: crate::provider_routing::ScheduleWindow,
+) -> Option<usize> {
+    let refs = crate::provider_routing::profile_refs_from_json(profiles);
+    crate::provider_routing::select_peak_switch_profile(&refs, current_index, window)
+}
+
+/// Backoff delay before retrying the same tier, or `None` to advance the chain.
+pub(super) fn routing_backoff_delay_ms(attempt: u32) -> Option<u64> {
+    crate::provider_routing::backoff_delay_ms(attempt)
 }
 
 // Provider decoders use string errors across the network callback boundary.
@@ -408,6 +498,49 @@ fn workspace_reply(protocol: &str, tool: &str) -> Json {
         other => unreachable!("{other}"),
     };
     parse(&body).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn schedule_routing_failure_classes_drive_fallback_chain() {
+    use crate::provider_routing::{FailureClass, ProviderTier, ScheduleWindow, next_tier_after_failure};
+    assert_eq!(
+        classify_routing_failure("HTTP 429: rate limited. Check server address, credentials, model and permissions."),
+        Some(FailureClass::Http429)
+    );
+    assert_eq!(
+        classify_routing_failure("HTTP 503: unavailable. Check server address, credentials, model and permissions."),
+        Some(FailureClass::Http5xx)
+    );
+    assert_eq!(classify_routing_failure("Read timed out"), Some(FailureClass::Timeout));
+    assert_eq!(
+        classify_routing_failure(crate::provider::EMPTY_REPLY),
+        Some(FailureClass::EmptyWork)
+    );
+    // Classification connects to the schedule decision without rewriting messages.
+    assert_eq!(
+        routing_fallback_after_error(
+            ProviderTier::DeepSeekFlashOffPeak.as_str(),
+            "HTTP 429: rate limited. Check server address, credentials, model and permissions."
+        ),
+        // Wall clock may be peak or off-peak; assert via explicit window instead.
+        next_tier_after_failure(
+            crate::provider_routing::schedule_window_now(),
+            ProviderTier::DeepSeekFlashOffPeak,
+            FailureClass::Http429
+        )
+        .map(|tier| tier.as_str())
+    );
+    assert_eq!(
+        next_tier_after_failure(
+            ScheduleWindow::OffPeak,
+            ProviderTier::DeepSeekFlashOffPeak,
+            FailureClass::Http429
+        ),
+        Some(ProviderTier::MiniMaxM31Flash)
+    );
+    assert!(routing_backoff_delay_ms(0).is_some());
+    assert!(routing_backoff_delay_ms(crate::provider_routing::MAX_BACKOFF_ATTEMPTS).is_none());
 }
 
 #[cfg(test)]
