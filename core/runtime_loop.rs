@@ -388,13 +388,23 @@ fn new_goal_id() -> String {
     )
 }
 
+/// The schema declares user_ceiling as an integer, so a model may send a JSON
+/// number as well as a string. Both must count; dropping the number silently
+/// disabled the explicit ceiling.
+fn ceiling_text(v: &Json, key: &str) -> String {
+    match get(v, key) {
+        Num(n) => n.trim().to_string(),
+        other => other.text().unwrap_or("").to_string(),
+    }
+}
+
 fn user_ceiling_of(args: &Json, state: &Json) -> Option<usize> {
     let raw = {
-        let a = text(args, "user_ceiling");
+        let a = ceiling_text(args, "user_ceiling");
         if a.is_empty() {
-            text(state, "user_ceiling").to_string()
+            ceiling_text(state, "user_ceiling")
         } else {
-            a.to_string()
+            a
         }
     };
     if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
@@ -1758,7 +1768,7 @@ pub fn apply_playbook_revision(
 }
 
 fn seed_goal_doc(args: &Json, goal_id: &str) -> Json {
-    let ceiling = text(args, "user_ceiling");
+    let ceiling = ceiling_text(args, "user_ceiling");
     obj(vec![
         ("goal_id", s(goal_id)),
         ("goal", s(text(args, "goal"))),
@@ -1789,7 +1799,7 @@ fn seed_goal_doc(args: &Json, goal_id: &str) -> Json {
             if ceiling.is_empty() {
                 Null
             } else {
-                s(ceiling)
+                s(&ceiling)
             },
         ),
         ("state", s(LoopState::GoalAccepted.as_str())),
@@ -3592,6 +3602,18 @@ fn main() {{
         assert_eq!(text(get(&doc, "workshop_wait_stop"), "reason"), "user cancel/steer");
         assert!(!text(&doc, "blocking_evidence").is_empty());
         assert!(field_usize(get(&doc, "workshop_wait_stop"), "poll_count") >= 3);
+    }
+
+    #[test]
+    fn user_ceiling_accepts_json_integer_and_string() {
+        assert_eq!(user_ceiling_of(&obj(vec![("user_ceiling", Num("3".into()))]), &Null), Some(3));
+        assert_eq!(user_ceiling_of(&obj(vec![("user_ceiling", s("4"))]), &Null), Some(4));
+        assert_eq!(user_ceiling_of(&Null, &obj(vec![("user_ceiling", Num("5".into()))])), Some(5));
+        assert_eq!(user_ceiling_of(&obj(vec![("user_ceiling", Num("2.5".into()))]), &Null), None);
+        assert_eq!(user_ceiling_of(&Null, &Null), None);
+        let doc = seed_goal_doc(&obj(vec![("user_ceiling", Num("3".into()))]), "goal-ceiling-int");
+        assert_eq!(text(&doc, "user_ceiling"), "3");
+        assert_eq!(user_ceiling_from_doc(&doc), Some(3));
     }
 
     #[test]
