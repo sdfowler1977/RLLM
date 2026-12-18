@@ -147,16 +147,6 @@ pub(super) fn retain_reference(run: &mut Json) {
     retain_incumbent(run, &score, &instructions);
 }
 
-/// Resource ceilings belong to the local orchestrator, never to model arguments
-/// or the reward policy. Direct answers intentionally have no tool authority.
-pub(super) fn operation_limit(st: &Json) -> usize {
-    if matches!(answer_mode::current(st), answer_mode::Mode::Direct) { return 0; }
-    match get(get(st, "orchestrator"), "operation_limit") {
-        Num(value) => value.parse::<usize>().unwrap_or(usize::MAX),
-        _ => usize::MAX,
-    }
-}
-
 pub(super) fn check_gain(baseline: &Json, candidate: &Json) -> bool {
     if !preserves_checks(baseline, candidate) {
         return false;
