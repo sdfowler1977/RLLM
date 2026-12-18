@@ -37,7 +37,6 @@ enum LoopState {
     FeedCaptureToREA,
     ConsolidatePlaybook,
     RetryWithNextStrategy,
-    ProvenImpossible,
     Cancelled,
 }
 
@@ -54,7 +53,6 @@ impl LoopState {
             Self::FeedCaptureToREA => "FeedCaptureToREA",
             Self::ConsolidatePlaybook => "ConsolidatePlaybook",
             Self::RetryWithNextStrategy => "RetryWithNextStrategy",
-            Self::ProvenImpossible => "ProvenImpossible",
             Self::Cancelled => "Cancelled",
         }
     }
@@ -71,14 +69,14 @@ impl LoopState {
             "FeedCaptureToREA" => Self::FeedCaptureToREA,
             "ConsolidatePlaybook" => Self::ConsolidatePlaybook,
             "RetryWithNextStrategy" => Self::RetryWithNextStrategy,
-            "ProvenImpossible" => Self::ProvenImpossible,
+            "ProvenImpossible" => Self::RetryWithNextStrategy,
             "Cancelled" => Self::Cancelled,
             _ => return None,
         })
     }
 
     fn terminal(self) -> bool {
-        matches!(self, Self::GoalVerified | Self::ProvenImpossible)
+        matches!(self, Self::GoalVerified)
     }
 }
 
@@ -861,12 +859,15 @@ fn is_workshop_unknown_status(err: &str) -> bool {
     err.starts_with(WORKSHOP_UNKNOWN_STATUS_PREFIX)
 }
 
+fn is_timeout_error(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("timed out")
+}
+
 fn is_transport_hard_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("connection refused")
         || lower.contains("connection reset")
         || lower.contains("broken pipe")
-        || lower.contains("timed out")
         || lower.contains("network unreachable")
         || lower.contains("i/o error")
         || lower.contains("os error")
@@ -874,6 +875,22 @@ fn is_transport_hard_error(err: &str) -> bool {
 
 fn workshop_stop_requested() -> bool {
     crate::execution::stop_requested()
+}
+
+fn ensure_cancelled_state(doc: &mut Json, data_root: &Path, reason: &str) -> Result<()> {
+    if LoopState::parse(text(doc, "state")) != Some(LoopState::Cancelled) {
+        let session_id = text(doc, "rea_session_id").to_string();
+        record_workshop_wait_stop(
+            doc,
+            data_root,
+            &session_id,
+            reason,
+            "",
+            0,
+            Instant::now(),
+        )?;
+    }
+    Ok(())
 }
 
 fn record_workshop_wait_stop(
@@ -956,10 +973,34 @@ fn wait_for_workshop_ready(
     };
     loop {
         check_stop(poll_count, &last_status_label)?;
-        let status = transport.call_tool(
+        let status = match transport.call_tool(
             "workshop_status",
             &obj(vec![("session_id", s(session_id))]),
-        )?;
+        ) {
+            Ok(status) => status,
+            Err(err) if is_workshop_wait_stop(&err.to_string()) => {
+                record_workshop_wait_stop(
+                    doc,
+                    data_root,
+                    session_id,
+                    &err.to_string(),
+                    &last_status_label,
+                    poll_count,
+                    started,
+                )?;
+                return Err(err);
+            }
+            Err(err) if is_timeout_error(&err.to_string()) => {
+                check_stop(poll_count, &last_status_label)?;
+                interruptible_backoff(delay, &mut || check_stop(poll_count, &last_status_label))?;
+                let next = (delay.as_millis() as u64)
+                    .saturating_mul(2)
+                    .max(WORKSHOP_POLL_INITIAL_MS);
+                delay = Duration::from_millis(next.min(WORKSHOP_POLL_MAX_MS));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         poll_count = poll_count.saturating_add(1);
         last_status_label = workshop_status_label(&status);
         if workshop_status_in_progress(&status) {
@@ -1108,12 +1149,16 @@ fn ensure_tool_id_from_blueprint(
                 session_from_bp.clone()
             };
             put_field(doc, "rea_session_id", s(&session_id));
-            if let Ok(harvested) = harvest_artifact(transport, &session_id, data_root) {
-                put_field(doc, "harvest", harvested.clone());
-                let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
-                if !tool_id.is_empty() {
-                    return Ok(tool_id);
+            match harvest_artifact(transport, &session_id, data_root) {
+                Ok(harvested) => {
+                    put_field(doc, "harvest", harvested.clone());
+                    let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
+                    if !tool_id.is_empty() {
+                        return Ok(tool_id);
+                    }
                 }
+                Err(err) if is_workshop_wait_stop(&err.to_string()) => return Err(err),
+                Err(_) => {}
             }
         }
     }
@@ -1236,7 +1281,14 @@ fn advance_once(
             };
             let goal = text(doc, "goal").to_string();
             let prior_tool = text(doc, "tool_id").to_string();
-            let lookup = lookup_blueprint(transport, &device_class, &protocol_hint)?;
+            let lookup = match lookup_blueprint(transport, &device_class, &protocol_hint) {
+                Ok(lookup) => lookup,
+                Err(err) if is_workshop_wait_stop(&err.to_string()) => {
+                    ensure_cancelled_state(doc, data_root, &err.to_string())?;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
             put_field(doc, "blueprint_lookup", lookup.clone());
             let _ = append_ledger(
                 data_root,
@@ -1283,9 +1335,13 @@ fn advance_once(
                     );
                 }
                 Err(error) if is_workshop_wait_stop(&error.to_string()) => {
+                    ensure_cancelled_state(doc, data_root, &error.to_string())?;
                     return Ok(());
                 }
-                Err(error) if is_workshop_replan(&error.to_string()) => {
+                Err(error)
+                    if is_workshop_replan(&error.to_string())
+                        || is_workshop_unknown_status(&error.to_string()) =>
+                {
                     put_field(doc, "rea_session_id", s(""));
                     put_field(doc, "replan_reason", s(&error.to_string()));
                     transition(
@@ -1294,10 +1350,7 @@ fn advance_once(
                         "replan after workshop failure",
                     );
                 }
-                Err(error)
-                    if is_workshop_unknown_status(&error.to_string())
-                        || is_transport_hard_error(&error.to_string()) =>
-                {
+                Err(error) if is_transport_hard_error(&error.to_string()) => {
                     return Err(error);
                 }
                 Err(error) => {
@@ -1387,14 +1440,21 @@ fn advance_once(
             let session_id = text(doc, "rea_session_id").to_string();
             let session_id = if session_id.is_empty() {
                 let persisted = goal_session_opt(doc);
-                let started = start_or_resume(
+                let started = match start_or_resume(
                     transport,
                     persisted.as_deref(),
                     &[],
                     text(doc, "goal"),
                     false,
                     data_root,
-                )?;
+                ) {
+                    Ok(started) => started,
+                    Err(err) if is_workshop_wait_stop(&err.to_string()) => {
+                        ensure_cancelled_state(doc, data_root, &err.to_string())?;
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err),
+                };
                 let id = text(&started, "rea_session_id").to_string();
                 put_field(doc, "rea_session_id", s(&id));
                 id
@@ -1422,14 +1482,21 @@ fn advance_once(
                 ),
                 scrubbed_frames: Vec::new(),
             };
-            let refined = submit_mismatch_and_refine(
+            let refined = match submit_mismatch_and_refine(
                 transport,
                 data_root,
                 &request,
                 &[],
                 text(doc, "goal"),
                 false,
-            )?;
+            ) {
+                Ok(refined) => refined,
+                Err(err) if is_workshop_wait_stop(&err.to_string()) => {
+                    ensure_cancelled_state(doc, data_root, &err.to_string())?;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
             put_field(doc, "mismatch_refine", refined.clone());
             let harvest = get(&refined, "harvest");
             let install = get(harvest, "install");
@@ -1646,7 +1713,7 @@ fn advance_once(
                 }
             }
         }
-        LoopState::GoalVerified | LoopState::ProvenImpossible | LoopState::Cancelled => {}
+        LoopState::GoalVerified | LoopState::Cancelled => {}
     }
     Ok(())
 }
@@ -1671,7 +1738,14 @@ fn run_until_terminal(
         }
         rounds = rounds.saturating_add(1);
         put_field(doc, "rounds", Num(rounds.to_string()));
-        advance_once(st, data_root, doc, transport)?;
+        match advance_once(st, data_root, doc, transport) {
+            Ok(()) => {}
+            Err(err) if is_workshop_wait_stop(&err.to_string()) => {
+                ensure_cancelled_state(doc, data_root, &err.to_string())?;
+                break;
+            }
+            Err(err) => return Err(err),
+        }
         persist_state(data_root, text(doc, "goal_id"), doc)?;
     }
     Ok(())
@@ -1923,8 +1997,17 @@ pub(crate) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
         "resume" => {
             let goal_id = text(args, "goal_id").to_string();
             let mut doc = load_state(&data_root, &goal_id)?;
-            let current = LoopState::parse(text(&doc, "state")).unwrap_or(LoopState::PlanStep);
-            if current == LoopState::Cancelled {
+            let raw_state = text(&doc, "state").to_string();
+            let current = LoopState::parse(&raw_state).unwrap_or(LoopState::PlanStep);
+            if raw_state == "ProvenImpossible" {
+                put_field(&mut doc, "blocking_evidence", s(""));
+                transition(
+                    &mut doc,
+                    LoopState::RetryWithNextStrategy,
+                    "resumed legacy ProvenImpossible state",
+                );
+                persist_state(&data_root, &goal_id, &doc)?;
+            } else if current == LoopState::Cancelled {
                 put_field(&mut doc, "workshop_wait_stop", Null);
                 put_field(&mut doc, "blocking_evidence", s(""));
                 let resume_raw = text(&doc, "pre_cancel_state");
@@ -3528,6 +3611,11 @@ fn main() {{
     impl WorkshopTransport for ForeverUnknownTransport {
         fn call_tool(&self, name: &str, _arguments: &Json) -> Result<Json> {
             match name {
+                "workshop_list_blueprints" => Ok(obj(vec![("blueprints", Arr(vec![]))])),
+                "workshop_start" | "workshop_resume" => Ok(obj(vec![
+                    ("session_id", s("forever-unknown")),
+                    ("rea_session_id", s("forever-unknown")),
+                ])),
                 "workshop_status" => {
                     let mut c = self.polls.lock().unwrap();
                     *c = c.saturating_add(1);
@@ -3888,7 +3976,7 @@ fn main() {{
     }
 
     #[test]
-    fn unknown_workshop_status_surfaces_immediate_error() {
+    fn unknown_workshop_status_triggers_replan() {
         let polls = Arc::new(Mutex::new(0usize));
         let transport = ForeverUnknownTransport {
             polls: Arc::clone(&polls),
@@ -3896,18 +3984,33 @@ fn main() {{
         let scratch = Scratch::new();
         let data_root = scratch.path.join("data");
         std::fs::create_dir_all(&data_root).unwrap();
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+            ("skills", Arr(vec![])),
+        ]);
         let mut doc = seed_goal_doc(
             &obj(vec![
-                ("goal", s("unknown status must error")),
+                ("goal", s("unknown status must replan")),
                 ("device_class", s("g4_loopback_switch")),
                 ("protocol_hint", s("http")),
             ]),
             "goal-unknown-status",
         );
+        put_field(
+            &mut doc,
+            "state",
+            s(LoopState::EscalateToREAWorkshop.as_str()),
+        );
         persist_state(&data_root, "goal-unknown-status", &doc).unwrap();
-        let err = wait_for_workshop_ready(&transport, "forever-unknown", &mut doc, &data_root)
-            .expect_err("unknown status without artifact must error immediately");
-        assert!(is_workshop_unknown_status(&err.to_string()), "{err}");
+        advance_once(&mut st, &data_root, &mut doc, &transport)
+            .expect("unknown status must replan instead of returning Err");
+        assert_eq!(text(&doc, "state"), "RetryWithNextStrategy");
+        assert!(
+            is_workshop_unknown_status(text(&doc, "replan_reason")),
+            "{}",
+            text(&doc, "replan_reason")
+        );
         assert_eq!(*polls.lock().unwrap(), 1);
         assert_ne!(get(&doc, "last_workshop_error"), &Null);
     }

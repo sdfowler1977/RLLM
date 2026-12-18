@@ -133,26 +133,49 @@ fn tool_content_text(result: &Json) -> String {
 const CONNECT_SLICE: Duration = Duration::from_millis(200);
 pub(crate) const CONNECT_CANCELLED_PREFIX: &str = "workshop_wait_stopped:";
 
-fn connect_cancel_aware(host: &str, port: u16, addr: &str) -> Result<TcpStream> {
+fn resolve_cancel_aware(host: &str, port: u16, addr: &str) -> Result<Vec<std::net::SocketAddr>> {
     use std::io::ErrorKind;
-    use std::net::{SocketAddr, ToSocketAddrs};
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+    use std::sync::mpsc::{self, RecvTimeoutError};
     let cancelled = || crate::execution::stop_requested();
     if cancelled() {
         return Err(format!("{CONNECT_CANCELLED_PREFIX}workshop MCP connect to {addr} cancelled by user"));
     }
-    let mut resolved: Vec<SocketAddr> = Vec::new();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
     loop {
-        match (host, port).to_socket_addrs() {
-            Ok(iter) => {
-                resolved.extend(iter);
-                if resolved.is_empty() {
-                    return Err(format!("workshop MCP connect to {addr} failed: no address resolved"));
-                }
-                break;
+        if cancelled() {
+            return Err(format!("{CONNECT_CANCELLED_PREFIX}workshop MCP connect to {addr} cancelled by user"));
+        }
+        let host_owned = host.to_string();
+        let (tx, rx) = mpsc::channel::<std::io::Result<Vec<SocketAddr>>>();
+        std::thread::spawn(move || {
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        });
+        loop {
+            if cancelled() {
+                return Err(format!("{CONNECT_CANCELLED_PREFIX}workshop MCP connect to {addr} cancelled by user"));
             }
-            Err(e) => {
-                if !matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::TimedOut) {
-                    return Err(format!("workshop MCP connect to {addr} failed: {e}"));
+            match rx.recv_timeout(CONNECT_SLICE) {
+                Ok(Ok(addrs)) => {
+                    if addrs.is_empty() {
+                        return Err(format!("workshop MCP connect to {addr} failed: no address resolved"));
+                    }
+                    return Ok(addrs);
+                }
+                Ok(Err(e)) => {
+                    if !matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::TimedOut) {
+                        return Err(format!("workshop MCP connect to {addr} failed: {e}"));
+                    }
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(format!("workshop MCP connect to {addr} failed: resolver disconnected"));
                 }
             }
         }
@@ -161,6 +184,12 @@ fn connect_cancel_aware(host: &str, port: u16, addr: &str) -> Result<TcpStream> 
         }
         std::thread::sleep(CONNECT_SLICE);
     }
+}
+
+fn connect_cancel_aware(host: &str, port: u16, addr: &str) -> Result<TcpStream> {
+    use std::io::ErrorKind;
+    let cancelled = || crate::execution::stop_requested();
+    let resolved = resolve_cancel_aware(host, port, addr)?;
     loop {
         let mut hard: Option<std::io::Error> = None;
         let mut pending = false;
@@ -192,21 +221,52 @@ fn connect_cancel_aware(host: &str, port: u16, addr: &str) -> Result<TcpStream> 
 }
 
 fn http_post_json(host: &str, port: u16, path: &str, body: &str) -> Result<String> {
+    use std::io::ErrorKind;
     let addr = format!("{host}:{port}");
     let mut stream = connect_cancel_aware(host, port, &addr)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(CONNECT_SLICE));
+    let _ = stream.set_write_timeout(Some(CONNECT_SLICE));
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    stream
-        .write_all(request.as_bytes())
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("workshop MCP request send failed: {e}"))?;
+    let req_bytes = request.as_bytes();
+    let mut written = 0usize;
+    while written < req_bytes.len() {
+        if crate::execution::stop_requested() {
+            return Err(format!("{CONNECT_CANCELLED_PREFIX}workshop MCP request send to {addr} cancelled by user"));
+        }
+        match stream.write(&req_bytes[written..]) {
+            Ok(0) => return Err("workshop MCP request send failed: write zero bytes".into()),
+            Ok(n) => written += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(format!("workshop MCP request send failed: {e}")),
+        }
+    }
+    loop {
+        if crate::execution::stop_requested() {
+            return Err(format!("{CONNECT_CANCELLED_PREFIX}workshop MCP request flush to {addr} cancelled by user"));
+        }
+        match stream.flush() {
+            Ok(()) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(format!("workshop MCP request send failed: {e}")),
+        }
+    }
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
+        if crate::execution::stop_requested() {
+            return Err(format!("{CONNECT_CANCELLED_PREFIX}workshop MCP response read from {addr} cancelled by user"));
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -215,6 +275,11 @@ fn http_post_json(host: &str, port: u16, path: &str, body: &str) -> Result<Strin
                     return Err("workshop MCP response exceeded 16 MiB".into());
                 }
             }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) => {}
             Err(e) => return Err(format!("workshop MCP response read failed: {e}")),
         }
     }
