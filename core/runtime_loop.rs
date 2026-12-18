@@ -2,7 +2,7 @@
 //! state, automatic REA workshop escalation, measured live verification, and
 //! keep/revert playbook consolidation. Never mutates Plane C source guards.
 
-use super::rea_owned::{arr, get, text};
+use super::rea_owned::{arr, get, num, text};
 use super::{obj, parse, s, Json, Result};
 use super::Json::*;
 use crate::rea_workshop_bridge::{
@@ -22,6 +22,11 @@ const RUNTIME_DIR: &str = "runtime-loop";
 const STATE_FILE: &str = "state.json";
 const LEDGER_FILE: &str = "runtime_ledger.ndjson";
 const STALL_LIMIT: usize = 3;
+/// Confirmed live passes required before a candidate playbook is promoted to lkg.
+const CANDIDATE_PROMOTE_PASSES: usize = 2;
+const WORKSHOP_POLL_INITIAL_MS: u64 = 5;
+const WORKSHOP_POLL_MAX_MS: u64 = 50;
+const WORKSHOP_POLL_MAX_ROUNDS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoopState {
@@ -171,7 +176,65 @@ fn transition(doc: &mut Json, next: LoopState, note: &str) {
     history_push(doc, &from, next.as_str(), note);
 }
 
+/// Recover a torn/partial/unparseable trailing line so the ledger ends on a
+/// valid newline-terminated JSON record (or empty). Reuses `data_root::write_atomic`
+/// for crash-safe truncation + fsync.
+fn recover_runtime_ledger(data_root: &Path) -> Result<()> {
+    let path = ledger_path(data_root);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!("Could not read runtime ledger for recovery: {error}").into())
+        }
+    };
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let text_body = String::from_utf8_lossy(&bytes);
+    let mut valid: Vec<String> = Vec::new();
+    let mut truncated_tail = false;
+    let chunks: Vec<&str> = text_body.split_inclusive('\n').collect();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let is_last = index + 1 == chunks.len();
+        let has_newline = chunk.ends_with('\n');
+        let trimmed = chunk.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_last && !has_newline {
+            truncated_tail = true;
+            break;
+        }
+        match parse(trimmed) {
+            Ok(_) => valid.push(format!("{trimmed}\n")),
+            Err(_) if is_last => {
+                truncated_tail = true;
+                break;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "runtime ledger line {}: not JSON: {error}",
+                    index + 1
+                )
+                .into())
+            }
+        }
+    }
+    let nonempty = chunks
+        .iter()
+        .filter(|c| !c.trim_end_matches(&['\r', '\n'][..]).is_empty())
+        .count();
+    if truncated_tail || valid.len() < nonempty {
+        let rebuilt = valid.concat();
+        crate::data_root::write_atomic(&path, rebuilt.as_bytes())
+            .map_err(|e| format!("Could not rewrite recovered runtime ledger: {e}"))?;
+    }
+    Ok(())
+}
+
 fn last_ledger_revision(data_root: &Path) -> String {
+    let _ = recover_runtime_ledger(data_root);
     let Ok(raw) = std::fs::read_to_string(ledger_path(data_root)) else {
         return String::new();
     };
@@ -190,6 +253,7 @@ fn last_ledger_revision(data_root: &Path) -> String {
 fn append_ledger(data_root: &Path, kind: &str, reward: i64, detail: &Json) -> Result<Json> {
     std::fs::create_dir_all(loop_root(data_root))
         .map_err(|e| format!("Could not create runtime-loop dir: {e}"))?;
+    recover_runtime_ledger(data_root)?;
     let previous = last_ledger_revision(data_root);
     let mut record = obj(vec![
         ("schema", s("1")),
@@ -223,6 +287,7 @@ fn append_ledger(data_root: &Path, kind: &str, reward: i64, detail: &Json) -> Re
 }
 
 fn read_ledger(data_root: &Path) -> Result<Json> {
+    recover_runtime_ledger(data_root)?;
     let raw = std::fs::read_to_string(ledger_path(data_root)).unwrap_or_default();
     let mut rows = Vec::new();
     let mut previous = String::new();
@@ -370,7 +435,57 @@ fn invoke_tool(
     parse(&rendered).map_err(|e| format!("device_tool invoke result is not JSON: {e}"))
 }
 
-fn measure_from_invoke(invoke: &Json, expect_power: &str) -> Json {
+fn related_state_key(key: &str) -> bool {
+    matches!(
+        key,
+        "power" | "state" | "value" | "ok" | "status" | "command" | "ts" | "at_ms"
+    )
+}
+
+fn state_object_from_invoke(invoke: &Json) -> Json {
+    let result = get(invoke, "result");
+    if matches!(result, Obj(_)) {
+        return result.clone();
+    }
+    let stdout = text(invoke, "stdout");
+    if let Ok(parsed) = parse(stdout) {
+        if matches!(parsed, Obj(_)) {
+            return parsed;
+        }
+    }
+    Null
+}
+
+/// True when any unrelated state key changed between pre-action and post-action readback.
+fn unexpected_side_effects(pre_state: &Json, post_state: &Json) -> bool {
+    let pre_fields = match pre_state {
+        Obj(fields) => fields,
+        _ => return false,
+    };
+    let post_fields = match post_state {
+        Obj(fields) => fields,
+        _ => return false,
+    };
+    let mut keys: Vec<&str> = pre_fields.keys().map(|k| k.as_str()).collect();
+    for key in post_fields.keys() {
+        if !keys.iter().any(|k| *k == key.as_str()) {
+            keys.push(key.as_str());
+        }
+    }
+    for key in keys {
+        if related_state_key(key) {
+            continue;
+        }
+        let before = pre_fields.get(key).unwrap_or(&Null);
+        let after = post_fields.get(key).unwrap_or(&Null);
+        if before.string() != after.string() {
+            return true;
+        }
+    }
+    false
+}
+
+fn measure_from_invoke(invoke: &Json, expect_power: &str, pre_state: Option<&Json>) -> Json {
     let exit_code = match get(invoke, "exit_code") {
         Num(n) | Str(n) => n.parse::<i64>().unwrap_or(-1),
         _ => -1,
@@ -386,15 +501,33 @@ fn measure_from_invoke(invoke: &Json, expect_power: &str) -> Json {
         Num(n) | Str(n) => n.parse::<u64>().unwrap_or(0),
         _ => 0,
     };
+    let post_state = state_object_from_invoke(invoke);
+    let side_effects = match pre_state {
+        Some(pre) if pre != &Null => unexpected_side_effects(pre, &post_state),
+        _ => false,
+    };
     let pass_rate = if post_ok { 1.0 } else { 0.0 };
     obj(vec![
         ("exit_code", Num(exit_code.to_string())),
         ("post_condition_passed", Bool(post_ok)),
         ("latency_ms", Num(latency_ms.to_string())),
-        ("unexpected_side_effects", Bool(false)),
+        ("unexpected_side_effects", Bool(side_effects)),
         ("pass_rate", Num(format!("{pass_rate}"))),
         ("expected_power", s(expect_power)),
         ("observed_power", s(power)),
+    ])
+}
+
+fn failed_measurement(expect_power: &str, error: &str) -> Json {
+    obj(vec![
+        ("exit_code", Num("-1".into())),
+        ("post_condition_passed", Bool(false)),
+        ("latency_ms", Num("0".into())),
+        ("unexpected_side_effects", Bool(false)),
+        ("pass_rate", Num("0".into())),
+        ("expected_power", s(expect_power)),
+        ("observed_power", s("")),
+        ("error", s(error)),
     ])
 }
 
@@ -461,12 +594,112 @@ fn mark_skill_lkg(st: &mut Json, name: &str, pass_rate: f64) {
     for skill in &mut skills {
         if text(skill, "name").eq_ignore_ascii_case(name) {
             put_field(skill, "playbook_status", s("lkg"));
+            put_field(skill, "has_prior_lkg", Bool(true));
             put_field(skill, "lkg_pass_rate", Num(format!("{pass_rate}")));
             put_field(skill, "lkg_instructions", s(text(skill, "instructions")));
             put_field(skill, "measured_pass_rate", Num(format!("{pass_rate}")));
         }
     }
     put_field(st, "skills", Arr(skills));
+}
+
+fn skill_by_name_mut<'a>(st: &'a mut Json, name: &str) -> Option<&'a mut Json> {
+    let skills = match st {
+        Obj(fields) => fields.get_mut("skills")?,
+        _ => return None,
+    };
+    let Arr(rows) = skills else {
+        return None;
+    };
+    rows.iter_mut()
+        .find(|row| text(row, "name").eq_ignore_ascii_case(name))
+}
+
+fn playbook_name_for(doc: &Json) -> String {
+    let named = text(doc, "playbook_name");
+    if !named.is_empty() {
+        return named.to_string();
+    }
+    format!("plane-b-{}", text(doc, "device_class"))
+}
+
+fn has_prior_lkg(skill: &Json) -> bool {
+    get(skill, "has_prior_lkg") == &Bool(true)
+        || (!text(skill, "lkg_instructions").is_empty()
+            && text(skill, "lkg_instructions") != text(skill, "instructions"))
+}
+
+/// Automatic keep/revert for candidate playbooks after live MeasureOutcome.
+fn auto_track_playbook_outcome(
+    st: &mut Json,
+    data_root: &Path,
+    doc: &mut Json,
+    passed: bool,
+) -> Result<()> {
+    let name = playbook_name_for(doc);
+    let mut skills = match get(st, "skills") {
+        Arr(rows) => rows.clone(),
+        _ => return Ok(()),
+    };
+    let Some(skill) = skills
+        .iter_mut()
+        .find(|row| text(row, "name").eq_ignore_ascii_case(&name))
+    else {
+        return Ok(());
+    };
+    let status = text(skill, "playbook_status").to_string();
+    if status != "candidate" && status != "lkg" {
+        return Ok(());
+    }
+    if passed {
+        let passes = field_usize(skill, "live_pass_count").saturating_add(1);
+        put_field(skill, "live_pass_count", Num(passes.to_string()));
+        put_field(skill, "measured_pass_rate", Num("1".into()));
+        put_field(st, "skills", Arr(skills));
+        if status == "candidate" && passes >= CANDIDATE_PROMOTE_PASSES {
+            mark_skill_lkg(st, &name, 1.0);
+            let _ = append_ledger(
+                data_root,
+                "playbook_promoted",
+                1,
+                &obj(vec![
+                    ("name", s(&name)),
+                    ("pass_rate", Num("1".into())),
+                    ("live_pass_count", Num(passes.to_string())),
+                    ("automatic", Bool(true)),
+                ]),
+            )?;
+            if let Some(updated) = skill_by_name_mut(st, &name) {
+                put_field(doc, "playbook", updated.clone());
+            }
+            put_field(doc, "playbook_status", s("lkg"));
+        }
+        return Ok(());
+    }
+    if status == "candidate" && has_prior_lkg(skill) {
+        put_field(st, "skills", Arr(skills));
+        let reverted = revert_skill_to_lkg(st, &name)?;
+        let tool_id = text(doc, "tool_id").to_string();
+        if !tool_id.is_empty() {
+            let _ = rollback_device_tool(data_root, &tool_id);
+        }
+        let _ = append_ledger(
+            data_root,
+            "regression_revert",
+            -1,
+            &obj(vec![
+                ("name", s(&name)),
+                ("candidate_pass_rate", Num("0".into())),
+                ("automatic", Bool(true)),
+                ("device_tool_id", s(&tool_id)),
+            ]),
+        )?;
+        put_field(doc, "playbook", reverted);
+        put_field(doc, "playbook_status", s("lkg"));
+        return Ok(());
+    }
+    put_field(st, "skills", Arr(skills));
+    Ok(())
 }
 
 fn revert_skill_to_lkg(st: &mut Json, name: &str) -> Result<Json> {
@@ -549,6 +782,289 @@ fn blueprint_present(lookup: &Json) -> bool {
     }
 }
 
+fn lookup_content_text(lookup: &Json) -> String {
+    arr(get(lookup, "content"))
+        .iter()
+        .filter_map(|item| {
+            item.text().ok().map(str::to_string).or_else(|| {
+                item.get("text")
+                    .ok()
+                    .and_then(|v| v.text().ok())
+                    .map(str::to_string)
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn blueprints_from_lookup(lookup: &Json) -> Vec<Json> {
+    match get(lookup, "blueprints") {
+        Arr(rows) if !rows.is_empty() => return rows.clone(),
+        _ => {}
+    }
+    let content_text = lookup_content_text(lookup);
+    if let Ok(parsed) = parse(&content_text) {
+        if let Arr(rows) = get(&parsed, "blueprints") {
+            return rows.clone();
+        }
+    }
+    Vec::new()
+}
+
+fn workshop_status_label(status: &Json) -> String {
+    let direct = text(status, "status");
+    if !direct.is_empty() {
+        return direct.to_ascii_lowercase();
+    }
+    let nested = get(status, "result");
+    let nested_status = text(nested, "status");
+    if !nested_status.is_empty() {
+        return nested_status.to_ascii_lowercase();
+    }
+    let content = lookup_content_text(status);
+    if let Ok(parsed) = parse(&content) {
+        let parsed_status = text(&parsed, "status");
+        if !parsed_status.is_empty() {
+            return parsed_status.to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+
+fn workshop_status_terminal(status: &Json) -> bool {
+    matches!(
+        workshop_status_label(status).as_str(),
+        "completed"
+            | "complete"
+            | "done"
+            | "ready"
+            | "succeeded"
+            | "success"
+            | "failed"
+            | "error"
+            | "cancelled"
+            | "canceled"
+    )
+}
+
+fn workshop_status_failed(status: &Json) -> bool {
+    matches!(
+        workshop_status_label(status).as_str(),
+        "failed" | "error" | "cancelled" | "canceled"
+    )
+}
+
+fn workshop_has_harvestable_artifact(status: &Json) -> bool {
+    let artifact = get(status, "artifact");
+    !text(artifact, "sha256").is_empty()
+        || !text(artifact, "tool_rs").is_empty()
+        || !text(artifact, "prebuilt_b64").is_empty()
+}
+
+fn workshop_status_in_progress(status: &Json) -> bool {
+    matches!(
+        workshop_status_label(status).as_str(),
+        "in_progress" | "running" | "pending" | "active" | "started" | "working"
+    )
+}
+
+fn wait_for_workshop_ready(
+    transport: &dyn WorkshopTransport,
+    session_id: &str,
+) -> Result<Json> {
+    let mut delay = Duration::from_millis(WORKSHOP_POLL_INITIAL_MS);
+    let mut last = Null;
+    for _ in 0..WORKSHOP_POLL_MAX_ROUNDS {
+        let status = transport.call_tool(
+            "workshop_status",
+            &obj(vec![("session_id", s(session_id))]),
+        )?;
+        last = status.clone();
+        if workshop_status_in_progress(&status) {
+            std::thread::sleep(delay);
+            let next = (delay.as_millis() as u64)
+                .saturating_mul(2)
+                .max(WORKSHOP_POLL_INITIAL_MS);
+            delay = Duration::from_millis(next.min(WORKSHOP_POLL_MAX_MS));
+            continue;
+        }
+        if workshop_status_terminal(&status) {
+            if workshop_status_failed(&status) {
+                return Err(format!(
+                    "workshop session {session_id} ended with status {}",
+                    workshop_status_label(&status)
+                )
+                .into());
+            }
+            return Ok(status);
+        }
+        // Legacy peers may omit status but still return a harvestable artifact.
+        if workshop_has_harvestable_artifact(&status) {
+            return Ok(status);
+        }
+        std::thread::sleep(delay);
+        let next = (delay.as_millis() as u64)
+            .saturating_mul(2)
+            .max(WORKSHOP_POLL_INITIAL_MS);
+        delay = Duration::from_millis(next.min(WORKSHOP_POLL_MAX_MS));
+    }
+    Err(format!(
+        "workshop session {session_id} did not reach a terminal state; last={}",
+        last.string()
+    )
+    .into())
+}
+
+fn goal_session_opt(doc: &Json) -> Option<String> {
+    let id = text(doc, "rea_session_id");
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn field_usize(doc: &Json, key: &str) -> usize {
+    num(doc, key) as usize
+}
+
+fn bump_empty_tool_stall(doc: &mut Json) -> bool {
+    let stall = field_usize(doc, "stall_rounds").saturating_add(1);
+    put_field(doc, "stall_rounds", Num(stall.to_string()));
+    stall >= STALL_LIMIT
+}
+
+fn ensure_tool_id_from_blueprint(
+    transport: &dyn WorkshopTransport,
+    data_root: &Path,
+    doc: &mut Json,
+    lookup: &Json,
+    goal: &str,
+) -> Result<String> {
+    let existing = text(doc, "tool_id").to_string();
+    if !existing.is_empty() {
+        return Ok(existing);
+    }
+    let device_class = text(doc, "device_class").to_string();
+    let protocol_hint = text(doc, "protocol_hint").to_string();
+    if let Some(tool_id) = tool_installed(data_root, &device_class, &protocol_hint) {
+        return Ok(tool_id);
+    }
+    for blueprint in blueprints_from_lookup(lookup) {
+        let blueprint_id = {
+            let id = text(&blueprint, "blueprint_id");
+            if id.is_empty() {
+                text(&blueprint, "id").to_string()
+            } else {
+                id.to_string()
+            }
+        };
+        if !blueprint_id.is_empty() {
+            put_field(doc, "blueprint_id", s(&blueprint_id));
+        }
+        let session_from_bp = {
+            let id = text(&blueprint, "session_id");
+            if id.is_empty() {
+                text(&blueprint, "rea_session_id").to_string()
+            } else {
+                id.to_string()
+            }
+        };
+        if !session_from_bp.is_empty() {
+            put_field(doc, "rea_session_id", s(&session_from_bp));
+            wait_for_workshop_ready(transport, &session_from_bp)?;
+            let harvested = harvest_artifact(transport, &session_from_bp, data_root)?;
+            put_field(doc, "harvest", harvested.clone());
+            let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
+            if !tool_id.is_empty() {
+                return Ok(tool_id);
+            }
+        }
+        let artifact = get(&blueprint, "artifact");
+        if artifact != &Null
+            && (!text(artifact, "tool_rs").is_empty() || !text(artifact, "prebuilt_b64").is_empty())
+        {
+            let session_id = if session_from_bp.is_empty() {
+                goal_session_opt(doc).unwrap_or_else(|| format!("{blueprint_id}-session"))
+            } else {
+                session_from_bp.clone()
+            };
+            put_field(doc, "rea_session_id", s(&session_id));
+            let _ = wait_for_workshop_ready(transport, &session_id).or_else(|_| {
+                // Artifact may already be embedded on the blueprint; still try harvest.
+                Ok::<Json, String>(Null)
+            });
+            if let Ok(harvested) = harvest_artifact(transport, &session_id, data_root) {
+                put_field(doc, "harvest", harvested.clone());
+                let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
+                if !tool_id.is_empty() {
+                    return Ok(tool_id);
+                }
+            }
+        }
+    }
+    let persisted = goal_session_opt(doc);
+    let started = start_or_resume(
+        transport,
+        persisted.as_deref(),
+        &[],
+        goal,
+        false,
+        data_root,
+    )?;
+    let session_id = text(&started, "rea_session_id").to_string();
+    put_field(doc, "rea_session_id", s(&session_id));
+    put_field(doc, "workshop_start", started);
+    wait_for_workshop_ready(transport, &session_id)?;
+    let harvested = harvest_artifact(transport, &session_id, data_root)?;
+    put_field(doc, "harvest", harvested.clone());
+    let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
+    if tool_id.is_empty() {
+        return Err("blueprint harvest did not install a tool_id".into());
+    }
+    Ok(tool_id)
+}
+
+fn harvest_with_resume(
+    transport: &dyn WorkshopTransport,
+    data_root: &Path,
+    doc: &mut Json,
+    goal: &str,
+) -> Result<String> {
+    let persisted = goal_session_opt(doc);
+    let started = start_or_resume(
+        transport,
+        persisted.as_deref(),
+        &[],
+        goal,
+        false,
+        data_root,
+    )?;
+    let session_id = text(&started, "rea_session_id").to_string();
+    put_field(doc, "rea_session_id", s(&session_id));
+    put_field(doc, "workshop_start", started);
+    let _ = append_ledger(
+        data_root,
+        "workshop_start",
+        0,
+        &obj(vec![("rea_session_id", s(&session_id))]),
+    )?;
+    wait_for_workshop_ready(transport, &session_id)?;
+    let harvested = harvest_artifact(transport, &session_id, data_root)?;
+    put_field(doc, "harvest", harvested.clone());
+    let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
+    if tool_id.is_empty() {
+        return Err("harvest did not install a tool_id".into());
+    }
+    let _ = append_ledger(
+        data_root,
+        "harvest_artifact",
+        1,
+        &obj(vec![("tool_id", s(&tool_id))]),
+    )?;
+    Ok(tool_id)
+}
+
 fn advance_once(
     st: &mut Json,
     data_root: &Path,
@@ -588,6 +1104,7 @@ fn advance_once(
             let device_class = text(doc, "device_class").to_string();
             let protocol_hint = text(doc, "protocol_hint").to_string();
             let goal = text(doc, "goal").to_string();
+            let prior_tool = text(doc, "tool_id").to_string();
             let lookup = lookup_blueprint(transport, &device_class, &protocol_hint)?;
             put_field(doc, "blueprint_lookup", lookup.clone());
             let _ = append_ledger(
@@ -599,46 +1116,65 @@ fn advance_once(
                     ("found", Bool(blueprint_present(&lookup))),
                 ]),
             )?;
-            if !blueprint_present(&lookup) {
-                let started = start_or_resume(transport, None, &[], &goal, false, data_root)?;
-                let session_id = text(&started, "rea_session_id").to_string();
-                put_field(doc, "rea_session_id", s(&session_id));
-                put_field(doc, "workshop_start", started);
-                let _ = append_ledger(
-                    data_root,
-                    "workshop_start",
-                    0,
-                    &obj(vec![("rea_session_id", s(&session_id))]),
-                )?;
-                let harvested = harvest_artifact(transport, &session_id, data_root)?;
-                put_field(doc, "harvest", harvested.clone());
-                let install = get(&harvested, "install");
-                let tool_id = text(install, "tool_id").to_string();
-                if tool_id.is_empty() {
-                    return Err("harvest did not install a tool_id".into());
-                }
-                put_field(doc, "tool_id", s(&tool_id));
-                let _ = append_ledger(
-                    data_root,
-                    "harvest_artifact",
-                    1,
-                    &obj(vec![("tool_id", s(&tool_id))]),
-                )?;
-                put_field(doc, "stall_rounds", Num("0".into()));
-                transition(doc, LoopState::ExecuteTool, "harvested tool installed");
+            let install_result = if blueprint_present(&lookup) {
+                ensure_tool_id_from_blueprint(transport, data_root, doc, &lookup, &goal)
             } else {
-                put_field(doc, "stall_rounds", Num("0".into()));
-                transition(doc, LoopState::ExecuteTool, "blueprint already present");
+                harvest_with_resume(transport, data_root, doc, &goal)
+            };
+            match install_result {
+                Ok(tool_id) if !tool_id.is_empty() => {
+                    let changed = tool_id != prior_tool;
+                    put_field(doc, "tool_id", s(&tool_id));
+                    if changed {
+                        put_field(doc, "stall_rounds", Num("0".into()));
+                    } else if bump_empty_tool_stall(doc) {
+                        transition(
+                            doc,
+                            LoopState::RetryWithNextStrategy,
+                            "stall: escalation did not change tool_id",
+                        );
+                        return Ok(());
+                    }
+                    let note = if blueprint_present(&lookup) {
+                        "blueprint harvested and tool installed"
+                    } else {
+                        "harvested tool installed"
+                    };
+                    transition(doc, LoopState::ExecuteTool, note);
+                }
+                Ok(_) | Err(_) => {
+                    if bump_empty_tool_stall(doc) {
+                        transition(
+                            doc,
+                            LoopState::RetryWithNextStrategy,
+                            "stall: escalation failed to produce tool_id",
+                        );
+                    } else {
+                        transition(
+                            doc,
+                            LoopState::ExecuteTool,
+                            "escalation pending tool_id",
+                        );
+                    }
+                }
             }
         }
         LoopState::ExecuteTool => {
             let tool_id = text(doc, "tool_id").to_string();
             if tool_id.is_empty() {
-                transition(
-                    doc,
-                    LoopState::EscalateToREAWorkshop,
-                    "execute without tool_id",
-                );
+                if bump_empty_tool_stall(doc) {
+                    transition(
+                        doc,
+                        LoopState::RetryWithNextStrategy,
+                        "stall: execute without tool_id",
+                    );
+                } else {
+                    transition(
+                        doc,
+                        LoopState::EscalateToREAWorkshop,
+                        "execute without tool_id",
+                    );
+                }
                 return Ok(());
             }
             let host = text(doc, "device_host").to_string();
@@ -659,6 +1195,9 @@ fn advance_once(
                     v.to_string()
                 }
             };
+            if let Ok(pre_invoke) = invoke_tool(data_root, &tool_id, &host, port, "get_state", "") {
+                put_field(doc, "pre_state", state_object_from_invoke(&pre_invoke));
+            }
             let started = Instant::now();
             match invoke_tool(data_root, &tool_id, &host, port, &command, &value) {
                 Ok(invoke) => {
@@ -704,8 +1243,15 @@ fn advance_once(
         LoopState::FeedCaptureToREA => {
             let session_id = text(doc, "rea_session_id").to_string();
             let session_id = if session_id.is_empty() {
-                let started =
-                    start_or_resume(transport, None, &[], text(doc, "goal"), false, data_root)?;
+                let persisted = goal_session_opt(doc);
+                let started = start_or_resume(
+                    transport,
+                    persisted.as_deref(),
+                    &[],
+                    text(doc, "goal"),
+                    false,
+                    data_root,
+                )?;
                 let id = text(&started, "rea_session_id").to_string();
                 put_field(doc, "rea_session_id", s(&id));
                 id
@@ -744,6 +1290,7 @@ fn advance_once(
             put_field(doc, "mismatch_refine", refined.clone());
             let harvest = get(&refined, "harvest");
             let install = get(harvest, "install");
+            let prior_tool = text(doc, "tool_id").to_string();
             let tool_id = text(install, "tool_id").to_string();
             if !tool_id.is_empty() {
                 put_field(doc, "tool_id", s(&tool_id));
@@ -754,7 +1301,19 @@ fn advance_once(
                 0,
                 &obj(vec![("session_id", s(&session_id)), ("tool_id", s(&tool_id))]),
             )?;
-            put_field(doc, "stall_rounds", Num("0".into()));
+            let effective = text(doc, "tool_id").to_string();
+            if effective.is_empty() || effective == prior_tool {
+                if bump_empty_tool_stall(doc) {
+                    transition(
+                        doc,
+                        LoopState::RetryWithNextStrategy,
+                        "stall: refine did not produce a new tool_id",
+                    );
+                    return Ok(());
+                }
+            } else {
+                put_field(doc, "stall_rounds", Num("0".into()));
+            }
             transition(doc, LoopState::ExecuteTool, "refined tool installed");
         }
         LoopState::MeasureOutcome => {
@@ -769,29 +1328,31 @@ fn advance_once(
             let tool_id = text(doc, "tool_id").to_string();
             let host = text(doc, "device_host").to_string();
             let port = text(doc, "device_port").parse::<u16>().unwrap_or(0);
-            let readback = invoke_tool(data_root, &tool_id, &host, port, "get_state", "")?;
-            let measured = measure_from_invoke(&readback, &expect);
-            let measured = if get(&measured, "post_condition_passed") == &Bool(true) {
-                measured
-            } else {
-                let control = get(doc, "last_invoke");
-                let alt = measure_from_invoke(control, &expect);
-                if get(&alt, "post_condition_passed") == &Bool(true) {
-                    alt
-                } else {
-                    measured
+            let pre_state = get(doc, "pre_state").clone();
+            let measured = match invoke_tool(data_root, &tool_id, &host, port, "get_state", "") {
+                Ok(readback) => {
+                    // Never fall back to last_invoke — verification requires real get_state readback.
+                    measure_from_invoke(
+                        &readback,
+                        &expect,
+                        if pre_state == Null {
+                            None
+                        } else {
+                            Some(&pre_state)
+                        },
+                    )
                 }
+                Err(error) => failed_measurement(&expect, &error),
             };
             put_field(doc, "measurement", measured.clone());
             let _ = append_ledger(data_root, "measure_outcome", 0, &measured)?;
-            if get(&measured, "post_condition_passed") == &Bool(true) {
+            let passed = get(&measured, "post_condition_passed") == &Bool(true);
+            auto_track_playbook_outcome(st, data_root, doc, passed)?;
+            if passed {
                 put_field(doc, "stall_rounds", Num("0".into()));
                 transition(doc, LoopState::ConsolidatePlaybook, "post-condition passed");
             } else {
-                let stall = text(doc, "stall_rounds")
-                    .parse::<usize>()
-                    .unwrap_or(0)
-                    .saturating_add(1);
+                let stall = field_usize(doc, "stall_rounds").saturating_add(1);
                 put_field(doc, "stall_rounds", Num(stall.to_string()));
                 if stall >= STALL_LIMIT {
                     transition(
@@ -807,15 +1368,39 @@ fn advance_once(
         LoopState::ConsolidatePlaybook => {
             let tool_id = text(doc, "tool_id").to_string();
             let goal = text(doc, "goal").to_string();
-            let pass_rate = text(get(doc, "measurement"), "pass_rate")
-                .parse::<f64>()
-                .unwrap_or(1.0);
+            let pass_rate = match get(get(doc, "measurement"), "pass_rate") {
+                Num(n) | Str(n) => n.parse::<f64>().unwrap_or(1.0),
+                _ => 1.0,
+            };
             let name = format!("plane-b-{}", text(doc, "device_class"));
             let instructions = format!(
                 "Use device_tool {tool_id} with command {} value {} then get_state readback.",
                 text(doc, "command"),
                 text(doc, "command_value")
             );
+            let existing_status = match get(st, "skills") {
+                Arr(rows) => rows
+                    .iter()
+                    .find(|row| text(row, "name").eq_ignore_ascii_case(&name))
+                    .map(|row| text(row, "playbook_status").to_string())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            if existing_status == "lkg" {
+                put_field(doc, "playbook_name", s(&name));
+                if let Some(skill) = match get(st, "skills") {
+                    Arr(rows) => rows
+                        .iter()
+                        .find(|row| text(row, "name").eq_ignore_ascii_case(&name))
+                        .cloned(),
+                    _ => None,
+                } {
+                    put_field(doc, "playbook", skill);
+                }
+                put_field(doc, "playbook_status", s("lkg"));
+                transition(doc, LoopState::GoalVerified, "existing lkg playbook retained");
+                return Ok(());
+            }
             let skill = promote_skill(
                 st,
                 &name,
@@ -825,9 +1410,19 @@ fn advance_once(
                 &tool_id,
                 pass_rate,
             )?;
-            mark_skill_lkg(st, &name, pass_rate);
+            // Newly consolidated playbooks stay candidate; automatic promote/revert
+            // happens via auto_track_playbook_outcome after live MeasureOutcome passes.
+            let passes = field_usize(&skill, "live_pass_count").max(1);
+            if let Some(updated) = skill_by_name_mut(st, &name) {
+                put_field(updated, "live_pass_count", Num(passes.to_string()));
+                put_field(updated, "playbook_status", s("candidate"));
+            }
+            let skill = skill_by_name_mut(st, &name)
+                .map(|row| row.clone())
+                .unwrap_or(skill);
             put_field(doc, "playbook", skill);
             put_field(doc, "playbook_name", s(&name));
+            put_field(doc, "playbook_status", s("candidate"));
             let _ = append_ledger(
                 data_root,
                 "consolidate_playbook",
@@ -836,15 +1431,29 @@ fn advance_once(
                     ("name", s(&name)),
                     ("device_tool_id", s(&tool_id)),
                     ("pass_rate", Num(format!("{pass_rate}"))),
-                    ("status", s("lkg")),
+                    ("status", s("candidate")),
+                    ("live_pass_count", Num(passes.to_string())),
                 ]),
             )?;
+            if passes >= CANDIDATE_PROMOTE_PASSES {
+                mark_skill_lkg(st, &name, pass_rate);
+                put_field(doc, "playbook_status", s("lkg"));
+                let _ = append_ledger(
+                    data_root,
+                    "playbook_promoted",
+                    1,
+                    &obj(vec![
+                        ("name", s(&name)),
+                        ("pass_rate", Num(format!("{pass_rate}"))),
+                        ("live_pass_count", Num(passes.to_string())),
+                        ("automatic", Bool(true)),
+                    ]),
+                )?;
+            }
             transition(doc, LoopState::GoalVerified, "playbook consolidated");
         }
         LoopState::RetryWithNextStrategy => {
-            let idx = text(doc, "strategy_index")
-                .parse::<usize>()
-                .unwrap_or(0);
+            let idx = field_usize(doc, "strategy_index");
             let strategies = ["local_tools", "rea_workshop", "alternate_discovery"];
             if idx + 1 >= strategies.len() {
                 put_field(
@@ -1246,16 +1855,21 @@ mod tests {
                     break;
                 }
             }
-            let path = root.join("output").join("checks").join(format!(
+            let path = root.join("bloat").join("checks").join(format!(
                 "g4_test_{}_{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
+            let shown = path.display().to_string();
             assert!(
-                !path.display().to_string().contains("/tmp"),
+                !shown.contains("/tmp"),
                 "g4 scratch must not use /tmp"
+            );
+            assert!(
+                shown.contains("/bloat/"),
+                "g4 scratch must live under bloat/"
             );
             Self { path }
         }
@@ -1532,6 +2146,7 @@ fn main() {{
                                                     ("isError", Bool(false)),
                                                 ]),
                                                 "workshop_status" | "emit_tool_spec" => obj(vec![
+                                                    ("status", s("completed")),
                                                     ("artifact", artifact.clone()),
                                                     (
                                                         "content",
@@ -1694,7 +2309,7 @@ fn main() {{
         let skills = arr(get(&st, "skills"));
         assert!(!skills.is_empty());
         assert_eq!(text(&skills[0], "device_tool_id"), "g4_loopback_power");
-        assert_eq!(text(&skills[0], "playbook_status"), "lkg");
+        assert_eq!(text(&skills[0], "playbook_status"), "candidate");
 
         let regress = apply_playbook_revision(
             &mut st,
@@ -1750,5 +2365,929 @@ fn main() {{
             previous = text(entry, "revision").to_string();
             assert_eq!(previous.len(), 64);
         }
+    }
+
+    struct MockReaBlueprint {
+        port: u16,
+        stop: Arc<Mutex<bool>>,
+        join: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockReaBlueprint {
+        fn spawn(device_port: u16) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("rea bp bind");
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(Mutex::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let join = thread::spawn(move || {
+                let tool_rs = emitted_tool_rs(device_port);
+                let sha = crate::self_build::sha256(tool_rs.as_bytes());
+                let artifact = obj(vec![
+                    ("tool_id", s("g4_loopback_power")),
+                    ("name", s("g4_loopback_power")),
+                    ("tool_rs", s(&tool_rs)),
+                    ("sha256", s(&sha)),
+                    ("blueprint_id", s("g4-existing-bp")),
+                    (
+                        "blueprint",
+                        obj(vec![
+                            ("id", s("g4-existing-bp")),
+                            ("device_class", s("g4_loopback_switch")),
+                            ("protocol", s("http")),
+                        ]),
+                    ),
+                    (
+                        "usage_recipe",
+                        s("# g4 existing blueprint\n\nInvoke with host/port/command.\n"),
+                    ),
+                    ("target_triple", s("")),
+                ]);
+                let blueprints = obj(vec![
+                    (
+                        "blueprints",
+                        Arr(vec![obj(vec![
+                            ("id", s("g4-existing-bp")),
+                            ("blueprint_id", s("g4-existing-bp")),
+                            ("session_id", s("g4-ws-existing")),
+                            ("device_class", s("g4_loopback_switch")),
+                        ])]),
+                    ),
+                ]);
+                let _ = listener.set_nonblocking(true);
+                loop {
+                    if *stop_flag.lock().unwrap() {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if let Some(end) =
+                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            let headers = String::from_utf8_lossy(&buf[..end]);
+                                            let mut content_length = 0usize;
+                                            for line in headers.lines().skip(1) {
+                                                if let Some((k, v)) = line.split_once(':') {
+                                                    if k.eq_ignore_ascii_case("content-length") {
+                                                        content_length =
+                                                            v.trim().parse().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                            let body_start = end + 4;
+                                            while buf.len() < body_start + content_length {
+                                                match stream.read(&mut tmp) {
+                                                    Ok(0) => break,
+                                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                            let body = String::from_utf8_lossy(
+                                                &buf[body_start..body_start + content_length],
+                                            )
+                                            .to_string();
+                                            let parsed = parse(&body).unwrap_or(Null);
+                                            let id = get(&parsed, "id").clone();
+                                            let name = text(get(&parsed, "params"), "name");
+                                            let tool_result = match name {
+                                                "workshop_list_blueprints" => obj(vec![
+                                                    ("blueprints", get(&blueprints, "blueprints").clone()),
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            ("text", s(&blueprints.string())),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                                "workshop_start" | "workshop_resume" => obj(vec![
+                                                    ("session_id", s("g4-ws-existing")),
+                                                    ("status", s("completed")),
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            (
+                                                                "text",
+                                                                s("{\"session_id\":\"g4-ws-existing\",\"status\":\"completed\"}"),
+                                                            ),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                                "workshop_status" | "emit_tool_spec" => obj(vec![
+                                                    ("status", s("completed")),
+                                                    ("session_id", s("g4-ws-existing")),
+                                                    ("artifact", artifact.clone()),
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            ("text", s(&artifact.string())),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                                _ => obj(vec![
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            ("text", s("{}")),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                            };
+                                            let response = obj(vec![
+                                                ("jsonrpc", s("2.0")),
+                                                ("id", id),
+                                                ("result", tool_result),
+                                            ])
+                                            .string();
+                                            let header = format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                                response.len(),
+                                                response
+                                            );
+                                            let _ = stream.write_all(header.as_bytes());
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                stop,
+                join: Some(join),
+            }
+        }
+    }
+
+    impl Drop for MockReaBlueprint {
+        fn drop(&mut self) {
+            *self.stop.lock().unwrap() = true;
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    struct MockReaStall {
+        port: u16,
+        stop: Arc<Mutex<bool>>,
+        join: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockReaStall {
+        fn spawn() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("rea stall bind");
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(Mutex::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let join = thread::spawn(move || {
+                let blueprints = obj(vec![(
+                    "blueprints",
+                    Arr(vec![obj(vec![
+                        ("id", s("g4-stall-bp")),
+                        ("blueprint_id", s("g4-stall-bp")),
+                        ("device_class", s("g4_stall_device")),
+                    ])]),
+                )]);
+                let _ = listener.set_nonblocking(true);
+                loop {
+                    if *stop_flag.lock().unwrap() {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if let Some(end) =
+                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            let headers = String::from_utf8_lossy(&buf[..end]);
+                                            let mut content_length = 0usize;
+                                            for line in headers.lines().skip(1) {
+                                                if let Some((k, v)) = line.split_once(':') {
+                                                    if k.eq_ignore_ascii_case("content-length") {
+                                                        content_length =
+                                                            v.trim().parse().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                            let body_start = end + 4;
+                                            while buf.len() < body_start + content_length {
+                                                match stream.read(&mut tmp) {
+                                                    Ok(0) => break,
+                                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                            let body = String::from_utf8_lossy(
+                                                &buf[body_start..body_start + content_length],
+                                            )
+                                            .to_string();
+                                            let parsed = parse(&body).unwrap_or(Null);
+                                            let id = get(&parsed, "id").clone();
+                                            let name = text(get(&parsed, "params"), "name");
+                                            let tool_result = match name {
+                                                "workshop_list_blueprints" => obj(vec![
+                                                    (
+                                                        "blueprints",
+                                                        get(&blueprints, "blueprints").clone(),
+                                                    ),
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            ("text", s(&blueprints.string())),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                                "workshop_start" | "workshop_resume" => obj(vec![
+                                                    ("session_id", s("g4-ws-stall")),
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            ("text", s("{\"session_id\":\"g4-ws-stall\"}")),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                                "workshop_status" | "emit_tool_spec" => obj(vec![
+                                                    ("status", s("completed")),
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            (
+                                                                "text",
+                                                                s("{\"status\":\"completed\",\"artifact\":{}}"),
+                                                            ),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                                _ => obj(vec![
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            ("text", s("{}")),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                            };
+                                            let response = obj(vec![
+                                                ("jsonrpc", s("2.0")),
+                                                ("id", id),
+                                                ("result", tool_result),
+                                            ])
+                                            .string();
+                                            let header = format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                                response.len(),
+                                                response
+                                            );
+                                            let _ = stream.write_all(header.as_bytes());
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                stop,
+                join: Some(join),
+            }
+        }
+    }
+
+    impl Drop for MockReaStall {
+        fn drop(&mut self) {
+            *self.stop.lock().unwrap() = true;
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    struct MockReaPoll {
+        port: u16,
+        stop: Arc<Mutex<bool>>,
+        join: Option<thread::JoinHandle<()>>,
+        resume_ids: Arc<Mutex<Vec<String>>>,
+        status_polls: Arc<Mutex<usize>>,
+    }
+
+    impl MockReaPoll {
+        fn spawn(device_port: u16) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("rea poll bind");
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(Mutex::new(false));
+            let resume_ids = Arc::new(Mutex::new(Vec::new()));
+            let status_polls = Arc::new(Mutex::new(0usize));
+            let stop_flag = Arc::clone(&stop);
+            let resume_log = Arc::clone(&resume_ids);
+            let poll_count = Arc::clone(&status_polls);
+            let join = thread::spawn(move || {
+                let tool_rs = emitted_tool_rs(device_port);
+                let sha = crate::self_build::sha256(tool_rs.as_bytes());
+                let artifact = obj(vec![
+                    ("tool_id", s("g4_loopback_power")),
+                    ("name", s("g4_loopback_power")),
+                    ("tool_rs", s(&tool_rs)),
+                    ("sha256", s(&sha)),
+                    ("blueprint_id", s("g4-poll-bp")),
+                    (
+                        "blueprint",
+                        obj(vec![
+                            ("id", s("g4-poll-bp")),
+                            ("device_class", s("g4_loopback_switch")),
+                            ("protocol", s("http")),
+                        ]),
+                    ),
+                    (
+                        "usage_recipe",
+                        s("# g4 poll session\n\nInvoke with host/port/command.\n"),
+                    ),
+                    ("target_triple", s("")),
+                ]);
+                let _ = listener.set_nonblocking(true);
+                loop {
+                    if *stop_flag.lock().unwrap() {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if let Some(end) =
+                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            let headers = String::from_utf8_lossy(&buf[..end]);
+                                            let mut content_length = 0usize;
+                                            for line in headers.lines().skip(1) {
+                                                if let Some((k, v)) = line.split_once(':') {
+                                                    if k.eq_ignore_ascii_case("content-length") {
+                                                        content_length =
+                                                            v.trim().parse().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                            let body_start = end + 4;
+                                            while buf.len() < body_start + content_length {
+                                                match stream.read(&mut tmp) {
+                                                    Ok(0) => break,
+                                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                            let body = String::from_utf8_lossy(
+                                                &buf[body_start..body_start + content_length],
+                                            )
+                                            .to_string();
+                                            let parsed = parse(&body).unwrap_or(Null);
+                                            let id = get(&parsed, "id").clone();
+                                            let params = get(&parsed, "params");
+                                            let name = text(params, "name");
+                                            let args = get(params, "arguments");
+                                            let tool_result = match name {
+                                                "workshop_list_blueprints" => obj(vec![
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            ("text", s("{\"blueprints\":[]}")),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                                "workshop_start" | "workshop_resume" => {
+                                                    let sid = text(args, "session_id").to_string();
+                                                    if name == "workshop_resume" {
+                                                        resume_log.lock().unwrap().push(sid.clone());
+                                                    }
+                                                    let session = if sid.is_empty() {
+                                                        "g4-ws-persisted".to_string()
+                                                    } else {
+                                                        sid
+                                                    };
+                                                    obj(vec![
+                                                        ("session_id", s(&session)),
+                                                        (
+                                                            "content",
+                                                            Arr(vec![obj(vec![
+                                                                ("type", s("text")),
+                                                                (
+                                                                    "text",
+                                                                    s(&format!(
+                                                                        "{{\"session_id\":\"{session}\"}}"
+                                                                    )),
+                                                                ),
+                                                            ])]),
+                                                        ),
+                                                        ("isError", Bool(false)),
+                                                    ])
+                                                }
+                                                "workshop_status" => {
+                                                    let n = {
+                                                        let mut c = poll_count.lock().unwrap();
+                                                        *c = c.saturating_add(1);
+                                                        *c
+                                                    };
+                                                    if n < 3 {
+                                                        obj(vec![
+                                                            ("status", s("in_progress")),
+                                                            ("session_id", s("g4-ws-persisted")),
+                                                            (
+                                                                "content",
+                                                                Arr(vec![obj(vec![
+                                                                    ("type", s("text")),
+                                                                    (
+                                                                        "text",
+                                                                        s("{\"status\":\"in_progress\"}"),
+                                                                    ),
+                                                                ])]),
+                                                            ),
+                                                            ("isError", Bool(false)),
+                                                        ])
+                                                    } else {
+                                                        obj(vec![
+                                                            ("status", s("completed")),
+                                                            ("session_id", s("g4-ws-persisted")),
+                                                            ("artifact", artifact.clone()),
+                                                            (
+                                                                "content",
+                                                                Arr(vec![obj(vec![
+                                                                    ("type", s("text")),
+                                                                    ("text", s(&artifact.string())),
+                                                                ])]),
+                                                            ),
+                                                            ("isError", Bool(false)),
+                                                        ])
+                                                    }
+                                                }
+                                                "emit_tool_spec" => obj(vec![
+                                                    ("status", s("completed")),
+                                                    ("artifact", artifact.clone()),
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            ("text", s(&artifact.string())),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                                _ => obj(vec![
+                                                    (
+                                                        "content",
+                                                        Arr(vec![obj(vec![
+                                                            ("type", s("text")),
+                                                            ("text", s("{}")),
+                                                        ])]),
+                                                    ),
+                                                    ("isError", Bool(false)),
+                                                ]),
+                                            };
+                                            let response = obj(vec![
+                                                ("jsonrpc", s("2.0")),
+                                                ("id", id),
+                                                ("result", tool_result),
+                                            ])
+                                            .string();
+                                            let header = format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                                response.len(),
+                                                response
+                                            );
+                                            let _ = stream.write_all(header.as_bytes());
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                stop,
+                join: Some(join),
+                resume_ids,
+                status_polls,
+            }
+        }
+    }
+
+    impl Drop for MockReaPoll {
+        fn drop(&mut self) {
+            *self.stop.lock().unwrap() = true;
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    #[test]
+    fn existing_blueprint_without_tool_id_is_harvested_before_execute() {
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let device = MockDevice::spawn();
+        let rea = MockReaBlueprint::spawn(device.port);
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+            ("skills", Arr(vec![])),
+        ]);
+        let rendered = execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("run_goal")),
+                ("goal", s("Use existing blueprint for g4 loopback switch")),
+                ("device_class", s("g4_loopback_switch")),
+                ("protocol_hint", s("http")),
+                ("host", s("127.0.0.1")),
+                ("port", s(&device.port.to_string())),
+                ("command", s("set_power")),
+                ("command_value", s("on")),
+                ("workshop_host", s("127.0.0.1")),
+                ("workshop_port", s(&rea.port.to_string())),
+                ("data_root", s(&data_root.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect("run_goal with existing blueprint");
+        let result = parse(&rendered).unwrap();
+        assert_eq!(text(&result, "state"), "GoalVerified");
+        assert_eq!(text(&result, "tool_id"), "g4_loopback_power");
+        assert!(!text(&result, "tool_id").is_empty());
+    }
+
+    #[test]
+    fn empty_tool_id_escalation_stalls_instead_of_looping_forever() {
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let rea = MockReaStall::spawn();
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+            ("skills", Arr(vec![])),
+        ]);
+        let started = Instant::now();
+        let rendered = execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("run_goal")),
+                ("goal", s("Should stall cleanly without a tool_id")),
+                ("device_class", s("g4_stall_device")),
+                ("protocol_hint", s("http")),
+                ("host", s("127.0.0.1")),
+                ("port", s("9")),
+                ("workshop_host", s("127.0.0.1")),
+                ("workshop_port", s(&rea.port.to_string())),
+                ("data_root", s(&data_root.to_string_lossy())),
+                ("user_ceiling", s("32")),
+            ]),
+            false,
+        )
+        .expect("run_goal must terminate");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "empty tool_id path must not hang"
+        );
+        let result = parse(&rendered).unwrap();
+        assert_eq!(text(&result, "state"), "ProvenImpossible");
+        assert!(text(&result, "tool_id").is_empty());
+        let rounds = field_usize(&result, "rounds");
+        assert!(
+            rounds < 32,
+            "must stall out before burning the full ceiling; rounds={rounds}"
+        );
+    }
+
+    #[test]
+    fn get_state_failure_does_not_fall_back_to_last_invoke() {
+        let measured = failed_measurement("on", "get_state failed");
+        assert_eq!(get(&measured, "post_condition_passed"), &Bool(false));
+        let last_invoke = obj(vec![
+            ("exit_code", Num("0".into())),
+            ("result", obj(vec![("power", s("on"))])),
+            ("stdout", s("{\"power\":\"on\"}")),
+        ]);
+        // Even with a passing last_invoke, MeasureOutcome must use failed get_state.
+        assert_ne!(
+            get(&measure_from_invoke(&last_invoke, "on", None), "post_condition_passed"),
+            get(&measured, "post_condition_passed")
+        );
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let mut doc = obj(vec![
+            ("goal_id", s("goal-measure-fail")),
+            ("goal", s("measure")),
+            ("device_class", s("missing")),
+            ("protocol_hint", s("http")),
+            ("device_host", s("127.0.0.1")),
+            ("device_port", s("1")),
+            ("command", s("set_power")),
+            ("command_value", s("on")),
+            ("tool_id", s("definitely-missing-tool")),
+            ("state", s(LoopState::MeasureOutcome.as_str())),
+            ("stall_rounds", Num("0".into())),
+            ("history", Arr(vec![])),
+            (
+                "last_invoke",
+                obj(vec![
+                    ("exit_code", Num("0".into())),
+                    ("result", obj(vec![("power", s("on"))])),
+                    ("stdout", s("{\"power\":\"on\"}")),
+                ]),
+            ),
+            ("pre_state", obj(vec![("power", s("off"))])),
+        ]);
+        persist_state(&data_root, "goal-measure-fail", &doc).unwrap();
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("skills", Arr(vec![])),
+        ]);
+        let transport = LoopbackHttpTransport::new("127.0.0.1", 1);
+        advance_once(&mut st, &data_root, &mut doc, &transport).unwrap();
+        assert_eq!(
+            get(get(&doc, "measurement"), "post_condition_passed"),
+            &Bool(false)
+        );
+        assert_ne!(text(&doc, "state"), "ConsolidatePlaybook");
+        assert_ne!(text(&doc, "state"), "GoalVerified");
+    }
+
+    #[test]
+    fn unrelated_state_key_mutation_sets_unexpected_side_effects() {
+        let pre = obj(vec![
+            ("power", s("off")),
+            ("brightness", s("10")),
+            ("ok", Bool(true)),
+        ]);
+        let post = obj(vec![
+            ("power", s("on")),
+            ("brightness", s("99")),
+            ("ok", Bool(true)),
+        ]);
+        assert!(unexpected_side_effects(&pre, &post));
+        let post_related_only = obj(vec![
+            ("power", s("on")),
+            ("brightness", s("10")),
+            ("ok", Bool(true)),
+        ]);
+        assert!(!unexpected_side_effects(&pre, &post_related_only));
+        let invoke = obj(vec![
+            ("exit_code", Num("0".into())),
+            ("result", post),
+            ("stdout", s("{\"power\":\"on\",\"brightness\":\"99\"}")),
+        ]);
+        let measured = measure_from_invoke(&invoke, "on", Some(&pre));
+        assert_eq!(get(&measured, "post_condition_passed"), &Bool(true));
+        assert_eq!(get(&measured, "unexpected_side_effects"), &Bool(true));
+    }
+
+    #[test]
+    fn candidate_playbook_auto_promotes_after_confirmed_live_passes() {
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let device = MockDevice::spawn();
+        let rea = MockRea::spawn(device.port);
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+            ("skills", Arr(vec![])),
+        ]);
+        let args = obj(vec![
+            ("action", s("run_goal")),
+            ("goal", s("First live verification for candidate playbook")),
+            ("device_class", s("g4_loopback_switch")),
+            ("protocol_hint", s("http")),
+            ("host", s("127.0.0.1")),
+            ("port", s(&device.port.to_string())),
+            ("command", s("set_power")),
+            ("command_value", s("on")),
+            ("workshop_host", s("127.0.0.1")),
+            ("workshop_port", s(&rea.port.to_string())),
+            ("data_root", s(&data_root.to_string_lossy())),
+        ]);
+        let first = parse(&execute(&mut st, &args, false).unwrap()).unwrap();
+        assert_eq!(text(&first, "state"), "GoalVerified");
+        let skills = arr(get(&st, "skills"));
+        assert_eq!(text(&skills[0], "playbook_status"), "candidate");
+        assert_eq!(field_usize(&skills[0], "live_pass_count"), 1);
+
+        let second = parse(&execute(&mut st, &args, false).unwrap()).unwrap();
+        assert_eq!(text(&second, "state"), "GoalVerified");
+        let skills = arr(get(&st, "skills"));
+        assert_eq!(text(&skills[0], "playbook_status"), "lkg");
+        let passes = field_usize(&skills[0], "live_pass_count");
+        assert!(passes >= CANDIDATE_PROMOTE_PASSES);
+        let ledger = read_ledger(&data_root).unwrap();
+        assert!(arr(get(&ledger, "entries")).iter().any(|e| {
+            text(e, "kind") == "playbook_promoted"
+                && get(get(e, "detail"), "automatic") == &Bool(true)
+        }));
+    }
+
+    #[test]
+    fn candidate_playbook_auto_reverts_to_prior_lkg_on_live_failure() {
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("skills", Arr(vec![obj(vec![
+                ("name", s("plane-b-g4_revert")),
+                ("when", s("When controlling g4_revert")),
+                ("instructions", s("candidate instructions that regress")),
+                ("lkg_instructions", s("stable lkg instructions")),
+                ("playbook_status", s("candidate")),
+                ("has_prior_lkg", Bool(true)),
+                ("lkg_pass_rate", Num("1".into())),
+                ("measured_pass_rate", Num("0.5".into())),
+                ("live_pass_count", Num("1".into())),
+                ("device_tool_id", s("missing")),
+                ("revision", Num("2".into())),
+                ("evidence", s("prior")),
+            ])])),
+        ]);
+        let mut doc = obj(vec![
+            ("goal_id", s("goal-auto-revert")),
+            ("goal", s("revert")),
+            ("device_class", s("g4_revert")),
+            ("playbook_name", s("plane-b-g4_revert")),
+            ("tool_id", s("")),
+            ("state", s(LoopState::MeasureOutcome.as_str())),
+            ("command_value", s("on")),
+            ("device_host", s("127.0.0.1")),
+            ("device_port", s("1")),
+            ("stall_rounds", Num("0".into())),
+            ("history", Arr(vec![])),
+            ("pre_state", obj(vec![("power", s("off"))])),
+        ]);
+        persist_state(&data_root, "goal-auto-revert", &doc).unwrap();
+        let transport = LoopbackHttpTransport::new("127.0.0.1", 1);
+        advance_once(&mut st, &data_root, &mut doc, &transport).unwrap();
+        let skills = arr(get(&st, "skills"));
+        assert_eq!(text(&skills[0], "playbook_status"), "lkg");
+        assert_eq!(text(&skills[0], "instructions"), "stable lkg instructions");
+        let ledger = read_ledger(&data_root).unwrap();
+        assert!(arr(get(&ledger, "entries")).iter().any(|e| {
+            text(e, "kind") == "regression_revert"
+                && get(get(e, "detail"), "automatic") == &Bool(true)
+        }));
+    }
+
+    #[test]
+    fn runtime_ledger_recovers_torn_tail_before_append() {
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(loop_root(&data_root)).unwrap();
+        let first = append_ledger(
+            &data_root,
+            "seed",
+            1,
+            &obj(vec![("n", Num("1".into()))]),
+        )
+        .unwrap();
+        let path = ledger_path(&data_root);
+        let mut raw = std::fs::read(&path).unwrap();
+        assert!(raw.ends_with(b"\n"));
+        raw.extend_from_slice(br#"{"schema":"1","kind":"torn","partial":"#);
+        assert!(!raw.ends_with(b"\n"));
+        std::fs::write(&path, &raw).unwrap();
+        let second = append_ledger(
+            &data_root,
+            "after_recovery",
+            1,
+            &obj(vec![("n", Num("2".into()))]),
+        )
+        .unwrap();
+        let ledger = read_ledger(&data_root).unwrap();
+        let entries = arr(get(&ledger, "entries"));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(text(&entries[0], "revision"), text(&first, "revision"));
+        assert_eq!(text(&entries[1], "revision"), text(&second, "revision"));
+        assert_eq!(text(&entries[1], "kind"), "after_recovery");
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains("partial"));
+        assert!(file.ends_with('\n'));
+        for line in file.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            parse(line).expect("every ledger line must parse");
+        }
+    }
+
+    #[test]
+    fn crash_resume_passes_persisted_session_and_polls_until_completed() {
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let device = MockDevice::spawn();
+        let rea = MockReaPoll::spawn(device.port);
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+            ("skills", Arr(vec![])),
+        ]);
+        let mut doc = seed_goal_doc(
+            &obj(vec![
+                ("goal", s("Resume persisted REA workshop session")),
+                ("device_class", s("g4_loopback_switch")),
+                ("protocol_hint", s("http")),
+                ("host", s("127.0.0.1")),
+                ("port", s(&device.port.to_string())),
+                ("command", s("set_power")),
+                ("command_value", s("on")),
+                ("workshop_host", s("127.0.0.1")),
+                ("workshop_port", s(&rea.port.to_string())),
+            ]),
+            "goal-crash-resume",
+        );
+        put_field(&mut doc, "rea_session_id", s("g4-ws-persisted"));
+        put_field(&mut doc, "state", s(LoopState::EscalateToREAWorkshop.as_str()));
+        persist_state(&data_root, "goal-crash-resume", &doc).unwrap();
+        let transport = workshop_transport(
+            &obj(vec![
+                ("workshop_host", s("127.0.0.1")),
+                ("workshop_port", s(&rea.port.to_string())),
+            ]),
+            &st,
+        );
+        run_until_terminal(&mut st, &data_root, &mut doc, &transport, Some(40)).unwrap();
+        assert_eq!(text(&doc, "state"), "GoalVerified");
+        assert_eq!(text(&doc, "tool_id"), "g4_loopback_power");
+        let resumes = rea.resume_ids.lock().unwrap().clone();
+        assert!(
+            resumes.iter().any(|id| id == "g4-ws-persisted"),
+            "start_or_resume must receive the goal's persisted rea_session_id: {resumes:?}"
+        );
+        let polls = *rea.status_polls.lock().unwrap();
+        assert!(
+            polls >= 3,
+            "must poll workshop_status across in_progress before harvest, got {polls}"
+        );
     }
 }

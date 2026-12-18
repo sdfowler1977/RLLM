@@ -10,7 +10,11 @@ pub const DEFAULT_STEPS: u32 = 8;
 pub const DEFAULT_TOKENS: u32 = 4096;
 pub const MAX_STEPS: u32 = 64;
 pub const MAX_TOKENS: u32 = 100_000;
-pub const MAX_ATTEMPTS: usize = 128;
+/// Soft bound for callers that iterate with `.take(MAX_ATTEMPTS)`.
+/// Set to `usize::MAX` so unbounded mode (`budget_hard == false`) never stops
+/// on a fixed internal attempt cap — only on verdict, caller hard budget,
+/// stall detection, or cancellation.
+pub const MAX_ATTEMPTS: usize = usize::MAX;
 pub const METHOD_COST: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,7 +151,7 @@ pub fn cost(value: &str) -> u32 {
 }
 
 pub fn room_for(ledger: &Ledger, pending: u32) -> bool {
-    if ledger.terminal() || ledger.attempts.len() >= MAX_ATTEMPTS {
+    if ledger.terminal() {
         return false;
     }
     if !ledger.budget_hard {
@@ -173,7 +177,7 @@ fn exhaust(ledger: &mut Ledger) {
 pub fn note_method(ledger: &mut Ledger, attempt: Attempt) -> bool {
     let spent = cost(&attempt.value);
     if !room_for(ledger, spent) {
-        if ledger.budget_hard || ledger.attempts.len() >= MAX_ATTEMPTS {
+        if ledger.budget_hard {
             exhaust(ledger);
         }
         return false;
@@ -182,10 +186,6 @@ pub fn note_method(ledger: &mut Ledger, attempt: Attempt) -> bool {
     row.tokens = spent;
     ledger.tokens_used = ledger.tokens_used.saturating_add(spent);
     ledger.attempts.push(row);
-    if ledger.attempts.len() >= MAX_ATTEMPTS {
-        exhaust(ledger);
-        return false;
-    }
     if ledger.budget_hard && ledger.tokens_used >= ledger.tokens_budget {
         exhaust(ledger);
         return false;
@@ -202,10 +202,6 @@ pub fn finish_find(ledger: &mut Ledger, summary: Option<Attempt>) {
         ledger.attempts.push(summary);
     }
     ledger.steps_used = ledger.steps_used.saturating_add(1);
-    if ledger.attempts.len() >= MAX_ATTEMPTS {
-        exhaust(ledger);
-        return;
-    }
     if ledger.budget_hard && ledger.steps_used >= ledger.steps_budget {
         exhaust(ledger);
     }
@@ -292,5 +288,31 @@ mod tests {
         assert!(!secret_shaped("192.168.4.20"));
         assert!(accept_label("living-room-lights").is_ok());
         assert!(accept_label("password=x").is_err());
+    }
+
+    #[test]
+    fn unbounded_mode_allows_more_than_128_attempts() {
+        let mut ledger = Ledger::fresh();
+        open(&mut ledger, "Find many hosts", DEFAULT_STEPS, DEFAULT_TOKENS, false);
+        for i in 0..150 {
+            let key = format!("host|probe-{i}");
+            assert!(
+                room_for(&ledger, METHOD_COST),
+                "unbounded mode must still have room at attempt {i}"
+            );
+            assert!(
+                note_method(&mut ledger, miss(&key)),
+                "unbounded mode must accept attempt {i}"
+            );
+            finish_find(&mut ledger, None);
+            assert!(
+                ledger.verdict.is_empty(),
+                "unbounded mode must not exhaust at attempt {i}: {}",
+                ledger.verdict
+            );
+        }
+        assert_eq!(ledger.attempts.len(), 150);
+        assert!(ledger.attempts.len() > 128);
+        assert_eq!(MAX_ATTEMPTS, usize::MAX);
     }
 }
