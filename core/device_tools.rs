@@ -46,7 +46,7 @@ fn tool_dir(data_root: &Path, tool_id: &str) -> PathBuf {
     tools_root(data_root).join(tool_id)
 }
 
-fn accept_tool_id(tool_id: &str) -> Result<()> {
+pub(crate) fn accept_tool_id(tool_id: &str) -> Result<()> {
     if tool_id.is_empty() || tool_id.len() > 128 {
         return Err("tool_id must be 1 to 128 characters".into());
     }
@@ -310,6 +310,14 @@ fn blueprint_text(args: &Json) -> Result<String> {
         Null => Err("blueprint is required".into()),
         _ => Err("blueprint must be a JSON object or string".into()),
     }
+}
+
+/// Install a device tool into `data_root` using the same SHA-256, R-rules,
+/// compile-or-prebuilt, and `--describe` verification as the `device_tool`
+/// install action. Peer sync reuses this path so activation is never a
+/// side-channel around the G2 checks.
+pub(crate) fn install_for_root(data_root: &Path, args: &Json) -> Result<Json> {
+    install(data_root, args)
 }
 
 fn install(data_root: &Path, args: &Json) -> Result<Json> {

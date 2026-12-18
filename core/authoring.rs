@@ -379,6 +379,7 @@ fn sync_skill(st: &mut Json, path: &str, body: &str, when: &str) -> Result<()> {
 fn commit(st: &mut Json, book: &model::Book, sync: Option<(&str, &str, &str)>) -> Result<()> {
     let mut next = st.clone();
     put(&mut next, KEY, book_json(book));
+    let mirror_skills = sync.is_some();
     if let Some((path, body, when)) = sync {
         sync_skill(&mut next, path, body, when)?;
     }
@@ -386,6 +387,10 @@ fn commit(st: &mut Json, book: &model::Book, sync: Option<(&str, &str, &str)>) -
         return Err("This authoring change does not fit the current saved state; the previous book is retained.".into());
     }
     *st = next;
+    if mirror_skills {
+        // Merge into the peer-syncable store so authoring-created skills export.
+        super::skill_library::mirror_custom_skills(st)?;
+    }
     Ok(())
 }
 
