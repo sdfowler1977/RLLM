@@ -124,7 +124,7 @@ fn host_target_triple() -> String {
 }
 
 /// Host triple without requiring rustc. Uses compile-time `cfg` / `std::env::consts`.
-fn current_host_triple() -> String {
+pub(crate) fn current_host_triple() -> String {
     let arch = std::env::consts::ARCH;
     let os = std::env::consts::OS;
     if cfg!(target_os = "android") {
@@ -233,30 +233,66 @@ fn verify_prebuilt_target_binary(bytes: &[u8], target_triple: &str) -> Result<()
     Ok(())
 }
 
-fn synthetic_describe_for_prebuilt(tool_id: &str, blueprint: &str) -> Json {
-    let blueprint_id = match parse(blueprint) {
-        Ok(doc) => {
-            let id = text(&doc, "id");
-            if id.is_empty() {
-                tool_id.to_string()
-            } else {
-                id.to_string()
+fn slot_names_from_json(value: &Json) -> Result<Vec<Json>> {
+    match get(value, "required_secret_slots") {
+        Arr(rows) => {
+            let mut out = Vec::new();
+            for row in rows {
+                let name = row.text().unwrap_or("");
+                if name.is_empty() {
+                    return Err("required_secret_slots entries must be strings".into());
+                }
+                crate::application::sealed_slot::accept_slot_name(name)?;
+                out.push(s(name));
             }
+            Ok(out)
         }
-        Err(_) => tool_id.to_string(),
+        Null => Ok(Vec::new()),
+        _ => Err("required_secret_slots must be an array of strings".into()),
+    }
+}
+
+fn synthetic_describe_for_prebuilt(tool_id: &str, blueprint: &str, args: &Json) -> Result<Json> {
+    let blueprint_doc = parse(blueprint).unwrap_or(Null);
+    let blueprint_id = {
+        let id = text(&blueprint_doc, "id");
+        if id.is_empty() {
+            tool_id.to_string()
+        } else {
+            id.to_string()
+        }
     };
-    obj(vec![
+    // Prefer install-request slots; fall back to blueprint JSON.
+    let slots = if get(args, "required_secret_slots") != &Null {
+        slot_names_from_json(args)?
+    } else if get(&blueprint_doc, "required_secret_slots") != &Null {
+        slot_names_from_json(&blueprint_doc)?
+    } else {
+        Vec::new()
+    };
+    let commands = if get(args, "commands") != &Null {
+        get(args, "commands").clone()
+    } else if get(&blueprint_doc, "commands") != &Null {
+        get(&blueprint_doc, "commands").clone()
+    } else {
+        Null
+    };
+    let mut fields = vec![
         ("name", s(tool_id)),
         (
             "description",
             s("prebuilt device tool (foreign target; --describe not executed on host)"),
         ),
         ("inputSchema", obj(vec![("type", s("object"))])),
-        ("required_secret_slots", Arr(vec![])),
+        ("required_secret_slots", Arr(slots)),
         ("protocol_class", s("prebuilt")),
         ("blueprint_id", s(&blueprint_id)),
         ("revision", s("prebuilt")),
-    ])
+    ];
+    if commands != Null {
+        fields.push(("commands", commands));
+    }
+    Ok(obj(fields))
 }
 
 fn read_prebuilt_bytes(prebuilt_path: &str, prebuilt_b64: &str) -> Result<Vec<u8>> {
@@ -576,7 +612,13 @@ fn install(data_root: &Path, args: &Json) -> Result<Json> {
                 remove_scratch(&scratch);
                 return Err(error);
             }
-            synthetic_describe_for_prebuilt(&tool_id, &blueprint)
+            match synthetic_describe_for_prebuilt(&tool_id, &blueprint, args) {
+                Ok(doc) => doc,
+                Err(error) => {
+                    remove_scratch(&scratch);
+                    return Err(error);
+                }
+            }
         };
         (describe, bytes, scratch)
     } else if has_tool_rs {
@@ -756,6 +798,13 @@ fn invoke(data_root: &Path, args: &Json) -> Result<Json> {
         &std::fs::read_to_string(&manifest_path)
             .map_err(|e| format!("device tool manifest is not readable: {e}"))?,
     )?;
+    let manifest_target = text(&manifest, "target_triple");
+    let host = current_host_triple();
+    if !manifest_target.is_empty() && manifest_target != host {
+        return Err(format!(
+            "target mismatch: device tool {tool_id} was built for target_triple={manifest_target}, host={host}; refusing to execute"
+        ));
+    }
     let slot_names: Vec<String> = match get(&manifest, "required_secret_slots") {
         Arr(rows) => rows
             .iter()
@@ -1031,6 +1080,8 @@ fn allowed_keys(action: &str) -> Result<&'static [&'static str]> {
             "sha256",
             "binary_sha256",
             "target_triple",
+            "required_secret_slots",
+            "commands",
             "data_root",
         ],
         _ => return Err("Choose install, invoke, list, inspect, disable, or rollback".into()),
@@ -1606,5 +1657,181 @@ fn main() {{
         let registry = load_registry(&root);
         assert!(find_registry_row(&registry, "no_prebuilt_foreign").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invoke_refuses_foreign_target_triple_mismatch() {
+        let root = test_root();
+        let host = current_host_triple();
+        assert!(
+            host != "aarch64-linux-android",
+            "test assumes host is not aarch64-linux-android"
+        );
+        let foreign = "aarch64-linux-android";
+        let prebuilt = minimal_elf64(183);
+        let sha = crate::self_build::sha256(&prebuilt);
+        let prebuilt_b64 = crate::network::b64(&prebuilt);
+        let mut st = obj(vec![
+            ("data_root", s(&root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+        ]);
+        execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("foreign_invoke_guard")),
+                ("blueprint", obj(vec![("id", s("demo-blueprint"))])),
+                ("usage_recipe", s("# usage")),
+                ("prebuilt_b64", s(&prebuilt_b64)),
+                ("sha256", s(&sha)),
+                ("target_triple", s(foreign)),
+                ("data_root", s(&root.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect("foreign prebuilt install");
+        let err = execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("invoke")),
+                ("tool_id", s("foreign_invoke_guard")),
+                ("args", obj(vec![])),
+                ("data_root", s(&root.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect_err("invoke must refuse foreign target_triple");
+        assert!(
+            err.contains("target mismatch")
+                && err.contains("foreign_invoke_guard")
+                && err.contains(foreign)
+                && err.contains(&host),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn synthetic_prebuilt_preserves_required_secret_slots_and_commands() {
+        let root = test_root();
+        let host = current_host_triple();
+        assert!(
+            host != "aarch64-linux-android",
+            "test assumes host is not aarch64-linux-android"
+        );
+        let foreign = "aarch64-linux-android";
+        let prebuilt = minimal_elf64(183);
+        let sha = crate::self_build::sha256(&prebuilt);
+        let prebuilt_b64 = crate::network::b64(&prebuilt);
+        let mut st = obj(vec![
+            ("data_root", s(&root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+        ]);
+        execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("prebuilt_slots")),
+                (
+                    "blueprint",
+                    obj(vec![
+                        ("id", s("slot-blueprint")),
+                        (
+                            "required_secret_slots",
+                            Arr(vec![s("device_token")]),
+                        ),
+                        (
+                            "commands",
+                            Arr(vec![s("set_power"), s("get_state")]),
+                        ),
+                    ]),
+                ),
+                ("usage_recipe", s("# usage")),
+                ("prebuilt_b64", s(&prebuilt_b64)),
+                ("sha256", s(&sha)),
+                ("target_triple", s(foreign)),
+                (
+                    "required_secret_slots",
+                    Arr(vec![s("tv_auth_token")]),
+                ),
+                (
+                    "commands",
+                    Arr(vec![s("ping")]),
+                ),
+                ("data_root", s(&root.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect("install with slots from args");
+        let manifest = parse(
+            &std::fs::read_to_string(
+                root.join("device-tools")
+                    .join("prebuilt_slots")
+                    .join("lkg")
+                    .join("manifest.json"),
+            )
+            .expect("manifest"),
+        )
+        .expect("manifest json");
+        let slots = match get(&manifest, "required_secret_slots") {
+            Arr(rows) => rows
+                .iter()
+                .filter_map(|r| r.text().ok().map(str::to_string))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(slots, vec!["tv_auth_token".to_string()]);
+        // Blueprint-only slots when install args omit required_secret_slots.
+        let root2 = test_root();
+        let mut st2 = obj(vec![
+            ("data_root", s(&root2.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+        ]);
+        execute(
+            &mut st2,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("prebuilt_bp_slots")),
+                (
+                    "blueprint",
+                    obj(vec![
+                        ("id", s("bp-slots")),
+                        (
+                            "required_secret_slots",
+                            Arr(vec![s("device_token")]),
+                        ),
+                        ("commands", Arr(vec![s("set_power")])),
+                    ]),
+                ),
+                ("usage_recipe", s("# usage")),
+                ("prebuilt_b64", s(&prebuilt_b64)),
+                ("sha256", s(&sha)),
+                ("target_triple", s(foreign)),
+                ("data_root", s(&root2.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect("install with blueprint slots");
+        let manifest2 = parse(
+            &std::fs::read_to_string(
+                root2
+                    .join("device-tools")
+                    .join("prebuilt_bp_slots")
+                    .join("lkg")
+                    .join("manifest.json"),
+            )
+            .expect("manifest"),
+        )
+        .expect("manifest json");
+        let slots2 = match get(&manifest2, "required_secret_slots") {
+            Arr(rows) => rows
+                .iter()
+                .filter_map(|r| r.text().ok().map(str::to_string))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(slots2, vec!["device_token".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 }

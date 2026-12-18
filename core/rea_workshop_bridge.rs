@@ -393,12 +393,20 @@ pub fn harvest_artifact(
     }
     let target_triple = {
         let triple = text(&artifact, "target_triple");
-        if triple.is_empty() {
-            host_target_triple()
-        } else {
+        if !triple.is_empty() {
             triple.to_string()
+        } else {
+            let host = host_target_triple();
+            if !host.is_empty() {
+                host
+            } else {
+                crate::device_tools::current_host_triple()
+            }
         }
     };
+    if target_triple.is_empty() {
+        return Err("workshop artifact target_triple unresolved".into());
+    }
     let mut args = vec![
         ("action", s("install")),
         ("tool_id", s(&tool_id)),
@@ -408,12 +416,20 @@ pub fn harvest_artifact(
         ("target_triple", s(&target_triple)),
         ("data_root", s(&data_root.to_string_lossy())),
     ];
+    if tool_rs.is_empty() && prebuilt_b64.is_empty() {
+        return Err("workshop artifact needs tool_rs or prebuilt_b64".into());
+    }
+    // Forward every present artifact field: prebuilt_b64 even when tool_rs is
+    // also present (foreign-target installs take the prebuilt path).
     if !tool_rs.is_empty() {
         args.push(("tool_rs", s(&tool_rs)));
-    } else if !prebuilt_b64.is_empty() {
+    }
+    if !prebuilt_b64.is_empty() {
         args.push(("prebuilt_b64", s(&prebuilt_b64)));
-    } else {
-        return Err("workshop artifact needs tool_rs or prebuilt_b64".into());
+    }
+    let binary_sha = text(&artifact, "binary_sha256").to_string();
+    if !binary_sha.is_empty() {
+        args.push(("binary_sha256", s(&binary_sha)));
     }
     let mut st = obj(vec![
         ("data_root", s(&data_root.to_string_lossy())),
@@ -431,16 +447,19 @@ fn host_target_triple() -> String {
     let output = std::process::Command::new("rustc")
         .arg("-vV")
         .output();
-    let Ok(output) = output else {
-        return String::new();
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("host: ") {
-            return rest.trim().to_string();
+    if let Ok(output) = output {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("host: ") {
+                let triple = rest.trim();
+                if !triple.is_empty() {
+                    return triple.to_string();
+                }
+            }
         }
     }
-    String::new()
+    // Android / no-rustc hosts: compile-time cfg arch/OS, never empty.
+    crate::device_tools::current_host_triple()
 }
 
 /// Live mismatch payload extracted from a failing `device_tool` invoke.
@@ -1510,5 +1529,145 @@ fn main() {{
         assert!(scrubbed.contains("{{SLOT:tv_auth_token}}"));
         assert!(!scrubbed.contains(REDACTED) || scrubbed.contains("{{SLOT:tv_auth_token}}"));
         assert!(scrubbed.contains("Bearer {{SLOT:tv_auth_token}}"));
+    }
+
+    /// Minimal little-endian ELF64 header with the given e_machine.
+    fn minimal_elf64(e_machine: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        let em = e_machine.to_le_bytes();
+        bytes[18] = em[0];
+        bytes[19] = em[1];
+        bytes
+    }
+
+    struct ArtifactTransport {
+        artifact: Json,
+    }
+
+    impl WorkshopTransport for ArtifactTransport {
+        fn call_tool(&self, name: &str, _arguments: &Json) -> Result<Json> {
+            match name {
+                "workshop_status" => Ok(obj(vec![
+                    ("status", s("completed")),
+                    ("session_id", s("harvest-test")),
+                    ("artifact", self.artifact.clone()),
+                ])),
+                "emit_tool_spec" => Ok(obj(vec![
+                    ("status", s("completed")),
+                    ("artifact", self.artifact.clone()),
+                ])),
+                other => Err(format!("unexpected tool {other}").into()),
+            }
+        }
+    }
+
+    #[test]
+    fn harvest_forwards_prebuilt_even_when_tool_rs_present() {
+        let scratch = Scratch::new();
+        let host = crate::device_tools::current_host_triple();
+        assert!(
+            host != "aarch64-linux-android",
+            "test assumes host is not aarch64-linux-android"
+        );
+        let foreign = "aarch64-linux-android";
+        let prebuilt = minimal_elf64(183);
+        let tool_rs = "fn main() { println!(\"describe-only\"); }";
+        let sha_rs = crate::self_build::sha256(tool_rs.as_bytes());
+        let sha_bin = crate::self_build::sha256(&prebuilt);
+        let prebuilt_b64 = crate::network::b64(&prebuilt);
+        let artifact = obj(vec![
+            ("tool_id", s("harvest_both")),
+            ("name", s("harvest_both")),
+            ("tool_rs", s(tool_rs)),
+            ("prebuilt_b64", s(&prebuilt_b64)),
+            ("sha256", s(&sha_rs)),
+            ("binary_sha256", s(&sha_bin)),
+            ("target_triple", s(foreign)),
+            ("blueprint_id", s("harvest-both-bp")),
+            (
+                "blueprint",
+                obj(vec![("id", s("harvest-both-bp"))]),
+            ),
+            ("usage_recipe", s("# harvest both\n")),
+        ]);
+        let transport = ArtifactTransport { artifact };
+        let harvested = harvest_artifact(&transport, "harvest-test", &scratch.path)
+            .expect("harvest with tool_rs+prebuilt must install via prebuilt path");
+        assert_eq!(text(&harvested, "action"), "harvest_artifact");
+        assert_eq!(text(get(&harvested, "install"), "tool_id"), "harvest_both");
+        let manifest = parse(
+            &std::fs::read_to_string(
+                scratch
+                    .path
+                    .join("device-tools")
+                    .join("harvest_both")
+                    .join("lkg")
+                    .join("manifest.json"),
+            )
+            .expect("manifest"),
+        )
+        .expect("manifest json");
+        assert_eq!(text(&manifest, "target_triple"), foreign);
+        assert_eq!(text(&manifest, "sha256"), sha_rs);
+        assert_eq!(text(&manifest, "binary_sha256"), sha_bin);
+    }
+
+    #[test]
+    fn harvest_omitted_target_triple_falls_back_to_current_host_triple() {
+        let scratch = Scratch::new();
+        let host = crate::device_tools::current_host_triple();
+        assert!(!host.is_empty());
+        // Host-target install needs a runnable binary; compile a tiny tool_rs.
+        let tool_rs = r##"use std::io::{self, Read};
+fn main() {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--describe") => {
+            println!(r#"{{"name":"harvest_host","description":"host","inputSchema":{{"type":"object"}},"required_secret_slots":[],"protocol_class":"demo","blueprint_id":"host-bp","revision":"1"}}"#);
+        }
+        Some("--run") => {
+            let mut input = String::new();
+            let _ = io::stdin().read_to_string(&mut input);
+            println!(r#"{{"ok":true}}"#);
+        }
+        _ => std::process::exit(2),
+    }
+}
+"##;
+        let sha = crate::self_build::sha256(tool_rs.as_bytes());
+        let artifact = obj(vec![
+            ("tool_id", s("harvest_host")),
+            ("name", s("harvest_host")),
+            ("tool_rs", s(tool_rs)),
+            ("sha256", s(&sha)),
+            // Intentionally omit target_triple so harvest must fall back.
+            ("blueprint_id", s("host-bp")),
+            ("blueprint", obj(vec![("id", s("host-bp"))])),
+            ("usage_recipe", s("# host harvest\n")),
+        ]);
+        let transport = ArtifactTransport { artifact };
+        let harvested = harvest_artifact(&transport, "harvest-test", &scratch.path)
+            .expect("harvest without target_triple must use current_host_triple");
+        assert_eq!(text(get(&harvested, "install"), "tool_id"), "harvest_host");
+        let manifest = parse(
+            &std::fs::read_to_string(
+                scratch
+                    .path
+                    .join("device-tools")
+                    .join("harvest_host")
+                    .join("lkg")
+                    .join("manifest.json"),
+            )
+            .expect("manifest"),
+        )
+        .expect("manifest json");
+        assert_eq!(
+            text(&manifest, "target_triple"),
+            crate::device_tools::current_host_triple()
+        );
     }
 }

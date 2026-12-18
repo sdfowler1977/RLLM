@@ -26,7 +26,6 @@ const STALL_LIMIT: usize = 3;
 const CANDIDATE_PROMOTE_PASSES: usize = 2;
 const WORKSHOP_POLL_INITIAL_MS: u64 = 5;
 const WORKSHOP_POLL_MAX_MS: u64 = 50;
-const WORKSHOP_POLL_MAX_ROUNDS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoopState {
@@ -844,13 +843,14 @@ fn workshop_status_terminal(status: &Json) -> bool {
             | "error"
             | "cancelled"
             | "canceled"
+            | "proven_impossible"
     )
 }
 
 fn workshop_status_failed(status: &Json) -> bool {
     matches!(
         workshop_status_label(status).as_str(),
-        "failed" | "error" | "cancelled" | "canceled"
+        "failed" | "error" | "cancelled" | "canceled" | "proven_impossible"
     )
 }
 
@@ -873,13 +873,13 @@ fn wait_for_workshop_ready(
     session_id: &str,
 ) -> Result<Json> {
     let mut delay = Duration::from_millis(WORKSHOP_POLL_INITIAL_MS);
-    let mut last = Null;
-    for _ in 0..WORKSHOP_POLL_MAX_ROUNDS {
+    // No fixed round cap: poll until terminal, harvestable legacy artifact, or
+    // transport hard error (`?`). Backoff stays bounded so tests remain fast.
+    loop {
         let status = transport.call_tool(
             "workshop_status",
             &obj(vec![("session_id", s(session_id))]),
         )?;
-        last = status.clone();
         if workshop_status_in_progress(&status) {
             std::thread::sleep(delay);
             let next = (delay.as_millis() as u64)
@@ -908,11 +908,6 @@ fn wait_for_workshop_ready(
             .max(WORKSHOP_POLL_INITIAL_MS);
         delay = Duration::from_millis(next.min(WORKSHOP_POLL_MAX_MS));
     }
-    Err(format!(
-        "workshop session {session_id} did not reach a terminal state; last={}",
-        last.string()
-    )
-    .into())
 }
 
 fn goal_session_opt(doc: &Json) -> Option<String> {
@@ -990,10 +985,10 @@ fn ensure_tool_id_from_blueprint(
                 session_from_bp.clone()
             };
             put_field(doc, "rea_session_id", s(&session_id));
-            let _ = wait_for_workshop_ready(transport, &session_id).or_else(|_| {
-                // Artifact may already be embedded on the blueprint; still try harvest.
-                Ok::<Json, String>(Null)
-            });
+            // Artifact is already embedded on the blueprint: harvest without
+            // waiting for a terminal workshop_status. A legacy peer that never
+            // leaves in_progress must not block this path (previously the
+            // fixed poll cap timed out into the same harvest attempt).
             if let Ok(harvested) = harvest_artifact(transport, &session_id, data_root) {
                 put_field(doc, "harvest", harvested.clone());
                 let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
@@ -2721,6 +2716,10 @@ fn main() {{
 
     impl MockReaPoll {
         fn spawn(device_port: u16) -> Self {
+            Self::spawn_ready_after(device_port, 3)
+        }
+
+        fn spawn_ready_after(device_port: u16, ready_after: usize) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("rea poll bind");
             let port = listener.local_addr().unwrap().port();
             let stop = Arc::new(Mutex::new(false));
@@ -2841,7 +2840,7 @@ fn main() {{
                                                         *c = c.saturating_add(1);
                                                         *c
                                                     };
-                                                    if n < 3 {
+                                                    if n < ready_after {
                                                         obj(vec![
                                                             ("status", s("in_progress")),
                                                             ("session_id", s("g4-ws-persisted")),
@@ -3288,6 +3287,118 @@ fn main() {{
         assert!(
             polls >= 3,
             "must poll workshop_status across in_progress before harvest, got {polls}"
+        );
+    }
+
+    /// In-process transport that stays `in_progress` for N workshop_status polls,
+    /// then returns `completed` with a harvestable artifact.
+    struct DelayedReadyTransport {
+        polls: Arc<Mutex<usize>>,
+        ready_after: usize,
+        artifact: Json,
+    }
+
+    impl WorkshopTransport for DelayedReadyTransport {
+        fn call_tool(&self, name: &str, _arguments: &Json) -> Result<Json> {
+            match name {
+                "workshop_status" => {
+                    let n = {
+                        let mut c = self.polls.lock().unwrap();
+                        *c = c.saturating_add(1);
+                        *c
+                    };
+                    if n < self.ready_after {
+                        Ok(obj(vec![
+                            ("status", s("in_progress")),
+                            ("session_id", s("delayed-ready")),
+                        ]))
+                    } else {
+                        Ok(obj(vec![
+                            ("status", s("completed")),
+                            ("session_id", s("delayed-ready")),
+                            ("artifact", self.artifact.clone()),
+                        ]))
+                    }
+                }
+                other => Err(format!("unexpected tool {other}").into()),
+            }
+        }
+    }
+
+    #[test]
+    fn wait_for_workshop_ready_survives_more_than_200_in_progress_polls() {
+        let tool_rs = "fn main() {}";
+        let sha = crate::self_build::sha256(tool_rs.as_bytes());
+        let artifact = obj(vec![
+            ("tool_id", s("delayed_ready_tool")),
+            ("tool_rs", s(tool_rs)),
+            ("sha256", s(&sha)),
+            ("usage_recipe", s("# delayed\n")),
+        ]);
+        let polls = Arc::new(Mutex::new(0usize));
+        let transport = DelayedReadyTransport {
+            polls: Arc::clone(&polls),
+            ready_after: 210,
+            artifact,
+        };
+        let status = wait_for_workshop_ready(&transport, "delayed-ready")
+            .expect("must complete after >200 in_progress polls without a fixed round cap");
+        assert_eq!(workshop_status_label(&status), "completed");
+        assert!(workshop_has_harvestable_artifact(&status));
+        let seen = *polls.lock().unwrap();
+        assert!(
+            seen >= 210,
+            "expected at least 210 workshop_status polls, got {seen}"
+        );
+    }
+
+    #[test]
+    fn run_goal_harvests_after_more_than_200_workshop_polls() {
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let device = MockDevice::spawn();
+        let rea = MockReaPoll::spawn_ready_after(device.port, 210);
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+            ("skills", Arr(vec![])),
+        ]);
+        let mut doc = seed_goal_doc(
+            &obj(vec![
+                ("goal", s("Harvest after long in_progress workshop")),
+                ("device_class", s("g4_loopback_switch")),
+                ("protocol_hint", s("http")),
+                ("host", s("127.0.0.1")),
+                ("port", s(&device.port.to_string())),
+                ("command", s("set_power")),
+                ("command_value", s("on")),
+                ("workshop_host", s("127.0.0.1")),
+                ("workshop_port", s(&rea.port.to_string())),
+            ]),
+            "goal-long-poll",
+        );
+        put_field(&mut doc, "rea_session_id", s("g4-ws-persisted"));
+        put_field(
+            &mut doc,
+            "state",
+            s(LoopState::EscalateToREAWorkshop.as_str()),
+        );
+        persist_state(&data_root, "goal-long-poll", &doc).unwrap();
+        let transport = workshop_transport(
+            &obj(vec![
+                ("workshop_host", s("127.0.0.1")),
+                ("workshop_port", s(&rea.port.to_string())),
+            ]),
+            &st,
+        );
+        run_until_terminal(&mut st, &data_root, &mut doc, &transport, None).unwrap();
+        assert_eq!(text(&doc, "state"), "GoalVerified");
+        assert_eq!(text(&doc, "tool_id"), "g4_loopback_power");
+        let polls = *rea.status_polls.lock().unwrap();
+        assert!(
+            polls >= 210,
+            "must poll past the old 200-round cap before harvest, got {polls}"
         );
     }
 }
