@@ -5,16 +5,11 @@
 //! empty machine. An unknown mode name is refused and leaves stored progress
 //! unchanged.
 
-pub const MAX_BUDGET: u32 = 32;
-pub const MAX_PLAN_STEPS: usize = 16;
-pub const MAX_PLAN_TOTAL: usize = 64;
 pub const MAX_STEP_TEXT: usize = 512;
 pub const MAX_FINDING: usize = 1024;
-pub const MAX_ASSIGNMENTS: usize = 32;
 pub const MAX_TASK: usize = 4096;
 pub const MAX_REASON: usize = 1024;
 pub const MAX_CHILD: usize = 64;
-pub const MAX_OUTBOX: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -60,7 +55,6 @@ pub enum DeepPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeepStop {
     Evidence,
-    Budget,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +67,6 @@ pub struct Finding {
 pub struct DeepLoop {
     pub phase: DeepPhase,
     pub stop: Option<DeepStop>,
-    pub budget: u32,
     pub taken: u32,
     pub needed: u32,
     pub evidence: u32,
@@ -85,7 +78,6 @@ impl Default for DeepLoop {
         Self {
             phase: DeepPhase::Idle,
             stop: None,
-            budget: 0,
             taken: 0,
             needed: 0,
             evidence: 0,
@@ -96,7 +88,7 @@ impl Default for DeepLoop {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeepOutcome {
-    Continue { taken: u32, evidence: u32, remaining: u32 },
+    Continue { taken: u32, evidence: u32 },
     Stopped { why: DeepStop, taken: u32, evidence: u32 },
 }
 
@@ -295,13 +287,10 @@ impl Book {
         }
     }
 
-    pub fn deep_open(&mut self, budget: u32, needed: u32) -> Result<(), String> {
+    pub fn deep_open(&mut self, needed: u32) -> Result<(), String> {
         self.require(Kind::Deep)?;
-        if budget == 0 {
-            return Err("The recorded deep step count must be at least 1".into());
-        }
-        if needed == 0 || needed > MAX_BUDGET {
-            return Err(format!("The deep evidence stop must be 1–{MAX_BUDGET} supporting findings"));
+        if needed == 0 {
+            return Err("The deep evidence target must be at least 1 supporting finding".into());
         }
         if self.deep.phase == DeepPhase::Open {
             return Err("A deep research loop is already open. Record a finding or wait until it stops.".into());
@@ -309,7 +298,6 @@ impl Book {
         self.deep = DeepLoop {
             phase: DeepPhase::Open,
             stop: None,
-            budget,
             taken: 0,
             needed,
             evidence: 0,
@@ -344,7 +332,6 @@ impl Book {
         Ok(DeepOutcome::Continue {
             taken: self.deep.taken,
             evidence: self.deep.evidence,
-            remaining: self.deep.budget.saturating_sub(self.deep.taken),
         })
     }
 
@@ -404,9 +391,6 @@ impl Book {
         let parsed = parse_plan(text)?;
         let pending = self.plan.steps.iter().filter(|step| step.status == StepStatus::Pending).count();
         let kept = self.plan.steps.len() - pending;
-        if kept + parsed.len() > MAX_PLAN_TOTAL {
-            return Err(format!("A plan keeps at most {MAX_PLAN_TOTAL} steps. The current plan is unchanged."));
-        }
         for step in &mut self.plan.steps {
             if step.status == StepStatus::Pending {
                 step.status = StepStatus::Superseded;
@@ -425,9 +409,6 @@ impl Book {
         self.require(Kind::Supervisor)?;
         let child = bounded_token(child, MAX_CHILD, "A child")?;
         let task = bounded_text(task, MAX_TASK, "A child task")?;
-        if self.supervisor.assignments.len() >= MAX_ASSIGNMENTS {
-            return Err(format!("The supervisor holds its maximum of {MAX_ASSIGNMENTS} assignments. Earlier assignments are unchanged."));
-        }
         let id = self.supervisor.next_id;
         self.supervisor.next_id = id.saturating_add(1);
         self.supervisor.assignments.push(Assignment {
@@ -478,9 +459,6 @@ impl Book {
             reason,
             attempt: item.attempts,
         };
-        if self.supervisor.outbox.len() >= MAX_OUTBOX {
-            self.supervisor.outbox.remove(0);
-        }
         self.supervisor.outbox.push(retry.clone());
         Ok(Some(retry))
     }
@@ -524,9 +502,6 @@ pub fn parse_plan(text: &str) -> Result<Vec<String>, String> {
         }
         let body = bounded_text(&body, MAX_STEP_TEXT, "A plan step")?;
         steps.push(body);
-        if steps.len() > MAX_PLAN_STEPS {
-            return Err(format!("A submitted plan holds at most {MAX_PLAN_STEPS} steps."));
-        }
     }
     if steps.is_empty() {
         return Err("A plan needs at least one numbered step.".into());
@@ -608,33 +583,33 @@ mod tests {
     }
 
     #[test]
-    fn deep_budget_is_telemetry_and_the_loop_continues() {
+    fn deep_loop_continues_until_the_evidence_target() {
         let mut early = Book::new();
         early.select_conversation("deep").unwrap();
-        early.deep_open(4, 1).unwrap();
+        early.deep_open(1).unwrap();
         match early.deep_step("The ledger names two forms.", true).unwrap() {
             DeepOutcome::Stopped { why: DeepStop::Evidence, taken: 1, evidence: 1 } => {}
-            other => panic!("evidence should stop the loop before the budget, got {other:?}"),
+            other => panic!("evidence should complete the loop, got {other:?}"),
         }
         assert_eq!(early.deep.phase, DeepPhase::Stopped);
         assert_eq!(early.deep.findings.len(), 1);
 
         let mut book = Book::new();
         book.select_conversation("deep").unwrap();
-        book.deep_open(2, 3).unwrap();
+        book.deep_open(3).unwrap();
         match book.deep_step("A partial note.", true).unwrap() {
-            DeepOutcome::Continue { taken: 1, evidence: 1, remaining: 1 } => {}
+            DeepOutcome::Continue { taken: 1, evidence: 1 } => {}
             other => panic!("the first step should continue, got {other:?}"),
         }
         match book.deep_step("Still short of the evidence stop.", false).unwrap() {
             DeepOutcome::Continue { taken: 2, evidence: 1, .. } => {}
-            other => panic!("the recorded budget is telemetry and must not stop the loop, got {other:?}"),
+            other => panic!("the loop must keep going until the evidence target, got {other:?}"),
         }
         assert_eq!(book.deep.stop, None);
         assert_eq!(book.deep.findings.len(), 2);
-        match book.deep_step("Past the recorded budget.", true).unwrap() {
+        match book.deep_step("Past the former step count.", true).unwrap() {
             DeepOutcome::Continue { taken: 3, evidence: 2, .. } => {}
-            other => panic!("the loop must keep going past the recorded budget, got {other:?}"),
+            other => panic!("the loop must keep going past the former step count, got {other:?}"),
         }
         assert_eq!(book.deep.phase, DeepPhase::Open);
         assert_eq!(book.deep.stop, None);
@@ -684,7 +659,7 @@ mod tests {
 
         book.select_conversation("deep").unwrap();
         assert_eq!(book.active(), Some(Kind::Deep));
-        book.deep_open(3, 2).unwrap();
+        book.deep_open(2).unwrap();
         book.deep_step("One supporting note.", true).unwrap();
 
         book.select_conversation("plan_execute").unwrap();
@@ -702,7 +677,6 @@ mod tests {
         assert_eq!(book.conversation, None);
         assert_eq!(book.active(), Some(Kind::Supervisor));
         assert_eq!(book.plan.steps[0].status, StepStatus::Done);
-        assert_eq!(book.deep.budget, 3);
         assert_eq!(book.supervisor.assignments[0].id, id);
         assert_eq!(book.profile, Some(Kind::Supervisor));
     }

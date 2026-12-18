@@ -5,7 +5,6 @@ const NOTHING_SENT:&str="Built-in search has no local destination. Nothing was s
 static FIRST_SOURCE_PACE:std::sync::Mutex<Option<std::time::Instant>>=std::sync::Mutex::new(None);
 const SOURCES:[(&str,&str);2]=[("Mwmbl","https://api.mwmbl.org/api/v2/search/?q={query}"),("DuckDuckGo","https://html.duckduckgo.com/html/?q={query}")];
 const SCAN_LIMIT:usize=65_536;
-const PARSE_BUDGET_MS:u128=30_000;
 const DESTINATION_LIMIT:usize=8192;
 pub(super) fn automatic(st:&Json)->bool{matches!(get(get(st,"web"),"search_without_review"),Null|Bool(true))}
 fn words(input:&str)->Vec<&str>{
@@ -67,16 +66,15 @@ fn scan_unfinished()->bool{
 }
 fn defers_web(input:&str,read:bool)->bool{
  if scan_unfinished()||input.len()>SCAN_LIMIT{return true;}
- let started=std::time::Instant::now();
  let directives=input.lines().filter(|line|!line.trim_start().starts_with('>')).collect::<Vec<_>>().join("\n");
  let lower=unquoted(&directives).to_lowercase();
  let lower=if read{page_directives(&lower)}else{lower};
  let mut discussed_search=false;
  for sentence in lower.split(['.',',',';',':','!','?','\n']){
-  if scan_unfinished()||started.elapsed()>=std::time::Duration::from_secs(30){return true;}
+  if scan_unfinished(){return true;}
   let tokens=words(sentence);
   for part in tokens.split(|w|matches!(*w,"but"|"and")){
-   if scan_unfinished()||started.elapsed()>=std::time::Duration::from_secs(30){return true;}
+   if scan_unfinished(){return true;}
    let (clause,_)=command(part);
    let negative=match clause{["do","not",rest @ ..]|["don","t",rest @ ..]|["never"|"no"|"without"|"avoid",rest @ ..]=>rest,_=>&[]};
    let offline=matches!(clause,["offline"]|["offline","only"]|["stay"|"work"|"keep"|"only","offline",..]|["keep","it"|"this"|"everything","offline",..]);
@@ -358,18 +356,15 @@ fn result(url:&str,title:&str,snippet:&str,engine:&str)->Option<Json>{
 }
 fn attr<'a>(node:&'a html_document::Node,key:&str)->&'a str{if let html_document::Kind::Element{attributes,..}=&node.kind{attributes.iter().find(|a|a.name==key).and_then(|a|a.value.as_deref()).unwrap_or("")}else{""}}
 fn has_class(node:&html_document::Node,value:&str)->bool{attr(node,"class").split_ascii_whitespace().any(|x|x==value)}
-fn tick(work:&mut usize)->Result<()>{if *work==0{return Err(partial_arrived("the logical work bound stopped the scan."));}*work-=1;Ok(())}
-fn budget_ms(chain:&Json)->u128{match get(chain,"budget_ms"){Num(n)=>n.parse().unwrap_or(PARSE_BUDGET_MS).min(PARSE_BUDGET_MS),_=>PARSE_BUDGET_MS}}
-fn within_budget(started:std::time::Instant,budget:u128)->Result<()>{
+fn check_cancelled()->Result<()>{
  if scan_unfinished(){return Err(partial_arrived("the operation was cancelled before every record was read."));}
- if started.elapsed().as_millis()>=budget{return Err(partial_arrived("the time budget stopped the scan before every record was read."));}
  Ok(())
 }
 fn node_at<'a>(doc:&'a html_document::Document,index:usize)->Result<&'a html_document::Node>{
  doc.nodes.get(index).ok_or_else(||partial_arrived("the document contains an out-of-range node."))
 }
-fn visible(doc:&html_document::Document,index:usize,work:&mut usize,started:std::time::Instant,budget:u128)->Result<String>{
- let mut stack=vec![index];let mut out=String::new();while let Some(i)=stack.pop(){tick(work)?;within_budget(started,budget)?;let node=node_at(doc,i)?;match &node.kind{
+fn visible(doc:&html_document::Document,index:usize)->Result<String>{
+ let mut stack=vec![index];let mut out=String::new();while let Some(i)=stack.pop(){check_cancelled()?;let node=node_at(doc,i)?;match &node.kind{
  html_document::Kind::Element{name,..} if ["script","style","template","noscript","svg","math"].contains(&name.as_str())=>{},
  html_document::Kind::Text{data,..}=>{if out.len().saturating_add(data.len())>8192{out.push_str(" [coverage is partial]");break;}out.push_str(data);},
  _=>{let children=node.children.clone();for c in children.into_iter().rev(){if c>=doc.nodes.len(){return Err(partial_arrived("the document contains an out-of-range child."));}stack.push(c);}}
@@ -444,22 +439,22 @@ fn structured_results(chain:&Json,body:&str)->bool{
 /// `result_data` is the tuple projection the application action handler consumes.
 pub(super) fn results(chain:&Json,body:&str)->Result<Outcome>{
  if body.len()>256*1024{return Err(partial_arrived("the response exceeds the 256 KiB parser bound."));}
- let started=std::time::Instant::now();let budget=budget_ms(chain);within_budget(started,budget)?;
+ check_cancelled()?;
  let (name,endpoint,transport_partial)=recorded(chain);let mut rows=Vec::new();let mut valid_empty=false;let mut source_count=None;let mut received_count=None;
  if structured_results(chain,body) {
   let value=parse(body).map_err(|error|rejected(&error))?;if text(&value,"query")!=text(chain,"query"){return Err(rejected("the response query does not match the approved query."));}
   let entries=get(&value,"results").array().map_err(|error|rejected(&error))?;let count=match get(&value,"number_of_results"){Num(n)=>n.parse::<usize>().map_err(|_|rejected("the search result count is invalid."))?,_=>return Err(rejected("the search result count is missing or malformed."))};if count<entries.len(){return Err(rejected("the search result count is smaller than its returned records."));}source_count=Some(count);received_count=Some(entries.len());valid_empty=entries.is_empty()&&count==0;if entries.len()>256{return Err(rejected("the response exceeds the 256 result bound."));}
-  for item in entries {within_budget(started,budget)?;if let Some(row)=result(&text(item,"url"),&text(item,"title"),&text(item,"content"),&text(item,"engine")){rows.push(row);if rows.len()==10{break;}}}
+  for item in entries {check_cancelled()?;if let Some(row)=result(&text(item,"url"),&text(item,"title"),&text(item,"content"),&text(item,"engine")){rows.push(row);if rows.len()==10{break;}}}
  }else{
   // The result wrapper and anchor are required. Arbitrary page
   // links, navigation, challenges and quoted article titles cannot be results.
-  investigation::search_challenge(body).map_err(|error|rejected(&error))?;let mut work=262144;
+  investigation::search_challenge(body).map_err(|error|rejected(&error))?;
   let doc=html_document::parse(body.as_bytes(),true);if doc.stopped_by_bound||!doc.source_complete{return Err(partial_arrived("the document exceeded structural bounds."));}
-  for (i,node) in doc.nodes.iter().enumerate(){within_budget(started,budget)?;tick(&mut work)?;if !has_class(node,"result__a"){continue;}if !matches!(&node.kind,html_document::Kind::Element{name,..} if name=="a"){continue;}
+  for (i,node) in doc.nodes.iter().enumerate(){check_cancelled()?;if !has_class(node,"result__a"){continue;}if !matches!(&node.kind,html_document::Kind::Element{name,..} if name=="a"){continue;}
    let mut parent=node.parent;let mut wrapper=None;let mut inert=false;
-   while let Some(p)=parent{within_budget(started,budget)?;tick(&mut work)?;let n=node_at(&doc,p)?;if matches!(&n.kind,html_document::Kind::Element{name,..} if ["template","script","style","noscript","svg","math"].contains(&name.as_str())){inert=true;}if has_class(n,"result"){wrapper=Some(p);}parent=n.parent;}
-   if inert{continue;}let Some(wrapper)=wrapper else{continue;};let Some(url)=target(attr(node,"href"))else{continue;};let title=visible(&doc,i,&mut work,started,budget)?;
-   let mut snippet=String::new();for (j,n) in doc.nodes.iter().enumerate(){within_budget(started,budget)?;tick(&mut work)?;if has_class(n,"result__snippet"){let mut p=n.parent;while let Some(k)=p{within_budget(started,budget)?;tick(&mut work)?;if k==wrapper{snippet=visible(&doc,j,&mut work,started,budget)?;break;}p=node_at(&doc,k)?.parent;}if !snippet.is_empty(){break;}}}
+   while let Some(p)=parent{check_cancelled()?;let n=node_at(&doc,p)?;if matches!(&n.kind,html_document::Kind::Element{name,..} if ["template","script","style","noscript","svg","math"].contains(&name.as_str())){inert=true;}if has_class(n,"result"){wrapper=Some(p);}parent=n.parent;}
+   if inert{continue;}let Some(wrapper)=wrapper else{continue;};let Some(url)=target(attr(node,"href"))else{continue;};let title=visible(&doc,i)?;
+   let mut snippet=String::new();for (j,n) in doc.nodes.iter().enumerate(){check_cancelled()?;if has_class(n,"result__snippet"){let mut p=n.parent;while let Some(k)=p{check_cancelled()?;if k==wrapper{snippet=visible(&doc,j)?;break;}p=node_at(&doc,k)?.parent;}if !snippet.is_empty(){break;}}}
    if let Some(row)=result(&url,&title,&snippet,""){if !rows.iter().any(|r|text(r,"url")==url){rows.push(row);}if rows.len()==10{break;}}
   }
  }
@@ -498,7 +493,7 @@ pub(super) fn result_data(chain:&Json,body:&str)->Result<(String,bool,Json)>{let
   configured_destination_is_used_as_entered();
   saved_destination_still_parses_structured_rows();
   hostile_query_percent_and_body_bounds();
-  partial_when_time_budget_or_cancellation_stops_the_scan();
+  partial_when_cancellation_stops_the_scan();
   oversized_instruction_defers();
   legacy_index_chain_uses_the_builtin_source();
   custom_or_unknown_source_cannot_silently_switch();
@@ -674,14 +669,12 @@ pub(super) fn result_data(chain:&Json,body:&str)->Result<(String,bool,Json)>{let
   assert!(results(&chain(0),wide).is_err());
  }
  #[cfg_attr(not(rllm_module_tests), test)]
- fn partial_when_time_budget_or_cancellation_stops_the_scan(){
+ fn partial_when_cancellation_stops_the_scan(){
   crate::execution::reset();
   let good=r#"{"query":"Query","number_of_results":1,"results":[{"url":"https://example.test/page","title":"A title","content":"Snippet","engine":"user"}]}"#;
   let mut stopped=chain(0);
   put(&mut stopped,"budget_ms",Num("0".into()));
-  let err=results(&stopped,good).unwrap_err();
-  assert!(err.contains("partial")&&err.contains("already arrived")&&!err.contains("Nothing was sent"),"{err}");
-  assert!(!err.contains("complete")&&!err.contains("verified")&&!err.contains("decoded"),"{err}");
+  assert!(results(&stopped,good).is_ok());
   crate::execution::cancel();
   let err=results(&chain(0),good).unwrap_err();
   assert!(err.contains("partial")&&err.contains("already arrived")&&err.contains("cancelled")&&!err.contains("Nothing was sent"),"{err}");

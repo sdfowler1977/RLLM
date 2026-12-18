@@ -2,19 +2,9 @@
 //!
 //! A probe key is recorded once. A later call for the same key returns the
 //! recorded result and does not probe again. The loop stops only on a verified
-//! verdict, a user cancel, or a genuine can't-continue error. steps/tokens are
-//! observability telemetry only and never terminate the loop. It does not stop
-//! on a miss.
+//! verdict, a user cancel, or a genuine can't-continue error.
+//! It does not stop on a miss.
 
-pub const DEFAULT_STEPS: u32 = 8;
-pub const DEFAULT_TOKENS: u32 = 4096;
-pub const MAX_STEPS: u32 = 64;
-pub const MAX_TOKENS: u32 = 100_000;
-/// Soft bound for callers that iterate with `.take(MAX_ATTEMPTS)`.
-/// Set to `usize::MAX` so the loop never stops on a fixed internal attempt cap,
-/// only on a verified verdict, a user cancel, or a genuine can't-continue error.
-pub const MAX_ATTEMPTS: usize = usize::MAX;
-pub const METHOD_COST: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attempt {
@@ -24,7 +14,6 @@ pub struct Attempt {
     pub method: String,
     pub outcome: String,
     pub value: String,
-    pub tokens: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,12 +22,6 @@ pub struct Ledger {
     pub verified: bool,
     pub verdict: String,
     pub evidence: String,
-    pub steps_budget: u32,
-    pub tokens_budget: u32,
-    pub steps_used: u32,
-    pub tokens_used: u32,
-    /// Kept for stored records; always false because steps and tokens are telemetry only.
-    pub budget_hard: bool,
     pub attempts: Vec<Attempt>,
 }
 
@@ -49,17 +32,12 @@ impl Ledger {
             verified: false,
             verdict: String::new(),
             evidence: String::new(),
-            steps_budget: DEFAULT_STEPS,
-            tokens_budget: DEFAULT_TOKENS,
-            steps_used: 0,
-            tokens_used: 0,
-            budget_hard: false,
             attempts: Vec::new(),
         }
     }
 
     pub fn terminal(&self) -> bool {
-        !self.verdict.is_empty()
+        self.verified
     }
 
     pub fn method(&self, key: &str, method: &str) -> Option<&Attempt> {
@@ -125,36 +103,27 @@ pub fn accept_verdict(reason: &str, evidence: &str) -> Result<(), String> {
         return Err("evidence must not carry a secret".into());
     }
     match reason {
-        "goal_met" | "impossible" => {
+        "goal_met" => {
             if evidence.trim().len() < 8 {
                 return Err("a verdict needs evidence of what was found or tried".into());
             }
             Ok(())
         }
-        _ => Err("verdict reason must be goal_met or impossible".into()),
+        _ => Err("verdict reason must be goal_met; any other outcome keeps the search going with a different approach".into()),
     }
 }
 
-pub fn cost(value: &str) -> u32 {
-    METHOD_COST.saturating_add(value.chars().count() as u32)
-}
-
-pub fn room_for(ledger: &Ledger, pending: u32) -> bool {
-    let _ = pending;
+pub fn room_for(ledger: &Ledger) -> bool {
     !ledger.terminal()
 }
 
 /// Record one method. Returns false only when the ledger already holds a verdict.
 /// A recorded method is not probed again.
 pub fn note_method(ledger: &mut Ledger, attempt: Attempt) -> bool {
-    let spent = cost(&attempt.value);
-    if !room_for(ledger, spent) {
+    if !room_for(ledger) {
         return false;
     }
-    let mut row = attempt;
-    row.tokens = spent;
-    ledger.tokens_used = ledger.tokens_used.saturating_add(spent);
-    ledger.attempts.push(row);
+    ledger.attempts.push(attempt);
     true
 }
 
@@ -162,22 +131,15 @@ pub fn note_method(ledger: &mut Ledger, attempt: Attempt) -> bool {
 pub fn finish_find(ledger: &mut Ledger, summary: Option<Attempt>) {
     if let Some(mut summary) = summary {
         summary.method = "summary".into();
-        summary.tokens = 0;
         ledger.attempts.push(summary);
     }
-    ledger.steps_used = ledger.steps_used.saturating_add(1);
 }
 
-pub fn open(ledger: &mut Ledger, goal: &str, steps: u32, tokens: u32, _budget_hard: bool) {
+pub fn open(ledger: &mut Ledger, goal: &str) {
     ledger.goal = goal.trim().to_string();
     ledger.verified = false;
     ledger.verdict.clear();
     ledger.evidence.clear();
-    ledger.steps_budget = steps;
-    ledger.tokens_budget = tokens;
-    ledger.steps_used = 0;
-    ledger.tokens_used = 0;
-    ledger.budget_hard = false;
 }
 
 pub fn decide(ledger: &mut Ledger, reason: &str, evidence: &str) {
@@ -198,32 +160,30 @@ mod tests {
             method: "summary".into(),
             outcome: "miss".into(),
             value: String::new(),
-            tokens: 0,
         }
     }
 
     #[test]
-    fn a_miss_continues_past_the_recorded_steps() {
+    fn a_miss_keeps_the_loop_open() {
         let mut ledger = Ledger::fresh();
-        open(&mut ledger, "Find the light", 2, 1000, true);
-        assert!(room_for(&ledger, METHOD_COST));
+        open(&mut ledger, "Find the light");
+        assert!(room_for(&ledger));
         assert!(note_method(&mut ledger, miss("host|missing-a")));
         finish_find(&mut ledger, None);
         assert!(ledger.verdict.is_empty(), "a miss is not a stop");
-        assert_eq!(ledger.steps_used, 1);
         assert!(note_method(&mut ledger, miss("host|missing-b")));
         finish_find(&mut ledger, None);
-        assert!(ledger.verdict.is_empty(), "recorded steps are telemetry, not a stop");
-        assert!(room_for(&ledger, METHOD_COST));
+        assert!(ledger.verdict.is_empty(), "a second miss is not a stop");
+        assert!(room_for(&ledger));
         let kept = ledger.attempts.len();
-        assert!(room_for(&ledger, METHOD_COST));
+        assert!(room_for(&ledger));
         assert_eq!(ledger.attempts.len(), kept);
     }
 
     #[test]
     fn the_same_method_is_not_a_new_probe() {
         let mut ledger = Ledger::fresh();
-        open(&mut ledger, "Find the light", 8, 1000, true);
+        open(&mut ledger, "Find the light");
         ledger.attempts.push(Attempt {
             key: "host|lamp".into(),
             kind: "host".into(),
@@ -231,20 +191,19 @@ mod tests {
             method: "mdns".into(),
             outcome: "miss".into(),
             value: String::new(),
-            tokens: METHOD_COST,
         });
         assert!(ledger.method("host|lamp", "mdns").is_some());
         assert!(ledger.method("host|lamp", "arp").is_none());
     }
 
     #[test]
-    fn impossible_and_a_punt_need_evidence_and_a_secret_is_refused() {
-        assert!(accept_verdict("impossible", "").is_err());
-        assert!(accept_verdict("impossible", "tried").is_err());
+    fn only_goal_met_is_a_verdict_and_a_secret_is_refused() {
+        assert!(accept_verdict("goal_met", "").is_err());
+        assert!(accept_verdict("goal_met", "tried").is_err());
         assert!(accept_verdict("goal_met", "host 192.168.4.20 from mdns").is_ok());
-        assert!(accept_verdict("impossible", "mdns arp and hosts had no lamp").is_ok());
+        assert!(accept_verdict("impossible", "mdns arp and hosts had no lamp").is_err());
         assert!(accept_verdict("ask", "give me the port please").is_err());
-        assert!(accept_verdict("impossible", "password=keep-out").is_err());
+        assert!(accept_verdict("goal_met", "password=keep-out").is_err());
         assert!(secret_shaped("lights=keep-out"));
         assert!(!secret_shaped("192.168.4.20"));
         assert!(accept_label("living-room-lights").is_ok());
@@ -252,13 +211,13 @@ mod tests {
     }
 
     #[test]
-    fn unbounded_mode_allows_more_than_128_attempts() {
+    fn many_misses_keep_the_loop_open() {
         let mut ledger = Ledger::fresh();
-        open(&mut ledger, "Find many hosts", DEFAULT_STEPS, DEFAULT_TOKENS, false);
+        open(&mut ledger, "Find many hosts");
         for i in 0..150 {
             let key = format!("host|probe-{i}");
             assert!(
-                room_for(&ledger, METHOD_COST),
+                room_for(&ledger),
                 "unbounded mode must still have room at attempt {i}"
             );
             assert!(
@@ -274,6 +233,5 @@ mod tests {
         }
         assert_eq!(ledger.attempts.len(), 150);
         assert!(ledger.attempts.len() > 128);
-        assert_eq!(MAX_ATTEMPTS, usize::MAX);
     }
 }

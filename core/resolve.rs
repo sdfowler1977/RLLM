@@ -3,7 +3,7 @@
 //! Every method it tries is written into the exploration record. A repeated
 //! probe returns that record and does not run again. A miss keeps the loop
 //! open. The loop stops only on a verified verdict, a user cancel, or a genuine
-//! can't-continue error. steps/tokens are observability telemetry only.
+//! can't-continue error.
 
 use super::*;
 use std::net::ToSocketAddrs;
@@ -12,7 +12,7 @@ use std::net::ToSocketAddrs;
 mod model;
 
 pub(super) const TOOL: &str = "resolve";
-pub(super) const REFERENCE: &str = "resolve(action,kind,name,...) is the one discovery tool. action find takes kind host, port, path, endpoint, or credential_ref, and name. It tries local mDNS, ARP, the hosts file, a bounded confirm of a recorded loopback port, known paths, and the sealed-slot store, and it keeps going after a miss. A repeated probe returns the recorded result. credential_ref returns the slot name and whether it is set, never the secret or the sealed bytes. action open takes goal and optional steps/tokens. steps and tokens are observability telemetry only and never terminate the loop. action verdict takes reason goal_met or impossible and evidence. impossible needs evidence and cannot ask the user. action status reads the ledger. The loop stops only on a verified verdict, a user cancel, or a genuine can't-continue error. If an approach is blocked, replan with a different approach and keep going. The call does not ask for a host, port, path, or login.";
+pub(super) const REFERENCE: &str = "resolve(action,kind,name,...) is the one discovery tool. action find takes kind host, port, path, endpoint, or credential_ref, and name. It tries local mDNS, ARP, the hosts file, a bounded confirm of a recorded loopback port, known paths, and the sealed-slot store, and it keeps going after a miss. A repeated probe returns the recorded result. credential_ref returns the slot name and whether it is set, never the secret or the sealed bytes. action open takes goal. action verdict takes reason goal_met and evidence. A verdict other than goal_met is refused, and the search keeps going with a different approach. action status reads the ledger. The loop stops only on a verified verdict, a user cancel, or a genuine can't-continue error. If an approach is blocked, replan with a different approach and keep going. The call does not ask for a host, port, path, or login.";
 
 const LEDGER: &str = "exploration_ledger";
 
@@ -37,7 +37,7 @@ impl Note {
 fn allowed_keys(action: &str) -> Result<&'static [&'static str]> {
     Ok(match action {
         "" | "find" => &["action", "kind", "name", "query"],
-        "open" => &["action", "goal", "steps", "tokens"],
+        "open" => &["action", "goal"],
         "verdict" => &["action", "reason", "evidence"],
         "status" => &["action"],
         _ => return Err("Choose find, open, verdict, or status for resolve".into()),
@@ -63,14 +63,6 @@ pub(super) fn validate(args: &Json) -> Result<()> {
             }
             if tool_format::user_punt_reply(&goal) {
                 return Err("Goal must be actionable without asking the user for a host, port, path, or login".into());
-            }
-            let steps_set = get(args, "steps") != &Null;
-            let tokens_set = get(args, "tokens") != &Null;
-            if steps_set {
-                budget_field(args, "steps", model::DEFAULT_STEPS)?;
-            }
-            if tokens_set {
-                budget_field(args, "tokens", model::DEFAULT_TOKENS)?;
             }
         }
         "verdict" => {
@@ -98,17 +90,6 @@ pub(super) fn check(_st: &Json, args: &Json) -> Result<()> {
 fn wanted(args: &Json) -> String {
     let name = text(args, "name");
     if name.is_empty() { text(args, "query") } else { name }
-}
-
-fn budget_field(args: &Json, key: &str, default: u32) -> Result<u32> {
-    if get(args, key) == &Null {
-        return Ok(default);
-    }
-    let value = number(args, key) as u32;
-    if value == 0 {
-        return Err(format!("{key} must be a whole number of at least 1"));
-    }
-    Ok(value)
 }
 
 fn lines_of(path: &std::path::Path) -> Vec<String> {
@@ -445,32 +426,19 @@ fn attempt_from(kind: &str, query: &str, key: &str, note: &Note) -> model::Attem
         method: note.method.to_string(),
         outcome: note.outcome.clone(),
         value: note.value.clone(),
-        tokens: 0,
-    }
-}
-
-fn u32_field(value: &Json, key: &str, default: u32) -> u32 {
-    match get(value, key) {
-        Num(raw) | Str(raw) => raw.parse().unwrap_or(default),
-        _ => default,
     }
 }
 
 fn ledger_from(value: &Json) -> model::Ledger {
     let mut ledger = model::Ledger::fresh();
-    if get(value, "attempts") == &Null && get(value, "steps_budget") == &Null {
+    if get(value, "attempts") == &Null && get(value, "goal") == &Null {
         return ledger;
     }
     ledger.goal = text(value, "goal");
     ledger.verified = boolean(value, "verified");
     ledger.verdict = text(value, "verdict");
     ledger.evidence = text(value, "evidence");
-    ledger.steps_budget = u32_field(value, "steps_budget", model::DEFAULT_STEPS).max(1);
-    ledger.tokens_budget = u32_field(value, "tokens_budget", model::DEFAULT_TOKENS).max(1);
-    ledger.steps_used = u32_field(value, "steps_used", 0);
-    ledger.tokens_used = u32_field(value, "tokens_used", 0);
-    ledger.budget_hard = false;
-    if ledger.verdict == "budget_exhausted" {
+    if ledger.verdict != "goal_met" && !ledger.verdict.is_empty() {
         ledger.verdict.clear();
         ledger.evidence.clear();
     }
@@ -490,10 +458,8 @@ fn ledger_from(value: &Json) -> model::Ledger {
                 method,
                 outcome,
                 value: stored,
-                tokens: u32_field(row, "tokens", 0),
             })
         })
-        .take(model::MAX_ATTEMPTS)
         .collect();
     ledger
 }
@@ -506,7 +472,6 @@ fn attempt_json(row: &model::Attempt) -> Json {
         ("method", s(&row.method)),
         ("outcome", s(&row.outcome)),
         ("value", s(&row.value)),
-        ("tokens", Num(row.tokens.to_string())),
     ])
 }
 
@@ -516,11 +481,6 @@ fn ledger_json(ledger: &model::Ledger) -> Json {
         ("verified", Bool(ledger.verified)),
         ("verdict", s(&ledger.verdict)),
         ("evidence", s(&ledger.evidence)),
-        ("steps_budget", Num(ledger.steps_budget.to_string())),
-        ("tokens_budget", Num(ledger.tokens_budget.to_string())),
-        ("steps_used", Num(ledger.steps_used.to_string())),
-        ("tokens_used", Num(ledger.tokens_used.to_string())),
-        ("budget_hard", Bool(ledger.budget_hard)),
         ("attempts", Arr(ledger.attempts.iter().map(attempt_json).collect())),
     ])
 }
@@ -623,10 +583,6 @@ fn document(ledger: &model::Ledger, action: &str, kind: &str, name: &str, cached
         ("prompt", Bool(false)),
         ("verdict", s(&ledger.verdict)),
         ("evidence", s(&ledger.evidence)),
-        ("steps_used", Num(ledger.steps_used.to_string())),
-        ("steps_budget", Num(ledger.steps_budget.to_string())),
-        ("tokens_used", Num(ledger.tokens_used.to_string())),
-        ("tokens_budget", Num(ledger.tokens_budget.to_string())),
         ("attempt_count", Num(ledger.attempts.len().to_string())),
     ];
     if kind == "host" || kind == "endpoint" {
@@ -661,7 +617,7 @@ fn run_find(st: &mut Json, ledger: &mut model::Ledger, kind: &str, query: &str) 
         persist(st, ledger)?;
         return Ok(document(ledger, "find", kind, query, true));
     }
-    if !model::room_for(ledger, model::METHOD_COST) {
+    if !model::room_for(ledger) {
         model::finish_find(ledger, None);
         persist(st, ledger)?;
         return Ok(document(ledger, "find", kind, query, false));
@@ -736,17 +692,12 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
             ])
         }
         "open" => {
-            let steps = budget_field(args, "steps", model::DEFAULT_STEPS)?;
-            let tokens = budget_field(args, "tokens", model::DEFAULT_TOKENS)?;
-            model::open(&mut ledger, &text(args, "goal"), steps, tokens, false);
+            model::open(&mut ledger, &text(args, "goal"));
             persist(st, &ledger)?;
             obj(vec![
                 ("tool", s(TOOL)),
                 ("action", s("open")),
                 ("goal", s(&ledger.goal)),
-                ("steps_budget", Num(ledger.steps_budget.to_string())),
-                ("tokens_budget", Num(ledger.tokens_budget.to_string())),
-                ("budget_hard", Bool(ledger.budget_hard)),
                 ("continue", Bool(true)),
                 ("ask_user", Bool(false)),
                 ("prompt", Bool(false)),
@@ -901,7 +852,7 @@ mod tests {
     fn loop_continues_past_a_miss_and_stops_on_verdict() {
         let (dir, mut st) = workspace("loop");
         std::fs::write(dir.join(".rllm").join("discovery").join("arp.txt"), "192.168.4.30 aa:bb:cc:dd:ee:02 kitchen-lamp\n").unwrap();
-        let opened = call(&mut st, "{\"action\":\"open\",\"goal\":\"Turn the kitchen lamp off\",\"steps\":4,\"tokens\":1000}");
+        let opened = call(&mut st, "{\"action\":\"open\",\"goal\":\"Turn the kitchen lamp off\"}");
         assert_eq!(get(&opened, "continue"), &Bool(true));
         assert_eq!(get(&opened, "ask_user"), &Bool(false));
 
@@ -929,35 +880,36 @@ mod tests {
 
         assert!(execute(&mut st, &parse("{\"action\":\"verdict\",\"reason\":\"impossible\",\"evidence\":\"short\"}").unwrap(), false).is_err());
         assert!(execute(&mut st, &parse("{\"action\":\"verdict\",\"reason\":\"impossible\",\"evidence\":\"please provide the port for the lamp\"}").unwrap(), false).is_err());
-        assert!(execute(&mut st, &parse("{\"action\":\"open\",\"goal\":\"Can you give me the IP address of the lamp?\",\"steps\":2,\"tokens\":100}").unwrap(), false).is_err());
+        assert!(execute(&mut st, &parse("{\"action\":\"verdict\",\"reason\":\"impossible\",\"evidence\":\"mdns arp and hosts had no lamp\"}").unwrap(), false).is_err());
+        assert!(execute(&mut st, &parse("{\"action\":\"open\",\"goal\":\"Can you give me the IP address of the lamp?\"}").unwrap(), false).is_err());
 
-        let (dir_budget, mut budget) = workspace("budget");
-        call(&mut budget, "{\"action\":\"open\",\"goal\":\"Find a switch that is not here\",\"steps\":2,\"tokens\":1000}");
-        let first = call(&mut budget, "{\"action\":\"find\",\"kind\":\"host\",\"name\":\"missing-a\"}");
+        let (dir_more, mut more) = workspace("more");
+        call(&mut more, "{\"action\":\"open\",\"goal\":\"Find a switch that is not here\"}");
+        let first = call(&mut more, "{\"action\":\"find\",\"kind\":\"host\",\"name\":\"missing-a\"}");
         assert_eq!(get(&first, "continue"), &Bool(true));
-        let second = call(&mut budget, "{\"action\":\"find\",\"kind\":\"host\",\"name\":\"missing-b\"}");
+        let second = call(&mut more, "{\"action\":\"find\",\"kind\":\"host\",\"name\":\"missing-b\"}");
         assert_eq!(text(&second, "verdict"), "");
         assert_eq!(get(&second, "continue"), &Bool(true));
         let second_count = number(&second, "attempt_count");
-        let third = call(&mut budget, "{\"action\":\"find\",\"kind\":\"host\",\"name\":\"missing-c\"}");
+        let third = call(&mut more, "{\"action\":\"find\",\"kind\":\"host\",\"name\":\"missing-c\"}");
         assert!(number(&third, "attempt_count") > second_count);
         assert_eq!(text(&third, "verdict"), "");
         assert_eq!(get(&third, "ask_user"), &Bool(false));
 
-        call(&mut budget, "{\"action\":\"open\",\"goal\":\"Resume the switch search\",\"steps\":4,\"tokens\":10}");
-        let partial = call(&mut budget, "{\"action\":\"find\",\"kind\":\"host\",\"name\":\"missing-d\"}");
+        call(&mut more, "{\"action\":\"open\",\"goal\":\"Resume the switch search\"}");
+        let partial = call(&mut more, "{\"action\":\"find\",\"kind\":\"host\",\"name\":\"missing-d\"}");
         assert_eq!(text(&partial, "verdict"), "");
         assert_eq!(get(&partial, "continue"), &Bool(true));
-        let mdns_rows = std::fs::read_to_string(dir_budget.join(".rllm").join("exploration").join("graph.json")).unwrap().matches("\"method\":\"mdns\"").count();
-        call(&mut budget, "{\"action\":\"open\",\"goal\":\"Resume without repeating mdns\",\"steps\":4,\"tokens\":1000}");
-        let _resumed = call(&mut budget, "{\"action\":\"find\",\"kind\":\"host\",\"name\":\"missing-d\"}");
-        let mdns_after = std::fs::read_to_string(dir_budget.join(".rllm").join("exploration").join("graph.json")).unwrap().matches("\"method\":\"mdns\"").count();
+        let mdns_rows = std::fs::read_to_string(dir_more.join(".rllm").join("exploration").join("graph.json")).unwrap().matches("\"method\":\"mdns\"").count();
+        call(&mut more, "{\"action\":\"open\",\"goal\":\"Resume without repeating mdns\"}");
+        let _resumed = call(&mut more, "{\"action\":\"find\",\"kind\":\"host\",\"name\":\"missing-d\"}");
+        let mdns_after = std::fs::read_to_string(dir_more.join(".rllm").join("exploration").join("graph.json")).unwrap().matches("\"method\":\"mdns\"").count();
         assert_eq!(mdns_after, mdns_rows, "mdns was probed again");
 
         let mut reloaded = obj(vec![("approval_root", s(&dir.display().to_string()))]);
         let status = call(&mut reloaded, "{\"action\":\"status\"}");
         assert_eq!(text(get(&status, "ledger"), "verdict"), "goal_met");
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&dir_budget);
+        let _ = std::fs::remove_dir_all(&dir_more);
     }
 }

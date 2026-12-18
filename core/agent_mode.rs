@@ -10,7 +10,7 @@ use super::*;
 mod model;
 
 pub(super) const TOOL: &str = "agent_mode";
-pub(super) const REFERENCE: &str = "agent_mode(action,...) selects Deep, plan-and-execute, or supervisor for this conversation and runs that mode's machine. action status returns the active mode, the profile default, the research loop, the numbered plan with each step status, and supervisor assignments. action select takes mode deep, plan_execute, supervisor, or profile (profile clears the conversation override and keeps each machine). action profile takes mode deep, plan_execute, supervisor, or an empty mode to clear the profile default. action deep_open takes budget and needed. budget is an optional whole number of at least 1, recorded as telemetry only, and defaults to 32 when omitted. needed is a whole number from 1 to 32, the count of supporting findings that stops the loop. action deep_step takes text and supports. The loop stops when supporting findings reach needed, and keeps every finding. If an approach is blocked, replan with a different approach and keep going; stop only on verified success, a user cancel, or a genuine can't-continue error. action plan_set takes plan, a numbered list (1. text, 1) text, or 1 - text) the owner can read. action plan_advance takes outcome done or failed and updates one pending step. action plan_replan takes plan and, after a failure, replaces only the steps that had not finished. action supervise_assign takes child (a catalog index) and task. action supervise_review takes id, result, decision accept or reject, and reason. Reject sends a retry that includes the reason and a delegate proposal for the existing delegation path. An unknown mode is refused. Other tools keep working when no mode is stored.";
+pub(super) const REFERENCE: &str = "agent_mode(action,...) selects Deep, plan-and-execute, or supervisor for this conversation and runs that mode's machine. action status returns the active mode, the profile default, the research loop, the numbered plan with each step status, and supervisor assignments. action select takes mode deep, plan_execute, supervisor, or profile (profile clears the conversation override and keeps each machine). action profile takes mode deep, plan_execute, supervisor, or an empty mode to clear the profile default. action deep_open takes needed, a whole number of at least 1, the count of supporting findings that completes the research loop. action deep_step takes text and supports. The loop stops when supporting findings reach needed, and keeps every finding. If an approach is blocked, replan with a different approach and keep going; stop only on verified success, a user cancel, or a genuine can't-continue error. action plan_set takes plan, a numbered list (1. text, 1) text, or 1 - text) the owner can read. action plan_advance takes outcome done or failed and updates one pending step. action plan_replan takes plan and, after a failure, replaces only the steps that had not finished. action supervise_assign takes child (a catalog index) and task. action supervise_review takes id, result, decision accept or reject, and reason. Reject sends a retry that includes the reason and a delegate proposal for the existing delegation path. An unknown mode is refused. Other tools keep working when no mode is stored.";
 
 const BOOK: &str = "agent_mode_book";
 
@@ -124,11 +124,8 @@ pub(super) fn validate(args: &Json) -> Result<()> {
             &["action", "mode"]
         }
         "deep_open" => {
-            if get(args, "budget") != &Null {
-                count_field(args, "budget", u32::MAX)?;
-            }
-            count_field(args, "needed", model::MAX_BUDGET)?;
-            &["action", "budget", "needed"]
+            count_field(args, "needed", u32::MAX)?;
+            &["action", "needed"]
         }
         "deep_step" => {
             required_text(args, "text", model::MAX_FINDING)?;
@@ -202,8 +199,7 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
         }
         "deep_open" => {
             let mut book = load(st);
-            let budget = if get(args, "budget") == &Null { model::MAX_BUDGET } else { count_field(args, "budget", u32::MAX)? };
-            book.deep_open(budget, count_field(args, "needed", model::MAX_BUDGET)?)?;
+            book.deep_open(count_field(args, "needed", u32::MAX)?)?;
             store(st, &book);
             Ok(with_deep(st, "open").string())
         }
@@ -213,11 +209,10 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
             store(st, &book);
             let mut document = with_deep(st, "step");
             match outcome {
-                model::DeepOutcome::Continue { taken, evidence, remaining } => {
+                model::DeepOutcome::Continue { taken, evidence } => {
                     put(&mut document, "outcome", s("continue"));
                     put(&mut document, "taken", Num(taken.to_string()));
                     put(&mut document, "evidence", Num(evidence.to_string()));
-                    put(&mut document, "remaining", Num(remaining.to_string()));
                 }
                 model::DeepOutcome::Stopped { why, taken, evidence } => {
                     put(&mut document, "outcome", s("stopped"));
@@ -351,7 +346,6 @@ fn kind_json(kind: Option<model::Kind>) -> Json {
 fn stop_key(why: model::DeepStop) -> &'static str {
     match why {
         model::DeepStop::Evidence => "evidence",
-        model::DeepStop::Budget => "budget",
     }
 }
 
@@ -363,7 +357,6 @@ fn deep_json(book: &model::Book) -> Json {
             model::DeepPhase::Stopped => "stopped",
         })),
         ("stop", book.deep.stop.map(stop_key).map(|value| s(value)).unwrap_or(Null)),
-        ("budget", Num(book.deep.budget.to_string())),
         ("taken", Num(book.deep.taken.to_string())),
         ("needed", Num(book.deep.needed.to_string())),
         ("evidence", Num(book.deep.evidence.to_string())),
@@ -434,7 +427,7 @@ fn deep_line(book: &model::Book) -> String {
         ),
         model::DeepPhase::Stopped => format!(
             "Stopped on {}: {} steps, {} supporting findings. The findings are kept.",
-            book.deep.stop.map(stop_key).unwrap_or("budget"),
+            book.deep.stop.map(stop_key).unwrap_or("evidence"),
             book.deep.taken,
             book.deep.evidence
         ),
@@ -539,9 +532,8 @@ fn book_from(value: &Json) -> model::Book {
     if book.deep.phase == model::DeepPhase::Stopped && text(deep, "stop") == "budget" {
         book.deep.phase = model::DeepPhase::Open;
     }
-    book.deep.budget = number(deep, "budget").min(u32::MAX as usize) as u32;
     book.deep.taken = number(deep, "taken").min(u32::MAX as usize) as u32;
-    book.deep.needed = number(deep, "needed").min(model::MAX_BUDGET as usize) as u32;
+    book.deep.needed = number(deep, "needed").min(u32::MAX as usize) as u32;
     book.deep.evidence = number(deep, "evidence").min(u32::MAX as usize) as u32;
     if book.deep.phase == model::DeepPhase::Open && book.deep.needed == 0 {
         book.deep.phase = model::DeepPhase::Idle;
@@ -560,11 +552,11 @@ fn book_from(value: &Json) -> model::Book {
         "complete" => model::PlanPhase::Complete,
         _ => model::PlanPhase::Empty,
     };
-    for step in array(plan, "steps").into_iter().take(model::MAX_PLAN_TOTAL) {
+    for step in array(plan, "steps") {
         let body = text(&step, "text");
         let Some(status) = model::StepStatus::parse(&text(&step, "status")) else { continue };
         let index = number(&step, "index");
-        if body.is_empty() || body.len() > model::MAX_STEP_TEXT || index == 0 || index > model::MAX_PLAN_TOTAL {
+        if body.is_empty() || body.len() > model::MAX_STEP_TEXT || index == 0 || index > u32::MAX as usize {
             continue;
         }
         book.plan.steps.push(model::PlanStep { index: index as u32, text: body, status });
@@ -574,7 +566,7 @@ fn book_from(value: &Json) -> model::Book {
     }
     let supervisor = get(value, "supervisor");
     let mut next_id = 1u32;
-    for item in array(supervisor, "assignments").into_iter().take(model::MAX_ASSIGNMENTS) {
+    for item in array(supervisor, "assignments") {
         let Some(status) = model::AssignStatus::parse(&text(&item, "status")) else { continue };
         let child = text(&item, "child");
         let task = text(&item, "task");
@@ -588,12 +580,12 @@ fn book_from(value: &Json) -> model::Book {
             child,
             task,
             status,
-            attempts: number(&item, "attempts").clamp(1, 10_000) as u32,
+            attempts: number(&item, "attempts").max(1).min(u32::MAX as usize) as u32,
             reason: text(&item, "reason"),
             result: text(&item, "result"),
         });
     }
-    for item in array(supervisor, "retries").into_iter().take(model::MAX_OUTBOX) {
+    for item in array(supervisor, "retries") {
         let reason = text(&item, "reason");
         let child = text(&item, "child");
         let task = text(&item, "task");
