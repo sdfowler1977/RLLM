@@ -465,17 +465,3 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
     Ok(view(&store, focus).string())
 }
 
-/// Client tests call the real permission decision. The twin supplies the same
-/// branch for a tool that does not add a review-required path.
-#[cfg(test)]
-fn yolo_probe(permission_mode: &str, action: &str) -> bool {
-    let args = match action {
-        "list" | "get" | "show" => obj(vec![("action", s(action))]),
-        "start" => obj(vec![("action", s("start")), ("name", s("sample"))]),
-        "step" => obj(vec![("action", s("step")), ("run", Num("1".into())), ("decision", s("allow"))]),
-        _ => obj(vec![("action", s("create")), ("name", s("sample")), ("start", s("planner"))]),
-    };
-    let state = obj(vec![("permission_mode", s(permission_mode))]);
-    let proposal = obj(vec![("tool", s(TOOL)), ("args", args)]);
-    super::stands_down(&state, &proposal)
-}

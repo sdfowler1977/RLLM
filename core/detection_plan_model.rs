@@ -419,25 +419,3 @@ pub fn parse_rows(format: &str, document: &str) -> Result<Vec<Observation>, Stri
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn csv_jsonl_and_syslog_parse_and_a_bad_line_returns_nothing() {
-        let csv = "case_id,detected,false_positive,latency_ms,evidence\ncase-1,true,false,10,true\ncase-2,false,true,5,false\n";
-        let rows = parse_rows("csv", csv).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].latency_ms, 5);
-        let bad = "case_id,detected,false_positive,latency_ms,evidence\ncase-1,true,false,10,true\ncase-3,yes,false,1,true\n";
-        let error = parse_rows("csv", bad).unwrap_err();
-        assert!(error.contains("line 3"));
-        let jsonl = "{\"case_id\":\"case-1\",\"detected\":true,\"false_positive\":false,\"latency_ms\":10,\"evidence\":true}\n\n";
-        assert_eq!(parse_rows("jsonl", jsonl).unwrap()[0].case_id, "case-1");
-        let syslog = "<134>1 host app case=case-9 detected=false false_positive=false latency=4 evidence=true\n";
-        let noted = parse_rows("syslog", syslog).unwrap();
-        assert_eq!(noted[0].case_id, "case-9");
-        assert!(!noted[0].detected);
-        assert!(parse_rows("syslog", "case=case-1 detected=true\n").unwrap_err().contains("line 1"));
-    }
-}

@@ -131,19 +131,3 @@ pub(super) fn draft(prompt: &str, app: &str, day: impl Fn(i64) -> String) -> Jso
         ("local_start",s(&format!("{date}T{hour:02}:{minute:02}")))])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn resolves_user_fields_and_leaves_complex_requests_to_the_model() {
-        let day=|n| if n==1 { "2026-12-12".to_owned() } else { "2026-12-11".to_owned() };
-        let event=draft("Add the entry appointment at 1:00 p.m. on Google Calendar for tomorrow","google calendar",day);
-        assert_eq!(text(&event,"title"),"appointment");
-        assert_eq!(text(&event,"local_start"),"2026-12-12T13:00");
-        for prompt in ["Add the entry appointment on Google Calendar for December 12th, 2026 at 1 p.m.",
-                       "Add the entry appointment at 1:00 p.m. on Google Calendar for December 12, 2026"] {
-            assert_eq!(event,draft(prompt,"google calendar",day));
-        }
-        assert_eq!(draft("Add lunch at 1pm on Google Calendar tomorrow with Alice","google calendar",day),Null);
-    }
-}

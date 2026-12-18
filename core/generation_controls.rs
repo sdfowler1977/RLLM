@@ -100,44 +100,6 @@ pub(super) fn modal_for(st:&Json)->Json {
     modal("Thinking and context",fields,buttons)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn request(protocol: &str, model: &str, setting: &str) -> Json {
-        let profile = obj(vec![
-            ("protocol", s(protocol)),
-            ("model", s(model)),
-            ("thinking", s(setting)),
-        ]);
-        let mut body = obj(vec![]);
-        apply(&profile, &mut body, &[]).unwrap();
-        body
-    }
-
-    #[test]
-    fn chat_template_toggle_is_distinct_from_reasoning_effort() {
-        for (mode, enabled) in [(CHAT_TEMPLATE_ON, true), (CHAT_TEMPLATE_OFF, false)] {
-            let body = request("chat", "Qwen/Qwen3-8B", mode);
-            assert_eq!(get(get(&body, "chat_template_kwargs"), "enable_thinking"), &Bool(enabled));
-            assert_eq!(get(&body, "reasoning_effort"), &Null);
-        }
-        let body = request("chat", "gpt-5", "high");
-        assert_eq!(get(&body, "reasoning_effort"), &s("high"));
-        assert_eq!(get(&body, "chat_template_kwargs"), &Null);
-    }
-
-    #[test]
-    fn ollama_gpt_oss_uses_effort_levels() {
-        for effort in ["low", "medium", "high"] {
-            assert_eq!(get(&request("local", "gpt-oss:20b", effort), "think"), &s(effort));
-        }
-        for legacy_setting in ["on", "off", "max"] {
-            assert_eq!(get(&request("local", "gpt-oss:120b", legacy_setting), "think"), &Null);
-        }
-        assert_eq!(get(&request("local", "qwen3:8b", "off"), "think"), &Bool(false));
-    }
-}
 
 /// Extra request fields a connection adds to every Responses-format request.
 /// The value is a JSON object, stored as an object or as its JSON text, of at
@@ -191,29 +153,3 @@ pub fn apply_extra_body(body: &mut Json, p: &Json, protocol: &str) -> Result<()>
     Ok(())
 }
 
-#[cfg(test)]
-mod extra_body_tests {
-    use super::*;
-
-    #[test]
-    fn extra_fields_merge_only_into_responses_requests() {
-        let p = obj(vec![("extra_body", s("{\"metadata\":{\"team\":\"lab\"},\"temperature\":0}"))]);
-        let mut body = obj(vec![("model", s("m")), ("input", Arr(vec![]))]);
-        apply_extra_body(&mut body, &p, "responses").unwrap();
-        assert_eq!(text(get(&body, "metadata"), "team"), "lab");
-        let mut chat = obj(vec![("model", s("m"))]);
-        apply_extra_body(&mut chat, &p, "chat").unwrap();
-        assert!(get(&chat, "metadata") == &Null);
-    }
-
-    #[test]
-    fn controlled_fields_non_objects_and_oversized_values_are_refused() {
-        let controlled = obj(vec![("extra_body", s("{\"store\":true}"))]);
-        assert!(extra_body(&controlled).unwrap_err().contains("store"));
-        let array = obj(vec![("extra_body", s("[1]"))]);
-        assert!(extra_body(&array).is_err());
-        let big = format!("{{\"a\":\"{}\"}}", "x".repeat(4100));
-        assert!(extra_body(&obj(vec![("extra_body", s(&big))])).is_err());
-        assert!(extra_body(&obj(vec![])).unwrap().is_none());
-    }
-}

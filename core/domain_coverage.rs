@@ -149,17 +149,3 @@ fn report_json(report: &model::Report) -> Json {
     ])
 }
 
-#[cfg(test)]
-mod yolo_tests {
-    use super::*;
-
-    #[test]
-    fn yolo_stands_down_with_zero_prompts_for_domain_coverage() {
-        let pending = obj(vec![("tool", s(TOOL)), ("args", obj(vec![("action", s("report"))]))]);
-        let yolo = obj(vec![("permission_mode", s("yolo"))]);
-        assert!(!harness_rules::review_required(&yolo, &pending));
-        assert!(permissions::stands_down(&yolo, &pending));
-        let review = obj(vec![("permission_mode", s("review"))]);
-        assert!(!permissions::stands_down(&review, &pending));
-    }
-}

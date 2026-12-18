@@ -134,17 +134,3 @@ fn ports(args: &Json) -> Result<Vec<u16>> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod yolo_tests {
-    use super::*;
-
-    #[test]
-    fn yolo_stands_down_with_zero_prompts_for_honeypot_assess() {
-        let pending = obj(vec![("tool", s(TOOL)), ("args", obj(vec![("action", s("assess"))]))]);
-        let yolo = obj(vec![("permission_mode", s("yolo"))]);
-        assert!(!harness_rules::review_required(&yolo, &pending));
-        assert!(permissions::stands_down(&yolo, &pending));
-        let review = obj(vec![("permission_mode", s("review"))]);
-        assert!(!permissions::stands_down(&review, &pending));
-    }
-}

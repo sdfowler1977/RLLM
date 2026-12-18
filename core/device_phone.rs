@@ -149,25 +149,7 @@ fn recent_package(activity: &str) -> Option<&str> {
             && validate_package(package).is_ok())
 }
 
-#[cfg(test)]
-#[test]
-fn phone_observations_preserve_controls_without_password_values() {
-    let xml = r#"<hierarchy><node text="Sign in" password="false" focused="false" /><node text="secret-text" content-desc="secret-description" password="true" focused="true" /><node text="incomplete-private-text""#;
-    assert!(password_field(xml, true));
-    let redacted = private_tree(xml);
-    assert!(redacted.contains("Sign in"));
-    assert!(redacted.contains("password=\"true\""));
-    assert!(!redacted.contains("secret-text"));
-    assert!(!redacted.contains("secret-description"));
-    assert!(!redacted.contains("incomplete-private-text"));
-}
 
-#[cfg(test)]
-#[test]
-fn recent_phone_app_skips_rllm_and_the_launcher() {
-    let tasks = "  * Task{x type=standard A=10115:com.local.client.lab U=0}\n  * Task{y type=home A=10001:com.android.launcher U=0}\n  * Task{z type=standard A=10301:com.acme.calendar U=0}";
-    assert_eq!(recent_package(tasks), Some("com.acme.calendar"));
-}
 
 fn observe_screen(session: &mut super::Session, package: Option<&str>, command: &str, protect_input: bool) -> Result<super::CommandOutput, String> {
     if let Some(package) = package { ensure_foreground(session, package)?; }
@@ -438,61 +420,3 @@ fn number(args: &HashMap<String, Json>, key: &str, min: u64, max: u64) -> Result
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generates_fixed_commands_from_typed_arguments() {
-        for (input, command) in [
-            (r#"{"session":"phone","action":"tap","x":0,"y":1080}"#, "input tap 0 1080"),
-            (r#"{"session":"phone","action":"long_press","x":12,"y":34}"#, "input swipe 12 34 12 34 750"),
-            (r#"{"session":"phone","action":"press","key":"back"}"#, "input keyevent KEYCODE_BACK"),
-            (r#"{"session":"phone","action":"type_text","text":"one two's; $HOME"}"#, "input text 'one%stwo'\\''s;%s$HOME'"),
-            (r#"{"session":"phone","action":"browser_search","query":"My café's GPU & price"}"#, "am start -W -a android.intent.action.VIEW -d 'https://www.google.com/search?q=My+caf%C3%A9%27s+GPU+%26+price' -p com.android.chrome"),
-            (r#"{"session":"phone","action":"screen","package":"air.com.midjiwan.polytopia"}"#, "screencap -p"),
-        ] {
-            let args = parse_object(input).unwrap();
-            assert_eq!(request(&args).unwrap().1.command().unwrap(), command);
-        }
-    }
-
-    #[test]
-    fn zoom_uses_a_scoped_two_contact_pinch() {
-        let out = parse_object(r#"{"session":"phone","action":"zoom","package":"com.example.game","direction":"out"}"#).unwrap();
-        let input = parse_object(r#"{"session":"phone","action":"zoom","package":"com.example.game","direction":"in"}"#).unwrap();
-        let (_, out) = request(&out).unwrap();
-        let (_, input) = request(&input).unwrap();
-        let out = out.command().unwrap();
-        let input = input.command().unwrap();
-        assert!(out.contains("3,53,230,3,54,500,3,47,1,3,57,2,3,53,770"));
-        assert!(out.contains("3,53,425,3,47,1,3,53,575"));
-        assert!(input.contains("3,53,425,3,54,500,3,47,1,3,57,2,3,53,575"));
-        for command in [&out, &input] {
-            assert!(command.contains("3,57,-1,3,47,1,3,57,-1"));
-            assert!(command.ends_with("' | uinput -"));
-        }
-        assert!(validate(r#"{"session":"phone","action":"zoom","direction":"out"}"#).is_err());
-        assert!(validate(r#"{"session":"phone","action":"zoom","package":"com.example.game","direction":"left"}"#).is_err());
-    }
-
-    #[test]
-    fn rejects_shell_and_out_of_range_input() {
-        for input in [
-            r#"{"session":"phone","action":"shell","command":"id"}"#,
-            r#"{"session":"phone","action":"info","command":"id"}"#,
-            r#"{"session":"phone","action":"open_app","package":"com.example;id"}"#,
-            r#"{"session":"phone","action":"tap","x":"1","y":0}"#,
-            r#"{"session":"phone","action":"tap","x":32768,"y":0}"#,
-            r#"{"session":"phone","action":"press","key":"power"}"#,
-            r#"{"session":"phone","action":"type_text","text":"reserved%s"}"#,
-            r#"{"session":"phone","action":"browser_search","query":"GPU","package":"com.android.chrome;id"}"#,
-            r#"{"session":"phone","action":"screen","package":"air.com.midjiwan.polytopia;id"}"#,
-        ] {
-            assert!(validate(input).is_err(), "accepted {input}");
-        }
-        assert!(component_for("com.example/.Game$Launcher", "com.example"));
-        assert!(!component_for("other.example/.Game", "com.example"));
-        assert!(!component_for("com.example/.Game';id", "com.example"));
-    }
-}

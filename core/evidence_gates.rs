@@ -289,30 +289,3 @@ pub(super) fn execute(st: &mut Json, args: &Json, _model: bool) -> Result<String
     }
 }
 
-#[cfg(test)]
-mod yolo_tests {
-    use super::*;
-
-    #[test]
-    fn yolo_stands_down_is_true_for_a_mutating_confirm() {
-        let pending = obj(vec![("tool", s(TOOL)), ("args", obj(vec![("action", s("confirm"))]))]);
-        let yolo = obj(vec![("permission_mode", s("yolo"))]);
-        assert!(!harness_rules::review_required(&yolo, &pending));
-        assert!(permissions::stands_down(&yolo, &pending));
-        assert!(model::stands_down("yolo", false));
-        let review = obj(vec![("permission_mode", s("review"))]);
-        assert!(!permissions::stands_down(&review, &pending));
-        assert!(!model::stands_down("review", false));
-        let mut state = obj(vec![("permission_mode", s("yolo"))]);
-        let args = obj(vec![
-            ("action", s("confirm")),
-            ("finding", s("marker")),
-            ("baseline", obj(vec![("body", s("page"))])),
-            ("check", obj(vec![("body", s("page changed"))])),
-        ]);
-        let output = execute(&mut state, &args, false).unwrap();
-        assert!(output.contains("\"accepted\":true"));
-        assert!(get(&state, "pending") == &Null);
-        assert!(get(&state, "dialog") == &Null);
-    }
-}

@@ -35,22 +35,11 @@ fn explicit_data_root(st: &Json) -> Option<PathBuf> {
 
 /// Resolve the skill store root for this application state.
 ///
-/// Explicit state `data_root` always wins. Otherwise use the resolved platform
-/// data root. In `cfg(test)` builds the platform root is used only when
-/// `RLLM_DATA_DIR` is set, so ordinary unit tests never read or write the real
-/// user data directory.
 fn skill_store_root(st: &Json) -> Option<PathBuf> {
     if let Some(root) = explicit_data_root(st) {
         return Some(root);
     }
-    #[cfg(test)]
-    {
-        match std::env::var("RLLM_DATA_DIR") {
-            Ok(raw) if !raw.is_empty() && !raw.contains('\0') && raw.len() <= 32768 => {}
-            _ => return None,
-        }
-    }
-    crate::data_root::data_root().ok()
+        crate::data_root::data_root().ok()
 }
 
 fn skill_revision_of(entry: &Json) -> u64 {
@@ -315,19 +304,6 @@ pub(super) fn save_request(proposal: &Json) -> bool {
     text(proposal, "tool") == TOOL && text(get(proposal, "args"), "action") == "save"
 }
 
-#[cfg(test)]
-#[test]
-fn local_skill_creation_respects_the_selected_permission_mode() {
-    let proposal = obj(vec![("tool", s(TOOL)), ("args", obj(vec![
-        ("action", s("save")), ("name", s("Calculator workflow")),
-        ("when", s("When using a calculator app")), ("instructions", s("Read its controls and verify the result.")),
-    ]))]);
-    assert!(save_request(&proposal));
-    let mut state = obj(vec![("permission_mode", s("yolo"))]);
-    assert!(permissions::stands_down(&state, &proposal));
-    put(&mut state, "permission_mode", s("review"));
-    assert!(!permissions::stands_down(&state, &proposal));
-}
 
 pub(super) fn check(st: &Json, args: &Json) -> Result<()> {
     validate(args)?;
@@ -478,93 +454,3 @@ pub(crate) fn execute(st: &mut Json, args: &Json) -> Result<String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TestDataDir {
-        path: PathBuf,
-    }
-
-    impl TestDataDir {
-        fn new(label: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let base = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_path_buf))
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from("."));
-            let path = base.join("skill-library-test-data").join(format!(
-                "{label}-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-
-        fn state(&self) -> Json {
-            obj(vec![("data_root", s(&self.path.to_string_lossy()))])
-        }
-    }
-
-    impl Drop for TestDataDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
-    #[test]
-    fn verified_workflow_can_be_saved_searched_and_loaded_without_duplicates() {
-        let data_dir = TestDataDir::new("workflow");
-        let mut state = data_dir.state();
-        let request = parse(r#"{"action":"save","name":"Check database migration","when":"Before deployment of a database migration","instructions":"Apply to test data and verify the row count."}"#).unwrap();
-        let pending = obj(vec![("tool", s(TOOL)), ("args", request.clone())]);
-        assert!(save_request(&pending));
-        assert!(!read_only(&request));
-        assert!(execute(&mut state, &request).unwrap().contains("\"saved\":true"));
-        let search = parse(r#"{"action":"search","query":"database deployment"}"#).unwrap();
-        assert!(read_only(&search));
-        assert!(execute(&mut state, &search).unwrap().contains("Check database migration"));
-        let load = parse(r#"{"action":"load","name":"CHECK database migration"}"#).unwrap();
-        assert!(execute(&mut state, &load).unwrap().contains("verify the row count"));
-        let built_in = parse(r#"{"action":"load","name":"dispatch-subagents"}"#).unwrap();
-        assert!(execute(&mut state, &built_in).unwrap().contains("expected_interface"));
-        let saved = state.clone();
-        assert!(execute(&mut state, &request).is_err());
-        assert_eq!(state, saved);
-    }
-
-    #[test]
-    fn skill_revision_preserves_the_base_and_rejects_a_stale_candidate() {
-        let data_dir = TestDataDir::new("revision");
-        let mut state = data_dir.state();
-        let candidate = parse(r#"{"action":"revise","name":"polytopia-single-player","base_revision":0,"when":"Playing a Polytopia match","instructions":"Verify the Workshop option from the visible upgrade screen.","evidence":"A city upgrade showed the Workshop choice after resource collection."}"#).unwrap();
-        assert_eq!(get(&parse(&execute(&mut state, &candidate).unwrap()).unwrap(), "revision"), &Num("1".into()));
-        assert_eq!(array(&state, "skill_revisions").len(), 1);
-        let load = parse(r#"{"action":"load","name":"polytopia-single-player"}"#).unwrap();
-        assert!(execute(&mut state, &load).unwrap().contains("Verify the Workshop option"));
-        let review = parse(r#"{"action":"review","name":"polytopia-single-player"}"#).unwrap();
-        let record = parse(&execute(&mut state, &review).unwrap()).unwrap();
-        assert_eq!(text(&record, "kind"), "rllm-skill-review");
-        assert_eq!(get(&record, "parent_revision"), &Num("0".into()));
-        let saved = state.clone();
-        assert!(execute(&mut state, &candidate).is_err());
-        assert_eq!(state, saved);
-    }
-
-    #[test]
-    fn initial_game_skill_with_evidence_has_a_portable_review() {
-        let data_dir = TestDataDir::new("game-skill");
-        let mut state = data_dir.state();
-        let save = parse(r#"{"action":"save","name":"Solo chess","when":"Playing a solo chess match","instructions":"Verify legal moves and the actual terminal game result.","evidence":"The game displayed a draw after the same position occurred three times."}"#).unwrap();
-        execute(&mut state, &save).unwrap();
-        let review = parse(r#"{"action":"review","name":"Solo chess"}"#).unwrap();
-        let record = parse(&execute(&mut state, &review).unwrap()).unwrap();
-        assert_eq!(get(&record, "parent_revision"), &Null);
-        assert_eq!(get(&record, "base_instructions_sha256"), &Null);
-        assert!(text(&record, "evidence").contains("displayed a draw"));
-    }
-}

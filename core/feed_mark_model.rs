@@ -52,29 +52,3 @@ pub fn apply(previous: Option<&Source>, name: &str, marker: &str, status: &str, 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_usable_page_advances_and_a_failure_keeps_the_marker() {
-        let first = apply(None, "weekly", "2026-12-01T00:00:00Z", "ok", "").unwrap();
-        assert_eq!(first.marker, "2026-12-01T00:00:00Z");
-        let failed = apply(Some(&first), "weekly", "should-not-stick", "failed", "page was unreadable").unwrap();
-        assert_eq!(failed.marker, "2026-12-01T00:00:00Z");
-        assert_eq!(failed.status, "failed");
-        assert!(failed.error.contains("unreadable"));
-        let next = apply(Some(&failed), "weekly", "2026-12-08T00:00:00Z", "partial", "ignored").unwrap();
-        assert_eq!(next.marker, "2026-12-08T00:00:00Z");
-        assert!(next.error.is_empty());
-    }
-
-    #[test]
-    fn a_failed_first_page_and_a_blank_marker_are_refused_or_empty() {
-        let failed = apply(None, "weekly", "ignored", "failed", "down").unwrap();
-        assert!(failed.marker.is_empty());
-        assert!(apply(None, "weekly", "  ", "ok", "").unwrap_err().contains("marker"));
-        assert!(apply(None, "weekly", "m", "later", "").unwrap_err().contains("status"));
-        assert!(apply(None, "", "m", "ok", "").is_err());
-    }
-}

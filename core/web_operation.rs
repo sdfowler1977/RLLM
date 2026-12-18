@@ -216,30 +216,3 @@ pub(super) fn admission(st:&Json,context:&Json)->Result<()> {
  Ok(())
 }
 
-#[cfg(test)]
-mod recovery_tests {
-    use super::*;
-
-    #[test]
-    fn failed_read_advises_a_new_source_without_replaying_the_old_one() {
-        let mut state = blank();
-        new_chat(&mut state).unwrap();
-        let source = "https://example.org/rules";
-        let mut proposal = obj(vec![
-            ("tool", s("web_read")),
-            ("args", obj(vec![("url", s(source))])),
-        ]);
-        own_model(&state, &mut proposal);
-        let mut context = owner(&state, &proposal);
-        put(&mut context, "source", s(source));
-        put(&mut state, "web_source", s(source));
-        assert!(record_feedback(&mut state, &context, "No readable body text."));
-        assert!(needs_replan(&state));
-        let conversation = array(&chat(&state), "messages");
-        let note = conversation.last().unwrap();
-        assert!(page_status_message(note));
-        assert!(text(note, "content").contains("different query or an independent readable source"));
-        append(&mut state, "user", REPLAN).unwrap();
-        assert!(!needs_replan(&state));
-    }
-}

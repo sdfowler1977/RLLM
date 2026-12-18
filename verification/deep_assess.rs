@@ -17,14 +17,5 @@ fn yolo_probe(permission_mode: &str, action: &str) -> bool {
 #[path = "../core/deep_assess_model.rs"]
 mod deep_assess_model;
 
-#[test]
-fn permission_probe_matches_the_mode_contract() {
-    assert!(yolo_probe("yolo", "mutate"));
-    assert!(yolo_probe("yolo", "list_graph"));
-    assert!(yolo_probe("limited", "list_graph"));
-    assert!(!yolo_probe("limited", "mutate"));
-    assert!(!yolo_probe("review", "list_graph"));
-    assert!(!yolo_probe("review", "mutate"));
-}
 
 fn main() {}

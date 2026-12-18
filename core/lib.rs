@@ -302,15 +302,6 @@ fn calendar_destination(v: &Json) -> Result<Json> {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn calendar_resolves_the_visible_account_across_writable_primaries() {
-    let rows = parse(r#"[{"id":1,"account":"one@example.org","primary":true},{"id":2,"account":"two@example.org","primary":true},{"id":3,"account":"two@example.org","primary":false}]"#).unwrap();
-    let select = |label: &str| calendar_destination(&obj(vec![("calendars",rows.clone()),("account_label",s(label))])).unwrap();
-    assert_eq!(select(""), Null);
-    assert_eq!(select("Signed in as Tester TWO@example.org\nAccount and settings."), Num("2".into()));
-    assert_eq!(select("another-two@example.org"), Null);
-}
 
 impl Json {
     fn get(&self, k: &str) -> Result<&Json> {

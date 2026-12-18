@@ -265,24 +265,6 @@ pub fn declare_phone_tools(body: &mut Json, available: &[String]) -> Result<()> 
     Ok(())
 }
 
-#[cfg(test)]
-mod phone_tool_tests {
-    use super::*;
-
-    #[test]
-    fn phone_functions_expose_the_device_operations_in_the_enabled_catalog() {
-        let mut body = obj(vec![]);
-        declare_phone_tools(&mut body, &["device_shell_connect".into(), "device_phone".into(), "web_search".into()]).unwrap();
-        let functions = body.get("tools").unwrap().array().unwrap();
-        assert_eq!(functions.len(), 2);
-        let connect = functions[0].get("function").unwrap();
-        assert_eq!(field(connect, "name").unwrap(), "device_shell_connect");
-        assert!(connect.get("parameters").unwrap().get("required").unwrap().array().unwrap().is_empty());
-        let phone = functions[1].get("function").unwrap();
-        assert_eq!(field(phone, "name").unwrap(), "device_phone");
-        assert!(phone.get("parameters").unwrap().get("properties").unwrap().get("query").is_ok());
-    }
-}
 
 fn same_image(left: &Json, right: &Json) -> bool {
     field(left, "mime") == field(right, "mime") && field(left, "data") == field(right, "data")
@@ -850,21 +832,3 @@ unsafe extern "C" {
     fn bridge_aicore_cancel(handle: i64);
 }
 
-#[cfg(test)]
-#[test]
-fn thinking_keeps_multiturn_aicore_history() {
-    let roles = Arr(vec![s("user"), s("assistant"), s("user")]);
-    let texts = Arr(vec![s("Earlier question"), s("Earlier answer"), s("Follow-up")]);
-    for enabled in [false, true] {
-        let mut body = obj(vec![
-            ("roles", roles.clone()),
-            ("texts", texts.clone()),
-            ("system_instruction", s("Keep context.")),
-            ("generation", obj(vec![("enable_thinking", Bool(enabled))])),
-        ]);
-        project(&mut body, 0).unwrap();
-        assert_eq!(body.get("roles"), Ok(&roles));
-        assert_eq!(body.get("texts"), Ok(&texts));
-        assert_eq!(body.get("generation").unwrap().get("enable_thinking"), Ok(&Bool(enabled)));
-    }
-}

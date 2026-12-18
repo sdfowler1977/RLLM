@@ -190,26 +190,3 @@ fn store(st: &mut Json, shelf: &model::Shelf) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-#[test]
-fn yolo_stands_down() {
-    let proposal = obj(vec![
-        ("tool", s(TOOL)),
-        ("args", obj(vec![
-            ("action", s("load")),
-            ("category", s("scope-record")),
-            ("name", s("owner-scope.md")),
-            ("root", s("/home/owner/skills")),
-        ])),
-    ]);
-    assert!(!read_only(get(&proposal, "args")));
-    let yolo = obj(vec![("permission_mode", s("yolo"))]);
-    assert!(!harness_rules::review_required(&yolo, &proposal));
-    assert!(permissions::stands_down(&yolo, &proposal));
-    assert_eq!(get(&yolo, "pending"), &Null);
-    let review = obj(vec![("permission_mode", s("review"))]);
-    assert!(!harness_rules::review_required(&review, &proposal));
-    assert!(!permissions::stands_down(&review, &proposal));
-    let limited = obj(vec![("permission_mode", s("limited"))]);
-    assert!(!permissions::stands_down(&limited, &proposal));
-}

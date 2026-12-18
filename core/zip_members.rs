@@ -225,8 +225,7 @@ fn library_line(name: &str, body: &[u8]) -> String {
         u16::from_be_bytes([body[18], body[19]])
     };
     let mut text = format!("library {} class {class} machine {machine}. The library was not loaded.\n", shown_name(name));
-    #[cfg(not(test))]
-    {
+        {
         if body[4] == 2 && body[5] == 1 && machine == 183 {
             text.push_str(&crate::arm_branch::arm_branch(body));
             if !text.ends_with('\n') {

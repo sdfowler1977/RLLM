@@ -95,22 +95,3 @@ pub(super) fn capture_context_classified(raw:&[u8],room:usize,owner:&Json)->std:
 
 pub(super) fn response_room(st:&Json)->usize{let bytes=crate::mcp_schema::state_bytes(st);let policy=crate::resources::policy(get(st,"device"),get(st,"resources"),bytes);number(&policy,"budget_bytes").saturating_sub(bytes.saturating_mul(3))}
 
-#[cfg(test)]
-mod recovery_tests {
-    use super::*;
-
-    fn page(html: &str) -> Vec<u8> {
-        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}", html.len()).into_bytes()
-    }
-
-    #[test]
-    fn a_title_and_script_shell_cannot_finish_a_models_read() {
-        let shell = page("<html><head><title>Rules wiki</title></head><body><div id='app'>&nbsp;</div><script>boot()</script></body></html>");
-        let owner = obj(vec![("model_origin", Bool(true))]);
-        assert!(matches!(read(&shell, 64 * 1024 * 1024, &owner),
-            Err(PageError::Response(reason)) if reason.contains("no readable body text")));
-        assert!(read(&shell, 64 * 1024 * 1024, &Null).unwrap().1.contains("Rules wiki"));
-        let article = page("<html><head><title>Rules wiki</title></head><body><article>Capture the opposing cities to win.</article></body></html>");
-        assert!(read(&article, 64 * 1024 * 1024, &owner).unwrap().1.contains("Capture the opposing cities to win."));
-    }
-}

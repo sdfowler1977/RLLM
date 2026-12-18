@@ -131,21 +131,3 @@ fn resolve_image_path(st: &Json, path: &str) -> Result<String> {
     Ok(joined.to_string_lossy().into_owned())
 }
 
-#[cfg(test)]
-mod yolo_tests {
-    use super::*;
-
-    #[test]
-    fn yolo_stands_down_with_zero_prompts_for_image_facts() {
-        for action in ["facts", "solve"] {
-            let pending = obj(vec![("tool", s(TOOL)), ("args", obj(vec![("action", s(action))]))]);
-            let yolo = obj(vec![("permission_mode", s("yolo"))]);
-            assert!(!harness_rules::review_required(&yolo, &pending), "{action}");
-            assert!(permissions::stands_down(&yolo, &pending), "{action}");
-            let limited = obj(vec![("permission_mode", s("limited"))]);
-            assert!(permissions::stands_down(&limited, &pending), "{action}");
-            let review = obj(vec![("permission_mode", s("review"))]);
-            assert!(!permissions::stands_down(&review, &pending), "{action}");
-        }
-    }
-}

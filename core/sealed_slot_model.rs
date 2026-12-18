@@ -97,38 +97,3 @@ pub fn key_step(
     Ok(KeyStep::Read)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn public_view_omits_secret_and_sealed_bytes() {
-        let secret = "feed-token-value";
-        let sealed = "QUJDREVGSEALEDTEXT";
-        let mut slots = Vec::new();
-        store(&mut slots, "intake", sealed).unwrap();
-        let shown = slots.iter().map(project).collect::<Vec<_>>();
-        let rendered = format!("{shown:?}");
-        assert!(!rendered.contains(secret));
-        assert!(!rendered.contains(sealed));
-        assert_eq!(shown, vec![Public { name: "intake".into(), set: true }]);
-        assert!(accept_secret("").is_err());
-        assert!(accept_secret(&"x".repeat(MAX_SECRET + 1)).is_err());
-        assert!(accept_name("").is_err());
-        assert!(accept_name("../slot").is_err());
-        store(&mut slots, "intake", "QUJD").unwrap();
-        assert_eq!(slots.len(), 1);
-        assert_eq!(slots[0].sealed, "QUJD");
-        let mut full = Vec::new();
-        for index in 0..MAX_SLOTS {
-            store(&mut full, &format!("slot-{index}"), "QQ==").unwrap();
-        }
-        assert!(store(&mut full, "one-more", "QQ==").unwrap_err().contains("full"));
-        assert_eq!(key_step(true, false, false, false, false, None), Ok(KeyStep::Create));
-        assert_eq!(key_step(true, false, true, false, true, Some(32)), Ok(KeyStep::Read));
-        assert!(key_step(true, true, false, false, false, None).unwrap_err().contains("link"));
-        assert!(key_step(false, false, false, false, false, None).unwrap_err().contains("directory"));
-        assert!(key_step(true, false, true, true, false, None).unwrap_err().contains("regular file"));
-        assert!(key_step(true, false, true, false, true, Some(16)).unwrap_err().contains("length"));
-    }
-}

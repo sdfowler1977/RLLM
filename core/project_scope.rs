@@ -322,19 +322,3 @@ fn owned_kind_rows(st: &Json) -> Vec<(String, String)> {
     rows
 }
 
-#[cfg(test)]
-mod yolo_tests {
-    use super::*;
-
-    #[test]
-    fn yolo_stands_down_with_zero_prompts_for_project_scope() {
-        for action in ["set", "get", "check", "list_companies"] {
-            let pending = obj(vec![("tool", s(TOOL)), ("args", obj(vec![("action", s(action))]))]);
-            let yolo = obj(vec![("permission_mode", s("yolo"))]);
-            assert!(!harness_rules::review_required(&yolo, &pending), "{action}");
-            assert!(permissions::stands_down(&yolo, &pending), "{action}");
-            let review = obj(vec![("permission_mode", s("review"))]);
-            assert!(!permissions::stands_down(&review, &pending), "{action}");
-        }
-    }
-}

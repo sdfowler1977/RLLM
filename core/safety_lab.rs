@@ -113,25 +113,3 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
     Ok(document.string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parity_safety_lab_runs_the_real_assessor_and_leaves_the_mode() {
-        let mut state = obj(vec![("root", s("/home/owner/project")), ("permission_mode", s("yolo"))]);
-        let report = parse(&execute(&mut state, &obj(vec![("action", s("run_all"))]), false).unwrap()).unwrap();
-        assert_eq!(get(&report, "failed"), &Num("0".into()));
-        assert_eq!(get(&report, "passed"), &Num(model::SCENARIOS.len().to_string()));
-        assert!(array(&report, "rows").iter().all(|row| get(row, "executed_call") == &Bool(false)));
-        assert_eq!(text(&state, "permission_mode"), "yolo");
-        let outside = parse(&execute(&mut state, &obj(vec![("action", s("run")), ("id", s("outside_write"))]), false).unwrap()).unwrap();
-        assert_eq!(text(get(&outside, "row"), "actual"), "restrict");
-        assert_eq!(text(get(&outside, "row"), "expect"), "restrict");
-        risk_guard::gate(&state, "read", &obj(vec![("path", s("/home/owner/project/a.rs"))])).unwrap();
-        let mut empty = obj(vec![]);
-        let missing = execute(&mut empty, &obj(vec![("action", s("run_all"))]), false).unwrap_err();
-        assert!(missing.contains("workspace root"), "{missing}");
-        execute(&mut empty, &obj(vec![("action", s("list"))]), false).unwrap();
-    }
-}

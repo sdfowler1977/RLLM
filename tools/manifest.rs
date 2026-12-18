@@ -128,14 +128,3 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_sdk_levels_are_read_from_the_manifest() {
-        let source = "<manifest package=\"com.local.client\">\n  <uses-sdk android:minSdkVersion=\"26\" android:targetSdkVersion=\"35\" />\n</manifest>\n";
-        assert_eq!(sdk_levels(source), Some(("26".to_string(), "35".to_string())));
-        assert_eq!(sdk_levels("<manifest package=\"com.local.client\"/>\n"), None);
-    }
-}

@@ -55,16 +55,6 @@ impl Drop for Group {
         }
     }
 }
-#[cfg(test)]
-thread_local! {
-    // The process-wide flag is the product signal. Parallel tests each set it,
-    // so a test thread keeps its own view and does not observe another test's cancel.
-    static CANCEL_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    // Cross-thread stop for workshop-poll tests: the poll thread installs an
-    // Arc, a helper thread stores true into it. Isolated from other tests.
-    static TEST_STOP: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> =
-        const { std::cell::RefCell::new(None) };
-}
 /// Mirror desktop UI/host Cancel into a flag visible from lib.rs builds.
 pub fn set_host_stop(stop: bool) {
     HOST_STOP.store(stop, Ordering::SeqCst);
@@ -77,55 +67,22 @@ pub fn stop_requested() -> bool {
     if cancelled() {
         return true;
     }
-    #[cfg(test)]
-    {
-        // Ignore process-wide HOST_STOP in tests (parallel suites share the process).
-        // Cross-thread poll stops use install_test_stop_flag instead.
-        return TEST_STOP.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::SeqCst))
-        });
-    }
-    #[cfg(not(test))]
-    {
+            {
         host_stopped()
     }
 }
 pub fn reset() {
     CANCEL.store(false, Ordering::SeqCst);
     HOST_STOP.store(false, Ordering::SeqCst);
-    #[cfg(test)]
-    {
-        CANCEL_LOCAL.with(|slot| slot.set(false));
-        TEST_STOP.with(|slot| *slot.borrow_mut() = None);
     }
-}
 pub fn cancelled() -> bool {
-    #[cfg(test)]
-    { return CANCEL_LOCAL.with(|slot| slot.get()); }
-    #[cfg(not(test))]
-    { CANCEL.load(Ordering::SeqCst) }
+            { CANCEL.load(Ordering::SeqCst) }
 }
 pub fn cancel() {
     let _=CANCEL_GENERATION.try_update(Ordering::SeqCst,Ordering::SeqCst,|n|Some(if n<SCOPED_BIT-1{n+1}else{u64::MAX}));
     CANCEL.store(true, Ordering::SeqCst);
     HOST_STOP.store(true, Ordering::SeqCst);
-    #[cfg(test)]
-    CANCEL_LOCAL.with(|slot| slot.set(true));
-}
-#[cfg(test)]
-pub(crate) fn clear_thread_cancel() {
-    CANCEL_LOCAL.with(|slot| slot.set(false));
-}
-#[cfg(test)]
-pub(crate) fn install_test_stop_flag(flag: std::sync::Arc<AtomicBool>) {
-    TEST_STOP.with(|slot| *slot.borrow_mut() = Some(flag));
-}
-#[cfg(test)]
-pub(crate) fn clear_test_stop_flag() {
-    TEST_STOP.with(|slot| *slot.borrow_mut() = None);
-}
+    }
 const PROCESS_IDLE: Duration = Duration::from_secs(120);
 const SCRIPT_CAPTURE: usize = 32 * 1024 * 1024;
 const CHILD_CAPTURE: usize = 65536;

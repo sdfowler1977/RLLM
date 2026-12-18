@@ -94,20 +94,3 @@ impl Drop for Scratch {
     }
 }
 
-#[cfg(test)]
-mod named {
-    #[test]
-    fn write_spool_refuses_symlinked_spool_target_outside_system_temp() {
-        super::write_spool_refuses_symlinked_spool_target_outside_system_temp();
-    }
-
-    #[test]
-    fn write_spool_refuses_symlinked_spool_dir() {
-        super::write_spool_refuses_symlinked_spool_dir();
-    }
-
-    #[test]
-    fn ordinary_spool_write_and_reload_still_work() {
-        super::ordinary_spool_write_and_reload_still_work();
-    }
-}

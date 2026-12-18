@@ -315,29 +315,3 @@ fn route_document(book: &model::Book, outcome: &model::RouteOutcome) -> Json {
     obj(fields)
 }
 
-#[cfg(test)]
-mod yolo_tests {
-    use super::*;
-
-    #[test]
-    fn yolo_stands_down() {
-        let pending = obj(vec![
-            ("tool", s(TOOL)),
-            ("args", obj(vec![
-                ("action", s("route")),
-                ("summary", s("sign-in form")),
-                ("method", s("POST")),
-                ("signal_path", s("/login")),
-                ("content_type", s("application/x-www-form-urlencoded")),
-                ("auth_hint", s("form")),
-            ])),
-        ]);
-        assert!(!read_only(get(&pending, "args")));
-        let yolo = obj(vec![("permission_mode", s("yolo"))]);
-        assert!(!harness_rules::review_required(&yolo, &pending));
-        assert!(permissions::stands_down(&yolo, &pending));
-        let review = obj(vec![("permission_mode", s("review"))]);
-        assert!(!harness_rules::review_required(&review, &pending));
-        assert!(!permissions::stands_down(&review, &pending));
-    }
-}

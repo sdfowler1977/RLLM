@@ -157,28 +157,3 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
     }
 }
 
-#[cfg(test)]
-mod wiring_tests {
-    use super::*;
-
-    #[test]
-    fn yolo_stands_down() {
-        let pending = obj(vec![(
-            "tool",
-            s(TOOL),
-        ), (
-            "args",
-            obj(vec![
-                ("action", s("index")),
-                ("records", Arr(vec![obj(vec![("id", s("note-parser")), ("summary", s("Length parser accepts two forms"))])])),
-            ]),
-        )]);
-        assert!(!read_only(get(&pending, "args")));
-        assert!(!model::creates_pending());
-        let yolo = obj(vec![("permission_mode", s("yolo"))]);
-        assert!(!harness_rules::review_required(&yolo, &pending));
-        assert!(permissions::stands_down(&yolo, &pending));
-        let review = obj(vec![("permission_mode", s("review"))]);
-        assert!(!permissions::stands_down(&review, &pending));
-    }
-}

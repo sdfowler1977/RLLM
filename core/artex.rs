@@ -23,10 +23,6 @@ fn graph_path() -> PathBuf {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn graph_path_for_test() -> Result<PathBuf> {
-    Ok(super::data_root::subdir_path("exploration")?.join("graph.json"))
-}
 
 const COMPANION_PIVOT_SEEDS: [&str; 3] = [
     "Encrypted or paired devices were found without local keys on this machine. Enumerate connected companion devices with device_phone and detect installed vendor pairing apps.",

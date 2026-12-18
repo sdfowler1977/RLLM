@@ -10,8 +10,7 @@ struct TaskRequests {
 
 fn task_request_id(request: &Json) -> Option<&Json> {
     let id = get(request, "id");
-    (id != &Null && text(request, "method") == "tools/call"
-        && text(get(request, "params"), "name") == "agent_task").then_some(id)
+    (id != &Null && text(request, "method") == "tools/call").then_some(id)
 }
 
 pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
@@ -137,8 +136,11 @@ fn handle(state: &mut Json, vault: &Vault, root: &str, request: &Json, initializ
 fn tool_definitions() -> Vec<Json> {
     let mut tools = vec![
         tool("connections", "List saved connection names and model ids. Credentials and endpoints are not included.", &[], vec![]),
-        tool("agent_task", "Start a new conversation on the named saved connection and return the answer or pending review.", &[("name", "Exact saved connection name"), ("task", "The task text")], vec![
+        tool("agent_task", "Start a new conversation on the named saved connection or resume the active unfinished conversation, and return the answer or pending review.", &[], vec![
+            ("name", obj(vec![("type", s("string")), ("description", s("Exact saved connection name (required when starting a new task)"))])),
+            ("task", obj(vec![("type", s("string")), ("description", s("The task text (required when starting a new task)"))])),
             ("mode", obj(vec![("type", s("string")), ("enum", Arr(MODES.iter().map(|mode| s(mode)).collect())), ("description", s("Optional permission mode for this task. Saved tool limits and review rules still apply."))])),
+            ("resume", obj(vec![("type", s("boolean")), ("description", s("Resume the active unfinished MCP conversation instead of starting a new one."))])),
         ]),
         tool(
             "rea",
@@ -401,16 +403,56 @@ fn agent_task(state: &mut Json, vault: &Vault, root: &str, args: &Json, report: 
     if transport_cancelled() {
         return Ok(("Task cancelled before starting.".into(), None));
     }
-    let name = text(args, "name");
-    let task = text(args, "task");
-    if name.is_empty() || task.is_empty() {
-        return Err("agent_task requires name and task".into());
-    }
     let mode = match args.get("mode") {
         Err(_) => None,
         Ok(Str(mode)) if MODES.contains(&mode.as_str()) => Some(mode.as_str()),
         Ok(_) => return Err("agent_task mode must be review, limited, or yolo".into()),
     };
+    if boolean(args, "resume") {
+        if let Some(loaded) = vault.load()? {
+            *state = loaded;
+        }
+        let active = text(state, "active");
+        if active.is_empty() || active_chat(state) == &Null {
+            return Err("No active MCP conversation to resume.".into());
+        }
+        let has_unfinished = get(state, "pending") != &Null
+            || boolean(state, "busy")
+            || get(state, "task_run") != &Null
+            || matches!(text(state, "dialog").as_str(), "approval" | "harness_conflict" | "harness_memory_review" | "harness_report_error" | "hosted_pause");
+        if !has_unfinished {
+            return Ok((final_reply(state)?, Some(transcript(state))));
+        }
+        let index = match get(active_chat(state), "primary_connection") {
+            Num(raw) | Str(raw) => raw.parse::<usize>().ok(),
+            _ => None,
+        }.or_else(|| {
+            let name = text(args, "name");
+            if name.is_empty() { return None; }
+            get(state, "profiles").array().ok()
+                .and_then(|profiles| profiles.iter().position(|profile| text(profile, "name") == name))
+        });
+        super::application::mark_agent_task(state);
+        put(state, super::application::DESKTOP_TASK_UNFINISHED, Null);
+        let permissions = mode.zip(index).map(|(mode, index)| SavedPermissions::override_for_task(state, index, mode));
+        let mut progress = Progress::new(state, report);
+        let outcome = settle_tools(state, vault, root, &mut progress);
+        super::application::clear_caller_feedback();
+        if let Some(permissions) = permissions { permissions.restore(state); }
+        vault.save(state)?;
+        let outcome = outcome?;
+        let status = match outcome {
+            TaskStop::Complete => return Ok((final_reply(state)?, Some(transcript(state)))),
+            TaskStop::AwaitingReview => "Task is waiting for your review of the pending item and stays open until it is reviewed. Review the pending item in the saved conversation in the app, then call agent_task with resume=true to continue this task.".to_string(),
+            TaskStop::Cancelled => "Task cancelled. Work so far was saved.".to_string(),
+        };
+        return Ok((task_report(state, &status), None));
+    }
+    let name = text(args, "name");
+    let task = text(args, "task");
+    if name.is_empty() || task.is_empty() {
+        return Err("agent_task requires name and task".into());
+    }
     let Arr(profiles) = get(state, "profiles").clone() else {
         return Err("No saved connections".into());
     };
