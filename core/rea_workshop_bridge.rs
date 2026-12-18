@@ -130,10 +130,70 @@ fn tool_content_text(result: &Json) -> String {
         .join("\n")
 }
 
+const CONNECT_SLICE: Duration = Duration::from_millis(200);
+pub(crate) const CONNECT_CANCELLED_PREFIX: &str = "workshop_wait_stopped:";
+
+fn connect_cancel_aware(host: &str, port: u16, addr: &str) -> Result<TcpStream> {
+    use std::io::ErrorKind;
+    use std::net::{SocketAddr, ToSocketAddrs};
+    let cancelled = || crate::execution::stop_requested();
+    if cancelled() {
+        return Err(format!("{CONNECT_CANCELLED_PREFIX}workshop MCP connect to {addr} cancelled by user"));
+    }
+    let mut resolved: Vec<SocketAddr> = Vec::new();
+    loop {
+        match (host, port).to_socket_addrs() {
+            Ok(iter) => {
+                resolved.extend(iter);
+                if resolved.is_empty() {
+                    return Err(format!("workshop MCP connect to {addr} failed: no address resolved"));
+                }
+                break;
+            }
+            Err(e) => {
+                if !matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::TimedOut) {
+                    return Err(format!("workshop MCP connect to {addr} failed: {e}"));
+                }
+            }
+        }
+        if cancelled() {
+            return Err(format!("{CONNECT_CANCELLED_PREFIX}workshop MCP connect to {addr} cancelled by user"));
+        }
+        std::thread::sleep(CONNECT_SLICE);
+    }
+    loop {
+        let mut hard: Option<std::io::Error> = None;
+        let mut pending = false;
+        for sa in &resolved {
+            if cancelled() {
+                return Err(format!("{CONNECT_CANCELLED_PREFIX}workshop MCP connect to {addr} cancelled by user"));
+            }
+            match TcpStream::connect_timeout(sa, CONNECT_SLICE) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => match e.kind() {
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted => {
+                        pending = true;
+                    }
+                    _ => {
+                        hard = Some(e);
+                    }
+                },
+            }
+        }
+        if cancelled() {
+            return Err(format!("{CONNECT_CANCELLED_PREFIX}workshop MCP connect to {addr} cancelled by user"));
+        }
+        if !pending {
+            if let Some(e) = hard {
+                return Err(format!("workshop MCP connect to {addr} failed: {e}"));
+            }
+        }
+    }
+}
+
 fn http_post_json(host: &str, port: u16, path: &str, body: &str) -> Result<String> {
     let addr = format!("{host}:{port}");
-    let mut stream = TcpStream::connect(&addr)
-        .map_err(|e| format!("workshop MCP connect to {addr} failed: {e}"))?;
+    let mut stream = connect_cancel_aware(host, port, &addr)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let request = format!(
@@ -431,13 +491,10 @@ pub fn harvest_artifact(
     if !binary_sha.is_empty() {
         args.push(("binary_sha256", s(&binary_sha)));
     } else if !tool_rs.is_empty() && !prebuilt_b64.is_empty() {
-        // tool_rs+prebuilt installs require binary_sha256; compute at the
-        // producer when the workshop omitted it.
         let bytes = crate::network::unbase64(&prebuilt_b64)
             .map_err(|_| "workshop artifact prebuilt_b64 is not valid base64".to_string())?;
         args.push(("binary_sha256", s(&crate::self_build::sha256(&bytes))));
     }
-    // Top-level slots/commands survive even when not nested inside blueprint.
     if get(&artifact, "required_secret_slots") != &Null {
         args.push((
             "required_secret_slots",
@@ -1755,5 +1812,78 @@ fn main() {
             slots.iter().any(|s| s == "harvest_slot_a"),
             "expected harvest_slot_a in {slots:?}"
         );
+    }
+
+    #[test]
+    fn workshop_connect_reaches_a_reachable_server() {
+        let mock = MockRea::spawn();
+        let transport = LoopbackHttpTransport::new("127.0.0.1", mock.port);
+        let result = transport
+            .call_tool("workshop_list_blueprints", &obj(vec![]))
+            .expect("reachable loopback workshop must connect and answer");
+        assert_ne!(result, Null);
+        assert!(!mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn workshop_connect_refused_is_surfaced_as_a_real_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let transport = LoopbackHttpTransport::new("127.0.0.1", port);
+        let started = std::time::Instant::now();
+        let err = transport
+            .call_tool("workshop_list_blueprints", &obj(vec![]))
+            .expect_err("closed port must fail");
+        assert!(started.elapsed() < Duration::from_secs(5), "refused took {:?}", started.elapsed());
+        assert!(err.contains("workshop MCP connect to"), "{err}");
+        assert!(!err.starts_with(CONNECT_CANCELLED_PREFIX), "{err}");
+    }
+
+    #[test]
+    fn workshop_connect_cancel_during_stuck_connect_returns_promptly_as_cancel() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::execution::install_test_stop_flag(Arc::clone(&flag));
+        let setter = Arc::clone(&flag);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            setter.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let transport = LoopbackHttpTransport::new("192.0.2.1", 9);
+        let started = std::time::Instant::now();
+        let err = transport
+            .call_tool("workshop_status", &obj(vec![("session_id", s("stuck"))]))
+            .expect_err("cancel must end the stuck connect");
+        let elapsed = started.elapsed();
+        crate::execution::clear_test_stop_flag();
+        canceller.join().unwrap();
+        assert!(
+            err.starts_with(CONNECT_CANCELLED_PREFIX),
+            "expected cancel, got {err}"
+        );
+        assert!(err.contains("cancelled by user"), "{err}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "cancel during stuck connect took {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "stuck connect returned before the cancel was issued: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn workshop_connect_already_cancelled_returns_cancel_without_connecting() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        crate::execution::install_test_stop_flag(flag);
+        let transport = LoopbackHttpTransport::new("192.0.2.1", 9);
+        let started = std::time::Instant::now();
+        let err = transport
+            .call_tool("workshop_status", &obj(vec![]))
+            .expect_err("pre-set cancel must be observed");
+        let elapsed = started.elapsed();
+        crate::execution::clear_test_stop_flag();
+        assert!(err.starts_with(CONNECT_CANCELLED_PREFIX), "{err}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
 }
