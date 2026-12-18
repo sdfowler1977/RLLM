@@ -33,8 +33,40 @@ pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
     }
     out.sort(); Ok(out)
 }
+/// Owner metadata for live RLLM device-control tools kept as `rea` compatibility aliases.
+pub const OWNER_RLLM_DEVICE: &str = "rllm-device";
+/// Owner metadata for REA library / analysis tools.
+pub const OWNER_REA: &str = "rea";
+
+/// Live device-control tools owned by RLLM (compatibility aliases under `rea`).
+/// Vendor playbook tools (`tuya_*`, `samsung_tv_*`, `lg_tv_*`) also match via prefix.
+pub const RLLM_DEVICE_TOOLS: &[&str] = &[
+    "evaluate_device",
+    "inspect_owned_software",
+    "usb_replay",
+    "install_playbook",
+    "list_playbooks",
+];
+
+/// True when `name` is an RLLM live device-control tool (including vendor playbooks).
+pub fn is_rllm_device_tool(name: &str) -> bool {
+    RLLM_DEVICE_TOOLS.contains(&name)
+        || name.starts_with("tuya_")
+        || name.starts_with("samsung_tv_")
+        || name.starts_with("lg_tv_")
+}
+
+/// Owner namespace for a built-in or playbook tool name.
+pub fn tool_owner(name: &str) -> &'static str {
+    if is_rllm_device_tool(name) {
+        OWNER_RLLM_DEVICE
+    } else {
+        OWNER_REA
+    }
+}
+
 pub const TOOLS: &[(&str,&str)] = &[
-    ("usb_capture","Capture USB using an installed USBPcapCMD or dumpcap backend; source/output/duration parameters."),
+    ("usb_capture","Capture USB using an installed USBPcapCMD or dumpcap backend; source/output/duration parameters. Example output path: captures/session.pcapng."),
     ("usb_mark","Append a timestamped or frame-anchored action/value observation to a marks JSON file."),
     ("usb_analyze","Decode USBPcap/usbmon pcap/pcapng, infer labelled fields, emit a frame-cited report and standalone Rust driver."),
     ("usb_hid","Decode HID report descriptor hex, including report offsets, usages and signed ranges."),
@@ -77,7 +109,7 @@ fn playbook_schema(name:&str)->Json{
 fn shared_schema() -> Json {
     obj(vec![
         ("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(vec![
-            ("path",obj(vec![("type",s("string")),("description",s("Capture, HAR, dump or collection output path"))])),
+            ("path",obj(vec![("type",s("string")),("description",s("Capture, HAR, dump or collection output path (for example captures/session.pcapng)"))])),
             ("action",obj(vec![("type",s("string"))])),
             ("select",obj(vec![("type",s("string")),("description",s("Change only findings whose reported evidence path contains this string"))])),
             ("source",obj(vec![("type",s("string")),("description",s("USB capture interface, e.g. usbmon1 or USBPcap1"))])),
@@ -291,9 +323,19 @@ fn input_schema(name: &str, shared: &Json) -> Json {
 pub fn definitions() -> Vec<Json> {
     let shared = shared_schema();
     let mut tools: Vec<Json> = TOOLS.iter().map(|(name, description)| obj(vec![
-        ("name", s(name)), ("description", s(description)), ("inputSchema", input_schema(name, &shared)),
+        ("name", s(name)),
+        ("description", s(description)),
+        ("inputSchema", input_schema(name, &shared)),
+        ("owner", s(tool_owner(name))),
     ])).collect();
-    tools.extend(super::learned_tools::catalog());
+    for entry in super::learned_tools::catalog() {
+        let name = text(&entry, "name").to_string();
+        let mut row = entry;
+        if let Obj(fields) = &mut row {
+            fields.insert("owner".into(), s(tool_owner(&name)));
+        }
+        tools.push(row);
+    }
     tools
 }
 pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
@@ -333,4 +375,33 @@ pub fn operation(a:&Json)->Result<Json>{
     let name=text(args,"name");if text(args,"action")=="schema"{return definitions().into_iter().find(|d|text(d,"name")==name).ok_or_else(||format!("Unknown built-in REA tool {name}"));}
     let arguments=if get(args,"arguments")==&Null{args}else{get(args,"arguments")};
     run(name,arguments).unwrap_or_else(||Err(format!("Unknown built-in REA tool {name}")))
+}
+
+#[cfg(test)]
+mod device_namespace_tests {
+    use super::*;
+
+    #[test]
+    fn device_tools_are_tagged_rllm_device_and_analysis_stays_rea() {
+        assert!(is_rllm_device_tool("evaluate_device"));
+        assert!(is_rllm_device_tool("inspect_owned_software"));
+        assert!(is_rllm_device_tool("usb_replay"));
+        assert!(is_rllm_device_tool("install_playbook"));
+        assert!(is_rllm_device_tool("list_playbooks"));
+        assert!(is_rllm_device_tool("tuya_control"));
+        assert!(is_rllm_device_tool("samsung_tv_key"));
+        assert!(is_rllm_device_tool("lg_tv_power"));
+        assert_eq!(tool_owner("evaluate_device"), OWNER_RLLM_DEVICE);
+        assert_eq!(tool_owner("binary_decode"), OWNER_REA);
+        assert!(!is_rllm_device_tool("binary_decode"));
+        assert!(!is_rllm_device_tool("usb_analyze"));
+        let capture = TOOLS.iter().find(|(name, _)| *name == "usb_capture").unwrap().1;
+        assert!(capture.contains("captures/session.pcapng"));
+        assert!(!capture.contains("/tmp"));
+        let listed = definitions();
+        let evaluate = listed.iter().find(|row| text(row, "name") == "evaluate_device").unwrap();
+        assert_eq!(text(evaluate, "owner"), OWNER_RLLM_DEVICE);
+        let decode = listed.iter().find(|row| text(row, "name") == "binary_decode").unwrap();
+        assert_eq!(text(decode, "owner"), OWNER_REA);
+    }
 }

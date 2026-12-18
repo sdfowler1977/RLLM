@@ -6,6 +6,7 @@
 #![allow(unexpected_cfgs)]
 use super::{obj, parse, s, Json, JsonObject, Result};
 use super::Json::{Null, Obj, Str};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -94,13 +95,20 @@ pub fn invoke(_hint: &str, args: &Json) -> Result<String> {
 
 fn perform(args: &Json) -> Result<String> {
     match text_of(args, "action").as_str() {
+        "discover" => discover(args),
         "list" => list_tools(),
-        "schema" => schema(&text_of(args, "name")),
+        "schema" => schema_with(&text_of(args, "name"), &text_of(args, "execution")),
         "catalog" => cached_catalog(),
         "route" => route(&text_of(args, "path")),
         "offload_status" => Ok(offload::status()),
-        "offload_configure" => Ok(offload::configure(args, &data_dir())),
-        "offload_clear" => Ok(offload::clear(&data_dir())),
+        "offload_configure" => {
+            invalidate_catalog_cache();
+            Ok(offload::configure(args, &data_dir()))
+        }
+        "offload_clear" => {
+            invalidate_catalog_cache();
+            Ok(offload::clear(&data_dir()))
+        }
         _ => call_named(args),
     }
 }
@@ -131,9 +139,22 @@ fn call_named(args: &Json) -> Result<String> {
         return result.map(|v| obj(vec![("content", Json::Arr(vec![obj(vec![("type",s("text")),("text",s(&v.string()))])])),("isError",Json::Bool(false))]).string());
     }
     let params = obj(vec![("name", s(&name)), ("arguments", arguments)]);
-    let result = offload::route(&name, &text_of(args, "execution"), &data_dir(), params, |params| rpc("tools/call", params))?;
+    let result = match offload::route(&name, &text_of(args, "execution"), &data_dir(), params, |params| rpc("tools/call", params)) {
+        Ok(result) => result,
+        Err(error) => {
+            if super::mcp_schema::is_stale_error(&error) {
+                invalidate_catalog_cache();
+            }
+            return Err(error);
+        }
+    };
     match tool_failure(&result) {
-        Some(failed) => Err(failed),
+        Some(failed) => {
+            if super::mcp_schema::is_stale_error(&failed) {
+                invalidate_catalog_cache();
+            }
+            Err(failed)
+        }
         None => Ok(result),
     }
 }
@@ -213,46 +234,142 @@ fn list_tools() -> Result<String> {
     Ok(lines.join("\n"))
 }
 
-fn schema(name: &str) -> Result<String> {
-    if name.is_empty() {
-        return Ok("REA schema needs a name. action list returns every live name.".into());
+fn discover_rpc(arguments: Json, execution: &str) -> Result<String> {
+    let params = obj(vec![("name", s("discover_tools")), ("arguments", arguments)]);
+    let root = data_dir();
+    let offload_url = offload::active_url(&root);
+    let result = match offload::route("discover_tools", execution, &root, params, |params| rpc("tools/call", params)) {
+        Ok(result) => result,
+        Err(error) => {
+            if super::mcp_schema::is_stale_error(&error) {
+                invalidate_catalog_cache();
+            }
+            return Err(error);
+        }
+    };
+    if let Some(failed) = tool_failure(&result) {
+        if super::mcp_schema::is_stale_error(&failed) {
+            invalidate_catalog_cache();
+        }
+        return Err(failed);
     }
-    let raw = cached_catalog()?;
-    let parsed = match parse(&raw) {
-        Ok(value) => value,
-        Err(error) => return Ok(format!("REA catalog parse failed: {error}\nUse action catalog for the raw tools list.")),
-    };
-    let tools = match jget(&parsed, "tools").array() {
-        Ok(tools) => tools,
-        Err(_) => return Ok("REA catalog has no tools array.".into()),
-    };
+    if let Ok(parsed) = parse(&result) {
+        let (tools, rev) = super::mcp_schema::extract_discovered_tools(&parsed);
+        cache_discovered_tools(&root, &offload_url, &tools, rev.as_deref());
+    }
+    Ok(result)
+}
+
+fn discover(args: &Json) -> Result<String> {
+    let arguments = super::mcp_schema::discover_tools_arguments(args);
+    let execution = text_of(args, "execution");
+    match discover_rpc(arguments.clone(), &execution) {
+        Ok(result) => Ok(result),
+        Err(error) if super::mcp_schema::is_stale_error(&error) => {
+            invalidate_catalog_cache();
+            let _ = cached_catalog();
+            discover_rpc(arguments, &execution)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn find_tool_in_catalog(raw: &str, name: &str) -> Option<Json> {
+    let parsed = parse(raw).ok()?;
+    let tools = jget(&parsed, "tools").array().ok()?;
     for tool in tools {
         if text_of(tool, "name") == name {
-            return Ok(obj(vec![
+            return Some(obj(vec![
                 ("name", s(name)),
                 ("description", jget(tool, "description").clone()),
                 ("inputSchema", jget(tool, "inputSchema").clone()),
-            ]).string());
+            ]));
+        }
+    }
+    None
+}
+
+fn schema_with(name: &str, execution: &str) -> Result<String> {
+    if name.is_empty() {
+        return Ok("REA schema needs a name. action list or action discover returns live names.".into());
+    }
+    let root = data_dir();
+    let offload_url = offload::active_url(&root);
+    for attempt in 0..2 {
+        let raw = match cached_catalog() {
+            Ok(raw) => raw,
+            Err(error) if super::mcp_schema::is_stale_error(&error) && attempt == 0 => {
+                invalidate_catalog_cache();
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(found) = find_tool_in_catalog(&raw, name) {
+            return Ok(found.string());
+        }
+        if let Some(cached) = lookup_discovered_schema(&root, &offload_url, name) {
+            return Ok(cached.string());
+        }
+        let query_args = obj(vec![
+            ("query", s(name)),
+            ("include_schema", Json::Bool(true)),
+            ("limit", Json::Num("8".into())),
+        ]);
+        match discover_rpc(query_args, execution) {
+            Ok(_) => {
+                if let Some(found) = lookup_discovered_schema(&root, &offload_url, name) {
+                    return Ok(found.string());
+                }
+                break;
+            }
+            Err(error) if super::mcp_schema::is_stale_error(&error) && attempt == 0 => {
+                invalidate_catalog_cache();
+                continue;
+            }
+            Err(_) => break,
         }
     }
     Ok(format!("REA catalog has no tool named {name}."))
 }
 
 fn cached_catalog() -> Result<String> {
-    let cached = if let Ok(guard) = host().lock() {
-        if guard.ready && guard.root == data_dir() { // the cache belongs to the directory it was read from
-            guard.catalog.clone()
-        } else { None }
+    let root = data_dir();
+    let offload_url = offload::active_url(&root);
+    let cached = if let Ok(mut guard) = host().lock() {
+        sync_host_scope(&mut guard, &root, &offload_url);
+        guard.catalog.clone()
     } else { None };
     let raw = match cached {
         Some(raw) => raw,
-        None => match rpc("tools/list", obj(vec![])) {
-            Ok(raw) => raw,
-            Err(error) => match catalog_without_core(&error) {
-                Some(raw) => return Ok(raw),
-                None => return Err(error),
-            },
-        },
+        None => {
+            let mut fetched = None;
+            for attempt in 0..2 {
+                match offload::list_tools(&root, || rpc("tools/list", obj(vec![]))) {
+                    Ok(raw) => {
+                        fetched = Some(raw);
+                        break;
+                    }
+                    Err(error) if super::mcp_schema::is_stale_error(&error) && attempt == 0 => {
+                        invalidate_catalog_cache();
+                        continue;
+                    }
+                    Err(error) => match catalog_without_core(&error) {
+                        Some(raw) => return Ok(raw),
+                        None => return Err(error),
+                    },
+                }
+            }
+            let raw = fetched.ok_or_else(|| "REA catalog could not be fetched".to_string())?;
+            if let Ok(parsed) = parse(&raw) {
+                let rev = super::mcp_schema::catalog_revision(&parsed);
+                if let Ok(mut guard) = host().lock() {
+                    sync_host_scope(&mut guard, &root, &offload_url);
+                    observe_catalog_revision(&mut guard, rev.as_deref());
+                    guard.catalog = Some(raw.clone());
+                }
+            }
+            raw
+        }
     };
     let mut value = parse(&raw)?;
     let mut shadowed: Vec<Json> = Vec::new();
@@ -276,19 +393,85 @@ fn cached_catalog() -> Result<String> {
 
 struct Host {
     root: PathBuf,
+    offload_url: String,
     next_id: u64,
     ready: bool,
     catalog: Option<String>,
+    catalog_revision: Option<String>,
+    discovered_schemas: Option<HashMap<String, Json>>,
 }
 
 fn host() -> &'static Mutex<Host> {
     static HOST: Mutex<Host> = Mutex::new(Host {
         root: PathBuf::new(),
+        offload_url: String::new(),
         next_id: 1,
         ready: false,
         catalog: None,
+        catalog_revision: None,
+        discovered_schemas: None,
     });
     &HOST
+}
+
+fn invalidate_catalog_cache() {
+    if let Ok(mut guard) = host().lock() {
+        guard.catalog = None;
+        guard.catalog_revision = None;
+        guard.discovered_schemas = None;
+    }
+}
+
+fn sync_host_scope(guard: &mut Host, root: &Path, offload_url: &str) {
+    if guard.root != root {
+        guard.root = root.to_path_buf();
+        guard.offload_url = offload_url.to_string();
+        guard.ready = false;
+        guard.catalog = None;
+        guard.catalog_revision = None;
+        guard.discovered_schemas = None;
+    } else if guard.offload_url != offload_url {
+        guard.offload_url = offload_url.to_string();
+        guard.catalog = None;
+        guard.catalog_revision = None;
+        guard.discovered_schemas = None;
+    }
+}
+
+fn observe_catalog_revision(guard: &mut Host, rev: Option<&str>) {
+    let Some(new_rev) = rev else { return; };
+    if let Some(old_rev) = guard.catalog_revision.as_deref() {
+        if old_rev != new_rev {
+            guard.catalog = None;
+            guard.discovered_schemas = None;
+        }
+    }
+    guard.catalog_revision = Some(new_rev.to_string());
+}
+
+fn cache_discovered_tools(root: &Path, offload_url: &str, tools: &[Json], rev: Option<&str>) {
+    if tools.is_empty() && rev.is_none() {
+        return;
+    }
+    if let Ok(mut guard) = host().lock() {
+        sync_host_scope(&mut guard, root, offload_url);
+        observe_catalog_revision(&mut guard, rev);
+        let map = guard.discovered_schemas.get_or_insert_with(HashMap::new);
+        for tool in tools {
+            let name = text_of(tool, "name");
+            if !name.is_empty() {
+                map.insert(name, tool.clone());
+            }
+        }
+    }
+}
+
+fn lookup_discovered_schema(root: &Path, offload_url: &str, name: &str) -> Option<Json> {
+    let guard = host().lock().ok()?;
+    if guard.root != root || guard.offload_url != offload_url {
+        return None;
+    }
+    guard.discovered_schemas.as_ref()?.get(name).cloned()
 }
 
 fn data_dir() -> PathBuf {
@@ -364,11 +547,8 @@ fn catalog_without_core(error: &str) -> Option<String> {
 fn rpc(method: &str, params: Json) -> Result<String> {
     let mut guard = host().lock().unwrap_or_else(|poison| poison.into_inner());
     let root = data_dir();
-    if guard.root != root {
-        guard.root = root.clone();
-        guard.ready = false;
-        guard.catalog = None;
-    }
+    let offload_url = offload::active_url(&root);
+    sync_host_scope(&mut guard, &root, &offload_url);
     prepare_data_dir(&guard.root)?;
     if !guard.ready {
         let id = guard.alloc();
@@ -398,8 +578,27 @@ fn rpc(method: &str, params: Json) -> Result<String> {
         ("params", params),
     ]).string();
     let raw = rea_native::exchange(&guard.root, &line);
-    let value = take_result(&raw)?;
+    let (value, list_changed) = match take_result_with_notice(&raw) {
+        Ok(pair) => pair,
+        Err(error) => {
+            if super::mcp_schema::is_stale_error(&error) {
+                guard.catalog = None;
+                guard.catalog_revision = None;
+                guard.discovered_schemas = None;
+            }
+            return Err(error);
+        }
+    };
+    if list_changed {
+        guard.catalog = None;
+        guard.catalog_revision = None;
+        guard.discovered_schemas = None;
+    }
     if method == "tools/list" {
+        if let Ok(parsed) = parse(&value) {
+            let rev = super::mcp_schema::catalog_revision(&parsed);
+            observe_catalog_revision(&mut guard, rev.as_deref());
+        }
         guard.catalog = Some(value.clone());
     }
     Ok(value)
@@ -413,15 +612,48 @@ impl Host {
     }
 }
 
-fn take_result(raw: &str) -> Result<String> {
+fn is_tools_list_changed_notification(line: &str) -> bool {
+    line.contains("notifications/tools/list_changed")
+}
+
+fn take_result_with_notice(raw: &str) -> Result<(String, bool)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("REA core returned no result".into());
     }
+    if trimmed.contains('\n') {
+        let mut last = None;
+        let mut list_changed = false;
+        for line in trimmed.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if is_tools_list_changed_notification(line) {
+                list_changed = true;
+            }
+            if let Some((_, value)) = classify_line(line)? {
+                last = Some(value);
+            }
+        }
+        if let Some(value) = last {
+            return Ok((value, list_changed));
+        }
+        return Err(format!("REA core returned no result: {trimmed}"));
+    }
+    let list_changed = is_tools_list_changed_notification(trimmed);
     match classify_line(trimmed)? {
-        Some((_, value)) => Ok(value),
+        Some((_, value)) => Ok((value, list_changed)),
         None => Err(format!("REA core returned no result: {trimmed}")),
     }
+}
+
+fn take_result(raw: &str) -> Result<String> {
+    let (value, list_changed) = take_result_with_notice(raw)?;
+    if list_changed {
+        invalidate_catalog_cache();
+    }
+    Ok(value)
 }
 
 fn classify_line(line: &str) -> Result<Option<(String, String)>> {
@@ -930,14 +1162,24 @@ mod offload {
         }
         if reply.content_type.contains("text/event-stream") {
             let mut last = None;
+            let mut list_changed = false;
             for event in text.split("\n\n") {
                 let data: Vec<&str> = event.lines().filter_map(|line| line.strip_prefix("data:")).map(str::trim_start).collect();
                 if !data.is_empty() {
                     let joined = data.join("\n");
+                    if super::is_tools_list_changed_notification(&joined) {
+                        list_changed = true;
+                    }
                     if joined.contains("\"result\"") || joined.contains("\"error\"") { last = Some(joined); }
                 }
             }
+            if list_changed {
+                super::invalidate_catalog_cache();
+            }
             return last.ok_or_else(|| "REA MCP event stream carried no response".into());
+        }
+        if super::is_tools_list_changed_notification(&text) {
+            super::invalidate_catalog_cache();
         }
         Ok(text)
     }
@@ -1039,6 +1281,32 @@ mod offload {
             Some(rest) if rest.trim_start().starts_with('}') => format!("{{\"rllm_execution\":{meta}{rest}"),
             Some(rest) => format!("{{\"rllm_execution\":{meta},{rest}"),
             None => result,
+        }
+    }
+
+    pub(super) fn active_url(dir: &Path) -> String {
+        config(dir).map(|remote| remote.url).unwrap_or_default()
+    }
+
+    pub(super) fn list_tools(dir: &Path, local: impl Fn() -> Result<String>) -> Result<String> {
+        let Some(remote) = config(dir) else {
+            return local();
+        };
+        if remote.prefer == Prefer::Remote {
+            return match call(&remote, "tools/list", &obj(vec![])) {
+                Ok(result) => Ok(result),
+                Err(error) => {
+                    if super::super::mcp_schema::is_stale_error(&error) {
+                        return Err(error);
+                    }
+                    local()
+                }
+            };
+        }
+        match local() {
+            Ok(result) => Ok(result),
+            Err(error) if core_not_linked(&error) => call(&remote, "tools/list", &obj(vec![])).map_err(|_| error),
+            Err(error) => Err(error),
         }
     }
 
@@ -1162,5 +1430,318 @@ mod offload {
         state.id = None;
         drop(state);
         format!("REA offload {}; {}", if removed { "configuration removed" } else { "had no saved configuration" }, status())
+    }
+}
+
+#[cfg(test)]
+mod rllm_g1_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ScopedTestDir {
+        path: PathBuf,
+        prev_rea_data: Option<std::ffi::OsString>,
+        prev_mcp_url: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedTestDir {
+        fn new(label: &str) -> Self {
+            let root = std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("output")
+                .join("checks")
+                .join(format!("rea-g1-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let prev_rea_data = std::env::var_os("REA_DATA_DIR");
+            let prev_mcp_url = std::env::var_os("RLLM_REA_MCP_URL");
+            std::env::set_var("REA_DATA_DIR", &root);
+            std::env::remove_var("RLLM_REA_MCP_URL");
+            invalidate_catalog_cache();
+            Self { path: root, prev_rea_data, prev_mcp_url }
+        }
+    }
+
+    impl Drop for ScopedTestDir {
+        fn drop(&mut self) {
+            invalidate_catalog_cache();
+            match &self.prev_rea_data {
+                Some(v) => std::env::set_var("REA_DATA_DIR", v),
+                None => std::env::remove_var("REA_DATA_DIR"),
+            }
+            match &self.prev_mcp_url {
+                Some(v) => std::env::set_var("RLLM_REA_MCP_URL", v),
+                None => std::env::remove_var("RLLM_REA_MCP_URL"),
+            }
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn read_http_body(stream: &mut std::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 { break; }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    for line in head.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    header_end = Some(pos + 4);
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    return Some(String::from_utf8_lossy(&buf[end..end + content_len]).to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn write_http(stream: &mut std::net::TcpStream, content_type: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nMcp-Session-Id: mock-sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
+
+    #[test]
+    fn rea_hot_cold_discover_tools_roundtrip() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _dir = ScopedTestDir::new("roundtrip");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let tools_list_calls = Arc::new(AtomicUsize::new(0));
+        let discover_calls = Arc::new(AtomicUsize::new(0));
+        let phase = Arc::new(AtomicUsize::new(1));
+
+        let stop_srv = Arc::clone(&stop);
+        let list_srv = Arc::clone(&tools_list_calls);
+        let disc_srv = Arc::clone(&discover_calls);
+        let phase_srv = Arc::clone(&phase);
+
+        let handle = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let Some(body) = read_http_body(&mut stream) else { continue; };
+                        let Ok(req) = parse(&body) else { continue; };
+                        let method = text_of(&req, "method");
+                        let id = jget(&req, "id").clone();
+                        if method == "notifications/initialized" {
+                            write_http(&mut stream, "application/json", "{}");
+                            continue;
+                        }
+                        if method == "initialize" {
+                            let res = obj(vec![
+                                ("jsonrpc", s("2.0")),
+                                ("id", id),
+                                ("result", obj(vec![
+                                    ("protocolVersion", s("2025-06-18")),
+                                    ("capabilities", obj(vec![("tools", obj(vec![("listChanged", Json::Bool(true))]))])),
+                                    ("serverInfo", obj(vec![("name", s("mock-rea-hot-cold"))])),
+                                ])),
+                            ]).string();
+                            write_http(&mut stream, "application/json", &res);
+                            continue;
+                        }
+                        if method == "tools/list" {
+                            list_srv.fetch_add(1, Ordering::SeqCst);
+                            let p = phase_srv.load(Ordering::SeqCst);
+                            let rev = format!("rev-{p}");
+                            let hot = vec![
+                                obj(vec![
+                                    ("name", s("discover_tools")),
+                                    ("description", s("Progressive catalog discovery")),
+                                    ("inputSchema", obj(vec![("type", s("object"))])),
+                                ]),
+                                obj(vec![
+                                    ("name", s("hot_inspect_header")),
+                                    ("description", s(&format!("Hot tool at {rev}"))),
+                                    ("inputSchema", obj(vec![("type", s("object"))])),
+                                ]),
+                            ];
+                            let res = obj(vec![
+                                ("jsonrpc", s("2.0")),
+                                ("id", id),
+                                ("result", obj(vec![
+                                    ("tools", Json::Arr(hot)),
+                                    ("revision", s(&rev)),
+                                ])),
+                            ]).string();
+                            write_http(&mut stream, "application/json", &res);
+                            continue;
+                        }
+                        if method == "tools/call" {
+                            let params = jget(&req, "params");
+                            let name = text_of(params, "name");
+                            let p = phase_srv.load(Ordering::SeqCst);
+                            if name == "discover_tools" {
+                                let n = disc_srv.fetch_add(1, Ordering::SeqCst);
+                                if p == 2 && n == 1 {
+                                    let res = obj(vec![
+                                        ("jsonrpc", s("2.0")),
+                                        ("id", id),
+                                        ("result", obj(vec![
+                                            ("content", Json::Arr(vec![obj(vec![
+                                                ("type", s("text")),
+                                                ("text", s("REA-WORKSHOP-STALE: catalog revision changed")),
+                                            ])])),
+                                            ("isError", Json::Bool(true)),
+                                        ])),
+                                    ]).string();
+                                    write_http(&mut stream, "application/json", &res);
+                                    continue;
+                                }
+                                let rev = format!("rev-{p}");
+                                let cold_desc = if p >= 2 { "Cold firmware probe v2" } else { "Cold firmware probe v1" };
+                                let inner = obj(vec![
+                                    ("revision", s(&rev)),
+                                    ("tools", Json::Arr(vec![
+                                        obj(vec![
+                                            ("name", s("cold_firmware_probe")),
+                                            ("description", s(cold_desc)),
+                                            ("inputSchema", obj(vec![
+                                                ("type", s("object")),
+                                                ("properties", obj(vec![("path", obj(vec![("type", s("string"))]))])),
+                                            ])),
+                                        ]),
+                                    ])),
+                                ]).string();
+                                let res = obj(vec![
+                                    ("jsonrpc", s("2.0")),
+                                    ("id", id),
+                                    ("result", obj(vec![
+                                        ("content", Json::Arr(vec![obj(vec![("type", s("text")), ("text", s(&inner))])])),
+                                        ("isError", Json::Bool(false)),
+                                    ])),
+                                ]).string();
+                                write_http(&mut stream, "application/json", &res);
+                                continue;
+                            }
+                            if name == "trigger_list_changed" {
+                                phase_srv.store(3, Ordering::SeqCst);
+                                let notif = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+                                let resp = obj(vec![
+                                    ("jsonrpc", s("2.0")),
+                                    ("id", id),
+                                    ("result", obj(vec![
+                                        ("content", Json::Arr(vec![obj(vec![("type", s("text")), ("text", s("ok"))])])),
+                                        ("isError", Json::Bool(false)),
+                                    ])),
+                                ]).string();
+                                let sse = format!("data: {notif}\n\ndata: {resp}\n\n");
+                                write_http(&mut stream, "text/event-stream", &sse);
+                                continue;
+                            }
+                            if name == "trigger_stale_error" {
+                                phase_srv.store(2, Ordering::SeqCst);
+                                let res = obj(vec![
+                                    ("jsonrpc", s("2.0")),
+                                    ("id", id),
+                                    ("result", obj(vec![
+                                        ("content", Json::Arr(vec![obj(vec![
+                                            ("type", s("text")),
+                                            ("text", s("REA-WORKSHOP-STALE: rebuild completed")),
+                                        ])])),
+                                        ("isError", Json::Bool(true)),
+                                    ])),
+                                ]).string();
+                                write_http(&mut stream, "application/json", &res);
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/mcp");
+        let cfg_out = invoke("", &obj(vec![
+            ("action", s("offload_configure")),
+            ("url", s(&url)),
+            ("prefer", s("remote")),
+        ])).unwrap();
+        assert!(cfg_out.contains("\"available\":true"), "offload status: {cfg_out}");
+
+        // 1. Hot-cold tools/list has hot tools and does NOT include cold_firmware_probe.
+        let list_out = invoke("", &obj(vec![("action", s("list"))])).unwrap();
+        assert!(list_out.contains("hot_inspect_header"), "list: {list_out}");
+        assert!(list_out.contains("discover_tools"), "list: {list_out}");
+        assert!(!list_out.contains("cold_firmware_probe"), "cold tool should not be in hot list");
+        assert_eq!(tools_list_calls.load(Ordering::SeqCst), 1);
+
+        // 2. schema(name=<cold_tool>) auto-discovers via discover_tools and caches it.
+        let schema1 = invoke("", &obj(vec![
+            ("action", s("schema")),
+            ("name", s("cold_firmware_probe")),
+        ])).unwrap();
+        assert!(schema1.contains("Cold firmware probe v1"), "schema1: {schema1}");
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Second schema(name=<cold_tool>) hits discovered_schemas cache with ZERO extra RPCs.
+        let schema1_cached = invoke("", &obj(vec![
+            ("action", s("schema")),
+            ("name", s("cold_firmware_probe")),
+        ])).unwrap();
+        assert_eq!(schema1, schema1_cached);
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
+
+        // 4. REA-WORKSHOP-STALE invalidates catalog + discovered_schemas; next schema re-fetches v2 cleanly.
+        let stale_err = invoke("", &obj(vec![("name", s("trigger_stale_error"))])).unwrap_err();
+        assert!(stale_err.contains("REA-WORKSHOP-STALE"), "stale_err: {stale_err}");
+
+        let schema2 = invoke("", &obj(vec![
+            ("action", s("schema")),
+            ("name", s("cold_firmware_probe")),
+        ])).unwrap();
+        assert!(schema2.contains("Cold firmware probe v2"), "schema2: {schema2}");
+        assert!(tools_list_calls.load(Ordering::SeqCst) >= 2, "catalog should have re-fetched after stale");
+        assert!(discover_calls.load(Ordering::SeqCst) >= 2, "discover_tools should have re-run after stale");
+
+        // 5. Explicit action="discover" works directly.
+        let disc_out = invoke("", &obj(vec![
+            ("action", s("discover")),
+            ("query", s("cold_firmware")),
+            ("include_schema", Json::Bool(true)),
+            ("limit", Json::Num("4".into())),
+        ])).unwrap();
+        assert!(disc_out.contains("cold_firmware_probe"), "disc_out: {disc_out}");
+
+        // 6. notifications/tools/list_changed over SSE invalidates catalog cache.
+        let lists_before_notif = tools_list_calls.load(Ordering::SeqCst);
+        let _ = invoke("", &obj(vec![("name", s("trigger_list_changed"))])).unwrap();
+        let list_after = invoke("", &obj(vec![("action", s("list"))])).unwrap();
+        assert!(list_after.contains("Hot tool at rev-3"), "list_after: {list_after}");
+        assert_eq!(tools_list_calls.load(Ordering::SeqCst), lists_before_notif + 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }

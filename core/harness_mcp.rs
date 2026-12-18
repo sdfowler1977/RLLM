@@ -147,7 +147,11 @@ fn tool_definitions() -> Vec<Json> {
             "Call the native REA core compiled into this process and return that core's own result. No external REA executable is required. action route with path reads the subject's own bytes and returns the family they show, the observations that decided it, the core operations that fit that family and the traps that family hides; it is the shortest way to choose the right operations instead of reading the whole catalog. action list returns every live tool. samsung_tv_* and lg_tv_* are listed with the built-in tools; install_playbook name=samsung_tv or name=lg_tv before a call. action schema with name returns one description and inputSchema. action catalog returns the raw tools/list result. A call is name plus arguments. When a REA MCP server is configured (action offload_configure with url http://host:port/mcp and token, or RLLM_REA_MCP_URL and RLLM_REA_MCP_TOKEN), work this device cannot finish is offloaded to it automatically and the result carries rllm_execution; add execution \"remote\" or \"local\" to choose. action offload_status reports detection and offload_clear removes it. Without a server every tool still runs on this device.",
             &[],
             vec![
-                ("action", obj(vec![("type", s("string")), ("description", s("route, list, schema, catalog, offload_status, offload_configure, offload_clear, or omit for a named call"))])),
+                ("action", obj(vec![("type", s("string")), ("description", s("route, discover, list, schema, catalog, offload_status, offload_configure, offload_clear, or omit for a named call"))])),
+                ("query", obj(vec![("type", s("string")), ("description", s("discover: search query for progressive tool discovery via discover_tools"))])),
+                ("category", obj(vec![("type", s("string")), ("description", s("discover: optional tool category filter"))])),
+                ("limit", obj(vec![("type", s("integer")), ("description", s("discover: maximum number of matching tools to return"))])),
+                ("include_schema", obj(vec![("type", s("boolean")), ("description", s("discover: include full inputSchema for each returned tool"))])),
                 ("path", obj(vec![("type", s("string")), ("description", s("Absolute path of the subject to route from its own bytes"))])),
                 ("execution", obj(vec![("type", s("string")), ("enum", Arr(vec![s("auto"), s("local"), s("remote")])), ("description", s("Where a named call runs when a REA MCP server is configured; auto by default"))])),
                 ("url", obj(vec![("type", s("string")), ("description", s("offload_configure: REA MCP server URL, http://host:port/mcp"))])),
@@ -159,6 +163,63 @@ fn tool_definitions() -> Vec<Json> {
         ),
     ];
     tools.extend(super::apk_build::TOOLS.iter().map(|name| package_tool(name)));
+    tools.push(tool(
+        crate::device_tools::TOOL,
+        "Install, invoke, list, inspect, disable, or roll back REA GAP-8 device tools under the RLLM data root. Secrets use sealed slots and are never returned.",
+        &[("action", "install, invoke, list, inspect, disable, or rollback")],
+        vec![
+            ("tool_id", obj(vec![("type", s("string")), ("description", s("Installed device tool id"))])),
+            ("blueprint", obj(vec![("description", s("Secret-free blueprint object or JSON string"))])),
+            ("usage_recipe", obj(vec![("type", s("string")), ("description", s("Human usage recipe markdown"))])),
+            ("tool_rs", obj(vec![("type", s("string")), ("description", s("Std-only Rust source for the tool"))])),
+            ("sha256", obj(vec![("type", s("string")), ("description", s("Hex SHA-256 of tool_rs or prebuilt bytes"))])),
+            ("target_triple", obj(vec![("type", s("string")), ("description", s("Rust target triple for the binary"))])),
+            ("args", obj(vec![("type", s("object")), ("description", s("JSON arguments for invoke --run"))])),
+            ("data_root", obj(vec![("type", s("string")), ("description", s("Optional RLLM data root override"))])),
+        ],
+    ));
+    tools.push(tool(
+        crate::rea_workshop_bridge::TOOL,
+        "Bridge to REA GAP-8 workshop tools: lookup blueprints, start or resume sessions, harvest lkg artifacts into device_tool install, and submit sanitized live-capture mismatches.",
+        &[("action", "lookup_blueprint, start_or_resume, harvest_artifact, submit_live_mismatch, submit_mismatch_and_refine, or workshop_stop")],
+        vec![
+            ("device_class", obj(vec![("type", s("string")), ("description", s("Device class for blueprint lookup"))])),
+            ("protocol_hint", obj(vec![("type", s("string")), ("description", s("Protocol hint for blueprint lookup"))])),
+            ("session_id", obj(vec![("type", s("string")), ("description", s("REA workshop session id"))])),
+            ("subject_paths", obj(vec![("type", s("array")), ("description", s("Subject paths for workshop start/resume"))])),
+            ("goal", obj(vec![("type", s("string")), ("description", s("Workshop goal"))])),
+            ("read_only_target", obj(vec![("type", s("boolean")), ("description", s("Whether the workshop target is read-only"))])),
+            ("blueprint_id", obj(vec![("type", s("string")), ("description", s("Blueprint id for capture ingest"))])),
+            ("capture_format", obj(vec![("type", s("string")), ("description", s("Capture format label"))])),
+            ("wire_trace", obj(vec![("type", s("string")), ("description", s("Raw failing wire trace to scrub and ingest"))])),
+            ("observed_error", obj(vec![("type", s("string")), ("description", s("Observed live error text"))])),
+            ("expected_outcome", obj(vec![("type", s("string")), ("description", s("Expected successful outcome"))])),
+            ("scrubbed_frames", obj(vec![("type", s("array")), ("description", s("Optional additional capture frames"))])),
+            ("data_root", obj(vec![("type", s("string")), ("description", s("Optional RLLM data root override"))])),
+        ],
+    ));
+    tools.push(tool(
+        crate::runtime_loop::TOOL,
+        "Plane B center runtime loop: run goals with REA escalation, live measurement, playbook consolidation, and hash-chained ledger.",
+        &[("action", "run_goal, status, resume, record_outcome, or ledger")],
+        vec![
+            ("goal", obj(vec![("type", s("string")), ("description", s("Goal text for run_goal"))])),
+            ("device_class", obj(vec![("type", s("string")), ("description", s("Device class required by the goal"))])),
+            ("protocol_hint", obj(vec![("type", s("string")), ("description", s("Protocol hint for tool/blueprint lookup"))])),
+            ("host", obj(vec![("type", s("string")), ("description", s("Live device host"))])),
+            ("port", obj(vec![("type", s("string")), ("description", s("Live device port"))])),
+            ("command", obj(vec![("type", s("string")), ("description", s("Control command such as set_power"))])),
+            ("command_value", obj(vec![("type", s("string")), ("description", s("Control command value such as on"))])),
+            ("workshop_host", obj(vec![("type", s("string")), ("description", s("Optional REA workshop loopback host"))])),
+            ("workshop_port", obj(vec![("type", s("string")), ("description", s("Optional REA workshop loopback port"))])),
+            ("user_ceiling", obj(vec![("type", s("integer")), ("description", s("Optional explicit round ceiling; omit for no fixed cap"))])),
+            ("goal_id", obj(vec![("type", s("string")), ("description", s("Persisted goal id for status/resume/record_outcome"))])),
+            ("instructions", obj(vec![("type", s("string")), ("description", s("Candidate playbook instructions for record_outcome"))])),
+            ("pass_rate", obj(vec![("type", s("number")), ("description", s("Measured pass rate for record_outcome"))])),
+            ("cosmetic", obj(vec![("type", s("boolean")), ("description", s("Force a zero-churn cosmetic revision check"))])),
+            ("data_root", obj(vec![("type", s("string")), ("description", s("Optional RLLM data root override"))])),
+        ],
+    ));
     tools
 }
 
@@ -234,6 +295,42 @@ fn call(state: &mut Json, vault: &Vault, root: &str, params: &Json, report: &mut
     }
     if name == "rea" {
         return Ok(rea_result(&bound_rea_request(state, args)));
+    }
+    if name == crate::device_tools::TOOL {
+        return Ok(match crate::device_tools::execute(state, args, false) {
+            Ok(result) => obj(vec![
+                ("content", Arr(vec![text_content(&result)])),
+                ("isError", Bool(false)),
+            ]),
+            Err(error) => obj(vec![
+                ("content", Arr(vec![text_content(&error)])),
+                ("isError", Bool(true)),
+            ]),
+        });
+    }
+    if name == crate::rea_workshop_bridge::TOOL {
+        return Ok(match crate::rea_workshop_bridge::execute(state, args, false) {
+            Ok(result) => obj(vec![
+                ("content", Arr(vec![text_content(&result)])),
+                ("isError", Bool(false)),
+            ]),
+            Err(error) => obj(vec![
+                ("content", Arr(vec![text_content(&error)])),
+                ("isError", Bool(true)),
+            ]),
+        });
+    }
+    if name == crate::runtime_loop::TOOL {
+        return Ok(match crate::runtime_loop::execute(state, args, false) {
+            Ok(result) => obj(vec![
+                ("content", Arr(vec![text_content(&result)])),
+                ("isError", Bool(false)),
+            ]),
+            Err(error) => obj(vec![
+                ("content", Arr(vec![text_content(&error)])),
+                ("isError", Bool(true)),
+            ]),
+        });
     }
     let content = match name.as_str() {
         "connections" => vec![text_content(&connections(state))],

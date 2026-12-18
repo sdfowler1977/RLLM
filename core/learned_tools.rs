@@ -65,7 +65,9 @@ pub fn install(name: &str, description: &str) -> Result<Json> {
         return Err("Playbook name is not usable".into());
     }
     if !matches!(name, "tuya_local" | "samsung_tv" | "lg_tv") {
-        return Err(format!("No bundled playbook named {name} is available to install"));
+        return Err(format!(
+            "No bundled playbook named {name} is available to install; use device_tool action=install for REA GAP-8 artifact bundles"
+        ));
     }
     let description = if description.trim().is_empty() {
         match name {

@@ -4,9 +4,9 @@ use super::*;
 mod builtin_skills;
 #[path="starter_agents.rs"]
 mod starter_agents;
-const TOOLS:&[&str]=&["service","delegate",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,shell_env::TOOL,tool_bound::TOOL,mcp_limit::TOOL,tool_job::TOOL,cold_digest::TOOL,project_scope::TOOL,domain_coverage::TOOL,honeypot_assess::TOOL,image_facts::TOOL,permit_window::TOOL,egress_policy::TOOL,safety_lab::TOOL,detection_plan::TOOL,result_mark::TOOL,activity_chain::TOOL,feed_mark::TOOL,sealed_slot::TOOL,resolve::TOOL,"list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_phone","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
+const TOOLS:&[&str]=&["service","delegate",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,shell_env::TOOL,tool_bound::TOOL,mcp_limit::TOOL,tool_job::TOOL,cold_digest::TOOL,project_scope::TOOL,domain_coverage::TOOL,honeypot_assess::TOOL,image_facts::TOOL,permit_window::TOOL,egress_policy::TOOL,safety_lab::TOOL,detection_plan::TOOL,result_mark::TOOL,activity_chain::TOOL,feed_mark::TOOL,sealed_slot::TOOL,resolve::TOOL,crate::device_tools::TOOL,crate::runtime_loop::TOOL,"list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_phone","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
 // Tools introduced after the legacy default, in the order they were added.
-const ADDED_AFTER_LEGACY:&[&str]=&[skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,shell_env::TOOL,tool_bound::TOOL,mcp_limit::TOOL,tool_job::TOOL,cold_digest::TOOL,project_scope::TOOL,domain_coverage::TOOL,honeypot_assess::TOOL,image_facts::TOOL,permit_window::TOOL,egress_policy::TOOL,safety_lab::TOOL,detection_plan::TOOL,result_mark::TOOL,activity_chain::TOOL,feed_mark::TOOL,sealed_slot::TOOL,resolve::TOOL];
+const ADDED_AFTER_LEGACY:&[&str]=&[skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,shell_env::TOOL,tool_bound::TOOL,mcp_limit::TOOL,tool_job::TOOL,cold_digest::TOOL,project_scope::TOOL,domain_coverage::TOOL,honeypot_assess::TOOL,image_facts::TOOL,permit_window::TOOL,egress_policy::TOOL,safety_lab::TOOL,detection_plan::TOOL,result_mark::TOOL,activity_chain::TOOL,feed_mark::TOOL,sealed_slot::TOOL,resolve::TOOL,crate::device_tools::TOOL,crate::runtime_loop::TOOL];
 pub(super) fn known_tool(name:&str)->bool{name=="rea"||TOOLS.contains(&name)}
 pub(crate) fn tool_names()->&'static [&'static str]{TOOLS}
 // The reference text is the single source for the web tool descriptions; the
@@ -134,8 +134,8 @@ fn legacy_android_catalog()->String{
 #[cfg(test)]
 #[test]
 fn saved_catalog_missing_trailing_new_tools_gets_them_appended(){
- assert_eq!(&ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-20..ADDED_AFTER_LEGACY.len()-9], &[work_trace::KILL, workflow::TOOL, shell_env::TOOL, tool_bound::TOOL, mcp_limit::TOOL, tool_job::TOOL, cold_digest::TOOL, project_scope::TOOL, domain_coverage::TOOL, honeypot_assess::TOOL, image_facts::TOOL]);
- assert_eq!(&ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-9..], &[permit_window::TOOL, egress_policy::TOOL, safety_lab::TOOL, detection_plan::TOOL, result_mark::TOOL, activity_chain::TOOL, feed_mark::TOOL, sealed_slot::TOOL, resolve::TOOL]);
+ assert_eq!(&ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-21..ADDED_AFTER_LEGACY.len()-10], &[workflow::TOOL, shell_env::TOOL, tool_bound::TOOL, mcp_limit::TOOL, tool_job::TOOL, cold_digest::TOOL, project_scope::TOOL, domain_coverage::TOOL, honeypot_assess::TOOL, image_facts::TOOL, permit_window::TOOL]);
+ assert_eq!(&ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-10..], &[egress_policy::TOOL, safety_lab::TOOL, detection_plan::TOOL, result_mark::TOOL, activity_chain::TOOL, feed_mark::TOOL, sealed_slot::TOOL, resolve::TOOL, crate::device_tools::TOOL, crate::runtime_loop::TOOL]);
  for k in [1usize,3,ADDED_AFTER_LEGACY.len()]{
   let saved=catalog_without(&ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-k..]);
   let missing=ADDED_AFTER_LEGACY[ADDED_AFTER_LEGACY.len()-k..].join(",");
@@ -1250,6 +1250,8 @@ fn admit_tool(st:&Json,tool:&str,args:&Json)->Result<()>{
  if tool==feed_mark::TOOL{feed_mark::check(st,args)?;}
  if tool==sealed_slot::TOOL{sealed_slot::check(st,args)?;}
  if tool==resolve::TOOL{resolve::check(st,args)?;}
+ if tool==crate::device_tools::TOOL{crate::device_tools::check(st,args)?;}
+ if tool==crate::runtime_loop::TOOL{crate::runtime_loop::check(st,args)?;}
  match harness_rules::check(st,tool,args,true){
   Ok(())=>Ok(()),
   Err(reason) if read_catalog(tool)&&reason.contains("not read-only")=>{
@@ -1487,9 +1489,9 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   ("write","write(path,content)."),
   ("self_build","self_build(path,content,builder,builder_args,gate,gate_args,binary,message,job,instruction,reload,timeout_seconds) edits one permitted workspace source file, runs one sanctioned builder and the unit gate as bounded child processes, and records a content-addressed journal with the source digest, build digest, parent revision, gate counts and verdicts. The separate commit operation requires an orchestrator-issued permit. reload=exec replaces this process with the new binary. reload=spawn starts a successor that inherits the job id and instruction. The unit gate's counts and verdict are recorded on that journal. A gate that is absent or not green leaves the saved edit in place and refuses reload. Reload still requires the built binary. A failed builder refuses only that build. The previous binary is kept as a rollback artifact and is not deleted. Review follows the same rules as write."),
   #[cfg(target_os = "android")]
-  ("rea","rea(action,name,arguments) calls REA on this phone. Built-in tools run on this device with no REA server, and that is the default. action list returns those names. samsung_tv_* and lg_tv_* are listed with the built-in tools; install_playbook name=samsung_tv or name=lg_tv before a call. action schema with name returns one description and input schema, and action catalog returns the tools that answer. action route with path reads the subject's own bytes and returns the family they show. action offload_configure saves an https:// REA MCP server (url and token) in the app's private files, action offload_status reports whether it is configured and whether a token is set without returning the token, and action offload_clear removes it. A bearer token is never sent over plaintext http. When a server is configured, work this phone cannot finish is offloaded automatically; add execution remote or local to choose. The result carries rllm_execution. Use rea to observe a real local subject and explain it. Do not paste the subject's implementation."),
+  ("rea","rea(action,name,arguments) calls REA on this phone. Built-in tools run on this device with no REA server, and that is the default. action discover (with query, category, limit, include_schema) searches REA's hot-cold catalog progressively via discover_tools instead of dumping the full catalog. action list returns hot and built-in names. samsung_tv_* and lg_tv_* are listed with the built-in tools; install_playbook name=samsung_tv or name=lg_tv before a call. action schema with name returns one description and input schema (auto-discovering cold tools on cache miss), and action catalog returns the tools that answer. action route with path reads the subject's own bytes and returns the family they show. action offload_configure saves an https:// REA MCP server (url and token) in the app's private files, action offload_status reports whether it is configured and whether a token is set without returning the token, and action offload_clear removes it. A bearer token is never sent over plaintext http. When a server is configured, work this phone cannot finish is offloaded automatically; add execution remote or local to choose. The result carries rllm_execution. Use rea to observe a real local subject and explain it. Do not paste the subject's implementation."),
   #[cfg(not(target_os = "android"))]
-  ("rea","rea(action,name,arguments) calls the native REA core compiled into this process and returns that core's own result. No external REA executable is required. action list returns every live tool name and a short description. samsung_tv_* and lg_tv_* are listed with the built-in tools; install_playbook name=samsung_tv or name=lg_tv before a call. action schema with name returns that tool's description and inputSchema. action catalog returns the tools/list result. action route with path reads the subject's own bytes and returns the family they show, the observations that decided it, the core operations that fit that family and the traps that family hides; it is the shortest way to choose the right operations instead of reading the whole catalog. A call is name plus arguments, the same object the core accepts. In a desktop task the workspace arguments_json is one JSON object, for example {\"name\":\"inspect_pe_imports\",\"arguments\":{\"path\":\"C:/absolute/file.exe\"}}. Opened targets persist for later rea calls in this process. When a REA MCP server is configured (action offload_configure with url http://host:port/mcp and token, or RLLM_REA_MCP_URL and RLLM_REA_MCP_TOKEN), work this device cannot finish is offloaded to it automatically and the result carries rllm_execution; add execution \"remote\" or \"local\" to choose. action offload_status reports detection and offload_clear removes it. Without a server every tool still runs on this device. Use rea when the user asks how to figure out a real local subject. Observe that subject and build the explanation and any program as new code from the observed behavior and the stated requirements. Do not paste the subject's implementation. Do not use rea in place of a web search, a direct answer, or an ordinary instruction, and do not refuse the user's request."),
+  ("rea","rea(action,name,arguments) calls the native REA core compiled into this process and returns that core's own result. No external REA executable is required. action discover (with query, category, limit, include_schema) searches REA's hot-cold catalog progressively via discover_tools instead of dumping the full catalog. action list returns hot and built-in tool names and short descriptions. samsung_tv_* and lg_tv_* are listed with the built-in tools; install_playbook name=samsung_tv or name=lg_tv before a call. action schema with name returns that tool's description and inputSchema (auto-discovering cold tools via discover_tools on cache miss). action catalog returns the tools/list result. action route with path reads the subject's own bytes and returns the family they show, the observations that decided it, the core operations that fit that family and the traps that family hides; together with action discover it is the shortest way to choose the right operations instead of reading the whole catalog. A call is name plus arguments, the same object the core accepts. In a desktop task the workspace arguments_json is one JSON object, for example {\"name\":\"inspect_pe_imports\",\"arguments\":{\"path\":\"C:/absolute/file.exe\"}}. Opened targets persist for later rea calls in this process. When a REA MCP server is configured (action offload_configure with url http://host:port/mcp and token, or RLLM_REA_MCP_URL and RLLM_REA_MCP_TOKEN), work this device cannot finish is offloaded to it automatically and the result carries rllm_execution; add execution \"remote\" or \"local\" to choose. action offload_status reports detection and offload_clear removes it. Without a server every tool still runs on this device. Use rea when the user asks how to figure out a real local subject. Observe that subject and build the explanation and any program as new code from the observed behavior and the stated requirements. Do not paste the subject's implementation. Do not use rea in place of a web search, a direct answer, or an ordinary instruction, and do not refuse the user's request."),
   ("script_check","script_check(path)."),
   ("script_run","script_run(path)."),
   ("phone_list","phone_list(path) lists only the current Files and access scope: primary shared storage or the selected device folder."),
@@ -1552,6 +1554,8 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   (feed_mark::TOOL,feed_mark::REFERENCE),
   (sealed_slot::TOOL,sealed_slot::REFERENCE),
   (resolve::TOOL,resolve::REFERENCE),
+  (crate::device_tools::TOOL,crate::device_tools::REFERENCE),
+  (crate::runtime_loop::TOOL,crate::runtime_loop::REFERENCE),
   ("device_phone","device_phone(session,action) uses the paired phone with root disabled. ui_tree reads controls and omits password field values. screen delivers a current image and accepts the foreground app's package. Use screen for games and other canvases. Zoom performs a centered two-finger gesture in the foreground app. Pass package and direction in or out, then check the new screen. For a search in Chrome, browser_search takes plain query text and accepts an optional browser package. open_app requires package. email_compose opens an installed mail editor using the optional package. Use its compose UI for the requested draft or message. calendar_draft opens the selected calendar editor with title and local_start in YYYY-MM-DDTHH:MM phone time. Inspect the editor and verify the outcome of a requested save. recent_app identifies the latest standard Android app other than RLLM. Actions info, foreground, apps, recent_app and ui_tree take only the session. tap and long_press need x and y. long_press accepts duration_ms. swipe needs x, y, to_x, to_y and duration_ms. Aiming visually, use coordinates normalized with integer x and y from 0 to 1000 across the visible frame. For measured pixels set coordinates to image. UI tree bounds are already display pixels. press needs key: back, home, enter, tab, up, down, left or right. type_text needs printable ASCII text. Have the user enter credentials directly. Verify the screen after a change."),
   ("device_shell_list","device_shell_list(session,path) lists one device directory through the open session."),
   ("device_shell_stat","device_shell_stat(session,path) reports one device file through the open session."),
@@ -2541,7 +2545,7 @@ fn activate_mcp(st:&mut Json,mut next:Json,config:Json,discover:bool,dialog:&str
   }
  }
  mcp_client_clear(&mut next);
- for key in ["mcp_client_negotiation","mcp_client_observation","mcp_client_pending","mcp_client_resume_token","mcp_client_next"]{put(&mut next,key,Null);}
+ for key in ["mcp_client_negotiation","mcp_client_observation","mcp_client_pending","mcp_client_resume_token","mcp_client_next","mcp_client_has_discover_tools","mcp_client_catalog_revision"]{put(&mut next,key,Null);}
  for key in ["mcp_client_catalog","mcp_client_cursors"]{put(&mut next,key,Arr(vec![]));}
  put(&mut next,"mcp_client_tools",s(""));
  put(&mut next,"mcp_tool_offset",Num("0".into()));
@@ -2888,8 +2892,18 @@ fn mcp_client_initialize_with(st:&mut Json,config:Json)->Result<Json>{
   }
  }
 }
+fn mcp_client_supports_discover_tools(st:&Json)->bool{
+ if boolean(st,"mcp_client_has_discover_tools") { return true; }
+ array(st,"mcp_client_catalog").iter().any(|tool| text(tool,"name") == "discover_tools")
+}
 fn mcp_send_tools_request(st:&mut Json)->Result<Json>{
- if text(st,"mcp_client_next")!="call"{
+ let next_kind=text(st,"mcp_client_next");
+ if next_kind=="discover_tools" {
+  let pending=get(st,"mcp_client_pending");
+  let params=obj(vec![("name",s("discover_tools")),("arguments",get(pending,"arguments").clone())]);
+  return mcp_client_wire(st,"tools/call",params,"mcp_client_result",false);
+ }
+ if next_kind!="call"{
   return mcp_client_wire(st,"tools/list",obj(vec![]),"mcp_client_tools",false);
  }
  let pending=get(st,"mcp_client_pending");
@@ -3131,7 +3145,14 @@ fn mcp_client_result_inner(st:&mut Json,purpose:&str,body:&str,raw:&[u8],catalog
  let result=get(&response,"result");let error=get(&response,"error");
  if get(&response,"jsonrpc")!=&s("2.0")||!super::super::mcp_identity::matches(get(&response,"id"),get(st,"mcp_client_request_id"))||(response.get("result").is_ok()==response.get("error").is_ok()){return Err("Invalid or mismatched MCP response".into());}
  super::super::mcp_schema::response(&response)?;
- if response.get("error").is_ok(){return Err(mcp_client_error(st,error));}
+ if response.get("error").is_ok(){
+  let err_msg=mcp_client_error(st,error);
+  if super::super::mcp_schema::is_stale_error(&err_msg) || super::super::mcp_schema::is_stale_error(&error.string()) {
+   mcp_record_catalog_change(st,true);
+   put(st,"mcp_client_catalog_revision",Null);
+  }
+  return Err(err_msg);
+ }
  if !matches!(result,Obj(_)){return Err("Invalid MCP result object".into());}
  if purpose=="mcp_client_init"{return mcp_client_initialization(st,result,raw);}
  if !MCP_CLIENT_VERSIONS.contains(&text(st,"mcp_client_protocol").as_str())||!boolean(st,"mcp_client_tools_capability"){return Err("MCP tools were not negotiated for this operation".into());}
@@ -3159,8 +3180,14 @@ fn mcp_client_result_inner(st:&mut Json,purpose:&str,body:&str,raw:&[u8],catalog
    return Err("MCP catalog repeated a tool name. The last complete catalog was retained".into());
   }
   if tools.len()>1024{return Err("MCP tool catalog exceeds1024 entries".into());}
+  let has_discover_tools=boolean(listing,"has_discover_tools")||catalog.has_discover_tools;
+  let page_revision=catalog.revision.clone().or_else(|| {
+   let prev=text(listing,"revision");
+   if prev.is_empty() { None } else { Some(prev) }
+  });
   if let Some(cursor)=catalog.next {
-   let mut listing=obj(vec![("text",s(&catalog.text)),("cursors",Arr(catalog.cursors)),("tools",Arr(tools))]);
+   let mut listing=obj(vec![("text",s(&catalog.text)),("cursors",Arr(catalog.cursors)),("tools",Arr(tools)),("has_discover_tools",Bool(has_discover_tools))]);
+   if let Some(rev)=&page_revision { put(&mut listing,"revision",s(rev)); }
    if catalog_changed{put(&mut listing,"catalog_changed",Bool(true));}
    put(st,"mcp_client_listing",listing);
    mcp_record_catalog_change(st,catalog_changed);
@@ -3178,6 +3205,8 @@ fn mcp_client_result_inner(st:&mut Json,purpose:&str,body:&str,raw:&[u8],catalog
   mcp_record_catalog_change(st,catalog_changed);
   if mcp_client_config(st).ok().as_ref()==Some(get(st,"mcp_client_connection")){
    put(st,"mcp_client_catalog",Arr(tools));put(st,"mcp_client_tools",s(&catalog.text));
+   put(st,"mcp_client_has_discover_tools",Bool(has_discover_tools));
+   put(st,"mcp_client_catalog_revision",page_revision.map(|r| s(&r)).unwrap_or(Null));
   }
   put(st,"mcp_client_listing",Null);
   if text(st,"mcp_client_next")=="discover"&&boolean(st,"agent_running") {
@@ -3188,7 +3217,39 @@ fn mcp_client_result_inner(st:&mut Json,purpose:&str,body:&str,raw:&[u8],catalog
   put(st,"mcp_client_request_id",Null);put(st,"dialog",s("mcp_tools"));put(st,"mcp_tool_offset",Num("0".into()));put(st,"edit",obj(vec![("arguments",s("{}"))]));
  }else{
   super::super::mcp_schema::result(&text(st,"mcp_client_protocol"),result)?;
-  mcp_record_catalog_change(st,catalog_changed);
+  let stale=boolean(result,"isError")&&super::super::mcp_schema::is_stale_error(&result.string());
+  if stale {
+   put(st,"mcp_client_catalog_revision",Null);
+  }
+  let was_discover=text(st,"mcp_client_next")=="discover_tools"||text(get(st,"mcp_client_pending"),"name")=="discover_tools";
+  let mut rev_changed=false;
+  if was_discover && !boolean(result,"isError") {
+   let (discovered, rev)=super::super::mcp_schema::extract_discovered_tools(result);
+   if let Some(new_rev)=rev {
+    let old_rev=text(st,"mcp_client_catalog_revision");
+    if !old_rev.is_empty() && old_rev != new_rev {
+     rev_changed=true;
+    }
+    put(st,"mcp_client_catalog_revision",s(&new_rev));
+   }
+   if !discovered.is_empty() && mcp_client_config(st).ok().as_ref()==Some(get(st,"mcp_client_connection")) {
+    let mut existing=array(st,"mcp_client_catalog");
+    let mut names=existing.iter().map(|t| text(t,"name")).collect::<std::collections::BTreeSet<_>>();
+    for tool in discovered {
+     if existing.len() >= 1024 { break; }
+     let name=text(&tool,"name");
+     if names.insert(name) {
+      existing.push(obj(vec![
+       ("name",get(&tool,"name").clone()),
+       ("inputSchema",get(&tool,"inputSchema").clone()),
+       ("description",s(&text(&tool,"description").chars().take(1024).collect::<String>())),
+      ]));
+     }
+    }
+    put(st,"mcp_client_catalog",Arr(existing));
+   }
+  }
+  mcp_record_catalog_change(st,catalog_changed||stale||rev_changed);
   mcp_guard_note(st,!boolean(result,"isError"));
   put(st,"mcp_client_request_id",Null);put(st,"mcp_client_pending",Null);put(st,"mcp_client_next",Null);if boolean(st,"agent_running"){return mcp_image::continue_model(st,result,image);}mcp_image::present(st,result);put(st,"notice",s(if boolean(result,"isError"){"MCP reported a tool error"}else{"MCP result received; inspect the returned evidence"}));
  }
@@ -3230,10 +3291,13 @@ pub(super) fn mcp_client_tool_effect(st:&mut Json,args:&Json)->Result<Json>{
  mcp_limit::before_call(st,&mcp_server_id(&config))?;
  let mut next=st.clone();
  let discover=boolean(args,"discover");
- let mut call=if discover {Null} else {args.clone()};
+ let progressive_discover=discover && (!text(args,"query").is_empty() || !text(args,"category").is_empty()) && mcp_client_supports_discover_tools(st);
+ let mut call=if progressive_discover {
+  obj(vec![("name",s("discover_tools")),("arguments",super::super::mcp_schema::discover_tools_arguments(args))])
+ } else if discover { Null } else { args.clone() };
  if !discover && boolean(st,"agent_pending") {put(&mut call,"model_scope",s(&mcp_call_scope(st)));}
  put(&mut next,"mcp_client_pending",call);
- put(&mut next,"mcp_client_next",s(if discover{"discover"}else{"call"}));
+ put(&mut next,"mcp_client_next",s(if progressive_discover{"discover_tools"}else if discover{"discover"}else{"call"}));
  let effect=mcp_client_initialize_with(&mut next,config)?;
  *st=next;
  Ok(effect)
@@ -3282,6 +3346,64 @@ fn mcp_ingest(st:&mut Json,id:&str,tools:Vec<Json>,cursor:Option<&str>)->Result<
  let body=mcp_tools_body(id,tools,cursor);
  let raw=mcp_http_json(&body);
  mcp_client_result(st,"mcp_client_tools:test",&body,raw.as_bytes(),false)
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_external_server_progressive_discover_tools_and_stale_invalidation(){
+ let mut st=mcp_catalog_ready();
+ put(&mut st,"mcp_client_list_changed",Bool(true));
+ // 1. Hot catalog advertises discover_tools + revision rev-1
+ let hot=vec![
+  mcp_listed_tool("discover_tools","Search cold tools",mcp_object_schema()),
+  mcp_listed_tool("hot_ping","Hot ping",mcp_object_schema()),
+ ];
+ let mut result=obj(vec![("tools",Arr(hot)),("revision",s("rev-1"))]);
+ let body=obj(vec![("jsonrpc",s("2.0")),("id",s("client-1")),("result",result.clone())]).string();
+ let raw=mcp_http_json(&body);
+ mcp_client_result(&mut st,"mcp_client_tools:test",&body,raw.as_bytes(),false).unwrap();
+ assert!(boolean(&st,"mcp_client_has_discover_tools"));
+ assert_eq!(text(&st,"mcp_client_catalog_revision"),"rev-1");
+ assert!(mcp_client_supports_discover_tools(&st));
+
+ // 2. Progressive discover_tools request routes to tools/call discover_tools
+ put(&mut st,"mcp_client_next",s("discover_tools"));
+ put(&mut st,"mcp_client_pending",obj(vec![
+  ("name",s("discover_tools")),
+  ("arguments",obj(vec![("query",s("cold_decode")),("include_schema",Bool(true))])),
+ ]));
+ let wire=mcp_send_tools_request(&mut st).unwrap();
+ assert!(text(&wire,"wire").contains("\"tools/call\""), "wire: {}", wire.string());
+ assert!(text(&wire,"wire").contains("\"discover_tools\""), "wire: {}", wire.string());
+
+ // 3. Discovered cold tool merges into mcp_client_catalog
+ let inner=obj(vec![
+  ("revision",s("rev-1")),
+  ("tools",Arr(vec![mcp_min_tool("cold_decode")])),
+ ]).string();
+ let disc_res=obj(vec![
+  ("content",Arr(vec![obj(vec![("type",s("text")),("text",s(&inner))])])),
+  ("isError",Bool(false)),
+ ]);
+ let req_id=get(&st,"mcp_client_request_id").clone();
+ let body2=obj(vec![("jsonrpc",s("2.0")),("id",req_id),("result",disc_res)]).string();
+ let raw2=mcp_http_json(&body2);
+ mcp_client_result(&mut st,"mcp_client_result:test",&body2,raw2.as_bytes(),false).unwrap();
+ assert!(array(&st,"mcp_client_catalog").iter().any(|t| text(t,"name")=="cold_decode"));
+ assert!(!mcp_catalog_refresh(&st));
+
+ // 4. REA-WORKSHOP-STALE error marks catalog stale and clears revision
+ put(&mut st,"mcp_client_request_id",s("client-stale"));
+ let stale_res=obj(vec![
+  ("content",Arr(vec![obj(vec![("type",s("text")),("text",s("REA-WORKSHOP-STALE: catalog updated"))])])),
+  ("isError",Bool(true)),
+ ]);
+ let body3=obj(vec![("jsonrpc",s("2.0")),("id",s("client-stale")),("result",stale_res)]).string();
+ let raw3=mcp_http_json(&body3);
+ mcp_client_result(&mut st,"mcp_client_result:test",&body3,raw3.as_bytes(),false).unwrap();
+ assert!(mcp_catalog_refresh(&st));
+ assert_eq!(text(&st,"mcp_client_catalog_revision"),"");
+ let _ = &mut result;
 }
 
 #[cfg(test)]

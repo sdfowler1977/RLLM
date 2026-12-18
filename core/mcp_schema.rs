@@ -82,7 +82,158 @@ fn shape(value: &Json) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Catalog { pub text: String, pub cursors: Vec<Json>, pub next: Option<String> }
+pub(super) const STALE_ERROR_TOKEN: &str = "REA-WORKSHOP-STALE";
+
+pub(super) struct Catalog {
+    pub text: String,
+    pub cursors: Vec<Json>,
+    pub next: Option<String>,
+    pub has_discover_tools: bool,
+    pub revision: Option<String>,
+}
+
+pub(super) fn is_stale_error(text: &str) -> bool {
+    text.contains(STALE_ERROR_TOKEN)
+}
+
+pub(super) fn catalog_revision(value: &Json) -> Option<String> {
+    let Obj(fields) = value else { return None; };
+    for key in ["revision", "catalog_revision"] {
+        if let Some(Str(v)) = fields.get(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 256 && !trimmed.chars().any(char::is_control) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(Obj(meta_fields)) = fields.get("_meta") {
+        for key in ["revision", "catalog_revision"] {
+            if let Some(Str(v)) = meta_fields.get(key) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() && trimmed.len() <= 256 && !trimmed.chars().any(char::is_control) {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn discover_tools_arguments(args: &Json) -> Json {
+    let source = match args {
+        Obj(fields) => match fields.get("arguments") {
+            Some(Obj(_)) => fields.get("arguments").unwrap(),
+            _ => args,
+        },
+        _ => return super::obj(vec![]),
+    };
+    let Obj(fields) = source else { return super::obj(vec![]); };
+    let mut out = Vec::new();
+    if let Some(Str(q)) = fields.get("query") {
+        if !q.trim().is_empty() {
+            out.push(("query", super::s(q.trim())));
+        }
+    }
+    if let Some(Str(c)) = fields.get("category") {
+        if !c.trim().is_empty() {
+            out.push(("category", super::s(c.trim())));
+        }
+    }
+    if let Some(Num(n)) = fields.get("limit") {
+        if let Ok(limit) = n.parse::<u32>() {
+            if limit > 0 {
+                out.push(("limit", Num(limit.to_string())));
+            }
+        }
+    }
+    if let Some(Bool(inc)) = fields.get("include_schema") {
+        out.push(("include_schema", Bool(*inc)));
+    }
+    super::obj(out)
+}
+
+fn validate_discovered_tool(tool: &Json) -> Option<Json> {
+    let Obj(fields) = tool else { return None; };
+    let name = tool.get("name").ok()?.text().ok()?;
+    if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+        return None;
+    }
+    let description = match fields.get("description") {
+        Some(Str(v)) => Str(v.clone()),
+        Some(_) => return None,
+        None => super::s(""),
+    };
+    let input = match fields.get("inputSchema") {
+        Some(schema) => {
+            shape(schema).ok()?;
+            schema.clone()
+        }
+        None => return None,
+    };
+    Some(super::obj(vec![
+        ("name", super::s(name)),
+        ("description", description),
+        ("inputSchema", input),
+    ]))
+}
+
+fn collect_discovered_from_obj(value: &Json, out: &mut Vec<Json>, rev: &mut Option<String>) {
+    if rev.is_none() {
+        *rev = catalog_revision(value);
+    }
+    let Obj(fields) = value else { return; };
+    if let Some(Arr(tools)) = fields.get("tools") {
+        for tool in tools {
+            if let Some(valid) = validate_discovered_tool(tool) {
+                out.push(valid);
+            }
+        }
+    }
+    if let Some(structured) = fields.get("structuredContent") {
+        if rev.is_none() {
+            *rev = catalog_revision(structured);
+        }
+        if let Obj(sfields) = structured {
+            if let Some(Arr(tools)) = sfields.get("tools") {
+                for tool in tools {
+                    if let Some(valid) = validate_discovered_tool(tool) {
+                        out.push(valid);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Arr(content)) = fields.get("content") {
+        for item in content {
+            if let Ok(text) = item.get("text").and_then(|v| v.text()) {
+                if let Ok(parsed) = super::parse(text) {
+                    if rev.is_none() {
+                        *rev = catalog_revision(&parsed);
+                    }
+                    if let Obj(pfields) = &parsed {
+                        if let Some(Arr(tools)) = pfields.get("tools") {
+                            for tool in tools {
+                                if let Some(valid) = validate_discovered_tool(tool) {
+                                    out.push(valid);
+                                }
+                            }
+                        } else if let Some(valid) = validate_discovered_tool(&parsed) {
+                            out.push(valid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract validated tool schemas and optional catalog revision from a discover_tools result.
+pub(super) fn extract_discovered_tools(result: &Json) -> (Vec<Json>, Option<String>) {
+    let mut out = Vec::new();
+    let mut rev = None;
+    collect_discovered_from_obj(result, &mut out, &mut rev);
+    (out, rev)
+}
 
 // Parsed JSON number spelling is retained. Compare the closed unit interval
 // without floating-point underflow/rounding or expanding exponent powers.
@@ -331,9 +482,11 @@ pub(super) fn catalog(version: &str, previous: &str, cursors: &[Json], result: &
     }
     let mut out=CatalogText{text:String::new(),overflow:false};out.push(previous)?;out.push("\n")?;
     let mut rows=Vec::with_capacity(tools.len());
+    let mut has_discover_tools=false;
     for (i,tool) in tools.iter().enumerate() {
         let Obj(fields)=tool else {return Err("MCP tool definition must be an object".into());};
         let name=tool.get("name")?.text()?;
+        if name == "discover_tools" { has_discover_tools = true; }
         if name.is_empty() || name.len()>256 || name.chars().any(char::is_control) {return Err("Invalid MCP tool name".into());}
         if let Some(v)=fields.get("description") {if !matches!(v,Str(_)) {return Err("MCP tool description must be text".into());}}
         if modern(version) {if let Some(v)=fields.get("title") {if !matches!(v,Str(_)) {return Err("MCP tool title must be text".into());}}}
@@ -353,7 +506,8 @@ pub(super) fn catalog(version: &str, previous: &str, cursors: &[Json], result: &
         if let Some(output)=output {out.push("\nOutput schema (untrusted):\n")?;out.json(output,0)?;}
     }
     let text=if out.overflow {display_within_budget(previous, &rows)} else {out.text};
-    Ok(Catalog{text,cursors:staged_cursors,next})
+    let revision=catalog_revision(result);
+    Ok(Catalog{text,cursors:staged_cursors,next,has_discover_tools,revision})
 }
 
 #[cfg(test)]
@@ -542,4 +696,50 @@ fn catalog_rejects_a_non_object_output_schema() {
     ]);
     let err = catalog_err("2025-11-25", "", &[], &tools_result(vec![tool]));
     assert!(err.contains("type must be object"), "{err}");
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_detects_discover_tools_and_revision() {
+    let hot = named_tool("discover_tools", "Progressive tool discovery", object_schema());
+    let payload = super::obj(vec![
+        ("tools", Arr(vec![hot])),
+        ("revision", super::s("rev-42")),
+    ]);
+    let page = catalog("2025-11-25", "", &[], &payload).unwrap();
+    assert!(page.has_discover_tools);
+    assert_eq!(page.revision.as_deref(), Some("rev-42"));
+    assert!(is_stale_error("error: REA-WORKSHOP-STALE catalog changed"));
+    assert!(!is_stale_error("ordinary error"));
+}
+
+#[cfg(test)]
+#[test]
+fn extract_discovered_tools_validates_schemas_from_mcp_content() {
+    let cold = named_tool("cold_disassemble", "Cold binary tool", object_schema());
+    let bad = super::obj(vec![
+        ("name", super::s("bad_tool")),
+        ("inputSchema", super::obj(vec![("type", super::s("string"))])),
+    ]);
+    let inner = super::obj(vec![
+        ("tools", Arr(vec![cold, bad])),
+        ("revision", super::s("rev-99")),
+    ]).string();
+    let mcp_result = super::obj(vec![
+        ("content", Arr(vec![super::obj(vec![("type", super::s("text")), ("text", super::s(&inner))])])),
+        ("isError", Bool(false)),
+    ]);
+    let (tools, rev) = extract_discovered_tools(&mcp_result);
+    assert_eq!(rev.as_deref(), Some("rev-99"));
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].get("name").unwrap().text().unwrap(), "cold_disassemble");
+    let args = discover_tools_arguments(&super::obj(vec![
+        ("query", super::s("cold_disassemble")),
+        ("category", super::s("binary")),
+        ("limit", Num("8".into())),
+        ("include_schema", Bool(true)),
+    ]));
+    assert_eq!(args.get("query").unwrap().text().unwrap(), "cold_disassemble");
+    assert_eq!(args.get("category").unwrap().text().unwrap(), "binary");
+    assert_eq!(args.get("include_schema").unwrap(), &Bool(true));
 }
