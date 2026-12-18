@@ -1761,6 +1761,20 @@ fn clear_schedule_route_override(st: &mut Json) {
     put(st, "schedule_route_override", Null);
     put(st, "schedule_route_connection", Null);
 }
+fn clear_schedule_retry(st: &mut Json) {
+    put(st, "schedule_retry_attempt", Null);
+    put(st, "schedule_retry_delay_ms", Null);
+    put(st, "schedule_retry_connection", Null);
+}
+fn schedule_retry_attempt_for(st: &Json, connection: usize) -> u32 {
+    if get(st, "schedule_retry_connection") == &Null {
+        return 0;
+    }
+    if number(st, "schedule_retry_connection") != connection {
+        return 0;
+    }
+    number(st, "schedule_retry_attempt") as u32
+}
 fn apply_schedule_peak_switch_before_turn(st: &mut Json, index: usize) -> usize {
     // Honour an existing schedule override (failover already chose the next tier).
     if boolean(st, "schedule_route_override") {
@@ -2194,11 +2208,6 @@ fn failover_unavailable_model(
     let current = number(&retry, "request_index");
     let failed_label = model_route_label(&retry, current);
     let status = number(inputs, "status").max(network::http_error_status(error).map(usize::from).unwrap_or(0));
-    if status == 429 {
-        harness_rules::mark_connection_rate_limited(&mut retry, current, retry_after_seconds(inputs));
-    } else {
-        harness_rules::mark_connection_failed(&mut retry, current, retry_after_seconds(inputs));
-    }
     harness::finish_attempt(&mut retry, inputs, "error");
     put(&mut retry, "model_expected", Null);
     put(&mut retry, "busy", Bool(false));
@@ -2206,17 +2215,98 @@ fn failover_unavailable_model(
     put(&mut retry, "active_tool", Null);
     put(&mut retry, "hosted_request", Null);
     put(&mut retry, "hosted_received", Null);
+
+    // G5: same-tier bounded exponential backoff for schedule-routed profiles on
+    // transient failures (429/5xx/timeout/empty-work) before next-tier fallback.
+    // Do not mark the connection failed/cooldown yet — that would skip the retry
+    // via harness_failed_connections. schedule_route_override forces the same seat.
+    let window = crate::provider_routing::schedule_window_now();
+    let failure = provider_calls::classify_routing_failure_with_status(error, status);
+    let schedule_routed = failure.is_some_and(|_| {
+        provider_calls::profile_on_schedule_chain(get(&retry, "profiles"), current, window)
+    });
+    if let (Some(failure), true) = (failure, schedule_routed) {
+        let attempt = schedule_retry_attempt_for(&retry, current);
+        let decision = provider_calls::routing_retry_decision(
+            failure,
+            attempt,
+            retry_after_seconds(inputs),
+        );
+        match decision {
+            crate::provider_routing::RetryDecision::RetrySameTier { delay_ms } => {
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                put(&mut retry, "schedule_retry_attempt", Num((attempt + 1).to_string()));
+                put(&mut retry, "schedule_retry_delay_ms", Num(delay_ms.to_string()));
+                put(
+                    &mut retry,
+                    "schedule_retry_connection",
+                    Num(current.to_string()),
+                );
+                // Force the same profile; skip harness failed/cooldown filtering.
+                put(&mut retry, "schedule_route_override", Bool(true));
+                put(
+                    &mut retry,
+                    "schedule_route_connection",
+                    Num(current.to_string()),
+                );
+                let parallel_request = get(&retry, "parallel_model_request").clone();
+                let effect = if parallel_request != Null {
+                    put(&mut retry, "task_run", Null);
+                    parallel_model(
+                        &mut retry,
+                        current,
+                        &text(&parallel_request, "task"),
+                        get(&parallel_request, "agent"),
+                    )
+                    .map_err(|reason| {
+                        clear_schedule_route_override(&mut retry);
+                        format!(
+                            "Model {failed_label} failed: {error}. Could not retry the same schedule tier: {reason}"
+                        )
+                    })?
+                } else {
+                    model_request_at(&mut retry, current, false).map_err(|reason| {
+                        clear_schedule_route_override(&mut retry);
+                        format!(
+                            "Model {failed_label} failed: {error}. Could not retry the same schedule tier: {reason}"
+                        )
+                    })?
+                };
+                // Tier/label only — never API keys or credentials in notices.
+                put(
+                    &mut retry,
+                    "notice",
+                    s(&format!(
+                        "Model {failed_label} failed: {error}. Retrying the same schedule tier after {delay_ms} ms backoff."
+                    )),
+                );
+                put(&mut retry, "notice_error", Bool(false));
+                *st = retry;
+                return Ok(Some(effect));
+            }
+            crate::provider_routing::RetryDecision::FallBack => {
+                clear_schedule_retry(&mut retry);
+            }
+        }
+    }
+
+    // Mark failed/cooldown only once same-tier retries are done (or non-schedule).
+    if status == 429 {
+        harness_rules::mark_connection_rate_limited(&mut retry, current, retry_after_seconds(inputs));
+    } else {
+        harness_rules::mark_connection_failed(&mut retry, current, retry_after_seconds(inputs));
+    }
     // UTC-5 schedule fallback: when the failed profile is on the routing chain,
     // dispatch the retry to the next saved tier profile (not only record it).
-    let schedule_next = provider_calls::classify_routing_failure_with_status(error, status)
-        .and_then(|failure| {
-            let window = crate::provider_routing::schedule_window_now();
+    let schedule_next = failure.and_then(|classified| {
             let profiles = get(&retry, "profiles");
             let next_index = provider_calls::select_schedule_fallback_profile(
                 profiles,
                 current,
                 window,
-                failure,
+                classified,
             )?;
             let tier = array(&retry, "profiles")
                 .get(next_index)
@@ -2227,6 +2317,7 @@ fn failover_unavailable_model(
             Some((next_index, tier))
         });
     if let Some((next_index, next_tier)) = schedule_next {
+        clear_schedule_retry(&mut retry);
         // Tier id only — never API keys or credentials in state notices.
         put(&mut retry, "schedule_routing_next", s(next_tier));
         put(&mut retry, "schedule_route_override", Bool(true));
@@ -5717,7 +5808,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         return Err(named);
                     }
                 };
-                if text(inputs,"purpose")=="model"&&(200..300).contains(&status)&&text(&st,"request_protocol")!="aicore"{let connection=number(&st,"request_index");harness_rules::mark_connection_succeeded(&mut st,connection);}
+                if text(inputs,"purpose")=="model"&&(200..300).contains(&status)&&text(&st,"request_protocol")!="aicore"{let connection=number(&st,"request_index");harness_rules::mark_connection_succeeded(&mut st,connection);clear_schedule_retry(&mut st);}
                 if text(inputs,"purpose")=="model" && !(200..300).contains(&status) {
                     let error=format!("HTTP {status}");
                     if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}
@@ -8891,6 +8982,121 @@ pub fn project_readback(v:&Json)->Result<Json>{project_store::readback(v)}
 pub fn project_close(v:&Json)->Result<Json>{project_store::close(v)}
 
 pub fn project_chunks(v:&Json)->Result<Json>{project_store::chunks(v)}
+
+#[cfg(test)]
+mod schedule_failover_backoff_tests {
+    use super::*;
+
+    fn schedule_profiles() -> Json {
+        // MiniMax is on both peak and off-peak chains so wall clock cannot
+        // skip schedule routing in this test.
+        Arr(vec![
+            obj(vec![
+                ("name", s("mm")),
+                ("model", s("MiniMax-M3.1-Flash")),
+                ("protocol", s("chat")),
+                ("endpoint", s("http://127.0.0.1:9/v1/chat/completions")),
+                ("plain", Bool(true)),
+                ("key", s("test-not-a-real-key")),
+            ]),
+            obj(vec![
+                ("name", s("queen")),
+                ("model", s("Queen")),
+                ("protocol", s("chat")),
+                ("endpoint", s("http://127.0.0.1:8080/v1/chat/completions")),
+                ("plain", Bool(true)),
+                ("key", s("test-not-a-real-key")),
+            ]),
+        ])
+    }
+
+    fn schedule_state(request_index: usize) -> Json {
+        let mut st = blank();
+        put(&mut st, "profiles", schedule_profiles());
+        put(&mut st, "request_index", Num(request_index.to_string()));
+        put(&mut st, "selected", Num(request_index.to_string()));
+        put(&mut st, "active", s("chat-g5"));
+        put(
+            &mut st,
+            "chats",
+            Arr(vec![obj(vec![
+                ("id", s("chat-g5")),
+                (
+                    "messages",
+                    Arr(vec![obj(vec![("role", s("user")), ("content", s("ping"))])]),
+                ),
+                ("primary_connection", Num(request_index.to_string())),
+            ])]),
+        );
+        put(&mut st, "resources", obj(vec![("fallback", Bool(true))]));
+        // Non-null consult_batch makes orchestrated_model_call true without a
+        // harness pool (pools would also force version()/valid_pool checks).
+        put(
+            &mut st,
+            "consult_batch",
+            obj(vec![("lanes", Arr(vec![]))]),
+        );
+        st
+    }
+
+    fn rate_limit_inputs() -> Json {
+        obj(vec![
+            ("purpose", s("model")),
+            ("status", Num("429".into())),
+            ("error", s("HTTP 429: rate limited. Check server address, credentials, model and permissions.")),
+            ("data", s("")),
+        ])
+    }
+
+    #[test]
+    fn failover_retries_same_schedule_tier_then_falls_back() {
+        let original = schedule_state(0);
+        let inputs = rate_limit_inputs();
+        let error = text(&inputs, "error");
+
+        // Same-tier retry: request_index stays on MiniMax (0).
+        let mut st = original.clone();
+        let effect = failover_unavailable_model(
+            &mut st,
+            &original,
+            &inputs,
+            "network_result",
+            &error,
+        )
+        .expect("same-tier retry")
+        .expect("effect");
+        assert!(effect != Null || get(&st, "harness_route_waiting") != &Null || number(&st, "request_index") == 0);
+        assert_eq!(number(&st, "request_index"), 0, "same-tier retry must keep MiniMax");
+        assert_eq!(number(&st, "schedule_retry_attempt"), 1);
+        assert_eq!(number(&st, "schedule_retry_connection"), 0);
+        assert_eq!(number(&st, "schedule_retry_delay_ms"), 200);
+        assert!(!text(&st, "notice").contains("test-not-a-real-key"));
+
+        // Exhaust remaining same-tier attempts without sleeping the full chain:
+        // pretends attempts 1 and 2 already happened, so the next call falls back.
+        put(&mut st, "schedule_retry_attempt", Num(crate::provider_routing::MAX_BACKOFF_ATTEMPTS.to_string()));
+        put(&mut st, "schedule_retry_connection", Num("0".into()));
+        let after_retries = st.clone();
+        let effect = failover_unavailable_model(
+            &mut st,
+            &after_retries,
+            &inputs,
+            "network_result",
+            &error,
+        )
+        .expect("fallback after exhaustion")
+        .expect("fallback effect");
+        let _ = effect;
+        assert_eq!(
+            number(&st, "request_index"),
+            1,
+            "after MAX_BACKOFF_ATTEMPTS must move to Queen"
+        );
+        assert_eq!(text(&st, "schedule_routing_next"), "Queen");
+        assert_eq!(get(&st, "schedule_retry_attempt"), &Null);
+        assert!(!text(&st, "notice").contains("test-not-a-real-key"));
+    }
+}
 
 #[cfg(test)]
 mod automatic_failure_tests {

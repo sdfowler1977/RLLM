@@ -389,6 +389,64 @@ pub fn backoff_delay_ms(attempt: u32) -> Option<u64> {
     Some((BACKOFF_BASE_MS.saturating_mul(1u64 << shift)).min(BACKOFF_MAX_MS))
 }
 
+/// Cap on Retry-After waits for same-tier retries (milliseconds).
+/// If a server Retry-After exceeds this, the runtime falls back instead of waiting.
+/// Documented bound: 30 seconds — longer than BACKOFF_MAX_MS so short Retry-After
+/// values still extend the exponential backoff, but never blocks the UI for minutes.
+pub const RETRY_AFTER_CAP_MS: u64 = 30_000;
+
+/// Same-tier retry vs fall through after a transient schedule-routing failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryDecision {
+    /// Re-dispatch the same tier/profile after `delay_ms`.
+    RetrySameTier { delay_ms: u64 },
+    /// Same-tier attempts exhausted or Retry-After too large — advance the chain.
+    FallBack,
+}
+
+/// Pure decision: given a transient failure class, the 0-based same-tier attempt
+/// counter, and an optional Retry-After (seconds), either retry the same tier
+/// with a delay or fall back to the next schedule tier.
+///
+/// Transient classes (all of `FailureClass`): 429, 5xx, timeout, empty-work.
+/// Delay is `max(backoff_delay_ms(attempt), retry_after_ms)` capped at
+/// `RETRY_AFTER_CAP_MS`. If Retry-After alone exceeds the cap → `FallBack`.
+pub fn retry_decision(
+    failure: FailureClass,
+    same_tier_attempt: u32,
+    retry_after_seconds: Option<u64>,
+) -> RetryDecision {
+    let _ = failure; // every FailureClass is treated as transient for same-tier retry
+    let Some(backoff) = backoff_delay_ms(same_tier_attempt) else {
+        return RetryDecision::FallBack;
+    };
+    let mut delay_ms = backoff;
+    if let Some(seconds) = retry_after_seconds {
+        let retry_after_ms = seconds.saturating_mul(1000);
+        if retry_after_ms > RETRY_AFTER_CAP_MS {
+            return RetryDecision::FallBack;
+        }
+        delay_ms = delay_ms.max(retry_after_ms);
+    }
+    delay_ms = delay_ms.min(RETRY_AFTER_CAP_MS);
+    RetryDecision::RetrySameTier { delay_ms }
+}
+
+/// True when the saved profile at `index` is on the UTC-5 schedule chain for `window`.
+pub fn profile_on_schedule_chain(
+    profiles: &[ProfileRef],
+    index: usize,
+    window: ScheduleWindow,
+) -> bool {
+    let Some(profile) = profiles.iter().find(|p| p.index == index) else {
+        return false;
+    };
+    let Some(tier) = profile.tier() else {
+        return false;
+    };
+    chain_for(window).iter().any(|t| *t == tier)
+}
+
 /// True when a DeepSeek off-peak run must switch to MiniMax before the next turn
 /// because the current UTC-5 time (or unclear clock) is peak.
 pub fn should_switch_to_peak_before_turn(current_tier: ProviderTier, window: ScheduleWindow) -> bool {
@@ -636,6 +694,22 @@ mod tests {
         assert_eq!(backoff_delay_ms(2), Some(800));
         assert_eq!(backoff_delay_ms(MAX_BACKOFF_ATTEMPTS), None);
         assert!(backoff_delay_ms(2).unwrap() <= BACKOFF_MAX_MS);
+        assert_eq!(
+            retry_decision(FailureClass::Http429, 0, None),
+            RetryDecision::RetrySameTier { delay_ms: 200 }
+        );
+        assert_eq!(
+            retry_decision(FailureClass::Http429, MAX_BACKOFF_ATTEMPTS, None),
+            RetryDecision::FallBack
+        );
+        assert_eq!(
+            retry_decision(FailureClass::Http5xx, 0, Some(2)),
+            RetryDecision::RetrySameTier { delay_ms: 2000 }
+        );
+        assert_eq!(
+            retry_decision(FailureClass::Timeout, 0, Some(RETRY_AFTER_CAP_MS / 1000 + 1)),
+            RetryDecision::FallBack
+        );
 
         // --- ReaRoutingHint: exactly three non-secret fields ---
         let hint = ReaRoutingHint::for_window(ScheduleWindow::OffPeak, 45_000);

@@ -101,6 +101,30 @@ pub(super) fn routing_backoff_delay_ms(attempt: u32) -> Option<u64> {
     crate::provider_routing::backoff_delay_ms(attempt)
 }
 
+/// Same-tier retry vs fall back (see `provider_routing::retry_decision`).
+pub(super) type RoutingRetryDecision = crate::provider_routing::RetryDecision;
+
+/// Pure helper used by schedule failover: bounded exponential backoff with
+/// optional Retry-After. Applies to all transient `FailureClass` values
+/// (429, 5xx, timeout, empty-work).
+pub(super) fn routing_retry_decision(
+    failure: crate::provider_routing::FailureClass,
+    same_tier_attempt: u32,
+    retry_after_seconds: Option<u64>,
+) -> RoutingRetryDecision {
+    crate::provider_routing::retry_decision(failure, same_tier_attempt, retry_after_seconds)
+}
+
+/// True when the saved profile participates in the UTC-5 schedule chain.
+pub(super) fn profile_on_schedule_chain(
+    profiles: &Json,
+    index: usize,
+    window: crate::provider_routing::ScheduleWindow,
+) -> bool {
+    let refs = crate::provider_routing::profile_refs_from_json(profiles);
+    crate::provider_routing::profile_on_schedule_chain(&refs, index, window)
+}
+
 // Provider decoders use string errors across the network callback boundary.
 pub(super) fn rejected(error: String) -> String {
     if rejection(&error).is_some() { error } else { format!("{REJECTED_PROPOSAL}{error}") }
@@ -541,6 +565,52 @@ fn schedule_routing_failure_classes_drive_fallback_chain() {
     );
     assert!(routing_backoff_delay_ms(0).is_some());
     assert!(routing_backoff_delay_ms(crate::provider_routing::MAX_BACKOFF_ATTEMPTS).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn routing_retry_decision_backoff_and_retry_after() {
+    use crate::provider_routing::{FailureClass, MAX_BACKOFF_ATTEMPTS, RETRY_AFTER_CAP_MS, RetryDecision};
+    // (a) transient 429: same-tier delays 200, 400, 800 — no FallBack yet
+    assert_eq!(
+        routing_retry_decision(FailureClass::Http429, 0, None),
+        RetryDecision::RetrySameTier { delay_ms: 200 }
+    );
+    assert_eq!(
+        routing_retry_decision(FailureClass::Http429, 1, None),
+        RetryDecision::RetrySameTier { delay_ms: 400 }
+    );
+    assert_eq!(
+        routing_retry_decision(FailureClass::Http429, 2, None),
+        RetryDecision::RetrySameTier { delay_ms: 800 }
+    );
+    // (b) attempts exhausted → FallBack
+    assert_eq!(
+        routing_retry_decision(FailureClass::Http429, MAX_BACKOFF_ATTEMPTS, None),
+        RetryDecision::FallBack
+    );
+    // Timeout / empty-work use the same path
+    assert_eq!(
+        routing_retry_decision(FailureClass::Timeout, 0, None),
+        RetryDecision::RetrySameTier { delay_ms: 200 }
+    );
+    assert_eq!(
+        routing_retry_decision(FailureClass::EmptyWork, MAX_BACKOFF_ATTEMPTS, None),
+        RetryDecision::FallBack
+    );
+    // (c) Retry-After honored (max with backoff) and capped; over-cap → FallBack
+    assert_eq!(
+        routing_retry_decision(FailureClass::Http429, 0, Some(1)),
+        RetryDecision::RetrySameTier { delay_ms: 1000 }
+    );
+    assert_eq!(
+        routing_retry_decision(FailureClass::Http5xx, 0, Some(RETRY_AFTER_CAP_MS / 1000)),
+        RetryDecision::RetrySameTier { delay_ms: RETRY_AFTER_CAP_MS }
+    );
+    assert_eq!(
+        routing_retry_decision(FailureClass::Http429, 0, Some(RETRY_AFTER_CAP_MS / 1000 + 1)),
+        RetryDecision::FallBack
+    );
 }
 
 #[cfg(test)]

@@ -7,6 +7,20 @@
 //! before it is written to the socket or to an export file, so a plain HTTP hop
 //! does not carry device local keys in cleartext.
 //!
+//! Transport (G6/G7):
+//! - `https://` peers are supported (IPv4 or Tailscale `*.ts.net` names). The
+//!   pull path uses the in-process pure-Rust TLS client (`crate::tls_client`)
+//!   with normal certificate verification (no trust-all).
+//! - Plain `http://` with a bearer token is allowed only to loopback
+//!   (`127.0.0.0/8`). Remote / private / Tailscale peers require `https://`.
+//! - Serving: plain HTTP may bind only on loopback. Non-loopback binds require
+//!   TLS material via `RLLM_PEER_SYNC_TLS_CERT` / `RLLM_PEER_SYNC_TLS_KEY`
+//!   (PEM paths, e.g. from `tailscale cert`). When those are unset, use
+//!   Tailscale HTTPS termination (`tailscale serve`) proxying to a loopback
+//!   plain listener so the bearer never crosses a non-loopback hop in cleartext.
+//!   In-process TLS server termination from PEM is not implemented in this
+//!   module; status reports describe the exposure model honestly.
+//!
 //! Hard boundary: sealed-slot ciphertext, `slot-seal.key`, peer sync tokens,
 //! provider API keys, and raw unredacted captures are never read, exported, or
 //! activated from a peer bundle. Receiving nodes re-run RLLM-G2 install checks
@@ -14,7 +28,7 @@
 use super::{Json, Json::*, Result, obj, parse, s};
 use super::rea_owned::{get, text};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -27,6 +41,33 @@ const STATE_FILE: &str = "peer_sync_state.json";
 const MAX_BUNDLE: usize = 8 * 1024 * 1024;
 const MAX_DEVICE_TOOLS: usize = 64;
 const MAX_SYNC_SKILLS: usize = 64;
+/// PEM certificate path for optional HTTPS serving (e.g. `tailscale cert` output).
+const TLS_CERT_ENV: &str = "RLLM_PEER_SYNC_TLS_CERT";
+/// PEM private-key path paired with [`TLS_CERT_ENV`].
+const TLS_KEY_ENV: &str = "RLLM_PEER_SYNC_TLS_KEY";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerScheme {
+    Http,
+    Https,
+}
+
+impl PeerScheme {
+    fn as_str(self) -> &'static str {
+        match self {
+            PeerScheme::Http => "http",
+            PeerScheme::Https => "https",
+        }
+    }
+}
+
+struct PeerTarget {
+    scheme: PeerScheme,
+    /// Host for TLS SNI / Host header (IP literal or DNS name).
+    host: String,
+    ip: Ipv4Addr,
+    port: u16,
+}
 
 /// Registry files that sync. Anything else in the learned directory, including
 /// the token file and ADB pairing material, stays on the device.
@@ -475,10 +516,11 @@ fn collect_device_tools(data_root: &Path, budget: &mut usize) -> Result<Vec<Json
             ("target_triple", s(&target_triple)),
             ("active", s(&active)),
         ]);
-        // Optional binary: only when source is absent. When tool.rs is present the
-        // receiver recompiles under G2 checks. Oversized binaries are never truncated.
+        // Export BOTH tool.rs (when present) and the active prebuilt binary so
+        // Android peers without rustc can install. Oversized binaries are never
+        // truncated: keep source-only when it fits, else error.
         let binary_path = active_tool_binary(data_root, &tool_id, &active);
-        if tool_rs.is_empty() && binary_path.is_file() {
+        if binary_path.is_file() {
             let bytes = std::fs::read(&binary_path)
                 .map_err(|e| format!("Could not read {}: {e}", binary_path.display()))?;
             let encoded = crate::network::b64(&bytes);
@@ -486,13 +528,15 @@ fn collect_device_tools(data_root: &Path, budget: &mut usize) -> Result<Vec<Json
             let mut with_binary = entry.clone();
             put(&mut with_binary, "binary_b64", s(&encoded));
             put(&mut with_binary, "binary_sha256", s(&binary_sha));
+            put(&mut with_binary, "binary_target_triple", s(&target_triple));
             if with_binary.string().len() <= *budget {
                 entry = with_binary;
-            } else {
+            } else if tool_rs.is_empty() {
                 return Err(format!(
                     "device tool {tool_id} binary is too large to sync and tool.rs is absent"
                 ));
             }
+            // else: keep source-only entry that already fits the budget check below
         }
         let entry_len = entry.string().len();
         if entry_len > *budget {
@@ -655,23 +699,57 @@ fn install_synced_device_tool(data_root: &Path, entry: &Json) -> Result<()> {
             ));
         }
     }
+    let verified_prebuilt = !binary_b64.is_empty() && !binary_sha.is_empty();
+    // When rustc is unavailable, prefer the verified prebuilt even if tool_rs is
+    // present (Android peers). Keep normal compile path when rustc works.
+    let prefer_prebuilt = verified_prebuilt && !tool_rs.is_empty() && !rustc_runnable();
+    let install_triple = {
+        let binary_triple = text(entry, "binary_target_triple").to_string();
+        if prefer_prebuilt && !binary_triple.is_empty() {
+            binary_triple
+        } else {
+            target_triple.clone()
+        }
+    };
     let mut args = obj(vec![
         ("action", s("install")),
         ("tool_id", s(&tool_id)),
         ("blueprint", s(&blueprint)),
         ("usage_recipe", s(&usage)),
-        ("sha256", s(&sha)),
-        ("target_triple", s(&target_triple)),
+        ("target_triple", s(&install_triple)),
         ("data_root", s(&data_root.to_string_lossy())),
     ]);
-    if !tool_rs.is_empty() {
+    if prefer_prebuilt {
+        // device_tools prebuilt path verifies sha256 against binary bytes.
+        put(&mut args, "sha256", s(&binary_sha));
+        put(&mut args, "prebuilt_b64", s(&binary_b64));
+    } else if !tool_rs.is_empty() {
+        put(&mut args, "sha256", s(&sha));
         put(&mut args, "tool_rs", s(&tool_rs));
-    } else if !binary_b64.is_empty() {
+    } else if verified_prebuilt {
+        put(&mut args, "sha256", s(&binary_sha));
         put(&mut args, "prebuilt_b64", s(&binary_b64));
     } else {
         return Err(format!("device tool {tool_id} sync entry has no source or binary"));
     }
-    crate::device_tools::install_for_root(data_root, &args).map(|_| ())
+    crate::device_tools::install_for_root(data_root, &args).map(|_| ())?;
+    // Preserve tool.rs on the receiver when we installed via prebuilt.
+    if prefer_prebuilt && !tool_rs.is_empty() {
+        let path = device_tools_root(data_root).join(&tool_id).join("tool.rs");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, tool_rs.as_bytes());
+    }
+    Ok(())
+}
+
+fn rustc_runnable() -> bool {
+    std::process::Command::new("rustc")
+        .arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
 }
 
 fn apply_device_tools(data_root: &Path, bundle: &Json) -> Result<Vec<String>> {
@@ -1044,11 +1122,53 @@ fn acceptable_address(value: &str) -> Result<Ipv4Addr> {
     super::application::task_link::address(value.trim())
 }
 
+fn is_tailscale_dns_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.');
+    if host.len() < 8 || host.len() > 253 || !host.ends_with(".ts.net") {
+        return false;
+    }
+    host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !host.contains("..")
+        && !host.starts_with('.')
+        && !host.starts_with('-')
+}
+
+fn resolve_peer_host(host: &str) -> Result<(String, Ipv4Addr)> {
+    let host = host.trim();
+    if host.is_empty() || host.contains('/') || host.contains('\\') || host.contains('@') {
+        return Err("Peer sync URL host is not usable".into());
+    }
+    if let Ok(ip) = acceptable_address(host) {
+        return Ok((host.to_string(), ip));
+    }
+    if !is_tailscale_dns_host(host) {
+        return Err("Peer sync URL must use a loopback, private LAN, Tailscale IPv4, or *.ts.net name".into());
+    }
+    let addrs = (host, 0u16)
+        .to_socket_addrs()
+        .map_err(|_| "Peer sync URL host could not be resolved")?;
+    let mut chosen = None;
+    for addr in addrs {
+        let SocketAddr::V4(v4) = addr else {
+            return Err("Peer sync URL resolved to a non-IPv4 address".into());
+        };
+        let ip = *v4.ip();
+        acceptable_address(&ip.to_string()).map_err(|_| {
+            "Peer sync URL resolved to a public address; only loopback, private LAN, or Tailscale CGNAT is allowed"
+        })?;
+        if chosen.is_none() {
+            chosen = Some(ip);
+        }
+    }
+    let ip = chosen.ok_or("Peer sync URL host could not be resolved")?;
+    Ok((host.to_string(), ip))
+}
+
 fn header_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn read_headers(stream: &mut TcpStream, limit: usize) -> Result<String> {
+fn read_headers<R: Read>(stream: &mut R, limit: usize) -> Result<String> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
     loop {
@@ -1093,7 +1213,7 @@ fn bearer_matches(stored: &[u8; 32], header: &str) -> bool {
     difference == 0 && decode_token(token).is_ok()
 }
 
-fn write_response(stream: &mut TcpStream, status: &str, body: &[u8]) {
+fn write_response<W: Write>(stream: &mut W, status: &str, body: &[u8]) {
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
         body.len()
@@ -1102,9 +1222,7 @@ fn write_response(stream: &mut TcpStream, status: &str, body: &[u8]) {
     let _ = stream.write_all(body);
 }
 
-fn handle_client(mut stream: TcpStream, dir: &Path) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+fn handle_client_io<S: Read + Write>(mut stream: S, dir: &Path, plain_non_loopback: bool) {
     let Ok(headers) = read_headers(&mut stream, 8192) else {
         write_response(&mut stream, "400 Bad Request", b"");
         return;
@@ -1124,6 +1242,11 @@ fn handle_client(mut stream: TcpStream, dir: &Path) {
         write_response(&mut stream, "404 Not Found", b"");
         return;
     }
+    // G6: never serve bearer-authenticated requests in cleartext off loopback.
+    if plain_non_loopback {
+        write_response(&mut stream, "403 Forbidden", b"");
+        return;
+    }
     let Some(stored) = read_token(dir).ok().flatten() else {
         write_response(&mut stream, "401 Unauthorized", b"");
         return;
@@ -1139,11 +1262,28 @@ fn handle_client(mut stream: TcpStream, dir: &Path) {
     }
 }
 
+fn handle_client(mut stream: TcpStream, dir: &Path, plain_non_loopback: bool) {
+    // Bundles can include prebuilt binaries; allow enough time under load.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    handle_client_io(&mut stream, dir, plain_non_loopback);
+}
+
+fn tls_env_paths() -> Option<(PathBuf, PathBuf)> {
+    let cert = std::env::var(TLS_CERT_ENV).ok().filter(|v| !v.is_empty())?;
+    let key = std::env::var(TLS_KEY_ENV).ok().filter(|v| !v.is_empty())?;
+    Some((PathBuf::from(cert), PathBuf::from(key)))
+}
+
 pub struct Listener {
     stop: std::sync::Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     address: String,
     port: u16,
+    /// `sealed-http` (loopback plain) or `sealed-http-behind-tls-terminator`
+    /// when non-loopback would need external HTTPS termination.
+    transport: String,
+    exposure: String,
 }
 
 impl Listener {
@@ -1168,6 +1308,30 @@ impl Drop for Listener {
 pub fn listen(dir: &Path, address: &str, port: u16) -> Result<Listener> {
     let ip = acceptable_address(address)?;
     let _ = require_token(dir)?;
+    let tls_paths = tls_env_paths();
+    // G6: refuse cleartext bearer serving on non-loopback. In-process PEM TLS
+    // termination is not implemented here; require loopback (and optionally
+    // Tailscale HTTPS termination in front) or configured cert env vars that
+    // we still cannot terminate without a TLS server — report clearly.
+    if !ip.is_loopback() {
+        if tls_paths.is_some() {
+            return Err(format!(
+                "Peer sync HTTPS serving needs in-process TLS termination which is not available; bind loopback and terminate TLS externally (for example tailscale serve), or unset {TLS_CERT_ENV}/{TLS_KEY_ENV}"
+            ));
+        }
+        return Err(
+            "Peer sync refuses plain HTTP on a non-loopback address (bearer must not cross the network in cleartext). Bind 127.0.0.1 and expose via HTTPS termination (e.g. tailscale serve), or set RLLM_PEER_SYNC_TLS_CERT and RLLM_PEER_SYNC_TLS_KEY once in-process TLS serving is available"
+                .into(),
+        );
+    }
+    if let Some((cert, key)) = &tls_paths {
+        if !cert.is_file() || !key.is_file() {
+            return Err(format!(
+                "Peer sync TLS files from {TLS_CERT_ENV}/{TLS_KEY_ENV} were not readable"
+            ));
+        }
+        // Certs present but we only serve plain on loopback; document exposure.
+    }
     let listener = TcpListener::bind(SocketAddr::from((ip, port))).map_err(|_| "Peer sync could not listen on that address")?;
     listener.set_nonblocking(true).map_err(|_| "Peer sync could not listen on that address")?;
     let bound = listener.local_addr().map_err(|_| "Peer sync could not listen on that address")?;
@@ -1175,6 +1339,7 @@ pub fn listen(dir: &Path, address: &str, port: u16) -> Result<Listener> {
     let dir = dir.to_path_buf();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
+    let plain_non_loopback = false; // loopback-only bind above
     let thread = std::thread::Builder::new()
         .name("rllm-peer-sync".into())
         .spawn(move || {
@@ -1182,7 +1347,7 @@ pub fn listen(dir: &Path, address: &str, port: u16) -> Result<Listener> {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        handle_client(stream, &dir);
+                        handle_client(stream, &dir, plain_non_loopback);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(25));
@@ -1197,15 +1362,28 @@ pub fn listen(dir: &Path, address: &str, port: u16) -> Result<Listener> {
             }
         })
         .map_err(|_| "Peer sync could not start")?;
+    let (transport, exposure) = if tls_paths.is_some() {
+        (
+            "sealed-http-loopback-with-tls-files-noted".into(),
+            "Plain HTTP on loopback; TLS PEM paths were set but in-process TLS termination is not implemented — terminate HTTPS externally (e.g. tailscale serve) to this loopback port".into(),
+        )
+    } else {
+        (
+            "sealed-http".into(),
+            "Plain HTTP on loopback only; remote peers must use https:// (or Tailscale HTTPS termination to this listener)".into(),
+        )
+    };
     Ok(Listener {
         stop,
         thread: Some(thread),
         address: ip.to_string(),
         port,
+        transport,
+        exposure,
     })
 }
 
-fn read_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>)> {
+fn read_response<R: Read>(stream: &mut R) -> Result<(u16, Vec<u8>)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let split = loop {
@@ -1251,27 +1429,83 @@ fn read_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>)> {
     Ok((status, body))
 }
 
-fn exchange(ip: Ipv4Addr, port: u16, token: Option<&str>) -> Result<(u16, Vec<u8>)> {
-    if let Some(token) = token {
-        decode_token(token)?;
-    }
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), Duration::from_secs(5))
-        .map_err(|_| "Peer sync could not connect")?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|_| "Peer sync could not connect")?;
-    stream.set_write_timeout(Some(Duration::from_secs(5))).map_err(|_| "Peer sync could not connect")?;
-    let mut request = format!("GET {PATH} HTTP/1.1\r\nHost: {ip}:{port}\r\nAccept: application/octet-stream\r\nConnection: close\r\n");
+fn build_get_request(host: &str, port: u16, token: Option<&str>) -> String {
+    let mut request = format!(
+        "GET {PATH} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/octet-stream\r\nConnection: close\r\n"
+    );
     if let Some(token) = token {
         request.push_str("Authorization: Bearer ");
         request.push_str(token.trim());
         request.push_str("\r\n");
     }
     request.push_str("\r\n");
+    request
+}
+
+fn exchange(ip: Ipv4Addr, port: u16, token: Option<&str>) -> Result<(u16, Vec<u8>)> {
+    exchange_plain(ip, port, &ip.to_string(), token)
+}
+
+fn exchange_plain(ip: Ipv4Addr, port: u16, host: &str, token: Option<&str>) -> Result<(u16, Vec<u8>)> {
+    if let Some(token) = token {
+        decode_token(token)?;
+    }
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), Duration::from_secs(10))
+        .map_err(|_| "Peer sync could not connect")?;
+    stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|_| "Peer sync could not connect")?;
+    stream.set_write_timeout(Some(Duration::from_secs(30))).map_err(|_| "Peer sync could not connect")?;
+    let request = build_get_request(host, port, token);
     stream.write_all(request.as_bytes()).map_err(|_| "Peer sync could not connect")?;
     read_response(&mut stream)
 }
 
-fn parse_peer_url(url: &str) -> Result<(Ipv4Addr, u16)> {
-    let rest = url.trim().strip_prefix("http://").ok_or("Peer sync URL must use http on a private address")?;
+fn exchange_tls(ip: Ipv4Addr, port: u16, host: &str, token: Option<&str>) -> Result<(u16, Vec<u8>)> {
+    if let Some(token) = token {
+        decode_token(token)?;
+    }
+    let stream = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), Duration::from_secs(10))
+        .map_err(|_| "Peer sync could not connect")?;
+    stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|_| "Peer sync could not connect")?;
+    stream.set_write_timeout(Some(Duration::from_secs(30))).map_err(|_| "Peer sync could not connect")?;
+    let mut tls = crate::tls_client::Client::open(stream, host)
+        .map_err(|error| format!("Peer sync TLS handshake failed: {error}"))?;
+    let request = build_get_request(host, port, token);
+    tls.write_all(request.as_bytes())
+        .and_then(|_| tls.flush())
+        .map_err(|_| "Peer sync could not connect")?;
+    read_response(&mut tls)
+}
+
+/// Lab HTTPS exchange: capture the self-issued leaf (no system trust) then GET.
+/// Production `exchange_tls` uses `Client::open` with normal certificate verification.
+#[cfg(test)]
+fn exchange_tls_lab(ip: Ipv4Addr, port: u16, host: &str, token: Option<&str>) -> Result<(u16, Vec<u8>)> {
+    if let Some(token) = token {
+        decode_token(token)?;
+    }
+    let stream = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), Duration::from_secs(5))
+        .map_err(|_| "Peer sync could not connect")?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|_| "Peer sync could not connect")?;
+    stream.set_write_timeout(Some(Duration::from_secs(5))).map_err(|_| "Peer sync could not connect")?;
+    let captured = crate::tls_client::Client::open_capture_leaf(stream, host)
+        .map_err(|error| format!("Peer sync TLS handshake failed: {error}"))?;
+    let mut tls = captured.client;
+    let request = build_get_request(host, port, token);
+    tls.write_all(request.as_bytes())
+        .and_then(|_| tls.flush())
+        .map_err(|_| "Peer sync could not connect")?;
+    read_response(&mut tls)
+}
+
+fn parse_peer_url(url: &str) -> Result<PeerTarget> {
+    let trimmed = url.trim();
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (PeerScheme::Https, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (PeerScheme::Http, rest)
+    } else {
+        return Err("Peer sync URL must use http:// or https://".into());
+    };
     if rest.contains('@') || rest.contains('?') || rest.contains('#') || rest.contains('\\') {
         return Err("Peer sync URL is not usable".into());
     }
@@ -1280,12 +1514,39 @@ fn parse_peer_url(url: &str) -> Result<(Ipv4Addr, u16)> {
         return Err("Peer sync URL is not the sync endpoint".into());
     }
     let (host, port) = hostport.rsplit_once(':').ok_or("Peer sync URL needs a port")?;
-    let ip = acceptable_address(host)?;
+    // https:// may use *.ts.net DNS; http:// keeps IPv4-only (and resolve policy).
+    let (host_name, ip) = if scheme == PeerScheme::Https {
+        resolve_peer_host(host)?
+    } else if is_tailscale_dns_host(host) {
+        return Err("Peer sync plain http:// URL must use an IPv4 address; use https:// for *.ts.net names".into());
+    } else {
+        let ip = acceptable_address(host)?;
+        (host.to_string(), ip)
+    };
     let port: u16 = port.parse().map_err(|_| "Peer sync URL port is not usable")?;
     if port == 0 {
         return Err("Peer sync URL port is not usable".into());
     }
-    Ok((ip, port))
+    Ok(PeerTarget {
+        scheme,
+        host: host_name,
+        ip,
+        port,
+    })
+}
+
+/// G6: refuse sending a bearer over plain http:// to non-loopback.
+fn enforce_bearer_transport(target: &PeerTarget, has_token: bool) -> Result<()> {
+    if !has_token {
+        return Ok(());
+    }
+    if target.scheme == PeerScheme::Http && !target.ip.is_loopback() {
+        return Err(
+            "Peer sync refuses sending a bearer token over plain http:// to a non-loopback host; use https://"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn pull_bytes(dir: &Path, bytes: &[u8], token: &str) -> Result<MergeReport> {
@@ -1295,8 +1556,12 @@ fn pull_bytes(dir: &Path, bytes: &[u8], token: &str) -> Result<MergeReport> {
 }
 
 pub fn pull_url(dir: &Path, url: &str, token: &str) -> Result<MergeReport> {
-    let (ip, port) = parse_peer_url(url)?;
-    let (status, body) = exchange(ip, port, Some(token))?;
+    let target = parse_peer_url(url)?;
+    enforce_bearer_transport(&target, !token.is_empty())?;
+    let (status, body) = match target.scheme {
+        PeerScheme::Http => exchange_plain(target.ip, target.port, &target.host, Some(token))?,
+        PeerScheme::Https => exchange_tls(target.ip, target.port, &target.host, Some(token))?,
+    };
     if status == 401 {
         return Err("Peer sync refused the request".into());
     }
@@ -1351,7 +1616,14 @@ fn count_entries(document: &Json, name: &str) -> usize {
     }).unwrap_or(0)
 }
 
-fn status_report(dir: &Path, serving: bool, address: Option<&str>, port: Option<u16>) -> Result<Json> {
+fn status_report(
+    dir: &Path,
+    serving: bool,
+    address: Option<&str>,
+    port: Option<u16>,
+    transport: &str,
+    exposure: &str,
+) -> Result<Json> {
     let mut files = Vec::new();
     for name in ALLOWED_FILES {
         let path = dir.join(name);
@@ -1373,7 +1645,8 @@ fn status_report(dir: &Path, serving: bool, address: Option<&str>, port: Option<
         ("address", address.map(s).unwrap_or(Null)),
         ("port", port.map(|p| Num(p.to_string())).unwrap_or(Null)),
         ("last_sync", last),
-        ("transport", s("sealed-http")),
+        ("transport", s(transport)),
+        ("exposure", s(exposure)),
         ("files", obj(files)),
     ]))
 }
@@ -1383,11 +1656,23 @@ fn global_slot() -> &'static Mutex<Option<Listener>> {
     SERVER.get_or_init(|| Mutex::new(None))
 }
 
-fn serving_now() -> Option<(String, u16)> {
+struct ServingInfo {
+    address: String,
+    port: u16,
+    transport: String,
+    exposure: String,
+}
+
+fn serving_now() -> Option<ServingInfo> {
     let guard = global_slot().lock().unwrap_or_else(|poison| poison.into_inner());
     guard.as_ref().and_then(|listener| {
         let alive = listener.thread.as_ref().map(|thread| !thread.is_finished()).unwrap_or(false);
-        alive.then(|| (listener.address.clone(), listener.port))
+        alive.then(|| ServingInfo {
+            address: listener.address.clone(),
+            port: listener.port,
+            transport: listener.transport.clone(),
+            exposure: listener.exposure.clone(),
+        })
     })
 }
 
@@ -1423,9 +1708,23 @@ pub fn tool(name: &str, args: &Json) -> Result<Json> {
         "peer_sync_status" => {
             let dir = learned_dir()?;
             let current = serving_now();
-            let address = current.as_ref().map(|(value, _)| value.clone());
-            let port = current.as_ref().map(|(_, value)| *value);
-            status_report(&dir, current.is_some(), address.as_deref(), port)
+            let address = current.as_ref().map(|info| info.address.clone());
+            let port = current.as_ref().map(|info| info.port);
+            let transport = current
+                .as_ref()
+                .map(|info| info.transport.as_str())
+                .unwrap_or("sealed-http");
+            let exposure = current.as_ref().map(|info| info.exposure.as_str()).unwrap_or(
+                "Not serving. Remote peers require https://; loopback may use plain http://",
+            );
+            status_report(
+                &dir,
+                current.is_some(),
+                address.as_deref(),
+                port,
+                transport,
+                exposure,
+            )
         }
         "peer_sync_token" => {
             let dir = learned_dir()?;
@@ -1453,7 +1752,8 @@ pub fn tool(name: &str, args: &Json) -> Result<Json> {
                 ("address", s(&listener.address)),
                 ("port", Num(listener.port.to_string())),
                 ("path", s(PATH)),
-                ("transport", s("sealed-http")),
+                ("transport", s(&listener.transport)),
+                ("exposure", s(&listener.exposure)),
             ]);
             *guard = Some(listener);
             Ok(report)
@@ -1525,7 +1825,7 @@ pub fn tool_schema(name: &str) -> Option<Json> {
             ("token", string_prop("Base64 of the 32-byte shared token. Required for action set. Never echoed back.")),
         ], &["action"]),
         "peer_sync_serve" => schema(vec![
-            ("address", string_prop("Loopback, private LAN, or Tailscale IPv4 address to bind. Public addresses are refused.")),
+            ("address", string_prop("Loopback IPv4 to bind for plain HTTP. Non-loopback plain HTTP is refused (bearer must not cross the network in cleartext). For remote exposure use https:// pull URLs or Tailscale HTTPS termination to this loopback port. Optional TLS PEM paths: RLLM_PEER_SYNC_TLS_CERT and RLLM_PEER_SYNC_TLS_KEY.")),
             ("port", obj(vec![("type", s("integer")), ("description", s("TCP port. Omit for 38472. 0 chooses a free port."))])),
         ], &["address"]),
         "peer_sync_export" => schema(vec![
@@ -1533,7 +1833,7 @@ pub fn tool_schema(name: &str) -> Option<Json> {
         ], &["path"]),
         "peer_sync_stop" => schema(vec![], &[]),
         "peer_sync_pull" => schema(vec![
-            ("url", string_prop("http://private-ipv4:port/rllm/peer-sync/v1 of a peer. Refuses public addresses.")),
+            ("url", string_prop("http://127.0.0.1:port/rllm/peer-sync/v1 (loopback only) or https://host:port/rllm/peer-sync/v1 for private/Tailscale peers. Bearer over plain http:// to non-loopback is refused.")),
             ("file", string_prop("Path of a sealed bundle from peer_sync_export. Use this or url.")),
             ("token", string_prop("Base64 of the 32-byte shared token. A missing or wrong token is refused and changes nothing.")),
         ], &["token"]),
@@ -1716,7 +2016,7 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let encoded = super::super::network::b64(&created);
-        let report = status_report(&dir, false, None, None).unwrap().string();
+        let report = status_report(&dir, false, None, None, "sealed-http", "idle").unwrap().string();
         assert!(!report.contains(&encoded));
         assert!(!report.contains("local_key"));
         assert!(read_token(&dir).unwrap().is_some());
@@ -1756,8 +2056,32 @@ mod tests {
         assert!(acceptable_address("100.64.0.1").is_ok());
         assert!(acceptable_address("100.127.255.1").is_ok());
         assert!(parse_peer_url("http://8.8.8.8:9/rllm/peer-sync/v1").is_err());
-        assert!(parse_peer_url("https://127.0.0.1:9/rllm/peer-sync/v1").is_err());
+        let https_loopback = parse_peer_url("https://127.0.0.1:9/rllm/peer-sync/v1").expect("https loopback");
+        assert_eq!(https_loopback.scheme, PeerScheme::Https);
+        assert_eq!(https_loopback.ip, Ipv4Addr::new(127, 0, 0, 1));
+        assert_eq!(https_loopback.port, 9);
         assert!(parse_peer_url("http://127.0.0.1:9/rllm/peer-sync/v1?token=secret").is_err());
+        // G6: plain http:// with bearer to non-loopback is refused; loopback ok.
+        let private_http = parse_peer_url("http://192.168.1.20:9/rllm/peer-sync/v1").expect("private http parse");
+        assert!(enforce_bearer_transport(&private_http, true).is_err());
+        let loopback_http = parse_peer_url("http://127.0.0.1:9/rllm/peer-sync/v1").expect("loopback http");
+        assert!(enforce_bearer_transport(&loopback_http, true).is_ok());
+        let https_private = parse_peer_url("https://192.168.1.20:9/rllm/peer-sync/v1").expect("https private");
+        assert!(enforce_bearer_transport(&https_private, true).is_ok());
+        // *.ts.net names are accepted for https:// (resolution may fail offline).
+        let ts = parse_peer_url("https://node.tailnet.ts.net:443/rllm/peer-sync/v1");
+        match ts {
+            Ok(target) => {
+                assert_eq!(target.scheme, PeerScheme::Https);
+                assert!(target.host.ends_with(".ts.net"));
+            }
+            Err(error) => {
+                assert!(
+                    error.contains("resolved") || error.contains("public") || error.contains("usable"),
+                    "unexpected ts.net error: {error}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2165,7 +2489,8 @@ fn main() {{
 
         let listener = listen(&learned_a, "127.0.0.1", 0).unwrap();
         let url = format!("http://127.0.0.1:{}{PATH}", listener.port());
-        let (status, wire) = exchange(Ipv4Addr::LOCALHOST, listener.port(), Some(&token_b64)).unwrap();
+        let (status, wire) = exchange(Ipv4Addr::LOCALHOST, listener.port(), Some(&token_b64))
+            .expect("exchange");
         assert_eq!(status, 200);
         assert_no_secret_bytes("wire payload", &wire, secret, &key_bytes, &slots_cipher);
 
@@ -2325,5 +2650,144 @@ fn main() {{
         let _ = real_root;
         // ScratchGuard cleans the tree on drop.
         let _ = export_path;
+    }
+
+    #[test]
+    fn https_loopback_round_trip_with_test_tls_server() {
+        // Production listen() is plain-HTTP loopback only. This test proves the
+        // HTTPS pull path (TLS client + bearer + merge) against tls_client's
+        // lab server (self-issued P-256 leaf) via open_capture_leaf.
+        let guard = ScratchGuard::new("g7-https");
+        let peer_a = guard.path().join("peer_a");
+        let peer_b = guard.path().join("peer_b");
+        let learned_a = peer_a.join("learned");
+        let learned_b = peer_b.join("learned");
+        std::fs::create_dir_all(&learned_a).unwrap();
+        std::fs::create_dir_all(&learned_b).unwrap();
+        atomic_write(
+            &learned_a.join("playbooks.json"),
+            playbook_doc(vec![playbook("https_sync", "TLS peer", Some(3))]).string().as_bytes(),
+        )
+        .unwrap();
+        let token = [0x71u8; 32];
+        let token_b64 = super::super::network::b64(&token);
+        write_token(&learned_a, &token).unwrap();
+        write_token(&learned_b, &token).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = learned_a.clone();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let join = std::thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            while !flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        match crate::tls_client::tests::accept_server(stream, "127.0.0.1") {
+                            Ok(mut conn) => {
+                                conn.set_read_timeout(Some(Duration::from_secs(5)));
+                                handle_client_io(&mut conn, &dir, false);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let (status, body) =
+            exchange_tls_lab(Ipv4Addr::LOCALHOST, port, "127.0.0.1", Some(&token_b64))
+                .expect("https exchange");
+        assert_eq!(status, 200);
+        let report = pull_bytes(&learned_b, &body, &token_b64).expect("merge via https body");
+        assert!(report.changed);
+        assert!(learned_b.join("playbooks.json").is_file());
+
+        let wrong = super::super::network::b64(&[0x22u8; 32]);
+        let refused = exchange_tls_lab(Ipv4Addr::LOCALHOST, port, "127.0.0.1", Some(&wrong))
+            .expect("https wrong token still returns HTTP status");
+        assert_eq!(refused.0, 401);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = join.join();
+    }
+
+    #[test]
+    fn device_tool_bundle_exports_source_and_prebuilt_binary() {
+        let guard = ScratchGuard::new("g7-bin");
+        let root = guard.path().join("data");
+        let learned = root.join("learned");
+        std::fs::create_dir_all(&learned).unwrap();
+        // Sealed-slot material must never appear in the bundle.
+        std::fs::create_dir_all(root.join("sealed-slots")).unwrap();
+        std::fs::write(root.join("sealed-slots").join("slot-seal.key"), b"marker-key").unwrap();
+        std::fs::write(root.join("sealed-slots").join("slots.json"), b"{\"slots\":[]}").unwrap();
+
+        let tool_rs = g7_sample_tool_rs("g7_bin_slot", "g7-bin-rev");
+        let sha = crate::self_build::sha256(tool_rs.as_bytes());
+        let host = host_triple();
+        crate::device_tools::install_for_root(
+            &root,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("g7_bin_tool")),
+                (
+                    "blueprint",
+                    obj(vec![("id", s("g7-bin-blueprint")), ("class", s("demo"))]),
+                ),
+                ("usage_recipe", s("# bin\n")),
+                ("tool_rs", s(&tool_rs)),
+                ("sha256", s(&sha)),
+                ("target_triple", s(&host)),
+                ("data_root", s(&root.to_string_lossy())),
+            ]),
+        )
+        .expect("install with source+binary");
+
+        write_token(&learned, &[0x55u8; 32]).unwrap();
+        let mut budget = MAX_BUNDLE;
+        let tools = collect_device_tools(&root, &mut budget).expect("collect");
+        let entry = tools
+            .iter()
+            .find(|row| text(row, "tool_id") == "g7_bin_tool")
+            .expect("tool entry");
+        assert!(!text(entry, "tool_rs").is_empty(), "source must export");
+        let binary_b64 = text(entry, "binary_b64");
+        assert!(!binary_b64.is_empty(), "prebuilt must export alongside source");
+        let binary_sha = text(entry, "binary_sha256");
+        let bytes = crate::network::unbase64(&binary_b64).expect("b64");
+        assert_eq!(crate::self_build::sha256(&bytes), binary_sha);
+        assert_eq!(text(entry, "binary_target_triple"), host);
+        let encoded = entry.string();
+        assert!(!encoded.contains("slot-seal.key"));
+        assert!(!encoded.contains("sealed-slots"));
+        assert!(!encoded.contains("marker-key"));
+    }
+
+    #[test]
+    fn listen_refuses_non_loopback_plain_http() {
+        let dir = scratch("serve-g6");
+        write_token(&dir, &[1u8; 32]).unwrap();
+        let err = match listen(&dir, "192.168.1.20", 0) {
+            Ok(_) => panic!("non-loopback plain must be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            err.to_ascii_lowercase().contains("loopback")
+                || err.to_ascii_lowercase().contains("cleartext")
+                || err.to_ascii_lowercase().contains("https"),
+            "{err}"
+        );
+        let ok = listen(&dir, "127.0.0.1", 0).expect("loopback plain");
+        assert_eq!(ok.address, "127.0.0.1");
+        drop(ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
