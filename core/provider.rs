@@ -456,9 +456,43 @@ fn model_version(id:&str)->Option<Vec<u64>> {
         part.parse().ok()
     }).collect()
 }
-/// The model a connection keeps and offers when the server names no usable
-/// model. It is the offline fallback: saved, offered and sent.
+/// xAI saved-connection wire default only (`offline_fallback`, `default_model`,
+/// `model_choices`, oauth profiles). OpenAI-compatible schedule routing uses
+/// [`schedule_routing_primary_model`] / `provider_routing` — never this literal.
 pub(crate) const OFFLINE_FALLBACK:&str = "grok-4.7";
+
+/// Schedule-driven primary model id for the current UTC-5 window (or peak when
+/// the clock is unclear). Distinct from [`OFFLINE_FALLBACK`].
+pub(crate) fn schedule_routing_primary_model() -> &'static str {
+    crate::provider_routing::schedule_primary_model_id(crate::provider_routing::schedule_window_now())
+}
+
+/// Schedule-driven primary tier for the current UTC-5 window.
+pub(crate) fn schedule_routing_primary_tier() -> crate::provider_routing::ProviderTier {
+    crate::provider_routing::primary_tier_now()
+}
+
+/// Next schedule-driven routing tier after a classified provider failure.
+pub(crate) fn schedule_routing_next(
+    current_model: &str,
+    failure: crate::provider_routing::FailureClass,
+) -> Option<&'static str> {
+    schedule_routing_next_at(
+        crate::provider_routing::schedule_window_now(),
+        current_model,
+        failure,
+    )
+}
+
+/// Next schedule tier for an explicit UTC-5 window (tests inject the window).
+pub(crate) fn schedule_routing_next_at(
+    window: crate::provider_routing::ScheduleWindow,
+    current_model: &str,
+    failure: crate::provider_routing::FailureClass,
+) -> Option<&'static str> {
+    let current = crate::provider_routing::ProviderTier::parse_label(current_model)?;
+    crate::provider_routing::next_tier_after_failure(window, current, failure).map(|tier| tier.as_str())
+}
 /// This legacy client name is not a model identifier.
 pub(crate) const REJECTED_MODEL:&str = "grok-build";
 pub(crate) fn mini_model(id:&str)->bool { id.as_bytes().windows(4).any(|part|part.eq_ignore_ascii_case(b"mini")) }

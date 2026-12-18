@@ -261,7 +261,15 @@ fn same_model_backup_route(st:&Json,fallback:usize,all:&[Json])->Option<RoutePic
  if healthy>0&&healthy==full{Some(RoutePick::AllBusy)}else{None}
 }
 fn choose_model_route(st:&Json,fallback:usize)->Result<RoutePick>{
- version(st,true)?;let saved=rows(st,"pools");let explicit=profile_entries(st).iter().any(|model|model.text().ok().is_some_and(|raw|raw!="primary"&&!raw.is_empty()));let all=profile_pools(st,fallback,saved);
+ version(st,true)?;
+ // Schedule-driven override: force a specific saved profile (fallback chain or
+ // mid-run peak switch). Skips role-pool ranking for this one dispatch only.
+ if boolean(st,"schedule_route_override"){
+  let connection=number(st,"schedule_route_connection");
+  if array(st,"profiles").get(connection).is_none(){return Ok(RoutePick::Unavailable);}
+  return Ok(RoutePick::Selected{connection,agent_profile:None,reserve:true});
+ }
+ let saved=rows(st,"pools");let explicit=profile_entries(st).iter().any(|model|model.text().ok().is_some_and(|raw|raw!="primary"&&!raw.is_empty()));let all=profile_pools(st,fallback,saved);
  if !explicit{if let Some(backup)=same_model_backup_route(st,fallback,&all){return Ok(backup);}}
  if !all.iter().any(enabled){return Ok(if explicit||connection_unavailable(st,fallback,&request_role(st)).is_some()||connection_cooling(st,fallback,epoch_seconds())||failed_in_route(&array(st,"harness_failed_connections"),fallback){RoutePick::Unavailable}else if seat_used(st,fallback)>=array(st,"profiles").get(fallback).map(super::provider::streams).unwrap_or(1){RoutePick::AllBusy}else{RoutePick::Selected{connection:fallback,agent_profile:None,reserve:true}});}
  let (wanted_role,wanted_sub)=requested_binding(st);let failed=array(st,"harness_failed_connections");let now=epoch_seconds();

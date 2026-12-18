@@ -134,7 +134,18 @@ fn call_named(args: &Json) -> Result<String> {
     if name.is_empty() {
         return Ok("REA call needs a tool name. action list returns every live name. action schema with name returns one input schema. action catalog returns the raw tools list.".into());
     }
-    let arguments = call_arguments(args)?;
+    let mut arguments = call_arguments(args)?;
+    // Workshop tools get non-secret UTC-5 routing hints only (no API keys).
+    // discover_tools and other catalog paths are left unchanged for RLLM-G1.
+    if crate::provider_routing::is_workshop_tool(&name) {
+        let preferred = crate::provider::schedule_routing_primary_model();
+        let hint = crate::provider_routing::ReaRoutingHint::new(
+            preferred,
+            crate::provider_routing::DEFAULT_TIMEOUT_MS,
+            crate::provider_routing::queen_url(),
+        );
+        crate::provider_routing::attach_routing_hint(&mut arguments, &hint);
+    }
     if let Some(result) = super::rea_owned::run(&name, &arguments) {
         return result.map(|v| obj(vec![("content", Json::Arr(vec![obj(vec![("type",s("text")),("text",s(&v.string()))])])),("isError",Json::Bool(false))]).string());
     }

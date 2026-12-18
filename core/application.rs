@@ -1757,9 +1757,40 @@ fn aicore_model_effect(st:&mut Json,index:usize,route_seat:Option<Json>,p:&Json,
     report_route_skips(st,&mut effect);
     Ok(effect)
 }
+fn clear_schedule_route_override(st: &mut Json) {
+    put(st, "schedule_route_override", Null);
+    put(st, "schedule_route_connection", Null);
+}
+fn apply_schedule_peak_switch_before_turn(st: &mut Json, index: usize) -> usize {
+    // Honour an existing schedule override (failover already chose the next tier).
+    if boolean(st, "schedule_route_override") {
+        let forced = number(st, "schedule_route_connection");
+        if array(st, "profiles").get(forced).is_some() {
+            return forced;
+        }
+    }
+    let window = crate::provider_routing::schedule_window_now();
+    let profiles = get(st, "profiles");
+    let Some(switched) =
+        provider_calls::select_schedule_peak_switch_profile(profiles, index, window)
+    else {
+        return index;
+    };
+    // Wall-clock primary (primary_tier_now); selection already used primary_tier(window).
+    let peak_primary = crate::provider::schedule_routing_primary_tier();
+    put(st, "schedule_route_override", Bool(true));
+    put(st, "schedule_route_connection", Num(switched.to_string()));
+    put(st, "schedule_peak_switched", s(peak_primary.as_str()));
+    switched
+}
 fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json> {
     release_model_route_seat(st);
-    harness_rules::refresh(st);inquiry::ensure_task(st);let route=select_model_route_for_request(st,index)?;let Some((index,route_seat))=route else{put(st,"harness_route_waiting",obj(vec![("fallback",Num(index.to_string()))]));put(st,"busy",Bool(true));put(st,"notice",s("All applicable model seats are occupied; this request is retained until a seat is released."));return Ok(Null);};put(st,"harness_route_waiting",Null);let selected=array(st,"profiles").get(index).cloned().ok_or("Server profile unavailable")?;let selected_aicore=text(&selected,"protocol")=="aicore";if !selected_aicore{harness_rules::check(st,"model",&obj(vec![("endpoint",get(&selected,"endpoint").clone())]),false)?;}
+    harness_rules::refresh(st);inquiry::ensure_task(st);
+    let index = apply_schedule_peak_switch_before_turn(st, index);
+    let route = select_model_route_for_request(st, index);
+    clear_schedule_route_override(st);
+    let route = route?;
+    let Some((index,route_seat))=route else{put(st,"harness_route_waiting",obj(vec![("fallback",Num(index.to_string()))]));put(st,"busy",Bool(true));put(st,"notice",s("All applicable model seats are occupied; this request is retained until a seat is released."));return Ok(Null);};put(st,"harness_route_waiting",Null);let selected=array(st,"profiles").get(index).cloned().ok_or("Server profile unavailable")?;let selected_aicore=text(&selected,"protocol")=="aicore";if !selected_aicore{harness_rules::check(st,"model",&obj(vec![("endpoint",get(&selected,"endpoint").clone())]),false)?;}
     let skips=harness_rules::route_skips(st,index);put(st,"model_route_skips",Arr(skips));
     if text(st, "capability_mode") == "local" && !selected_aicore {
         return Err("Remote model requests are paused. Resume them in Settings → Resources and operating mode, or save a server profile.".into());
@@ -2175,6 +2206,86 @@ fn failover_unavailable_model(
     put(&mut retry, "active_tool", Null);
     put(&mut retry, "hosted_request", Null);
     put(&mut retry, "hosted_received", Null);
+    // UTC-5 schedule fallback: when the failed profile is on the routing chain,
+    // dispatch the retry to the next saved tier profile (not only record it).
+    let schedule_next = provider_calls::classify_routing_failure_with_status(error, status)
+        .and_then(|failure| {
+            let window = crate::provider_routing::schedule_window_now();
+            let profiles = get(&retry, "profiles");
+            let next_index = provider_calls::select_schedule_fallback_profile(
+                profiles,
+                current,
+                window,
+                failure,
+            )?;
+            let tier = array(&retry, "profiles")
+                .get(next_index)
+                .and_then(|p| {
+                    crate::provider_routing::tier_of_profile(&text(p, "model"), &text(p, "name"))
+                })
+                .map(|t| t.as_str())?;
+            Some((next_index, tier))
+        });
+    if let Some((next_index, next_tier)) = schedule_next {
+        // Tier id only — never API keys or credentials in state notices.
+        put(&mut retry, "schedule_routing_next", s(next_tier));
+        put(&mut retry, "schedule_route_override", Bool(true));
+        put(
+            &mut retry,
+            "schedule_route_connection",
+            Num(next_index.to_string()),
+        );
+        let parallel_request = get(&retry, "parallel_model_request").clone();
+        let (effect, next_label) = if parallel_request != Null {
+            put(&mut retry, "task_run", Null);
+            let next_label = model_route_label(&retry, next_index);
+            let effect = parallel_model(
+                &mut retry,
+                next_index,
+                &text(&parallel_request, "task"),
+                get(&parallel_request, "agent"),
+            )
+            .map_err(|reason| {
+                clear_schedule_route_override(&mut retry);
+                format!(
+                    "Model {failed_label} failed: {error}. Could not start the next available role pool ({next_label}): {reason}"
+                )
+            })?;
+            (effect, next_label)
+        } else {
+            let effect = model_request_at(&mut retry, next_index, false).map_err(|reason| {
+                clear_schedule_route_override(&mut retry);
+                format!(
+                    "Model {failed_label} failed: {error}. Could not select a same-model backup or later role pool: {reason}"
+                )
+            })?;
+            if get(&retry, "harness_route_waiting") != &Null {
+                put(
+                    &mut retry,
+                    "notice",
+                    s("The failed route was skipped; this request is retained until another model seat is released."),
+                );
+                put(&mut retry, "notice_error", Bool(false));
+                *st = retry;
+                return Ok(Some(effect));
+            }
+            let next = number(&retry, "request_index");
+            if next == current {
+                return Ok(None);
+            }
+            (effect, model_route_label(&retry, next))
+        };
+        put(
+            &mut retry,
+            "notice",
+            s(&format!(
+                "Model {failed_label} failed: {error}. Continuing with {next_label} after same-model backup selection and role-tier routing."
+            )),
+        );
+        put(&mut retry, "notice_error", Bool(false));
+        *st = retry;
+        return Ok(Some(effect));
+    }
 
     let parallel_request = get(&retry, "parallel_model_request").clone();
     if parallel_request != Null {

@@ -25,6 +25,7 @@ mod gateway;
 mod a2a;
 mod network;
 mod provider;
+mod provider_routing;
 mod provider_calls;
 mod ondevice_capability;
 mod ondevice;
