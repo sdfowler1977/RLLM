@@ -31,7 +31,7 @@ fn data_root_from_state(st: &Json) -> Result<PathBuf> {
     if !override_root.is_empty() {
         return Ok(PathBuf::from(override_root));
     }
-    crate::application::sealed_slot::resolve_data_root()
+    crate::data_root::data_root()
 }
 
 fn tools_root(data_root: &Path) -> PathBuf {
@@ -135,7 +135,8 @@ fn load_registry(data_root: &Path) -> Json {
 fn save_registry(data_root: &Path, doc: &Json) -> Result<()> {
     std::fs::create_dir_all(tools_root(data_root))
         .map_err(|e| format!("Could not create device-tools directory: {e}"))?;
-    crate::peer_sync::atomic_write(&registry_path(data_root), doc.string().as_bytes())
+    crate::data_root::write_atomic(&registry_path(data_root), doc.string().as_bytes())
+        .map_err(|e| format!("Could not write device-tool registry: {e}"))
 }
 
 fn registry_rows(doc: &Json) -> Vec<Json> {
@@ -176,7 +177,8 @@ fn write_text(path: &Path, body: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    crate::peer_sync::atomic_write(path, body.as_bytes())
+    crate::data_root::write_atomic(path, body.as_bytes())
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {

@@ -7,7 +7,7 @@
 //! peer-pulled skill is not wiped by a later local save. Read paths reconcile
 //! state into the store first so pre-existing skills become exportable.
 //! The data root is the state's explicit `data_root` when set, otherwise
-//! [`crate::application::sealed_slot::resolve_data_root`] (`RLLM_DATA_DIR` or
+//! [`crate::data_root::data_root`] (`RLLM_DATA_DIR` or
 //! the platform data dir). Unit tests stay state-only unless they set
 //! `data_root` or `RLLM_DATA_DIR`.
 use super::*;
@@ -50,7 +50,7 @@ fn skill_store_root(st: &Json) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    crate::application::sealed_slot::resolve_data_root().ok()
+    crate::data_root::data_root().ok()
 }
 
 fn skill_revision_of(entry: &Json) -> u64 {
@@ -171,7 +171,8 @@ pub(crate) fn save_persisted_skills(data_root: &Path, skills: &[Json], revisions
     if body.len() > 6 * 1024 * 1024 - 8192 {
         return Err("Persisted skills do not fit the skill store budget".into());
     }
-    crate::peer_sync::atomic_write(&skills_store_path(data_root), body.as_bytes())
+    crate::data_root::write_atomic(&skills_store_path(data_root), body.as_bytes())
+        .map_err(|e| format!("Could not write skill library: {e}"))
 }
 
 /// Merge state custom skills into the peer-syncable disk store without replacing

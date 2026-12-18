@@ -456,15 +456,19 @@ fn model_version(id:&str)->Option<Vec<u64>> {
         part.parse().ok()
     }).collect()
 }
-/// xAI saved-connection wire default only (`offline_fallback`, `default_model`,
-/// `model_choices`, oauth profiles). OpenAI-compatible schedule routing uses
-/// [`schedule_routing_primary_model`] / `provider_routing` — never this literal.
-pub(crate) const OFFLINE_FALLBACK:&str = "grok-4.7";
+/// Schedule-chain final local fallback (Queen). Used as the const wire default
+/// for oauth/static call sites; selection prefers [`offline_fallback_model`].
+pub(crate) const OFFLINE_FALLBACK: &str = crate::provider_routing::TIER_QUEEN;
 
 /// Schedule-driven primary model id for the current UTC-5 window (or peak when
-/// the clock is unclear). Distinct from [`OFFLINE_FALLBACK`].
+/// the clock is unclear).
 pub(crate) fn schedule_routing_primary_model() -> &'static str {
     crate::provider_routing::schedule_primary_model_id(crate::provider_routing::schedule_window_now())
+}
+
+/// Offline/default model when no live list is named: current UTC-5 schedule primary.
+pub(crate) fn offline_fallback_model() -> &'static str {
+    schedule_routing_primary_model()
 }
 
 /// Schedule-driven primary tier for the current UTC-5 window.
@@ -498,8 +502,13 @@ pub(crate) const REJECTED_MODEL:&str = "grok-build";
 pub(crate) fn mini_model(id:&str)->bool { id.as_bytes().windows(4).any(|part|part.eq_ignore_ascii_case(b"mini")) }
 /// The rejected id, matched so it can be removed and never written to a request.
 pub(crate) fn rejected_model(id:&str)->bool { id.trim().eq_ignore_ascii_case(REJECTED_MODEL) }
-/// The offline fallback, matched so it can be recognized in a saved connection.
-pub(crate) fn offline_fallback(id:&str)->bool { id.trim().eq_ignore_ascii_case(OFFLINE_FALLBACK) }
+/// The offline/schedule fallback, matched so it can be recognized in a saved connection.
+pub(crate) fn offline_fallback(id:&str)->bool {
+    let id = id.trim();
+    id.eq_ignore_ascii_case(OFFLINE_FALLBACK)
+        || id.eq_ignore_ascii_case(offline_fallback_model())
+        || crate::provider_routing::ProviderTier::parse_label(id).is_some()
+}
 pub(crate) fn model_sentinel(id:&str)->bool { id.is_empty() || rejected_model(id) || fast_model(id) }
 pub(crate) fn live_default(p:&Json)->Option<&str> {
     let ids=p.get("model_choices").ok()?.array().ok()?;
@@ -510,9 +519,9 @@ pub(crate) fn newest_model<'a>(ids:impl Iterator<Item=&'a str>)->Option<&'a str>
         .max_by(|a,b|model_version(a).cmp(&model_version(b)).then_with(||a.cmp(b)))
 }
 /// The model a connection uses by default: the newest live model the server
-/// named, or the offline fallback when it named none.
+/// named, or the schedule-driven primary when it named none.
 pub(crate) fn default_model(p:&Json)->&str {
-    live_default(p).unwrap_or(OFFLINE_FALLBACK)
+    live_default(p).unwrap_or_else(|| offline_fallback_model())
 }
 /// The saved model is the offline fallback and the server does not offer it.
 pub(crate) fn unlisted_fallback(p:&Json,id:&str)->bool {
@@ -559,11 +568,12 @@ fn usable_models(ids:Vec<String>)->Vec<String> {
     ids.into_iter().filter(|id|!id.is_empty() && !rejected_model(id) && !fast_model(id)).collect()
 }
 /// The models a connection offers: every live model the server named, plus the
-/// offline fallback so it stays selectable whatever the server lists.
+/// schedule offline fallback so it stays selectable whatever the server lists.
 pub(crate) fn model_choices(p:&Json,ids:Vec<String>)->Vec<String> {
     if !is_xai(p) { return ids; }
     let mut choices=usable_models(ids);
-    if !choices.iter().any(|id|offline_fallback(id)) { choices.push(OFFLINE_FALLBACK.to_string()); }
+    let fallback = offline_fallback_model();
+    if !choices.iter().any(|id|offline_fallback(id)) { choices.push(fallback.to_string()); }
     choices
 }
 pub(crate) fn migrate_xai(p:&mut Json) {
@@ -592,7 +602,7 @@ pub fn normalized(p: &Json) -> Result<Json> {
         return Err("Choose an API format".into());
     }
     let model = text(p, "model").trim();
-    let model = if is_xai(p) && unlisted_fallback(p,model) { OFFLINE_FALLBACK } else { model };
+    let model = if is_xai(p) && unlisted_fallback(p,model) { offline_fallback_model() } else { model };
     if (model.is_empty() && !is_xai(p)) || model.len() > 256 {
         return Err("Enter a model name of at most 256 bytes".into());
     }

@@ -191,7 +191,8 @@ fn load_sessions(data_root: &Path) -> Json {
 fn save_sessions(data_root: &Path, doc: &Json) -> Result<()> {
     std::fs::create_dir_all(workshop_root(data_root))
         .map_err(|e| format!("Could not create workshop directory: {e}"))?;
-    crate::peer_sync::atomic_write(&sessions_path(data_root), doc.string().as_bytes())
+    crate::data_root::write_atomic(&sessions_path(data_root), doc.string().as_bytes())
+        .map_err(|e| format!("Could not write workshop sessions: {e}"))
 }
 
 fn remember_session(data_root: &Path, session_id: &str, goal: &str) -> Result<()> {
@@ -749,7 +750,7 @@ fn resolve_data_root(st: &Json, args: &Json) -> Result<PathBuf> {
     if !from_state.is_empty() {
         return Ok(PathBuf::from(from_state));
     }
-    crate::application::sealed_slot::resolve_data_root()
+    crate::data_root::data_root()
 }
 
 fn default_transport() -> WorkshopClient {

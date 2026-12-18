@@ -165,40 +165,10 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
     Ok(document.string())
 }
 
-/// Resolve the RLLM data root: `RLLM_DATA_DIR` when set, otherwise the platform
-/// application-data directory. Never CWD and never a system scratch directory.
+/// Resolve the RLLM data root through [`crate::data_root`]. Absolute paths only;
+/// never CWD, never `./`, never `/tmp`.
 pub(crate) fn resolve_data_root() -> Result<std::path::PathBuf> {
-    if let Ok(raw) = std::env::var("RLLM_DATA_DIR") {
-        if !raw.is_empty() && !raw.contains('\0') && raw.len() <= 32768 {
-            let path = std::path::PathBuf::from(raw);
-            if path.as_os_str().is_empty() {
-                return Err("RLLM_DATA_DIR is empty".into());
-            }
-            return Ok(path);
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(base) = std::env::var("LOCALAPPDATA") {
-            if !base.is_empty() && !base.contains('\0') {
-                return Ok(std::path::PathBuf::from(base).join("rllm"));
-            }
-        }
-    }
-    if let Ok(base) = std::env::var("XDG_DATA_HOME") {
-        if !base.is_empty() && !base.contains('\0') {
-            return Ok(std::path::PathBuf::from(base).join("rllm"));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() && !home.contains('\0') {
-            return Ok(std::path::PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("rllm"));
-        }
-    }
-    Err("RLLM data directory is not configured".into())
+    crate::data_root::data_root()
 }
 
 /// Public data-root helper: `RLLM_DATA_DIR` or the platform application-data
@@ -309,7 +279,8 @@ fn save_disk_slots(data_root: &std::path::Path, slots: &[model::Slot]) -> Result
         .map(|slot| obj(vec![("name", s(&slot.name)), ("sealed", s(&slot.sealed))]))
         .collect();
     let doc = obj(vec![("slots", Arr(rows))]);
-    crate::peer_sync::atomic_write(&slots_registry(data_root), doc.string().as_bytes())
+    crate::data_root::write_atomic(&slots_registry(data_root), doc.string().as_bytes())
+        .map_err(|e| format!("Could not write sealed slot registry: {e}"))
 }
 
 /// Validate a slot name for callers outside this module.

@@ -270,7 +270,7 @@ fn allowed_name(name: &str) -> bool {
 /// Convention: `<data_root>/learned` for the registry files and token. A bare
 /// directory that already contains `device-tools` or `skill-library` is treated
 /// as the data root itself. The default learned directory resolves through
-/// `sealed_slot::resolve_data_root`. Tests point each peer at its own tree by
+/// `data_root::data_root`. Tests point each peer at its own tree by
 /// using that `<data_root>/learned` layout.
 fn sync_data_root(dir: &Path) -> PathBuf {
     if dir.file_name().and_then(|name| name.to_str()) == Some("learned") {
@@ -285,7 +285,7 @@ fn sync_data_root(dir: &Path) -> PathBuf {
     }
     if let Ok(default_learned) = learned_dir() {
         if default_learned == dir {
-            if let Ok(root) = crate::application::sealed_slot::resolve_data_root() {
+            if let Ok(root) = crate::data_root::data_root() {
                 return root;
             }
         }
@@ -2050,7 +2050,7 @@ fn main() {{
     }
 
     fn real_data_root_markers() -> (PathBuf, Vec<String>) {
-        let root = crate::application::sealed_slot::resolve_data_root()
+        let root = crate::data_root::data_root()
             .unwrap_or_else(|_| crate::application::sealed_slot::default_data_root());
         let names = std::fs::read_dir(&root)
             .map(|entries| {

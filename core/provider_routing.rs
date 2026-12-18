@@ -362,7 +362,7 @@ pub fn primary_tier_now() -> ProviderTier {
     primary_tier(schedule_window_now())
 }
 
-/// Model id string for the schedule-driven primary tier (not the xAI OFFLINE_FALLBACK).
+/// Model id string for the schedule-driven primary tier.
 pub fn schedule_primary_model_id(window: ScheduleWindow) -> &'static str {
     primary_tier(window).as_str()
 }

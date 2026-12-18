@@ -97,7 +97,7 @@ fn data_root_from(st: &Json, args: &Json) -> Result<PathBuf> {
     if !from_state.is_empty() {
         return Ok(PathBuf::from(from_state));
     }
-    crate::application::sealed_slot::resolve_data_root()
+    crate::data_root::data_root()
 }
 
 fn loop_root(data_root: &Path) -> PathBuf {
@@ -133,7 +133,8 @@ fn persist_state(data_root: &Path, goal_id: &str, state: &Json) -> Result<()> {
     accept_goal_id(goal_id)?;
     std::fs::create_dir_all(goal_dir(data_root, goal_id))
         .map_err(|e| format!("Could not create runtime-loop goal dir: {e}"))?;
-    crate::peer_sync::atomic_write(&state_path(data_root, goal_id), state.string().as_bytes())
+    crate::data_root::write_atomic(&state_path(data_root, goal_id), state.string().as_bytes())
+        .map_err(|e| format!("Could not write runtime-loop state: {e}"))
 }
 
 fn load_state(data_root: &Path, goal_id: &str) -> Result<Json> {
