@@ -11,13 +11,21 @@ fn jget<'a>(v:&'a Json,k:&str)->&'a Json{v.get(k).unwrap_or(&Null)}
 
 use std::path::PathBuf;
 
+/// Live graph path under the absolute data root. Empty when the root cannot resolve —
+/// never a fabricated filesystem path that could be mistaken for a real store.
 fn graph_path() -> PathBuf {
-    let mut dir = if let Ok(base) = std::env::var("LOCALAPPDATA") {
-        if !base.is_empty() { PathBuf::from(base).join("rllm").join("exploration") } else { PathBuf::from(".").join("exploration") }
-    } else { PathBuf::from(".").join("exploration") };
-    let _ = std::fs::create_dir_all(&dir);
-    dir.push("graph.json");
-    dir
+    match super::data_root::exploration_dir() {
+        Ok(mut dir) => {
+            dir.push("graph.json");
+            dir
+        }
+        Err(_) => PathBuf::new(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn graph_path_for_test() -> Result<PathBuf> {
+    Ok(super::data_root::subdir_path("exploration")?.join("graph.json"))
 }
 
 const COMPANION_PIVOT_SEEDS: [&str; 3] = [
@@ -28,8 +36,11 @@ const COMPANION_PIVOT_SEEDS: [&str; 3] = [
 
 fn load_graph() -> Json {
     let path = graph_path();
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(json) = parse(&raw) { return json; }
+    // Empty path means the data root is unavailable — treat as no graph and never read/write.
+    if !path.as_os_str().is_empty() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(json) = parse(&raw) { return json; }
+        }
     }
     obj(vec![
         ("nodes", Arr(vec![])),
@@ -41,9 +52,11 @@ fn load_graph() -> Json {
 }
 
 fn save_graph(graph: &Json) -> Result<()> {
-    let path = graph_path();
-    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-    std::fs::write(&path, graph.string()).map_err(|e| format!("Could not persist exploration graph: {e}"))
+    let mut dir = super::data_root::exploration_dir()
+        .map_err(|e| format!("Could not persist exploration graph: {e}"))?;
+    dir.push("graph.json");
+    super::data_root::write_atomic(&dir, graph.string().as_bytes())
+        .map_err(|e| format!("Could not persist exploration graph: {e}"))
 }
 
 fn next_id(graph: &Json, prefix: &str) -> String {
@@ -210,7 +223,8 @@ pub fn write_record(dir: &std::path::Path, record: &Json) -> Result<()> {
             return Err("exploration record must be a regular file".into());
         }
     }
-    std::fs::write(&path, record.string()).map_err(|e| format!("Could not persist exploration graph: {e}"))
+    super::data_root::write_atomic(&path, record.string().as_bytes())
+        .map_err(|e| format!("Could not persist exploration graph: {e}"))
 }
 
 pub fn status(a: &Json) -> Result<Json> {

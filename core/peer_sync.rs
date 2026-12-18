@@ -29,8 +29,10 @@ const ALLOWED_FILES: &[&str] = &[
     "samsung_tv_pairing.json",
 ];
 
+#[derive(Clone)]
 struct LearnedInputs {
     override_dir: Option<PathBuf>,
+    rllm_data_dir: Option<PathBuf>,
     files_dir: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
     xdg: Option<PathBuf>,
@@ -51,6 +53,12 @@ fn files_slot() -> &'static Mutex<Option<PathBuf>> {
     FILES.get_or_init(|| Mutex::new(None))
 }
 
+/// Shared with `data_root` so Android resolution sees the same files directory the
+/// launcher recorded through `note_files_dir`.
+pub(crate) fn files_dir_slot_for_data_root() -> &'static Mutex<Option<PathBuf>> {
+    files_slot()
+}
+
 fn process_files_dir() -> Option<PathBuf> {
     if !cfg!(target_os = "android") {
         return None;
@@ -66,6 +74,7 @@ fn process_files_dir() -> Option<PathBuf> {
 fn from_env() -> LearnedInputs {
     LearnedInputs {
         override_dir: env_path("RLLM_LEARNED_DIR"),
+        rllm_data_dir: env_path("RLLM_DATA_DIR"),
         files_dir: process_files_dir(),
         local_app_data: env_path("LOCALAPPDATA"),
         xdg: env_path("XDG_DATA_HOME"),
@@ -74,9 +83,51 @@ fn from_env() -> LearnedInputs {
     }
 }
 
+/// Absolute learned override only. Relative values (including "./learned") are refused
+/// so a mis-set `RLLM_LEARNED_DIR` cannot reintroduce a CWD-relative store.
+fn absolute_learned_override(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty()
+        || !path.is_absolute()
+        || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("RLLM_LEARNED_DIR must be an absolute path".into());
+    }
+    let raw = path.to_string_lossy();
+    if raw == "/tmp" || raw.starts_with("/tmp/") {
+        return Err("RLLM_LEARNED_DIR must not be under /tmp".into());
+    }
+    Ok(path.to_path_buf())
+}
+
+fn absolute_data_root(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty()
+        || !path.is_absolute()
+        || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let raw = path.to_string_lossy();
+    if raw == "."
+        || raw == ".."
+        || raw.starts_with("./")
+        || raw.starts_with(".\\")
+        || raw == "/tmp"
+        || raw.starts_with("/tmp/")
+    {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
 fn resolve_learned_dir(inputs: &LearnedInputs) -> Result<PathBuf> {
+    // Highest priority: explicit absolute RLLM_LEARNED_DIR.
     if let Some(dir) = &inputs.override_dir {
-        return Ok(dir.clone());
+        return absolute_learned_override(dir);
+    }
+    // Unified root: when RLLM_DATA_DIR is an absolute path, learned lives under it.
+    // Relative RLLM_DATA_DIR is ignored (same rule as data_root) so existing locations stay.
+    if let Some(root) = inputs.rllm_data_dir.as_ref().and_then(|p| absolute_data_root(p)) {
+        return Ok(root.join("learned"));
     }
     if inputs.android {
         let files = inputs.files_dir.as_ref().ok_or("Android learned directory is not configured")?;
@@ -91,7 +142,8 @@ fn resolve_learned_dir(inputs: &LearnedInputs) -> Result<PathBuf> {
     if let Some(home) = &inputs.home {
         return Ok(home.join(".local").join("share").join("rllm").join("learned"));
     }
-    Ok(PathBuf::from(".").join("learned"))
+    // Never fall back to "./learned". Use the shared absolute data root instead.
+    super::data_root::subdir("learned")
 }
 
 /// The directory that holds playbooks and saved local-device registries.
@@ -134,43 +186,51 @@ fn put(doc: &mut Json, key: &str, value: Json) {
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    atomic_write_mode(path, bytes, None)
+    super::data_root::write_atomic(path, bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
 fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("registry");
-    static TEMPS: AtomicU64 = AtomicU64::new(0);
-    let tmp = parent.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        TEMPS.fetch_add(1, Ordering::Relaxed)
-    ));
-    let write_result = (|| -> Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        if let Some(mode) = mode {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
+    #[cfg(unix)]
+    if mode.is_some() {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
+            format!("Could not write {}: target needs a parent directory", path.display())
+        })?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("registry");
+        static TEMPS: AtomicU64 = AtomicU64::new(0);
+        let tmp = parent.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            TEMPS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_result = (|| -> Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            if let Some(mode) = mode {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(mode);
+            }
+            let mut file = options.open(&tmp).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+            file.write_all(bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+            file.sync_all().map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
         }
-        #[cfg(not(unix))]
-        let _ = mode;
-        let mut file = options.open(&tmp).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-        file.write_all(bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-        file.sync_all().map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
+        if let Err(error) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Could not replace {}: {error}", path.display()));
+        }
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        return Ok(());
     }
-    if let Err(error) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Could not replace {}: {error}", path.display()));
-    }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = mode;
+    atomic_write(path, bytes)
 }
 
 fn allowed_name(name: &str) -> bool {
@@ -1214,6 +1274,7 @@ mod tests {
         let files = PathBuf::from(r"C:\app\files");
         let android = LearnedInputs {
             override_dir: None,
+            rllm_data_dir: None,
             files_dir: Some(files.clone()),
             local_app_data: Some(PathBuf::from(r"C:\Users\app\AppData\Local")),
             xdg: None,
@@ -1223,10 +1284,20 @@ mod tests {
         let dir = resolve_learned_dir(&android).unwrap();
         assert_eq!(dir, files.join("rllm").join("learned"));
         assert_ne!(dir, PathBuf::from(".").join("learned"));
-        let missing = LearnedInputs { files_dir: None, ..android };
+        let missing = LearnedInputs { files_dir: None, ..android.clone() };
         assert!(resolve_learned_dir(&missing).is_err());
+        // RLLM_DATA_DIR absolute moves learned under the unified root even on Android.
+        let unified = LearnedInputs {
+            rllm_data_dir: Some(PathBuf::from("/data/user/0/com.local.client/files")),
+            ..android.clone()
+        };
+        assert_eq!(
+            resolve_learned_dir(&unified).unwrap(),
+            PathBuf::from("/data/user/0/com.local.client/files").join("learned")
+        );
         let desktop = LearnedInputs {
             override_dir: None,
+            rllm_data_dir: None,
             files_dir: None,
             local_app_data: Some(PathBuf::from(r"C:\Users\app\AppData\Local")),
             xdg: Some(PathBuf::from(r"D:\xdg")),
@@ -1236,6 +1307,31 @@ mod tests {
         assert_eq!(
             resolve_learned_dir(&desktop).unwrap(),
             PathBuf::from(r"C:\Users\app\AppData\Local").join("rllm").join("learned")
+        );
+        // Relative RLLM_LEARNED_DIR must not become a CWD store.
+        let relative_override = LearnedInputs {
+            override_dir: Some(PathBuf::from("./learned")),
+            rllm_data_dir: Some(PathBuf::from("/var/rllm")),
+            files_dir: None,
+            local_app_data: None,
+            xdg: None,
+            home: Some(PathBuf::from("/home/someone")),
+            android: false,
+        };
+        assert!(resolve_learned_dir(&relative_override).is_err());
+        // Absolute RLLM_DATA_DIR without override → <data_root>/learned.
+        let data_dir_only = LearnedInputs {
+            override_dir: None,
+            rllm_data_dir: Some(PathBuf::from("/var/rllm")),
+            files_dir: None,
+            local_app_data: Some(PathBuf::from(r"C:\Users\app\AppData\Local")),
+            xdg: Some(PathBuf::from("/var/xdg")),
+            home: Some(PathBuf::from("/home/someone")),
+            android: false,
+        };
+        assert_eq!(
+            resolve_learned_dir(&data_dir_only).unwrap(),
+            PathBuf::from("/var/rllm").join("learned")
         );
     }
 

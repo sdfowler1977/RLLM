@@ -481,36 +481,28 @@ fn data_dir() -> PathBuf {
             return path;
         }
     }
-    if let Ok(base) = std::env::var("XDG_DATA_HOME") {
-        if !base.trim().is_empty() {
-            let path = PathBuf::from(base).join("rllm").join("rea");
-            if acceptable_data_dir(&path) {
-                return path;
-            }
-        }
+    match super::data_root::rea_dir() {
+        Ok(path) if acceptable_data_dir(&path) => path,
+        _ => PathBuf::new(),
     }
-    #[cfg(windows)]
-    if let Ok(base) = std::env::var("LOCALAPPDATA") {
-        if !base.trim().is_empty() {
-            return PathBuf::from(base).join("rllm").join("rea");
-        }
-    }
-    #[cfg(not(target_os = "android"))]
-    { PathBuf::from("analysis-data") }
-    #[cfg(target_os = "android")]
-    { PathBuf::new() }
 }
 
-/// Android must not persist REA state in a relative analysis-data directory.
-/// The app passes an absolute private files path before the core runs.
+#[cfg(test)]
+pub(crate) fn data_dir_for_test() -> PathBuf {
+    data_dir()
+}
+
+/// REA state must live under an absolute directory. Relative fallbacks such as
+/// "analysis-data" are refused on every platform.
 fn acceptable_data_dir(path: &Path) -> bool {
     if path.as_os_str().is_empty() {
         return false;
     }
-    #[cfg(target_os = "android")]
-    { path.is_absolute() }
-    #[cfg(not(target_os = "android"))]
-    { let _ = path; true }
+    let raw = path.to_string_lossy();
+    if raw == "analysis-data" || raw == "." || raw.starts_with("./") {
+        return false;
+    }
+    path.is_absolute()
 }
 
 fn prepare_data_dir(dir: &Path) -> Result<()> {
@@ -1408,7 +1400,7 @@ mod offload {
             return format!("REA offload was not saved: {error}");
         }
         let path: PathBuf = dir.join(CONFIG_FILE);
-        if let Err(error) = std::fs::write(&path, obj(fields).string()) {
+        if let Err(error) = crate::data_root::write_atomic(&path, obj(fields).string().as_bytes()) {
             return format!("REA offload was not saved: {error}");
         }
         super::restrict_private(dir);
@@ -1740,6 +1732,174 @@ mod rllm_g1_tests {
         let list_after = invoke("", &obj(vec![("action", s("list"))])).unwrap();
         assert!(list_after.contains("Hot tool at rev-3"), "list_after: {list_after}");
         assert_eq!(tools_list_calls.load(Ordering::SeqCst), lists_before_notif + 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    /// Android stub builds have no in-process REA core; discover and workshop_* must
+    /// reach the configured REA MCP server over the offload path (prefer=remote or
+    /// auto with a "not linked" local failure). Bearer tokens stay refused on http.
+    #[test]
+    fn rea_android_offload_discover_and_workshop_reach_remote() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _dir = ScopedTestDir::new("g6-offload");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let discover_calls = Arc::new(AtomicUsize::new(0));
+        let workshop_calls = Arc::new(AtomicUsize::new(0));
+
+        let stop_srv = Arc::clone(&stop);
+        let disc_srv = Arc::clone(&discover_calls);
+        let work_srv = Arc::clone(&workshop_calls);
+        let handle = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let Some(body) = read_http_body(&mut stream) else { continue; };
+                        let Ok(req) = parse(&body) else { continue; };
+                        let method = text_of(&req, "method");
+                        let id = jget(&req, "id").clone();
+                        if method == "notifications/initialized" {
+                            write_http(&mut stream, "application/json", "{}");
+                            continue;
+                        }
+                        if method == "initialize" {
+                            let res = obj(vec![
+                                ("jsonrpc", s("2.0")),
+                                ("id", id),
+                                ("result", obj(vec![
+                                    ("protocolVersion", s("2025-06-18")),
+                                    ("capabilities", obj(vec![("tools", obj(vec![]))])),
+                                    ("serverInfo", obj(vec![("name", s("mock-rea-g6"))])),
+                                ])),
+                            ]).string();
+                            write_http(&mut stream, "application/json", &res);
+                            continue;
+                        }
+                        if method == "tools/call" {
+                            let params = jget(&req, "params");
+                            let name = text_of(params, "name");
+                            if name == "discover_tools" {
+                                disc_srv.fetch_add(1, Ordering::SeqCst);
+                                let inner = obj(vec![
+                                    ("revision", s("g6-1")),
+                                    ("tools", Json::Arr(vec![
+                                        obj(vec![
+                                            ("name", s("workshop_probe")),
+                                            ("description", s("Workshop probe")),
+                                            ("inputSchema", obj(vec![("type", s("object"))])),
+                                        ]),
+                                    ])),
+                                ]).string();
+                                let res = obj(vec![
+                                    ("jsonrpc", s("2.0")),
+                                    ("id", id),
+                                    ("result", obj(vec![
+                                        ("content", Json::Arr(vec![obj(vec![("type", s("text")), ("text", s(&inner))])])),
+                                        ("isError", Json::Bool(false)),
+                                    ])),
+                                ]).string();
+                                write_http(&mut stream, "application/json", &res);
+                                continue;
+                            }
+                            if name.starts_with("workshop_") {
+                                work_srv.fetch_add(1, Ordering::SeqCst);
+                                let res = obj(vec![
+                                    ("jsonrpc", s("2.0")),
+                                    ("id", id),
+                                    ("result", obj(vec![
+                                        ("content", Json::Arr(vec![obj(vec![
+                                            ("type", s("text")),
+                                            ("text", s(&format!("{name}-ok"))),
+                                        ])])),
+                                        ("isError", Json::Bool(false)),
+                                    ])),
+                                ]).string();
+                                write_http(&mut stream, "application/json", &res);
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/mcp");
+        let refused = invoke("", &obj(vec![
+            ("action", s("offload_configure")),
+            ("url", s(&url)),
+            ("token", s("secret-token")),
+            ("prefer", s("remote")),
+        ])).unwrap();
+        assert!(
+            refused.contains("bearer token cannot be sent over plaintext http")
+                || refused.contains("was not configured"),
+            "plaintext bearer must be refused: {refused}"
+        );
+
+        let cfg_out = invoke("", &obj(vec![
+            ("action", s("offload_configure")),
+            ("url", s(&url)),
+            ("prefer", s("remote")),
+        ])).unwrap();
+        assert!(cfg_out.contains("\"available\":true"), "offload status: {cfg_out}");
+        assert!(std::fs::read_to_string(_dir.path.join("mcp-offload.json")).is_ok());
+
+        let disc_out = invoke("", &obj(vec![
+            ("action", s("discover")),
+            ("query", s("workshop")),
+            ("include_schema", Json::Bool(true)),
+            ("limit", Json::Num("4".into())),
+        ])).unwrap();
+        assert!(disc_out.contains("workshop_probe"), "discover: {disc_out}");
+        assert!(
+            disc_out.contains("\"path\":\"remote\"") || disc_out.contains("rllm_execution"),
+            "discover should tag remote execution: {disc_out}"
+        );
+        assert!(discover_calls.load(Ordering::SeqCst) >= 1, "remote must receive discover_tools");
+
+        let workshop_out = invoke("", &obj(vec![
+            ("name", s("workshop_probe")),
+            ("arguments", obj(vec![("target", s("demo"))])),
+            ("execution", s("remote")),
+        ])).unwrap();
+        assert!(workshop_out.contains("workshop_probe-ok"), "workshop: {workshop_out}");
+        assert!(workshop_calls.load(Ordering::SeqCst) >= 1, "remote must receive workshop_*");
+
+        // Simulate the Android stub local failure path (prefer=auto + "not linked").
+        let auto_cfg = invoke("", &obj(vec![
+            ("action", s("offload_configure")),
+            ("url", s(&url)),
+            ("prefer", s("auto")),
+        ])).unwrap();
+        assert!(auto_cfg.contains("\"configured\":true"), "auto_cfg: {auto_cfg}");
+        let params = obj(vec![
+            ("name", s("workshop_probe")),
+            ("arguments", obj(vec![("target", s("stub"))])),
+        ]);
+        let routed = offload::route(
+            "workshop_probe",
+            "",
+            &data_dir(),
+            params,
+            |_| Err("The REA core is not linked into this build".into()),
+        )
+        .unwrap();
+        assert!(routed.contains("workshop_probe-ok"), "stub offload: {routed}");
+        assert!(
+            routed.contains("\"path\":\"remote\""),
+            "stub path must offload: {routed}"
+        );
+        assert!(workshop_calls.load(Ordering::SeqCst) >= 2);
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();

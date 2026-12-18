@@ -56,6 +56,7 @@ mod lg_tv;
 mod tv_lan;
 mod websocket;
 mod tuya_local;
+mod data_root;
 mod learned_tools;
 mod peer_sync;
 mod artex;

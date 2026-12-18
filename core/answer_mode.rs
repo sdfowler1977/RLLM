@@ -578,13 +578,18 @@ mod exploration_route_tests {
     #[test]
     fn an_open_exploration_goal_keeps_the_rea_route_until_verified() {
         let _lock=ROUTE_TEST_LOCK.lock().unwrap();
-        let prior=std::env::var_os("LOCALAPPDATA");
-        let dir=std::env::temp_dir().join(format!("rllm_route_test_{}",std::process::id()));
-        let graph_dir=dir.join("rllm").join("exploration");
+        let prior=std::env::var_os("RLLM_DATA_DIR");
+        let dir=std::env::current_dir().unwrap_or_else(|_|std::path::PathBuf::from("."))
+            .join("output").join("checks")
+            .join(format!("rllm_route_test_{}",std::process::id()));
+        let graph_dir=dir.join("exploration");
+        let _=std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&graph_dir).unwrap();
-        std::env::set_var("LOCALAPPDATA",&dir);
-        let write=|goal:&str,verified:bool|std::fs::write(graph_dir.join("graph.json"),
-            obj(vec![("goal",s(goal)),("verified",Bool(verified)),("nodes",Arr(vec![])),("edges",Arr(vec![])),("frontier",Arr(vec![]))]).string()).unwrap();
+        std::env::set_var("RLLM_DATA_DIR",&dir);
+        let write=|goal:&str,verified:bool|{
+            crate::data_root::write_atomic(&graph_dir.join("graph.json"),
+                obj(vec![("goal",s(goal)),("verified",Bool(verified)),("nodes",Arr(vec![])),("edges",Arr(vec![])),("frontier",Arr(vec![]))]).string().as_bytes()).unwrap();
+        };
         let follow_up="ok, keep going";
 
         let mut st=state(None);
@@ -617,7 +622,7 @@ mod exploration_route_tests {
         capture(&mut st,follow_up,&Null,false);
         assert!(!turn(&st).1,"blank goal is not open");
 
-        match prior{Some(v)=>std::env::set_var("LOCALAPPDATA",v),None=>std::env::remove_var("LOCALAPPDATA")}
+        match prior{Some(v)=>std::env::set_var("RLLM_DATA_DIR",v),None=>std::env::remove_var("RLLM_DATA_DIR")}
         let _=std::fs::remove_dir_all(&dir);
     }
 }

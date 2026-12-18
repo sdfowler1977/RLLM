@@ -54,7 +54,7 @@ fn load_document(path: &Path) -> Json {
 
 /// Replace the playbook list and keep every other field already on the file.
 fn save_document(path: &Path, doc: &Json) -> Result<()> {
-    super::peer_sync::atomic_write(path, doc.string().as_bytes())
+    super::data_root::write_atomic(path, doc.string().as_bytes())
         .map_err(|e| format!("Could not persist playbooks: {e}"))
 }
 
