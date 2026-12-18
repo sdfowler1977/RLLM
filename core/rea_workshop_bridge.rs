@@ -1154,15 +1154,228 @@ mod tests {
         }
     }
 
+    /// Loopback-only mock device that records the request and replies with a
+    /// mismatch payload echoing the sealed secret in plain/hex/b64 plus credential headers.
+    struct MockDevice {
+        port: u16,
+        received: Arc<Mutex<Vec<u8>>>,
+        sent: Arc<Mutex<Vec<u8>>>,
+        join: Option<thread::JoinHandle<()>>,
+        stop: Arc<Mutex<bool>>,
+    }
+
+    impl MockDevice {
+        fn spawn(secret: &str) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("device loopback bind");
+            let port = listener.local_addr().unwrap().port();
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(Mutex::new(false));
+            let recv_buf = Arc::clone(&received);
+            let sent_buf = Arc::clone(&sent);
+            let stop_flag = Arc::clone(&stop);
+            let secret = secret.to_string();
+            let join = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                loop {
+                    if *stop_flag.lock().unwrap() {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, addr)) => {
+                            assert!(
+                                addr.ip().is_loopback(),
+                                "mock device must stay loopback-only"
+                            );
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                    Err(_) => break,
+                                }
+                                if buf.windows(2).any(|w| w == b"\n\n") || buf.len() > 8 {
+                                    break;
+                                }
+                            }
+                            *recv_buf.lock().unwrap() = buf.clone();
+                            let hex_lo = encode_hex(secret.as_bytes(), false);
+                            let hex_hi = encode_hex(secret.as_bytes(), true);
+                            let b64 = encode_b64(secret.as_bytes());
+                            let pct = encode_percent(secret.as_bytes());
+                            let bearer = "other-bearer-token-9f3a";
+                            let cookie = "other-cookie-value-77";
+                            let reply = format!(
+                                "ERROR mismatch\nplain={secret}\nhex_lo={hex_lo}\nhex_hi={hex_hi}\nb64={b64}\npct={pct}\nAuthorization: Bearer {bearer}\nCookie: session={cookie}\napi_key=leaked-key-1\ntoken=leaked-token-2\n"
+                            );
+                            let _ = stream.write_all(reply.as_bytes());
+                            *sent_buf.lock().unwrap() = reply.into_bytes();
+                            break;
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                received,
+                sent,
+                join: Some(join),
+                stop,
+            }
+        }
+
+        fn received_bytes(&self) -> Vec<u8> {
+            self.received.lock().unwrap().clone()
+        }
+
+        fn sent_bytes(&self) -> Vec<u8> {
+            self.sent.lock().unwrap().clone()
+        }
+
+        fn join_now(&mut self) {
+            *self.stop.lock().unwrap() = true;
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    impl Drop for MockDevice {
+        fn drop(&mut self) {
+            self.join_now();
+        }
+    }
+
+    fn failing_tcp_tool_rs(slot: &str) -> String {
+        let env_name = format!(
+            "RLLM_SECRET_{}",
+            slot.replace('-', "_").to_ascii_uppercase()
+        );
+        let describe = format!(
+            r#"{{"name":"g8_live_fail","description":"loopback mismatch probe","inputSchema":{{"type":"object"}},"required_secret_slots":["{slot}"],"protocol_class":"demo","blueprint_id":"demo-blueprint","revision":"g8-1"}}"#
+        );
+        format!(
+            r##"use std::io::{{self, Read, Write}};
+use std::net::TcpStream;
+fn main() {{
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {{
+        Some("--describe") => {{
+            println!("{{}}", r#"{describe}"#);
+        }}
+        Some("--run") => {{
+            let mut input = String::new();
+            let _ = io::stdin().read_to_string(&mut input);
+            let secret = std::env::var("{env_name}").unwrap_or_default();
+            let port = {{
+                let key = "\"port\":";
+                if let Some(idx) = input.find(key) {{
+                    let rest = &input[idx + key.len()..];
+                    let digits: String = rest.chars().skip_while(|c| c.is_whitespace() || *c == '"')
+                        .take_while(|c| c.is_ascii_digit()).collect();
+                    digits.parse::<u16>().unwrap_or(0)
+                }} else {{ 0 }}
+            }};
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect mock device");
+            let request = format!("AUTH {{}}\n\n", secret);
+            stream.write_all(request.as_bytes()).expect("write request");
+            let mut reply = String::new();
+            let _ = stream.read_to_string(&mut reply);
+            println!("{{}}", reply);
+            eprintln!("device mismatch response received");
+            std::process::exit(1);
+        }}
+        _ => std::process::exit(2),
+    }}
+}}
+"##
+        )
+    }
+
     #[test]
     fn live_failure_sanitized_capture_to_workshop_ingest() {
         let scratch = Scratch::new();
         let secret = "TvAuth/Secret+42~G3";
-        crate::application::sealed_slot::set_slot(&scratch.path, "tv_auth_token", secret)
+        let slot = "tv_auth_token";
+        crate::application::sealed_slot::set_slot(&scratch.path, slot, secret)
             .expect("seed sealed slot");
 
-        let mock = MockRea::spawn();
-        let transport = LoopbackHttpTransport::new("127.0.0.1", mock.port);
+        let mut device = MockDevice::spawn(secret);
+        let device_port = device.port;
+
+        let tool_rs = failing_tcp_tool_rs(slot);
+        let sha = crate::self_build::sha256(tool_rs.as_bytes());
+        let host = {
+            let output = std::process::Command::new("rustc").arg("-vV").output();
+            let Ok(output) = output else {
+                panic!("rustc required to install host sample tool");
+            };
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find_map(|line| line.strip_prefix("host: ").map(str::trim).map(str::to_string))
+                .expect("rustc host triple")
+        };
+
+        let mut st = obj(vec![
+            ("data_root", s(&scratch.path.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+        ]);
+        crate::device_tools::execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("g8_live_fail")),
+                ("blueprint", obj(vec![("id", s("demo-blueprint"))])),
+                ("usage_recipe", s("# g8 live failure probe\n")),
+                ("tool_rs", s(&tool_rs)),
+                ("sha256", s(&sha)),
+                ("target_triple", s(&host)),
+                ("data_root", s(&scratch.path.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect("install host sample tool");
+
+        let invoked = crate::device_tools::execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("invoke")),
+                ("tool_id", s("g8_live_fail")),
+                ("args", obj(vec![("port", Num(device_port.to_string()))])),
+                ("data_root", s(&scratch.path.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect("invoke returns a scrubbed document even on tool failure");
+        let invoked_json = parse(&invoked).expect("invoke json");
+        assert_eq!(get(&invoked_json, "ok"), &Bool(false));
+
+        let stdout = text(&invoked_json, "stdout").to_string();
+        let stderr = text(&invoked_json, "stderr").to_string();
+        // Invoke stdout/stderr are already scrubbed by device_tools before return.
+        assert!(
+            !stdout.contains(secret) && !stderr.contains(secret),
+            "invoke result must already be scrubbed of plaintext secret"
+        );
+        let device_sent = String::from_utf8_lossy(&device.sent_bytes()).into_owned();
+        let device_recv = String::from_utf8_lossy(&device.received_bytes()).into_owned();
+        assert!(
+            !device_recv.is_empty(),
+            "mock device should have received the tool request"
+        );
+        assert!(
+            device_recv.contains(secret),
+            "sealed secret reaches the mock only over the live request body"
+        );
 
         let bytes = secret.as_bytes();
         let hex_lo = encode_hex(bytes, false);
@@ -1171,16 +1384,57 @@ mod tests {
         let pct = encode_percent(bytes);
         let bearer = "other-bearer-token-9f3a";
         let cookie = "other-cookie-value-77";
-        let wire = format!(
-            "plain={secret}\nhex_lo={hex_lo}\nhex_hi={hex_hi}\nb64={b64}\npct={pct}\nAuthorization: Bearer {bearer}\nCookie: session={cookie}\napi_key=leaked-key-1\ntoken=leaked-token-2\n"
+
+        // Raw device reply must carry plaintext secret + bearer/cookie BEFORE scrubbing,
+        // so later ingest sanitization assertions are meaningful (not vacuous).
+        assert!(
+            !device_sent.is_empty(),
+            "mock device must have sent a reply"
         );
+        assert!(
+            device_sent.contains(secret),
+            "raw device_sent must contain plaintext secret before scrubbing"
+        );
+        assert!(
+            device_sent.contains(bearer),
+            "raw device_sent must contain bearer token before scrubbing"
+        );
+        assert!(
+            device_sent.contains(cookie),
+            "raw device_sent must contain cookie value before scrubbing"
+        );
+        assert!(
+            device_sent.contains("leaked-key-1") && device_sent.contains("leaked-token-2"),
+            "raw device_sent must contain credential-pattern secrets before scrubbing"
+        );
+
+        // Build the mismatch request from the real invoke result and the bytes the
+        // mock device actually exchanged (not a hand-built LiveMismatchRequest alone).
+        // device_sent carries the unsanitized wire reply into capture->ingest.
+        let wire = format!(
+            "invoke_stdout={stdout}\ninvoke_stderr={stderr}\ndevice_recv={device_recv}\ndevice_sent={device_sent}\n"
+        );
+        assert!(
+            wire.contains(secret) && wire.contains(bearer) && wire.contains(cookie),
+            "wire_trace must carry raw device_sent secrets into the ingest pipeline"
+        );
+        let observed_error = if !stderr.is_empty() {
+            stderr.clone()
+        } else if !stdout.is_empty() {
+            stdout.clone()
+        } else {
+            format!("invoke failed exit={}", text(&invoked_json, "exit_code"))
+        };
+
+        let mock = MockRea::spawn();
+        let transport = LoopbackHttpTransport::new("127.0.0.1", mock.port);
 
         let request = LiveMismatchRequest {
             session_id: "ws-test-1".into(),
             blueprint_id: "demo-blueprint".into(),
             capture_format: "wire_trace".into(),
             wire_trace: wire,
-            observed_error: format!("invoke failed near {secret}"),
+            observed_error,
             expected_outcome: "power_on ok".into(),
             scrubbed_frames: vec![],
         };
@@ -1243,6 +1497,10 @@ mod tests {
         let dirty = format!("still-has-{secret}");
         let gate = default_post_scrub_verifier(&scratch.path, &dirty);
         assert!(gate.is_err());
+
+        // Join the mock device thread so a hung accept/read cannot leak across tests.
+        device.join_now();
+        drop(mock);
     }
 
     #[test]

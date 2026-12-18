@@ -59,6 +59,7 @@ mod websocket;
 mod tuya_local;
 mod data_root;
 mod learned_tools;
+mod device_control;
 mod device_tools;
 mod rea_workshop_bridge;
 mod runtime_loop;
