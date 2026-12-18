@@ -112,6 +112,7 @@ fn rustc_command() -> PathBuf {
     PathBuf::from("rustc")
 }
 
+/// Host triple from `rustc -vV`. Empty when rustc is missing or unreadable.
 fn host_target_triple() -> String {
     let Ok(out) = Command::new(rustc_command()).arg("-vV").output() else {
         return String::new();
@@ -120,6 +121,152 @@ fn host_target_triple() -> String {
         .lines()
         .find_map(|line| line.strip_prefix("host: ").map(str::trim).map(str::to_string))
         .unwrap_or_default()
+}
+
+/// Host triple without requiring rustc. Uses compile-time `cfg` / `std::env::consts`.
+fn current_host_triple() -> String {
+    let arch = std::env::consts::ARCH;
+    let os = std::env::consts::OS;
+    if cfg!(target_os = "android") {
+        return match arch {
+            "aarch64" => "aarch64-linux-android".into(),
+            "arm" => "arm-linux-androideabi".into(),
+            "x86_64" => "x86_64-linux-android".into(),
+            "x86" => "i686-linux-android".into(),
+            _ => format!("{arch}-linux-android"),
+        };
+    }
+    match (arch, os) {
+        ("x86_64", "linux") => {
+            if cfg!(target_env = "musl") {
+                "x86_64-unknown-linux-musl".into()
+            } else {
+                "x86_64-unknown-linux-gnu".into()
+            }
+        }
+        ("aarch64", "linux") => {
+            if cfg!(target_env = "musl") {
+                "aarch64-unknown-linux-musl".into()
+            } else {
+                "aarch64-unknown-linux-gnu".into()
+            }
+        }
+        ("arm", "linux") => "arm-unknown-linux-gnueabihf".into(),
+        ("x86", "linux") | ("i686", "linux") => "i686-unknown-linux-gnu".into(),
+        ("x86_64", "macos") => "x86_64-apple-darwin".into(),
+        ("aarch64", "macos") => "aarch64-apple-darwin".into(),
+        ("x86_64", "windows") => {
+            if cfg!(target_env = "gnu") {
+                "x86_64-pc-windows-gnu".into()
+            } else {
+                "x86_64-pc-windows-msvc".into()
+            }
+        }
+        ("aarch64", "windows") => {
+            if cfg!(target_env = "gnu") {
+                "aarch64-pc-windows-gnu".into()
+            } else {
+                "aarch64-pc-windows-msvc".into()
+            }
+        }
+        ("x86_64", "freebsd") => "x86_64-unknown-freebsd".into(),
+        ("aarch64", "freebsd") => "aarch64-unknown-freebsd".into(),
+        _ => format!("{arch}-unknown-{os}"),
+    }
+}
+
+fn rustc_available() -> bool {
+    Command::new(rustc_command())
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// ELF `e_machine` values used when a foreign-arch prebuilt cannot be executed for `--describe`.
+/// aarch64=183, x86_64=62, arm=40, i386=3. Non-ELF targets skip this check.
+fn elf_e_machine_for_triple(target_triple: &str) -> Option<u16> {
+    let arch = target_triple.split('-').next().unwrap_or("");
+    match arch {
+        "aarch64" => Some(183),
+        "x86_64" => Some(62),
+        "arm" | "armv7" => Some(40),
+        "i386" | "i686" => Some(3),
+        _ => None,
+    }
+}
+
+fn verify_prebuilt_target_binary(bytes: &[u8], target_triple: &str) -> Result<()> {
+    // Foreign-arch prebuilts are never executed on this host. When the target is an ELF
+    // architecture we know, require a plausible ELF header and matching e_machine so a
+    // text file or wrong-arch blob cannot be registered as an installable tool binary.
+    let Some(expected) = elf_e_machine_for_triple(target_triple) else {
+        return Ok(());
+    };
+    if bytes.len() < 20 {
+        return Err(format!(
+            "prebuilt binary too short to verify for target_triple={target_triple}"
+        ));
+    }
+    if bytes[0..4] != [0x7f, b'E', b'L', b'F'] {
+        return Err(format!(
+            "prebuilt binary is not ELF; cannot verify for target_triple={target_triple}"
+        ));
+    }
+    let data_encoding = bytes[5];
+    let e_machine = match data_encoding {
+        1 => u16::from_le_bytes([bytes[18], bytes[19]]),
+        2 => u16::from_be_bytes([bytes[18], bytes[19]]),
+        _ => {
+            return Err(format!(
+                "prebuilt ELF has unknown EI_DATA={data_encoding} for target_triple={target_triple}"
+            ));
+        }
+    };
+    if e_machine != expected {
+        return Err(format!(
+            "prebuilt ELF e_machine={e_machine} does not match target_triple={target_triple} (expected {expected})"
+        ));
+    }
+    Ok(())
+}
+
+fn synthetic_describe_for_prebuilt(tool_id: &str, blueprint: &str) -> Json {
+    let blueprint_id = match parse(blueprint) {
+        Ok(doc) => {
+            let id = text(&doc, "id");
+            if id.is_empty() {
+                tool_id.to_string()
+            } else {
+                id.to_string()
+            }
+        }
+        Err(_) => tool_id.to_string(),
+    };
+    obj(vec![
+        ("name", s(tool_id)),
+        (
+            "description",
+            s("prebuilt device tool (foreign target; --describe not executed on host)"),
+        ),
+        ("inputSchema", obj(vec![("type", s("object"))])),
+        ("required_secret_slots", Arr(vec![])),
+        ("protocol_class", s("prebuilt")),
+        ("blueprint_id", s(&blueprint_id)),
+        ("revision", s("prebuilt")),
+    ])
+}
+
+fn read_prebuilt_bytes(prebuilt_path: &str, prebuilt_b64: &str) -> Result<Vec<u8>> {
+    if !prebuilt_path.is_empty() {
+        std::fs::read(prebuilt_path).map_err(|e| format!("Could not read prebuilt binary: {e}"))
+    } else if !prebuilt_b64.is_empty() {
+        crate::network::unbase64(prebuilt_b64).map_err(|_| "prebuilt_b64 is not valid base64".to_string())
+    } else {
+        Err("tool_rs or a prebuilt binary is required".into())
+    }
 }
 
 fn load_registry(data_root: &Path) -> Json {
@@ -342,7 +489,28 @@ fn install(data_root: &Path, args: &Json) -> Result<Json> {
     forbidden_patterns(&blueprint)?;
     forbidden_patterns(&usage_recipe)?;
 
-    let (describe, binary_bytes, scratch_to_clean) = if !tool_rs.is_empty() {
+    let host = current_host_triple();
+    let target_is_host = target_triple == host;
+    let has_tool_rs = !tool_rs.is_empty();
+    let has_prebuilt = !prebuilt_path.is_empty() || !prebuilt_b64.is_empty();
+    let can_compile = has_tool_rs && target_is_host && rustc_available();
+
+    // Integrity / SHA-256 semantics (existing callers must keep working):
+    // - `sha256` is always required.
+    // - When tool_rs is supplied, `sha256` is the digest of tool_rs (source integrity).
+    // - When only a prebuilt is supplied, `sha256` is the digest of the prebuilt bytes.
+    // - When tool_rs AND a prebuilt are both supplied and the prebuilt path is taken
+    //   (foreign target or rustc unavailable): `sha256` still verifies tool_rs.
+    //   Optional `binary_sha256`, when present, verifies the prebuilt bytes. Without
+    //   `binary_sha256` there is no digest field for the prebuilt; integrity is then
+    //   limited to host `--describe` execution (host target) or ELF e_machine matching
+    //   (foreign known-ELF target). Foreign-target prebuilts are never executed.
+    // - Manifest `sha256` records the caller-supplied `sha256` value (tool_rs digest when
+    //   tool_rs was supplied; prebuilt digest when only a prebuilt was supplied), so it
+    //   stays meaningful for the artifact the caller attested. Manifest also records
+    //   `binary_sha256` as the digest of the installed binary bytes.
+    let binary_sha_arg = text(args, "binary_sha256");
+    let (describe, binary_bytes, scratch_to_clean) = if can_compile {
         verify_sha256(&sha, tool_rs.as_bytes())?;
         let (scratch, bin) = compile_tool_rs(data_root, &tool_id, &tool_rs)?;
         let describe = match run_describe(&bin) {
@@ -360,15 +528,20 @@ fn install(data_root: &Path, args: &Json) -> Result<Json> {
             }
         };
         (describe, bytes, scratch)
-    } else {
-        let bytes = if !prebuilt_path.is_empty() {
-            std::fs::read(&prebuilt_path).map_err(|e| format!("Could not read prebuilt binary: {e}"))?
-        } else if !prebuilt_b64.is_empty() {
-            crate::network::unbase64(&prebuilt_b64).map_err(|_| "prebuilt_b64 is not valid base64".to_string())?
-        } else {
-            return Err("tool_rs or a prebuilt binary is required".into());
-        };
-        verify_sha256(&sha, &bytes)?;
+    } else if has_prebuilt {
+        if has_tool_rs {
+            verify_sha256(&sha, tool_rs.as_bytes())?;
+        }
+        let bytes = read_prebuilt_bytes(&prebuilt_path, &prebuilt_b64)?;
+        if !binary_sha_arg.is_empty() {
+            // Explicit prebuilt digest field: always verify when supplied.
+            verify_sha256(&binary_sha_arg, &bytes)?;
+        } else if !has_tool_rs {
+            // Prebuilt-only install: sha256 attests the binary bytes.
+            verify_sha256(&sha, &bytes)?;
+        }
+        // else: tool_rs + prebuilt without binary_sha256 — tool_rs digest checked above;
+        // prebuilt digest is NOT verified (no field). Structural/execution checks below.
         static N: AtomicU64 = AtomicU64::new(0);
         let scratch = data_root.join("scratch").join(format!(
             "prebuilt-{}-{}-{}",
@@ -380,14 +553,35 @@ fn install(data_root: &Path, args: &Json) -> Result<Json> {
         let bin = scratch.join(binary_name());
         std::fs::write(&bin, &bytes).map_err(|e| format!("Could not stage prebuilt tool: {e}"))?;
         mark_executable(&bin)?;
-        let describe = match run_describe(&bin) {
-            Ok(doc) => doc,
-            Err(error) => {
+        let describe = if target_is_host {
+            // Host-target prebuilt: execute --describe (never done for foreign targets).
+            match run_describe(&bin) {
+                Ok(doc) => doc,
+                Err(error) => {
+                    remove_scratch(&scratch);
+                    return Err(error);
+                }
+            }
+        } else {
+            // Foreign-target prebuilt: never executed on this host.
+            if let Err(error) = verify_prebuilt_target_binary(&bytes, &target_triple) {
                 remove_scratch(&scratch);
                 return Err(error);
             }
+            synthetic_describe_for_prebuilt(&tool_id, &blueprint)
         };
         (describe, bytes, scratch)
+    } else if has_tool_rs {
+        let detail = if !target_is_host {
+            "target mismatch"
+        } else {
+            "rustc unavailable"
+        };
+        return Err(format!(
+            "{detail}: requested target_triple={target_triple}, host={host}; cannot compile tool_rs and a matching prebuilt binary is missing"
+        ));
+    } else {
+        return Err("tool_rs or a prebuilt binary is required".into());
     };
 
     let required_slots = match get(&describe, "required_secret_slots") {
@@ -409,6 +603,7 @@ fn install(data_root: &Path, args: &Json) -> Result<Json> {
     let staged_bin = staging.join(binary_name());
     std::fs::write(&staged_bin, &binary_bytes).map_err(|e| format!("Could not write candidate binary: {e}"))?;
     mark_executable(&staged_bin)?;
+    let installed_binary_sha = crate::self_build::sha256(&binary_bytes);
     let manifest = obj(vec![
         ("tool_id", s(&tool_id)),
         ("name", get(&describe, "name").clone()),
@@ -419,7 +614,10 @@ fn install(data_root: &Path, args: &Json) -> Result<Json> {
         ("blueprint_id", s(&blueprint_id)),
         ("revision", s(&revision)),
         ("target_triple", s(&target_triple)),
+        // Caller-attested digest (tool_rs when present; else prebuilt).
         ("sha256", s(&sha.trim().to_ascii_lowercase())),
+        // Digest of the binary bytes actually installed under candidate/lkg.
+        ("binary_sha256", s(&installed_binary_sha)),
         ("installed_ms", Num(now_ms().to_string())),
     ]);
     write_text(&staging.join("manifest.json"), &manifest.string())?;
@@ -823,6 +1021,7 @@ fn allowed_keys(action: &str) -> Result<&'static [&'static str]> {
             "prebuilt_path",
             "prebuilt_b64",
             "sha256",
+            "binary_sha256",
             "target_triple",
             "data_root",
         ],
@@ -1195,6 +1394,209 @@ fn main() {{
         assert_eq!(get(&after_json, "ok"), &Bool(true));
         assert_eq!(get(get(&after_json, "result"), "got_secret"), &Bool(true));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Minimal little-endian ELF64 header with the given e_machine (enough for verify_prebuilt_target_binary).
+    fn minimal_elf64(e_machine: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bytes[4] = 2; // ELFCLASS64
+        bytes[5] = 1; // ELFDATA2LSB
+        bytes[6] = 1; // EV_CURRENT
+        let em = e_machine.to_le_bytes();
+        bytes[18] = em[0];
+        bytes[19] = em[1];
+        bytes
+    }
+
+    #[test]
+    fn current_host_triple_is_non_empty_without_needing_rustc_output() {
+        let host = current_host_triple();
+        assert!(!host.is_empty());
+        assert!(host.contains('-'));
+    }
+
+    #[test]
+    fn install_foreign_prebuilt_without_rustc_compile() {
+        let root = test_root();
+        let host = current_host_triple();
+        assert!(
+            host != "aarch64-linux-android",
+            "test assumes host is not aarch64-linux-android"
+        );
+        let foreign = "aarch64-linux-android";
+        let prebuilt = minimal_elf64(183);
+        let sha = crate::self_build::sha256(&prebuilt);
+        let prebuilt_b64 = crate::network::b64(&prebuilt);
+
+        let mut st = obj(vec![
+            ("data_root", s(&root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+        ]);
+        let installed = execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("android_prebuilt")),
+                ("blueprint", obj(vec![("id", s("demo-blueprint"))])),
+                ("usage_recipe", s("# usage")),
+                ("prebuilt_b64", s(&prebuilt_b64)),
+                ("sha256", s(&sha)),
+                ("target_triple", s(foreign)),
+                ("data_root", s(&root.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect("foreign prebuilt install should succeed without rustc");
+        assert!(installed.contains("\"action\":\"install\""));
+        assert!(root
+            .join("device-tools")
+            .join("android_prebuilt")
+            .join("lkg")
+            .join(binary_name())
+            .is_file());
+        let registry = load_registry(&root);
+        let row = find_registry_row(&registry, "android_prebuilt").expect("registry row");
+        assert_eq!(text(row, "target_triple"), foreign);
+        let manifest = parse(
+            &std::fs::read_to_string(
+                root.join("device-tools")
+                    .join("android_prebuilt")
+                    .join("lkg")
+                    .join("manifest.json"),
+            )
+            .expect("manifest"),
+        )
+        .expect("manifest json");
+        assert_eq!(text(&manifest, "sha256"), sha);
+        assert_eq!(text(&manifest, "binary_sha256"), sha);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_foreign_tool_rs_plus_prebuilt_checks_binary_sha256() {
+        let root = test_root();
+        let host = current_host_triple();
+        assert!(
+            host != "aarch64-linux-android",
+            "test assumes host is not aarch64-linux-android"
+        );
+        let foreign = "aarch64-linux-android";
+        let prebuilt = minimal_elf64(183);
+        let tool_rs = sample_tool_rs("device_token", "rev-both", false, false);
+        let sha_rs = crate::self_build::sha256(tool_rs.as_bytes());
+        let sha_bin = crate::self_build::sha256(&prebuilt);
+        let prebuilt_b64 = crate::network::b64(&prebuilt);
+        let mut st = obj(vec![
+            ("data_root", s(&root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+        ]);
+
+        let bad = execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("both_bad_bin")),
+                ("blueprint", s(r#"{"id":"demo-blueprint"}"#)),
+                ("usage_recipe", s("# usage")),
+                ("tool_rs", s(&tool_rs)),
+                ("prebuilt_b64", s(&prebuilt_b64)),
+                ("sha256", s(&sha_rs)),
+                ("binary_sha256", s(&sha_rs)),
+                ("target_triple", s(foreign)),
+                ("data_root", s(&root.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect_err("mismatched binary_sha256 must refuse");
+        assert!(
+            bad.contains("sha256 mismatch"),
+            "unexpected error: {bad}"
+        );
+
+        let installed = execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("both_ok")),
+                ("blueprint", s(r#"{"id":"demo-blueprint"}"#)),
+                ("usage_recipe", s("# usage")),
+                ("tool_rs", s(&tool_rs)),
+                ("prebuilt_b64", s(&prebuilt_b64)),
+                ("sha256", s(&sha_rs)),
+                ("binary_sha256", s(&sha_bin)),
+                ("target_triple", s(foreign)),
+                ("data_root", s(&root.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect("tool_rs+prebuilt with matching digests should install");
+        assert!(installed.contains("\"action\":\"install\""));
+        let manifest = parse(
+            &std::fs::read_to_string(
+                root.join("device-tools")
+                    .join("both_ok")
+                    .join("lkg")
+                    .join("manifest.json"),
+            )
+            .expect("manifest"),
+        )
+        .expect("manifest json");
+        // sha256 stays the tool_rs attestation; binary_sha256 is the installed bytes.
+        assert_eq!(text(&manifest, "sha256"), sha_rs);
+        assert_eq!(text(&manifest, "binary_sha256"), sha_bin);
+        assert_ne!(sha_rs, sha_bin);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_foreign_tool_rs_without_prebuilt_fails_cleanly() {
+        let root = test_root();
+        let host = current_host_triple();
+        let foreign = if host == "aarch64-linux-android" {
+            "x86_64-unknown-linux-gnu"
+        } else {
+            "aarch64-linux-android"
+        };
+        let tool_rs = sample_tool_rs("device_token", "rev-foreign", false, false);
+        let sha = crate::self_build::sha256(tool_rs.as_bytes());
+        let mut st = obj(vec![
+            ("data_root", s(&root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+        ]);
+        let err = execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("no_prebuilt_foreign")),
+                ("blueprint", s(r#"{"id":"demo-blueprint"}"#)),
+                ("usage_recipe", s("# usage")),
+                ("tool_rs", s(&tool_rs)),
+                ("sha256", s(&sha)),
+                ("target_triple", s(foreign)),
+                ("data_root", s(&root.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect_err("must refuse compile for foreign target without prebuilt");
+        assert!(
+            err.contains("target mismatch") || err.contains(&format!("target_triple={foreign}")),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains(&host), "error should name host={host}: {err}");
+        assert!(
+            err.contains("prebuilt"),
+            "error should mention missing prebuilt: {err}"
+        );
+        assert!(!root
+            .join("device-tools")
+            .join("no_prebuilt_foreign")
+            .join("lkg")
+            .join(binary_name())
+            .is_file());
+        let registry = load_registry(&root);
+        assert!(find_registry_row(&registry, "no_prebuilt_foreign").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

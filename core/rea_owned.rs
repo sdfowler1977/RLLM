@@ -33,37 +33,13 @@ pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
     }
     out.sort(); Ok(out)
 }
-/// Owner metadata for live RLLM device-control tools kept as `rea` compatibility aliases.
-pub const OWNER_RLLM_DEVICE: &str = "rllm-device";
 /// Owner metadata for REA library / analysis tools.
 pub const OWNER_REA: &str = "rea";
 
-/// Live device-control tools owned by RLLM (compatibility aliases under `rea`).
-/// Vendor playbook tools (`tuya_*`, `samsung_tv_*`, `lg_tv_*`) also match via prefix.
-pub const RLLM_DEVICE_TOOLS: &[&str] = &[
-    "evaluate_device",
-    "inspect_owned_software",
-    "usb_replay",
-    "install_playbook",
-    "list_playbooks",
-];
-
-/// True when `name` is an RLLM live device-control tool (including vendor playbooks).
-pub fn is_rllm_device_tool(name: &str) -> bool {
-    RLLM_DEVICE_TOOLS.contains(&name)
-        || name.starts_with("tuya_")
-        || name.starts_with("samsung_tv_")
-        || name.starts_with("lg_tv_")
-}
-
-/// Owner namespace for a built-in or playbook tool name.
-pub fn tool_owner(name: &str) -> &'static str {
-    if is_rllm_device_tool(name) {
-        OWNER_RLLM_DEVICE
-    } else {
-        OWNER_REA
-    }
-}
+/// Deprecated aliases: live device-control ownership now lives in `device_control`.
+pub use crate::device_control::{
+    is_rllm_device_tool, tool_owner, OWNER_RLLM_DEVICE, RLLM_DEVICE_TOOLS,
+};
 
 pub const TOOLS: &[(&str,&str)] = &[
     ("usb_capture","Capture USB using an installed USBPcapCMD or dumpcap backend; source/output/duration parameters. Example output path: captures/session.pcapng."),
@@ -71,6 +47,8 @@ pub const TOOLS: &[(&str,&str)] = &[
     ("usb_analyze","Decode USBPcap/usbmon pcap/pcapng, infer labelled fields, emit a frame-cited report and standalone Rust driver."),
     ("usb_hid","Decode HID report descriptor hex, including report offsets, usages and signed ranges."),
     ("usb_driver_lookup","Find VID:PID in a supplied existing open-source driver checkout, with source citations."),
+    // Compatibility aliases: definitions/dispatch live in `device_control`. Kept in TOOLS so
+    // application/answer_mode/harness/rea_tool membership checks stay identical to origin/main.
     ("usb_replay","Replay an inferred packet through a native generated Rust driver; retain transfer result and device response."),
     ("inspect_web_network_capture","Attribute HAR requests to source send calls and resolved dataflow or send-boundary traces, verifying request bytes and source digests."),
     ("inspect_owned_software","Census software, firmware, unwanted components and back-door indicators from a dump or live local/ADB/SSH device. action remove, disable, quarantine or enable executes changes derived from discoveries, then repeats census; select narrows the change to a discovered evidence path. No package-name input needed."),
@@ -97,15 +75,6 @@ pub const TOOLS: &[(&str,&str)] = &[
     ("exploration_record","Record a fact/finding/hint on the exploration graph; set verified=true when the goal is proven."),
     ("exploration_status","Show the current exploration goal, verification flag, and frontier size.")
 ];
-fn playbook_schema(name:&str)->Json{
-    match name{
-        "list_playbooks"=>obj(vec![("type",s("object")),("additionalProperties",Bool(false)),("properties",obj(vec![])),("required",Arr(vec![]))]),
-        _=>obj(vec![("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(vec![
-            ("name",obj(vec![("type",s("string")),("description",s("Playbook id to install, for example tuya_local, samsung_tv or lg_tv"))])),
-            ("description",obj(vec![("type",s("string")),("description",s("Optional description retained with the installation"))])),
-        ])),("required",Arr(vec![s("name")]))]),
-    }
-}
 fn shared_schema() -> Json {
     obj(vec![
         ("type",s("object")),("additionalProperties",Bool(true)),("properties",obj(vec![
@@ -278,14 +247,7 @@ fn input_schema(name: &str, shared: &Json) -> Json {
         "inspect_web_network_capture" => (&["path", "source_root", "trace"], &["path"]),
         // usb_capture refuses an empty path or source and a zero seconds duration.
         "usb_capture" => (&["path", "source", "backend", "seconds"], &["path", "source", "seconds"]),
-        // usb_replay launches driver_binary; an empty program cannot be executed. The
-        // remaining arguments are forwarded to that driver, which decides what it needs.
-        "usb_replay" => (&["driver_binary", "action", "values", "counter", "transport", "vid_pid", "target", "expect_hex", "read_endpoint", "interface"], &["driver_binary"]),
-        // inspect_owned_software refuses an empty path for every transport.
-        "inspect_owned_software" => (&["path", "transport", "target", "serial", "action", "select"], &["path"]),
         "discover_device_services" => (&["target", "ports", "timeout_ms"], &["target"]),
-        // evaluate_device refuses an empty target. path selects the census output directory.
-        "evaluate_device" => (&["target", "ports", "timeout_ms", "poll_ms", "subscribe", "location", "path"], &["target"]),
         // The two subsystems carry argument shapes the shared schema does not describe,
         // so each one answers with the schema its own operation reads.
         "program_graph_build" | "program_graph_query" | "program_graph_slice" => {
@@ -322,12 +284,24 @@ fn input_schema(name: &str, shared: &Json) -> Json {
 
 pub fn definitions() -> Vec<Json> {
     let shared = shared_schema();
-    let mut tools: Vec<Json> = TOOLS.iter().map(|(name, description)| obj(vec![
-        ("name", s(name)),
-        ("description", s(description)),
-        ("inputSchema", input_schema(name, &shared)),
-        ("owner", s(tool_owner(name))),
-    ])).collect();
+    // Same order as origin/main: TOOLS rows, then learned/vendor catalog.
+    // Device-control-owned names take their catalog row from `device_control`
+    // so inputSchema/owner stay authoritative there without duplicating entries.
+    let mut tools: Vec<Json> = TOOLS
+        .iter()
+        .map(|(name, description)| {
+            if let Some(row) = super::device_control::definition_for(name) {
+                row
+            } else {
+                obj(vec![
+                    ("name", s(name)),
+                    ("description", s(description)),
+                    ("inputSchema", input_schema(name, &shared)),
+                    ("owner", s(tool_owner(name))),
+                ])
+            }
+        })
+        .collect();
     for entry in super::learned_tools::catalog() {
         let name = text(&entry, "name").to_string();
         let mut row = entry;
@@ -339,24 +313,39 @@ pub fn definitions() -> Vec<Json> {
     tools
 }
 pub fn run(name: &str, a: &Json) -> Option<Result<Json>> {
+    if let Some(result) = super::device_control::run(name, a) {
+        return Some(result);
+    }
     Some(match name {
-        "usb_capture"|"usb_mark"|"usb_analyze"|"usb_hid"|"usb_driver_lookup"|"usb_replay"=>super::usb_protocol::run(name,a),
-        "inspect_web_network_capture"=>super::har_sender::inspect(a),
-        "inspect_owned_software"=>super::owner_software::inspect(a),
-        "discover_device_services"=>super::owner_network::discover(a),
-        "evaluate_device"=>super::owner_control::evaluate(a),
-        "program_graph_build"|"program_graph_query"|"program_graph_slice"=>super::program_graph::run(name,a),
-        "binary_decode"=>super::binary_decode::run(name,a),
-        "binary_demangle"=>super::binary_demangle::run(name,a),
-        "binary_pseudocode"=>super::binary_pseudocode::run(name,a),
-        "binary_functions"=>super::binary_functions::run(name,a),
-        "binary_diff"=>super::binary_diff::run(name,a),
-        "exploration_set_goal"|"exploration_next"|"exploration_record"|"exploration_status"=>super::artex::run(name,a),
-        "install_playbook"=>super::learned_tools::install(&text(a,"name"), &text(a,"description")),
-        "list_playbooks"=>Ok(obj(vec![("playbooks", super::learned_tools::list())])),
-        "peer_sync_status"|"peer_sync_token"|"peer_sync_serve"|"peer_sync_export"|"peer_sync_stop"|"peer_sync_pull"=>super::peer_sync::tool(name,a),
-        other => match super::learned_tools::run(other,a) { Some(r)=>r, None=>return None },
-        _=>return None,
+        "usb_capture" | "usb_mark" | "usb_analyze" | "usb_hid" | "usb_driver_lookup" => {
+            super::usb_protocol::run(name, a)
+        }
+        "inspect_web_network_capture" => super::har_sender::inspect(a),
+        "discover_device_services" => super::owner_network::discover(a),
+        "program_graph_build" | "program_graph_query" | "program_graph_slice" => {
+            super::program_graph::run(name, a)
+        }
+        "binary_decode" => super::binary_decode::run(name, a),
+        "binary_demangle" => super::binary_demangle::run(name, a),
+        "binary_pseudocode" => super::binary_pseudocode::run(name, a),
+        "binary_functions" => super::binary_functions::run(name, a),
+        "binary_diff" => super::binary_diff::run(name, a),
+        "exploration_set_goal" | "exploration_next" | "exploration_record" | "exploration_status" => {
+            super::artex::run(name, a)
+        }
+        "peer_sync_status"
+        | "peer_sync_token"
+        | "peer_sync_serve"
+        | "peer_sync_export"
+        | "peer_sync_stop"
+        | "peer_sync_pull" => super::peer_sync::tool(name, a),
+        // Origin/main fell through to learned_tools for unmatched names (including
+        // unknown vendor prefixes). device_control already covers owned names;
+        // this keeps equivalence when device_control returns None.
+        other => match super::learned_tools::run(other, a) {
+            Some(result) => result,
+            None => return None,
+        },
     })
 }
 
@@ -403,5 +392,69 @@ mod device_namespace_tests {
         assert_eq!(text(evaluate, "owner"), OWNER_RLLM_DEVICE);
         let decode = listed.iter().find(|row| text(row, "name") == "binary_decode").unwrap();
         assert_eq!(text(decode, "owner"), OWNER_REA);
+    }
+
+    #[test]
+    fn legacy_aliases_forward_device_control_cleanly() {
+        assert!(crate::device_control::owns("list_playbooks"));
+        let via_device = crate::device_control::run("list_playbooks", &obj(vec![]))
+            .expect("device_control owns list_playbooks")
+            .expect("list_playbooks ok");
+        let via_owned = run("list_playbooks", &obj(vec![]))
+            .expect("rea_owned forwards list_playbooks")
+            .expect("list_playbooks ok");
+        assert_eq!(via_device, via_owned);
+        assert!(matches!(get(&via_owned, "playbooks"), Arr(_)));
+        assert!(run("totally_unknown_tool_xyz", &obj(vec![])).is_none());
+        // Unknown vendor-prefixed names must stay None (origin/main learned_tools fallthrough),
+        // not Some(Err(...)).
+        assert!(run("tuya_not_a_real_tool", &obj(vec![])).is_none());
+        assert!(run("samsung_tv_not_a_real_tool", &obj(vec![])).is_none());
+        assert!(run("lg_tv_not_a_real_tool", &obj(vec![])).is_none());
+
+        for row in crate::device_control::definitions() {
+            let name = text(&row, "name");
+            if !RLLM_DEVICE_TOOLS.contains(&name) {
+                continue;
+            }
+            let from_owned = definitions()
+                .into_iter()
+                .find(|entry| text(entry, "name") == name)
+                .expect("rea_owned catalog includes device tool");
+            assert_eq!(text(&from_owned, "owner"), text(&row, "owner"));
+            assert_eq!(text(&from_owned, "description"), text(&row, "description"));
+            assert_eq!(get(&from_owned, "inputSchema"), get(&row, "inputSchema"));
+        }
+    }
+
+    #[test]
+    fn device_alias_tools_remain_in_tools_and_catalog_once() {
+        const FIVE: &[&str] = &[
+            "usb_replay",
+            "inspect_owned_software",
+            "evaluate_device",
+            "install_playbook",
+            "list_playbooks",
+        ];
+        for name in FIVE {
+            assert!(
+                TOOLS.iter().any(|(owned, _)| *owned == *name),
+                "{name} must remain in rea_owned::TOOLS for membership callers"
+            );
+        }
+        let listed = definitions();
+        for name in FIVE {
+            let hits: Vec<_> = listed
+                .iter()
+                .filter(|row| text(row, "name") == *name)
+                .collect();
+            assert_eq!(hits.len(), 1, "{name} must appear exactly once in definitions()");
+            assert_eq!(text(hits[0], "owner"), OWNER_RLLM_DEVICE);
+        }
+        // Optional dump for baseline catalog compare (set RLLM_DUMP_CATALOG=path).
+        if let Some(path) = std::env::var_os("RLLM_DUMP_CATALOG") {
+            let body = Arr(listed).string();
+            std::fs::write(&path, body).expect("write catalog dump");
+        }
     }
 }
