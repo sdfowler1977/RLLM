@@ -57,6 +57,7 @@ mod lg_tv;
 mod tv_lan;
 mod websocket;
 mod tuya_local;
+mod data_root;
 mod learned_tools;
 mod device_tools;
 mod rea_workshop_bridge;
