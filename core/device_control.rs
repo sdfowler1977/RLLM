@@ -304,11 +304,6 @@ pub fn definitions() -> Vec<Json> {
     tools
 }
 
-/// Alias for [`definitions`].
-pub fn catalog() -> Vec<Json> {
-    definitions()
-}
-
 /// Dispatch an RLLM device-control tool. Returns `None` when `name` is not owned here,
 /// or when a vendor-prefixed name has no matching learned playbook tool (same as
 /// origin/main `learned_tools::run` fallthrough returning `None`).

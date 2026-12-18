@@ -390,9 +390,17 @@ fn compile_tool_rs(data_root: &Path, tool_id: &str, tool_rs: &str) -> Result<(Pa
     let src = scratch.join("tool.rs");
     let bin = scratch.join(binary_name());
     std::fs::write(&src, tool_rs).map_err(|e| format!("Could not write tool.rs: {e}"))?;
+    // Keep peer-sync bundles small: unstripped debug binaries are multi-MB and
+    // make AES-GCM seal/open exceed socket timeouts in unoptimized rustc --test.
     let status = Command::new(rustc_command())
         .arg("--edition")
         .arg("2021")
+        .arg("-C")
+        .arg("opt-level=2")
+        .arg("-C")
+        .arg("strip=symbols")
+        .arg("-C")
+        .arg("debuginfo=0")
         .arg("-D")
         .arg("warnings")
         .arg("-o")
@@ -402,7 +410,7 @@ fn compile_tool_rs(data_root: &Path, tool_id: &str, tool_rs: &str) -> Result<(Pa
         .map_err(|e| format!("rustc failed to start: {e}"))?;
     if !status.success() {
         remove_scratch(&scratch);
-        return Err("rustc --edition 2021 -D warnings failed for device tool".into());
+        return Err("rustc --edition 2021 -C opt-level=2 -C strip=symbols -C debuginfo=0 -D warnings failed for device tool".into());
     }
     if !bin.is_file() {
         remove_scratch(&scratch);

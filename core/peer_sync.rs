@@ -13,13 +13,13 @@
 //!   with normal certificate verification (no trust-all).
 //! - Plain `http://` with a bearer token is allowed only to loopback
 //!   (`127.0.0.0/8`). Remote / private / Tailscale peers require `https://`.
-//! - Serving: plain HTTP may bind only on loopback. Non-loopback binds require
-//!   TLS material via `RLLM_PEER_SYNC_TLS_CERT` / `RLLM_PEER_SYNC_TLS_KEY`
-//!   (PEM paths, e.g. from `tailscale cert`). When those are unset, use
-//!   Tailscale HTTPS termination (`tailscale serve`) proxying to a loopback
-//!   plain listener so the bearer never crosses a non-loopback hop in cleartext.
-//!   In-process TLS server termination from PEM is not implemented in this
-//!   module; status reports describe the exposure model honestly.
+//! - Serving: plain HTTP may bind only on loopback. When
+//!   `RLLM_PEER_SYNC_TLS_CERT` and `RLLM_PEER_SYNC_TLS_KEY` are both set to a
+//!   usable PEM certificate chain and EC P-256 private key, `listen()` terminates
+//!   TLS 1.2 in-process (loopback or private/Tailscale) and reports transport
+//!   `sealed-https`. When those env vars are unset, plain HTTP stays loopback-only
+//!   (use Tailscale HTTPS termination to that loopback port for remote exposure).
+//!   Setting only one env var, or unreadable/invalid PEM, is a hard error.
 //!
 //! Hard boundary: sealed-slot ciphertext, `slot-seal.key`, peer sync tokens,
 //! provider API keys, and raw unredacted captures are never read, exported, or
@@ -719,13 +719,16 @@ fn install_synced_device_tool(data_root: &Path, entry: &Json) -> Result<()> {
         ("target_triple", s(&install_triple)),
         ("data_root", s(&data_root.to_string_lossy())),
     ]);
-    if prefer_prebuilt {
-        // device_tools prebuilt path verifies sha256 against binary bytes.
-        put(&mut args, "sha256", s(&binary_sha));
-        put(&mut args, "prebuilt_b64", s(&binary_b64));
-    } else if !tool_rs.is_empty() {
+    if !tool_rs.is_empty() {
+        // sha256 always attests tool_rs when source is present. When a verified
+        // prebuilt is also present (foreign target or rustc unavailable), pass
+        // it through so device_tools::install_for_root SHA-256-checks the bytes.
         put(&mut args, "sha256", s(&sha));
         put(&mut args, "tool_rs", s(&tool_rs));
+        if verified_prebuilt {
+            put(&mut args, "prebuilt_b64", s(&binary_b64));
+            put(&mut args, "binary_sha256", s(&binary_sha));
+        }
     } else if verified_prebuilt {
         put(&mut args, "sha256", s(&binary_sha));
         put(&mut args, "prebuilt_b64", s(&binary_b64));
@@ -733,14 +736,6 @@ fn install_synced_device_tool(data_root: &Path, entry: &Json) -> Result<()> {
         return Err(format!("device tool {tool_id} sync entry has no source or binary"));
     }
     crate::device_tools::install_for_root(data_root, &args).map(|_| ())?;
-    // Preserve tool.rs on the receiver when we installed via prebuilt.
-    if prefer_prebuilt && !tool_rs.is_empty() {
-        let path = device_tools_root(data_root).join(&tool_id).join("tool.rs");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, tool_rs.as_bytes());
-    }
     Ok(())
 }
 
@@ -1269,10 +1264,19 @@ fn handle_client(mut stream: TcpStream, dir: &Path, plain_non_loopback: bool) {
     handle_client_io(&mut stream, dir, plain_non_loopback);
 }
 
-fn tls_env_paths() -> Option<(PathBuf, PathBuf)> {
-    let cert = std::env::var(TLS_CERT_ENV).ok().filter(|v| !v.is_empty())?;
-    let key = std::env::var(TLS_KEY_ENV).ok().filter(|v| !v.is_empty())?;
-    Some((PathBuf::from(cert), PathBuf::from(key)))
+fn tls_env_paths() -> Result<Option<(PathBuf, PathBuf)>> {
+    let cert = std::env::var(TLS_CERT_ENV).ok().filter(|v| !v.is_empty());
+    let key = std::env::var(TLS_KEY_ENV).ok().filter(|v| !v.is_empty());
+    match (cert, key) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(format!(
+            "Peer sync {TLS_CERT_ENV} is set but {TLS_KEY_ENV} is missing"
+        )),
+        (None, Some(_)) => Err(format!(
+            "Peer sync {TLS_KEY_ENV} is set but {TLS_CERT_ENV} is missing"
+        )),
+        (Some(cert), Some(key)) => Ok(Some((PathBuf::from(cert), PathBuf::from(key)))),
+    }
 }
 
 pub struct Listener {
@@ -1308,29 +1312,35 @@ impl Drop for Listener {
 pub fn listen(dir: &Path, address: &str, port: u16) -> Result<Listener> {
     let ip = acceptable_address(address)?;
     let _ = require_token(dir)?;
-    let tls_paths = tls_env_paths();
-    // G6: refuse cleartext bearer serving on non-loopback. In-process PEM TLS
-    // termination is not implemented here; require loopback (and optionally
-    // Tailscale HTTPS termination in front) or configured cert env vars that
-    // we still cannot terminate without a TLS server — report clearly.
-    if !ip.is_loopback() {
-        if tls_paths.is_some() {
+    let tls_paths = tls_env_paths()?;
+    let tls_identity = if let Some((cert, key)) = &tls_paths {
+        if !cert.is_file() {
             return Err(format!(
-                "Peer sync HTTPS serving needs in-process TLS termination which is not available; bind loopback and terminate TLS externally (for example tailscale serve), or unset {TLS_CERT_ENV}/{TLS_KEY_ENV}"
+                "Peer sync TLS certificate from {TLS_CERT_ENV} was not readable"
             ));
         }
+        if !key.is_file() {
+            return Err(format!(
+                "Peer sync TLS private key from {TLS_KEY_ENV} was not readable"
+            ));
+        }
+        Some(
+            crate::tls_client::load_server_identity_files(cert, key).map_err(|error| {
+                format!(
+                    "Peer sync TLS material from {TLS_CERT_ENV}/{TLS_KEY_ENV} is invalid: {error}"
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    // G6: refuse cleartext bearer serving on non-loopback. With valid PEM TLS
+    // material, terminate TLS 1.2 in-process on loopback or private/Tailscale.
+    if !ip.is_loopback() && tls_identity.is_none() {
         return Err(
-            "Peer sync refuses plain HTTP on a non-loopback address (bearer must not cross the network in cleartext). Bind 127.0.0.1 and expose via HTTPS termination (e.g. tailscale serve), or set RLLM_PEER_SYNC_TLS_CERT and RLLM_PEER_SYNC_TLS_KEY once in-process TLS serving is available"
+            "Peer sync refuses plain HTTP on a non-loopback address (bearer must not cross the network in cleartext). Bind 127.0.0.1 and expose via HTTPS termination (e.g. tailscale serve), or set RLLM_PEER_SYNC_TLS_CERT and RLLM_PEER_SYNC_TLS_KEY for in-process TLS"
                 .into(),
         );
-    }
-    if let Some((cert, key)) = &tls_paths {
-        if !cert.is_file() || !key.is_file() {
-            return Err(format!(
-                "Peer sync TLS files from {TLS_CERT_ENV}/{TLS_KEY_ENV} were not readable"
-            ));
-        }
-        // Certs present but we only serve plain on loopback; document exposure.
     }
     let listener = TcpListener::bind(SocketAddr::from((ip, port))).map_err(|_| "Peer sync could not listen on that address")?;
     listener.set_nonblocking(true).map_err(|_| "Peer sync could not listen on that address")?;
@@ -1339,7 +1349,7 @@ pub fn listen(dir: &Path, address: &str, port: u16) -> Result<Listener> {
     let dir = dir.to_path_buf();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
-    let plain_non_loopback = false; // loopback-only bind above
+    let identity = tls_identity.clone();
     let thread = std::thread::Builder::new()
         .name("rllm-peer-sync".into())
         .spawn(move || {
@@ -1347,7 +1357,17 @@ pub fn listen(dir: &Path, address: &str, port: u16) -> Result<Listener> {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        handle_client(stream, &dir, plain_non_loopback);
+                        if let Some(ref identity) = identity {
+                            match crate::tls_client::accept_server(stream, identity) {
+                                Ok(mut conn) => {
+                                    conn.set_read_timeout(Some(Duration::from_secs(30)));
+                                    handle_client_io(&mut conn, &dir, false);
+                                }
+                                Err(_) => {}
+                            }
+                        } else {
+                            handle_client(stream, &dir, false);
+                        }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(25));
@@ -1362,10 +1382,10 @@ pub fn listen(dir: &Path, address: &str, port: u16) -> Result<Listener> {
             }
         })
         .map_err(|_| "Peer sync could not start")?;
-    let (transport, exposure) = if tls_paths.is_some() {
+    let (transport, exposure) = if tls_identity.is_some() {
         (
-            "sealed-http-loopback-with-tls-files-noted".into(),
-            "Plain HTTP on loopback; TLS PEM paths were set but in-process TLS termination is not implemented — terminate HTTPS externally (e.g. tailscale serve) to this loopback port".into(),
+            "sealed-https".into(),
+            "In-process TLS 1.2 (sealed-https) using RLLM_PEER_SYNC_TLS_CERT / RLLM_PEER_SYNC_TLS_KEY".into(),
         )
     } else {
         (
@@ -1467,8 +1487,22 @@ fn exchange_tls(ip: Ipv4Addr, port: u16, host: &str, token: Option<&str>) -> Res
         .map_err(|_| "Peer sync could not connect")?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|_| "Peer sync could not connect")?;
     stream.set_write_timeout(Some(Duration::from_secs(30))).map_err(|_| "Peer sync could not connect")?;
-    let mut tls = crate::tls_client::Client::open(stream, host)
-        .map_err(|error| format!("Peer sync TLS handshake failed: {error}"))?;
+    // When the peer-sync TLS cert env is set, trust that PEM as the anchor so
+    // self-issued / private-LAN listen()+pull round-trips work. Otherwise use
+    // the system trust store (public HTTPS / Tailscale certs).
+    let mut tls = if let Ok(path) = std::env::var(TLS_CERT_ENV) {
+        if path.is_empty() {
+            crate::tls_client::Client::open(stream, host)
+        } else {
+            let pem = std::fs::read(&path).map_err(|_| {
+                format!("Peer sync TLS certificate from {TLS_CERT_ENV} was not readable")
+            })?;
+            crate::tls_client::Client::open_with_anchor(stream, host, &pem)
+        }
+    } else {
+        crate::tls_client::Client::open(stream, host)
+    }
+    .map_err(|error| format!("Peer sync TLS handshake failed: {error}"))?;
     let request = build_get_request(host, port, token);
     tls.write_all(request.as_bytes())
         .and_then(|_| tls.flush())
@@ -1825,7 +1859,7 @@ pub fn tool_schema(name: &str) -> Option<Json> {
             ("token", string_prop("Base64 of the 32-byte shared token. Required for action set. Never echoed back.")),
         ], &["action"]),
         "peer_sync_serve" => schema(vec![
-            ("address", string_prop("Loopback IPv4 to bind for plain HTTP. Non-loopback plain HTTP is refused (bearer must not cross the network in cleartext). For remote exposure use https:// pull URLs or Tailscale HTTPS termination to this loopback port. Optional TLS PEM paths: RLLM_PEER_SYNC_TLS_CERT and RLLM_PEER_SYNC_TLS_KEY.")),
+            ("address", string_prop("IPv4 to bind. Plain HTTP is loopback-only. Set both RLLM_PEER_SYNC_TLS_CERT and RLLM_PEER_SYNC_TLS_KEY (PEM EC P-256) for in-process TLS 1.2 on loopback or private/Tailscale addresses (transport sealed-https). When unset, use Tailscale HTTPS termination to a loopback plain listener.")),
             ("port", obj(vec![("type", s("integer")), ("description", s("TCP port. Omit for 38472. 0 chooses a free port."))])),
         ], &["address"]),
         "peer_sync_export" => schema(vec![
@@ -1844,6 +1878,63 @@ pub fn tool_schema(name: &str) -> Option<Json> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serialize TLS env mutations across peer_sync listen tests so plain-HTTP
+    /// listeners are not accidentally upgraded mid-test by a sibling HTTPS case.
+    static TLS_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TlsEnvGuard {
+        prev_cert: Option<String>,
+        prev_key: Option<String>,
+    }
+
+    impl TlsEnvGuard {
+        fn clear() -> Self {
+            let prev_cert = std::env::var(TLS_CERT_ENV).ok();
+            let prev_key = std::env::var(TLS_KEY_ENV).ok();
+            // SAFETY: tests serialize TLS env mutation through TLS_ENV_LOCK.
+            unsafe {
+                std::env::remove_var(TLS_CERT_ENV);
+                std::env::remove_var(TLS_KEY_ENV);
+            }
+            Self { prev_cert, prev_key }
+        }
+
+        fn set(cert: &Path, key: &Path) -> Self {
+            let prev_cert = std::env::var(TLS_CERT_ENV).ok();
+            let prev_key = std::env::var(TLS_KEY_ENV).ok();
+            unsafe {
+                std::env::set_var(TLS_CERT_ENV, cert);
+                std::env::set_var(TLS_KEY_ENV, key);
+            }
+            Self { prev_cert, prev_key }
+        }
+
+        fn set_partial_cert_only(cert: &Path) -> Self {
+            let prev_cert = std::env::var(TLS_CERT_ENV).ok();
+            let prev_key = std::env::var(TLS_KEY_ENV).ok();
+            unsafe {
+                std::env::set_var(TLS_CERT_ENV, cert);
+                std::env::remove_var(TLS_KEY_ENV);
+            }
+            Self { prev_cert, prev_key }
+        }
+    }
+
+    impl Drop for TlsEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev_cert {
+                    Some(value) => std::env::set_var(TLS_CERT_ENV, value),
+                    None => std::env::remove_var(TLS_CERT_ENV),
+                }
+                match &self.prev_key {
+                    Some(value) => std::env::set_var(TLS_KEY_ENV, value),
+                    None => std::env::remove_var(TLS_KEY_ENV),
+                }
+            }
+        }
+    }
 
     fn scratch(label: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -2167,6 +2258,8 @@ mod tests {
 
     #[test]
     fn loopback_two_peers_roundtrip_and_bad_tokens_change_nothing() {
+        let _lock = TLS_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = TlsEnvGuard::clear();
         let token = [7u8; 32];
         let token_b64 = super::super::network::b64(&token);
         let wrong = super::super::network::b64(&[8u8; 32]);
@@ -2389,6 +2482,8 @@ fn main() {{
 
     #[test]
     fn peer_sync_transfers_blueprint_and_never_exports_sealed_slots() {
+        let _lock = TLS_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = TlsEnvGuard::clear();
         let (real_root, before_names) = real_data_root_markers();
         let guard = ScratchGuard::new("g7");
         let peer_a = guard.path().join("peer_a");
@@ -2773,6 +2868,8 @@ fn main() {{
 
     #[test]
     fn listen_refuses_non_loopback_plain_http() {
+        let _lock = TLS_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = TlsEnvGuard::clear();
         let dir = scratch("serve-g6");
         write_token(&dir, &[1u8; 32]).unwrap();
         let err = match listen(&dir, "192.168.1.20", 0) {
@@ -2787,7 +2884,200 @@ fn main() {{
         );
         let ok = listen(&dir, "127.0.0.1", 0).expect("loopback plain");
         assert_eq!(ok.address, "127.0.0.1");
+        assert_eq!(ok.transport, "sealed-http");
         drop(ok);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_p256_server_pem(dir: &Path) -> (PathBuf, PathBuf) {
+        let cert = dir.join("peer_sync.crt");
+        let key = dir.join("peer_sync.key");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-keyout",
+            ])
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .args([
+                "-days",
+                "2",
+                "-nodes",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+            ])
+            .status()
+            .expect("openssl must be available for TLS listen tests");
+        assert!(status.success(), "openssl failed to mint P-256 PEM pair");
+        assert!(cert.is_file() && key.is_file());
+        (cert, key)
+    }
+
+    #[test]
+    fn listen_https_round_trip_with_pem_env() {
+        let _lock = TLS_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = ScratchGuard::new("https-pem");
+        let peer_a = guard.path().join("peer_a");
+        let peer_b = guard.path().join("peer_b");
+        let learned_a = peer_a.join("learned");
+        let learned_b = peer_b.join("learned");
+        std::fs::create_dir_all(&learned_a).unwrap();
+        std::fs::create_dir_all(&learned_b).unwrap();
+        std::fs::write(
+            learned_a.join("playbooks.json"),
+            br#"{"playbooks":[{"name":"https_pem","description":"tls"}]}"#,
+        )
+        .unwrap();
+        let token = [0x77u8; 32];
+        let token_b64 = super::super::network::b64(&token);
+        write_token(&learned_a, &token).unwrap();
+        write_token(&learned_b, &token).unwrap();
+
+        let (cert, key) = write_p256_server_pem(guard.path());
+        let _env = TlsEnvGuard::set(&cert, &key);
+
+        let listener = listen(&learned_a, "127.0.0.1", 0).expect("https listen");
+        assert_eq!(listener.transport, "sealed-https");
+        assert!(listener.exposure.contains("TLS"));
+        let port = listener.port();
+        let url = format!("https://127.0.0.1:{port}{PATH}");
+        std::thread::sleep(Duration::from_millis(40));
+        let report = pull_url(&learned_b, &url, &token_b64).expect("https pull via listen()");
+        assert!(report.changed);
+        assert!(learned_b.join("playbooks.json").is_file());
+        drop(listener);
+    }
+
+    #[test]
+    fn listen_tls_env_partial_or_invalid_is_hard_error() {
+        let _lock = TLS_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = ScratchGuard::new("tls-env-err");
+        let dir = guard.path().join("learned");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_token(&dir, &[2u8; 32]).unwrap();
+        let (cert, _key) = write_p256_server_pem(guard.path());
+
+        {
+            let _env = TlsEnvGuard::set_partial_cert_only(&cert);
+            let err = match listen(&dir, "127.0.0.1", 0) {
+                Ok(_) => panic!("partial env must fail"),
+                Err(error) => error,
+            };
+            assert!(
+                err.contains(TLS_KEY_ENV) || err.to_ascii_lowercase().contains("missing"),
+                "{err}"
+            );
+        }
+
+        let bogus_key = guard.path().join("bogus.key");
+        std::fs::write(&bogus_key, b"not-a-key").unwrap();
+        {
+            let _env = TlsEnvGuard::set(&cert, &bogus_key);
+            let err = match listen(&dir, "127.0.0.1", 0) {
+                Ok(_) => panic!("invalid key must fail"),
+                Err(error) => error,
+            };
+            assert!(
+                err.to_ascii_lowercase().contains("invalid")
+                    || err.to_ascii_lowercase().contains("tls")
+                    || err.to_ascii_lowercase().contains("pem"),
+                "{err}"
+            );
+        }
+
+        // Confirm the env vars are not silently ignored: valid pair enables sealed-https.
+        let (cert_ok, key_ok) = write_p256_server_pem(guard.path());
+        let _env = TlsEnvGuard::set(&cert_ok, &key_ok);
+        let ok = listen(&dir, "127.0.0.1", 0).expect("valid PEM listen");
+        assert_eq!(ok.transport, "sealed-https");
+        drop(ok);
+    }
+
+    fn minimal_elf64_em(e_machine: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        let em = e_machine.to_le_bytes();
+        bytes[18] = em[0];
+        bytes[19] = em[1];
+        bytes
+    }
+
+    #[test]
+    fn install_synced_passes_and_enforces_binary_sha256() {
+        let host = host_triple();
+        assert!(
+            host != "aarch64-linux-android",
+            "test assumes host is not aarch64-linux-android"
+        );
+        let guard = ScratchGuard::new("bin-sha-pass");
+        let root = guard.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let tool_rs = g7_sample_tool_rs("g7_bin_sha_slot", "g7-bin-sha-rev");
+        let sha_rs = crate::self_build::sha256(tool_rs.as_bytes());
+        let foreign = "aarch64-linux-android";
+        let prebuilt = minimal_elf64_em(183);
+        let sha_bin = crate::self_build::sha256(&prebuilt);
+        let prebuilt_b64 = crate::network::b64(&prebuilt);
+
+        let mismatched = install_synced_device_tool(
+            &root,
+            &obj(vec![
+                ("tool_id", s("sync_bin_bad")),
+                ("blueprint", s(r#"{"id":"demo-blueprint"}"#)),
+                ("usage_recipe", s("# usage")),
+                ("tool_rs", s(&tool_rs)),
+                ("sha256", s(&sha_rs)),
+                ("target_triple", s(foreign)),
+                ("binary_b64", s(&prebuilt_b64)),
+                ("binary_sha256", s(&sha_rs)),
+                ("binary_target_triple", s(foreign)),
+            ]),
+        );
+        assert!(mismatched.is_err(), "mismatched binary_sha256 must refuse");
+        let err = mismatched.unwrap_err();
+        assert!(
+            err.contains("binary_sha256") || err.contains("sha256"),
+            "{err}"
+        );
+
+        install_synced_device_tool(
+            &root,
+            &obj(vec![
+                ("tool_id", s("sync_bin_ok")),
+                ("blueprint", s(r#"{"id":"demo-blueprint"}"#)),
+                ("usage_recipe", s("# usage")),
+                ("tool_rs", s(&tool_rs)),
+                ("sha256", s(&sha_rs)),
+                ("target_triple", s(foreign)),
+                ("binary_b64", s(&prebuilt_b64)),
+                ("binary_sha256", s(&sha_bin)),
+                ("binary_target_triple", s(foreign)),
+            ]),
+        )
+        .expect("matching tool_rs + binary_sha256 must install via install_for_root");
+        let manifest = parse(
+            &std::fs::read_to_string(
+                root.join("device-tools")
+                    .join("sync_bin_ok")
+                    .join("lkg")
+                    .join("manifest.json"),
+            )
+            .expect("manifest"),
+        )
+        .expect("manifest json");
+        assert_eq!(text(&manifest, "sha256"), sha_rs);
+        assert_eq!(text(&manifest, "binary_sha256"), sha_bin);
+        assert!(root.join("device-tools").join("sync_bin_ok").join("tool.rs").is_file());
     }
 }
