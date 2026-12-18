@@ -59,6 +59,7 @@ mod tuya_local;
 mod learned_tools;
 mod device_tools;
 mod rea_workshop_bridge;
+mod runtime_loop;
 mod peer_sync;
 mod artex;
 mod dotnet_evidence;

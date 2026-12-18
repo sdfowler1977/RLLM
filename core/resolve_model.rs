@@ -1,8 +1,10 @@
 //! Coverage ledger for one resolve tool.
 //!
 //! A probe key is recorded once. A later call for the same key returns the
-//! recorded result and does not probe again. The loop stops on a verdict or
-//! when the step or token budget is spent. It does not stop on a miss.
+//! recorded result and does not probe again. The loop stops on a verdict or,
+//! when the caller set an explicit hard ceiling, when that step or token
+//! budget is spent. Default steps/tokens are observability telemetry only and
+//! never silently terminate the loop. It does not stop on a miss.
 
 pub const DEFAULT_STEPS: u32 = 8;
 pub const DEFAULT_TOKENS: u32 = 4096;
@@ -32,6 +34,8 @@ pub struct Ledger {
     pub tokens_budget: u32,
     pub steps_used: u32,
     pub tokens_used: u32,
+    /// True only when the caller explicitly passed steps and/or tokens as a hard ceiling.
+    pub budget_hard: bool,
     pub attempts: Vec<Attempt>,
 }
 
@@ -46,6 +50,7 @@ impl Ledger {
             tokens_budget: DEFAULT_TOKENS,
             steps_used: 0,
             tokens_used: 0,
+            budget_hard: false,
             attempts: Vec::new(),
         }
     }
@@ -142,10 +147,14 @@ pub fn cost(value: &str) -> u32 {
 }
 
 pub fn room_for(ledger: &Ledger, pending: u32) -> bool {
-    !ledger.terminal()
-        && ledger.steps_used < ledger.steps_budget
+    if ledger.terminal() || ledger.attempts.len() >= MAX_ATTEMPTS {
+        return false;
+    }
+    if !ledger.budget_hard {
+        return true;
+    }
+    ledger.steps_used < ledger.steps_budget
         && ledger.tokens_used.saturating_add(pending) <= ledger.tokens_budget
-        && ledger.attempts.len() < MAX_ATTEMPTS
 }
 
 fn exhaust(ledger: &mut Ledger) {
@@ -164,21 +173,28 @@ fn exhaust(ledger: &mut Ledger) {
 pub fn note_method(ledger: &mut Ledger, attempt: Attempt) -> bool {
     let spent = cost(&attempt.value);
     if !room_for(ledger, spent) {
-        exhaust(ledger);
+        if ledger.budget_hard || ledger.attempts.len() >= MAX_ATTEMPTS {
+            exhaust(ledger);
+        }
         return false;
     }
     let mut row = attempt;
     row.tokens = spent;
     ledger.tokens_used = ledger.tokens_used.saturating_add(spent);
     ledger.attempts.push(row);
-    if ledger.tokens_used >= ledger.tokens_budget || ledger.attempts.len() >= MAX_ATTEMPTS {
+    if ledger.attempts.len() >= MAX_ATTEMPTS {
+        exhaust(ledger);
+        return false;
+    }
+    if ledger.budget_hard && ledger.tokens_used >= ledger.tokens_budget {
         exhaust(ledger);
         return false;
     }
     true
 }
 
-/// Count one finished or resumed find. A miss does not close the loop. A spent step budget does.
+/// Count one finished or resumed find. A miss does not close the loop. A spent
+/// hard step ceiling does.
 pub fn finish_find(ledger: &mut Ledger, summary: Option<Attempt>) {
     if let Some(mut summary) = summary {
         summary.method = "summary".into();
@@ -186,12 +202,16 @@ pub fn finish_find(ledger: &mut Ledger, summary: Option<Attempt>) {
         ledger.attempts.push(summary);
     }
     ledger.steps_used = ledger.steps_used.saturating_add(1);
-    if ledger.steps_used >= ledger.steps_budget || ledger.attempts.len() >= MAX_ATTEMPTS {
+    if ledger.attempts.len() >= MAX_ATTEMPTS {
+        exhaust(ledger);
+        return;
+    }
+    if ledger.budget_hard && ledger.steps_used >= ledger.steps_budget {
         exhaust(ledger);
     }
 }
 
-pub fn open(ledger: &mut Ledger, goal: &str, steps: u32, tokens: u32) {
+pub fn open(ledger: &mut Ledger, goal: &str, steps: u32, tokens: u32, budget_hard: bool) {
     ledger.goal = goal.trim().to_string();
     ledger.verified = false;
     ledger.verdict.clear();
@@ -200,6 +220,7 @@ pub fn open(ledger: &mut Ledger, goal: &str, steps: u32, tokens: u32) {
     ledger.tokens_budget = tokens;
     ledger.steps_used = 0;
     ledger.tokens_used = 0;
+    ledger.budget_hard = budget_hard;
 }
 
 pub fn decide(ledger: &mut Ledger, reason: &str, evidence: &str) {
@@ -227,7 +248,7 @@ mod tests {
     #[test]
     fn a_miss_continues_and_the_budget_is_the_stop() {
         let mut ledger = Ledger::fresh();
-        open(&mut ledger, "Find the light", 2, 1000);
+        open(&mut ledger, "Find the light", 2, 1000, true);
         assert!(room_for(&ledger, METHOD_COST));
         assert!(note_method(&mut ledger, miss("host|missing-a")));
         finish_find(&mut ledger, None);
@@ -245,7 +266,7 @@ mod tests {
     #[test]
     fn the_same_method_is_not_a_new_probe() {
         let mut ledger = Ledger::fresh();
-        open(&mut ledger, "Find the light", 8, 1000);
+        open(&mut ledger, "Find the light", 8, 1000, true);
         ledger.attempts.push(Attempt {
             key: "host|lamp".into(),
             kind: "host".into(),

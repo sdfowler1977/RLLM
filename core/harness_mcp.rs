@@ -198,6 +198,28 @@ fn tool_definitions() -> Vec<Json> {
             ("data_root", obj(vec![("type", s("string")), ("description", s("Optional RLLM data root override"))])),
         ],
     ));
+    tools.push(tool(
+        crate::runtime_loop::TOOL,
+        "Plane B center runtime loop: run goals with REA escalation, live measurement, playbook consolidation, and hash-chained ledger.",
+        &[("action", "run_goal, status, resume, record_outcome, or ledger")],
+        vec![
+            ("goal", obj(vec![("type", s("string")), ("description", s("Goal text for run_goal"))])),
+            ("device_class", obj(vec![("type", s("string")), ("description", s("Device class required by the goal"))])),
+            ("protocol_hint", obj(vec![("type", s("string")), ("description", s("Protocol hint for tool/blueprint lookup"))])),
+            ("host", obj(vec![("type", s("string")), ("description", s("Live device host"))])),
+            ("port", obj(vec![("type", s("string")), ("description", s("Live device port"))])),
+            ("command", obj(vec![("type", s("string")), ("description", s("Control command such as set_power"))])),
+            ("command_value", obj(vec![("type", s("string")), ("description", s("Control command value such as on"))])),
+            ("workshop_host", obj(vec![("type", s("string")), ("description", s("Optional REA workshop loopback host"))])),
+            ("workshop_port", obj(vec![("type", s("string")), ("description", s("Optional REA workshop loopback port"))])),
+            ("user_ceiling", obj(vec![("type", s("integer")), ("description", s("Optional explicit round ceiling; omit for no fixed cap"))])),
+            ("goal_id", obj(vec![("type", s("string")), ("description", s("Persisted goal id for status/resume/record_outcome"))])),
+            ("instructions", obj(vec![("type", s("string")), ("description", s("Candidate playbook instructions for record_outcome"))])),
+            ("pass_rate", obj(vec![("type", s("number")), ("description", s("Measured pass rate for record_outcome"))])),
+            ("cosmetic", obj(vec![("type", s("boolean")), ("description", s("Force a zero-churn cosmetic revision check"))])),
+            ("data_root", obj(vec![("type", s("string")), ("description", s("Optional RLLM data root override"))])),
+        ],
+    ));
     tools
 }
 
@@ -288,6 +310,18 @@ fn call(state: &mut Json, vault: &Vault, root: &str, params: &Json, report: &mut
     }
     if name == crate::rea_workshop_bridge::TOOL {
         return Ok(match crate::rea_workshop_bridge::execute(state, args, false) {
+            Ok(result) => obj(vec![
+                ("content", Arr(vec![text_content(&result)])),
+                ("isError", Bool(false)),
+            ]),
+            Err(error) => obj(vec![
+                ("content", Arr(vec![text_content(&error)])),
+                ("isError", Bool(true)),
+            ]),
+        });
+    }
+    if name == crate::runtime_loop::TOOL {
+        return Ok(match crate::runtime_loop::execute(state, args, false) {
             Ok(result) => obj(vec![
                 ("content", Arr(vec![text_content(&result)])),
                 ("isError", Bool(false)),

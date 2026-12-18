@@ -2,7 +2,8 @@
 //!
 //! Every method it tries is written into the exploration record. A repeated
 //! probe returns that record and does not run again. A miss keeps the loop
-//! open. The loop stops on a verdict or a spent step or token budget.
+//! open. The loop stops on a verdict or an explicitly set hard step/token
+//! ceiling. Default steps/tokens are observability telemetry only.
 
 use super::*;
 use std::net::ToSocketAddrs;
@@ -11,7 +12,7 @@ use std::net::ToSocketAddrs;
 mod model;
 
 pub(super) const TOOL: &str = "resolve";
-pub(super) const REFERENCE: &str = "resolve(action,kind,name,...) is the one discovery tool. action find takes kind host, port, path, endpoint, or credential_ref, and name. It tries local mDNS, ARP, the hosts file, a bounded confirm of a recorded loopback port, known paths, and the sealed-slot store, and it keeps going after a miss. A repeated probe returns the recorded result. credential_ref returns the slot name and whether it is set, never the secret or the sealed bytes. action open takes goal, steps, and tokens. action verdict takes reason goal_met or impossible and evidence. impossible needs evidence and cannot ask the user. action status reads the ledger. The loop stops only on a verdict or a spent step or token budget. The call does not ask for a host, port, path, or login.";
+pub(super) const REFERENCE: &str = "resolve(action,kind,name,...) is the one discovery tool. action find takes kind host, port, path, endpoint, or credential_ref, and name. It tries local mDNS, ARP, the hosts file, a bounded confirm of a recorded loopback port, known paths, and the sealed-slot store, and it keeps going after a miss. A repeated probe returns the recorded result. credential_ref returns the slot name and whether it is set, never the secret or the sealed bytes. action open takes goal and optional steps/tokens. When steps or tokens are supplied they are a hard ceiling; when omitted they are observability telemetry only and never silently terminate the loop. action verdict takes reason goal_met or impossible and evidence. impossible needs evidence and cannot ask the user. action status reads the ledger. The loop stops only on a verdict or an explicit hard ceiling. The call does not ask for a host, port, path, or login.";
 
 const LEDGER: &str = "exploration_ledger";
 
@@ -63,9 +64,13 @@ pub(super) fn validate(args: &Json) -> Result<()> {
             if tool_format::user_punt_reply(&goal) {
                 return Err("Goal must be actionable without asking the user for a host, port, path, or login".into());
             }
-            let steps = budget_field(args, "steps", model::DEFAULT_STEPS, model::MAX_STEPS)?;
-            let tokens = budget_field(args, "tokens", model::DEFAULT_TOKENS, model::MAX_TOKENS)?;
-            model::accept_budget(steps, tokens)?;
+            let steps_set = get(args, "steps") != &Null;
+            let tokens_set = get(args, "tokens") != &Null;
+            if steps_set || tokens_set {
+                let steps = budget_field(args, "steps", model::DEFAULT_STEPS, model::MAX_STEPS)?;
+                let tokens = budget_field(args, "tokens", model::DEFAULT_TOKENS, model::MAX_TOKENS)?;
+                model::accept_budget(steps, tokens)?;
+            }
         }
         "verdict" => {
             let reason = text(args, "reason");
@@ -463,6 +468,7 @@ fn ledger_from(value: &Json) -> model::Ledger {
     ledger.tokens_budget = u32_field(value, "tokens_budget", model::DEFAULT_TOKENS).clamp(1, model::MAX_TOKENS);
     ledger.steps_used = u32_field(value, "steps_used", 0);
     ledger.tokens_used = u32_field(value, "tokens_used", 0);
+    ledger.budget_hard = boolean(value, "budget_hard");
     ledger.attempts = array(value, "attempts")
         .iter()
         .filter_map(|row| {
@@ -509,6 +515,7 @@ fn ledger_json(ledger: &model::Ledger) -> Json {
         ("tokens_budget", Num(ledger.tokens_budget.to_string())),
         ("steps_used", Num(ledger.steps_used.to_string())),
         ("tokens_used", Num(ledger.tokens_used.to_string())),
+        ("budget_hard", Bool(ledger.budget_hard)),
         ("attempts", Arr(ledger.attempts.iter().map(attempt_json).collect())),
     ])
 }
@@ -724,9 +731,12 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
             ])
         }
         "open" => {
+            let steps_set = get(args, "steps") != &Null;
+            let tokens_set = get(args, "tokens") != &Null;
+            let budget_hard = steps_set || tokens_set;
             let steps = budget_field(args, "steps", model::DEFAULT_STEPS, model::MAX_STEPS)?;
             let tokens = budget_field(args, "tokens", model::DEFAULT_TOKENS, model::MAX_TOKENS)?;
-            model::open(&mut ledger, &text(args, "goal"), steps, tokens);
+            model::open(&mut ledger, &text(args, "goal"), steps, tokens, budget_hard);
             persist(st, &ledger)?;
             obj(vec![
                 ("tool", s(TOOL)),
@@ -734,6 +744,7 @@ pub(super) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
                 ("goal", s(&ledger.goal)),
                 ("steps_budget", Num(ledger.steps_budget.to_string())),
                 ("tokens_budget", Num(ledger.tokens_budget.to_string())),
+                ("budget_hard", Bool(ledger.budget_hard)),
                 ("continue", Bool(true)),
                 ("ask_user", Bool(false)),
                 ("prompt", Bool(false)),
