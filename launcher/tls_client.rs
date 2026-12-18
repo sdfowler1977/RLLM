@@ -4793,6 +4793,472 @@ const SBOX: [u8; 256] = [
 
 const RCON: [u8; 11] = [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
+
+/// PEM-backed TLS 1.2 server identity (ECDSA P-256 leaf + matching private key).
+#[derive(Clone)]
+pub(crate) struct TlsServerIdentity {
+    /// DER certificates leaf-first (leaf required; intermediates optional).
+    pub cert_ders: Vec<Vec<u8>>,
+    /// P-256 private scalar (32 bytes, in range (0, n)).
+    pub private_key: [u8; 32],
+}
+
+/// Accepted TLS 1.2 application-data stream (AES-128-GCM, X25519 ECDHE).
+pub struct ServerConn {
+    stream: TcpStream,
+    read_keys: Traffic,
+    write_keys: Traffic,
+    incoming: Vec<u8>,
+    at: usize,
+    pub leaf: Vec<u8>,
+}
+
+impl ServerConn {
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) {
+        self.stream.set_read_timeout(timeout).ok();
+    }
+}
+
+impl Read for ServerConn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.at < self.incoming.len() {
+            let n = (self.incoming.len() - self.at).min(buf.len());
+            buf[..n].copy_from_slice(&self.incoming[self.at..self.at + n]);
+            self.at += n;
+            if self.at == self.incoming.len() {
+                self.incoming.clear();
+                self.at = 0;
+            }
+            return Ok(n);
+        }
+        let (kind, payload) = read_record(&mut self.stream, Some(&mut self.read_keys), None)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if kind == 21 {
+            return Ok(0);
+        }
+        if kind != 23 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "TLS record was not application data"));
+        }
+        if payload.is_empty() {
+            return self.read(buf);
+        }
+        self.incoming = payload;
+        self.at = 0;
+        self.read(buf)
+    }
+}
+
+impl Write for ServerConn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let end = buf.len().min(RECORD_LIMIT);
+        write_record(&mut self.stream, 23, &buf[..end], Some(&mut self.write_keys))
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        Ok(end)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn handshake_message_bytes(kind: u8, body: &[u8]) -> Result<Vec<u8>, String> {
+    let length = u32::try_from(body.len()).map_err(|_| "TLS handshake message is too large".to_string())?;
+    if length > 0x00ff_ffff {
+        return Err("TLS handshake message is too large".into());
+    }
+    let mut message = vec![kind, 0, 0, 0];
+    message[1] = (length >> 16) as u8;
+    message[2] = (length >> 8) as u8;
+    message[3] = length as u8;
+    message.extend_from_slice(body);
+    Ok(message)
+}
+
+fn one_handshake_record(payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.len() < 4 || payload[0] == 0 {
+        return Err("TLS handshake message is truncated".into());
+    }
+    let len = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]) as usize;
+    let total = 4usize.checked_add(len).ok_or("TLS handshake message is too large")?;
+    if total != payload.len() {
+        return Err("TLS handshake record did not hold one message".into());
+    }
+    Ok(payload.to_vec())
+}
+
+fn der_len_encode(len: usize) -> Result<Vec<u8>, String> {
+    if len < 128 {
+        Ok(vec![len as u8])
+    } else if len < 256 {
+        Ok(vec![0x81, len as u8])
+    } else if len < 65536 {
+        Ok(vec![0x82, (len >> 8) as u8, (len & 0xff) as u8])
+    } else {
+        Err("DER length is too large".into())
+    }
+}
+
+fn der_tlv_bytes(tag: u8, body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = vec![tag];
+    out.extend(der_len_encode(body.len())?);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+fn der_seq_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
+    der_tlv_bytes(0x30, body)
+}
+
+fn der_int_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut start = 0;
+    while start + 1 < bytes.len() && bytes[start] == 0 && bytes[start + 1] & 0x80 == 0 {
+        start += 1;
+    }
+    let raw: &[u8] = if bytes.is_empty() { &[0] } else { &bytes[start..] };
+    let mut body = Vec::new();
+    if raw[0] & 0x80 != 0 {
+        body.push(0);
+    }
+    body.extend_from_slice(raw);
+    der_tlv_bytes(0x02, &body)
+}
+
+fn ecdsa_sign_p256(private_key: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, String> {
+    let order = Nat::from_be(&P256_N);
+    let d = Nat::from_be(private_key);
+    if d.is_zero() || d.cmp(&order) != std::cmp::Ordering::Less {
+        return Err("TLS P-256 private key is not usable".into());
+    }
+    let e = Nat::from_be(&sha256(message)).divmod(&order).1;
+    for _ in 0..64 {
+        let raw = crate::state_crypto::random_bytes(32).map_err(|e| e)?;
+        let Ok(k_bytes) = p256_scalar(&raw) else { continue };
+        let k = Nat::from_be(&k_bytes);
+        let point = p256_mul(&k_bytes, &P256_G_POINT)?;
+        let r = point.x.divmod(&order).1;
+        if r.is_zero() {
+            continue;
+        }
+        let s = k
+            .mod_inv(&order)?
+            .mod_mul(&e.add(&r.mod_mul(&d, &order)), &order);
+        if s.is_zero() {
+            continue;
+        }
+        let body = [
+            der_int_bytes(&r.to_be(32))?,
+            der_int_bytes(&s.to_be(32))?,
+        ]
+        .concat();
+        return der_seq_bytes(&body);
+    }
+    Err("TLS could not form an ECDSA signature".into())
+}
+
+fn pem_bodies(raw: &[u8], label: &str) -> Result<Vec<Vec<u8>>, String> {
+    if raw.is_empty() || raw.len() > 256 * 1024 {
+        return Err(format!("TLS PEM {label} encoding is not usable"));
+    }
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let text = String::from_utf8_lossy(raw);
+    let mut out = Vec::new();
+    for part in text.split(&end) {
+        let Some(start) = part.find(&begin) else { continue };
+        let body = part[start + begin.len()..]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>();
+        if body.is_empty() {
+            continue;
+        }
+        out.push(b64_decode(&body)?);
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_ec_private_key_der(der: &[u8]) -> Result<[u8; 32], String> {
+    // SEC1 ECPrivateKey or PKCS#8 PrivateKeyInfo wrapping SEC1.
+    let mut top = Der::new(der);
+    let seq = top.sequence_bytes()?;
+    if top.remaining() != 0 {
+        return Err("TLS private key has trailing data".into());
+    }
+    let mut body = Der::new(seq);
+    let version = body.integer()?;
+    if version.is_empty() || version == [0] {
+        // PKCS#8 PrivateKeyInfo
+        let alg = body.sequence_bytes()?;
+        let mut alg_der = Der::new(alg);
+        let oid = alg_der.oid()?;
+        if oid != [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01] {
+            return Err("TLS private key is not an EC key".into());
+        }
+        if alg_der.remaining() > 0 {
+            let params = alg_der.oid()?;
+            if params != [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07] {
+                return Err("TLS private key curve is not P-256".into());
+            }
+        }
+        let octet = body.octet()?;
+        return parse_sec1_ec_private_key(octet);
+    }
+    if version == [1] {
+        return parse_sec1_ec_private_key_from_body(seq);
+    }
+    Err("TLS private key version is not supported".into())
+}
+
+fn parse_sec1_ec_private_key(der: &[u8]) -> Result<[u8; 32], String> {
+    let mut top = Der::new(der);
+    let seq = top.sequence_bytes()?;
+    if top.remaining() != 0 {
+        return Err("TLS EC private key has trailing data".into());
+    }
+    parse_sec1_ec_private_key_from_body(seq)
+}
+
+fn parse_sec1_ec_private_key_from_body(seq: &[u8]) -> Result<[u8; 32], String> {
+    let mut body = Der::new(seq);
+    let version = body.integer()?;
+    if version != [1] {
+        return Err("TLS EC private key version is not supported".into());
+    }
+    let octet = body.octet()?;
+    if octet.is_empty() || octet.len() > 32 {
+        return Err("TLS EC private key scalar is not usable".into());
+    }
+    let mut key = [0u8; 32];
+    key[32 - octet.len()..].copy_from_slice(octet);
+    while body.remaining() > 0 {
+        let (tag, data) = body.tagged()?;
+        if tag == 0xa0 {
+            let mut params = Der::new(data);
+            let oid = params.oid()?;
+            if oid != [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07] {
+                return Err("TLS private key curve is not P-256".into());
+            }
+            if params.remaining() != 0 {
+                return Err("TLS private key parameters are invalid".into());
+            }
+        } else if tag == 0xa1 {
+            // optional public key — ignored after match check at load time
+            let _ = data;
+        } else {
+            return Err("TLS EC private key has an unsupported field".into());
+        }
+    }
+    p256_scalar(&key)
+}
+
+fn parse_pem_certificates(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    if !raw.is_empty() && raw[0] == 0x30 {
+        return Ok(vec![raw.to_vec()]);
+    }
+    let certs = pem_bodies(raw, "CERTIFICATE")?;
+    if certs.is_empty() {
+        return Err("No PEM certificate was found".into());
+    }
+    Ok(certs)
+}
+
+fn parse_pem_private_key(raw: &[u8]) -> Result<[u8; 32], String> {
+    if !raw.is_empty() && raw[0] == 0x30 {
+        return parse_ec_private_key_der(raw);
+    }
+    for label in ["EC PRIVATE KEY", "PRIVATE KEY"] {
+        let bodies = pem_bodies(raw, label)?;
+        if let Some(der) = bodies.into_iter().next() {
+            return parse_ec_private_key_der(&der);
+        }
+    }
+    Err("No PEM EC private key was found".into())
+}
+
+/// Load a PEM certificate chain and PKCS#8 / SEC1 EC P-256 private key for TLS serving.
+pub(crate) fn load_server_identity_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsServerIdentity, String> {
+    crypto_self_check()?;
+    let cert_ders = parse_pem_certificates(cert_pem)?;
+    let private_key = parse_pem_private_key(key_pem)?;
+    let leaf = parse_certificate(&cert_ders[0])?;
+    let PublicKey::P256 { point } = &leaf.public else {
+        return Err("TLS server certificate must use an ECDSA P-256 public key".into());
+    };
+    let expect = p256_public(&private_key)?;
+    let got = p256_uncompressed(point);
+    if expect != got {
+        return Err("TLS private key does not match the certificate public key".into());
+    }
+    Ok(TlsServerIdentity {
+        cert_ders,
+        private_key,
+    })
+}
+
+pub(crate) fn load_server_identity_files(cert_path: &std::path::Path, key_path: &std::path::Path) -> Result<TlsServerIdentity, String> {
+    let cert_pem = std::fs::read(cert_path).map_err(|e| format!("TLS certificate could not be read: {e}"))?;
+    let key_pem = std::fs::read(key_path).map_err(|e| format!("TLS private key could not be read: {e}"))?;
+    load_server_identity_pem(&cert_pem, &key_pem)
+}
+
+/// Complete a TLS 1.2 server handshake (X25519 ECDHE + ECDSA P-256 + AES-128-GCM).
+pub(crate) fn accept_server(mut stream: TcpStream, identity: &TlsServerIdentity) -> Result<ServerConn, String> {
+    crypto_self_check()?;
+    if identity.cert_ders.is_empty() {
+        return Err("TLS server identity has no certificate".into());
+    }
+    stream.set_nodelay(true).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(8))).ok();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let (kind, payload) = read_record(&mut stream, None, Some(deadline))?;
+    if kind != 22 {
+        return Err("TLS client hello was not received".into());
+    }
+    let client_hello = one_handshake_record(&payload)?;
+    if client_hello[0] != 1 {
+        return Err("TLS client hello was not received".into());
+    }
+    let body = message_body(&client_hello)?;
+    if body.len() < 34 {
+        return Err("TLS client hello is truncated".into());
+    }
+    let client_random = body[2..34].to_vec();
+    let mut server_random = [0u8; 32];
+    server_random.copy_from_slice(&crate::state_crypto::random_bytes(32)?);
+    let mut hello_body = vec![0x03, 0x03];
+    hello_body.extend_from_slice(&server_random);
+    hello_body.push(0);
+    hello_body.extend_from_slice(&0xc02bu16.to_be_bytes());
+    hello_body.push(0);
+    let server_hello = handshake_message_bytes(2, &hello_body)?;
+    let mut list = Vec::new();
+    for der in &identity.cert_ders {
+        list.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
+        list.extend_from_slice(der);
+    }
+    let mut cert_body = Vec::new();
+    cert_body.extend_from_slice(&(list.len() as u32).to_be_bytes()[1..]);
+    cert_body.extend_from_slice(&list);
+    let certificate = handshake_message_bytes(11, &cert_body)?;
+    let mut secret_bytes = crate::state_crypto::random_bytes(32)?;
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(&secret_bytes);
+    secret = clamp_scalar(&secret);
+    // Reject the all-zero shared-secret risk by ensuring clamped scalar is usable.
+    if secret.iter().all(|b| *b == 0) {
+        secret[0] = 9;
+    }
+    let server_public = x25519(&secret, &X25519_BASE);
+    let mut params = vec![3, 0x00, 0x1d, 32];
+    params.extend_from_slice(&server_public);
+    let mut signed = client_random.clone();
+    signed.extend_from_slice(&server_random);
+    signed.extend_from_slice(&params);
+    let signature = ecdsa_sign_p256(&identity.private_key, &signed)?;
+    let mut exchange_body = params;
+    exchange_body.push(4);
+    exchange_body.push(3);
+    exchange_body.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+    exchange_body.extend_from_slice(&signature);
+    let key_exchange = handshake_message_bytes(12, &exchange_body)?;
+    let done = handshake_message_bytes(14, &[])?;
+    let mut flight = Vec::new();
+    flight.extend_from_slice(&server_hello);
+    flight.extend_from_slice(&certificate);
+    flight.extend_from_slice(&key_exchange);
+    flight.extend_from_slice(&done);
+    write_record(&mut stream, 22, &flight, None)?;
+    let mut transcript = client_hello;
+    transcript.extend_from_slice(&server_hello);
+    transcript.extend_from_slice(&certificate);
+    transcript.extend_from_slice(&key_exchange);
+    transcript.extend_from_slice(&done);
+    let (kind, payload) = read_record(&mut stream, None, Some(deadline))?;
+    if kind != 22 {
+        return Err("TLS client key exchange was not received".into());
+    }
+    let client_exchange = one_handshake_record(&payload)?;
+    if client_exchange[0] != 16 {
+        return Err("TLS client key exchange was not received".into());
+    }
+    let exchange = message_body(&client_exchange)?;
+    if exchange.len() != 33 || exchange[0] != 32 {
+        return Err("TLS client key exchange is truncated".into());
+    }
+    let mut point = [0u8; 32];
+    point.copy_from_slice(&exchange[1..33]);
+    let shared = x25519_shared(&secret, &point)?;
+    transcript.extend_from_slice(&client_exchange);
+    let (ccs_kind, ccs) = read_record(&mut stream, None, Some(deadline))?;
+    if ccs_kind != 20 || ccs != [1] {
+        return Err("TLS client did not switch ciphers".into());
+    }
+    let (client_key, server_key, client_iv, server_iv) =
+        key_block_12(HashKind::Sha256, &shared, &transcript, CipherKind::Aes128)?;
+    let mut read_keys = Traffic {
+        kind: CipherKind::Aes128,
+        key: pad_key(&client_key),
+        key_len: client_key.len(),
+        iv: client_iv,
+        seq: 0,
+        legacy: true,
+    };
+    let mut write_keys = Traffic {
+        kind: CipherKind::Aes128,
+        key: pad_key(&server_key),
+        key_len: server_key.len(),
+        iv: server_iv,
+        seq: 0,
+        legacy: true,
+    };
+    let master = master_12(HashKind::Sha256, &shared, &transcript)?;
+    let (fin_kind, fin_payload) = read_record(&mut stream, Some(&mut read_keys), Some(deadline))?;
+    if fin_kind != 22 {
+        return Err("TLS client finished was not received".into());
+    }
+    let client_finished = one_handshake_record(&fin_payload)?;
+    let got = message_body(&client_finished)?;
+    let expect = prf(
+        HashKind::Sha256,
+        &master,
+        b"client finished",
+        &hash_bytes(HashKind::Sha256, &transcript),
+        12,
+    )?;
+    if got != expect.as_slice() {
+        return Err("TLS client handshake finish did not match".into());
+    }
+    transcript.extend_from_slice(&client_finished);
+    write_record(&mut stream, 20, &[1], None)?;
+    let server_body = prf(
+        HashKind::Sha256,
+        &master,
+        b"server finished",
+        &hash_bytes(HashKind::Sha256, &transcript),
+        12,
+    )?;
+    let server_finished = handshake_message_bytes(20, &server_body)?;
+    write_record(&mut stream, 22, &server_finished, Some(&mut write_keys))?;
+    let _ = secret_bytes;
+    Ok(ServerConn {
+        stream,
+        read_keys,
+        write_keys,
+        incoming: Vec::new(),
+        at: 0,
+        leaf: identity.cert_ders[0].clone(),
+    })
+}
+
+
 #[cfg(any(test, rllm_module_tests))]
 pub mod tests {
     use super::*;
@@ -6211,182 +6677,18 @@ pub mod tests {
         PINNED_LEAF.with(|cell| assert!(cell.borrow().is_none()));
     }
 
-    /// Test-only TLS 1.2 server for a self-issued P-256 leaf. The certificate is
-    /// generated here with private scalar 1 and is not a device certificate.
-    pub struct ServerConn {
-        stream: TcpStream,
-        read_keys: Traffic,
-        write_keys: Traffic,
-        incoming: Vec<u8>,
-        at: usize,
-        pub leaf: Vec<u8>,
-    }
+    /// Test-only TLS 1.2 server for a self-issued P-256 leaf (private scalar 1).
+    pub use super::ServerConn;
 
-    impl ServerConn {
-        pub fn set_read_timeout(&self, timeout: Option<Duration>) {
-            self.stream.set_read_timeout(timeout).ok();
-        }
-    }
-
-    impl Read for ServerConn {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            if self.at < self.incoming.len() {
-                let n = (self.incoming.len() - self.at).min(buf.len());
-                buf[..n].copy_from_slice(&self.incoming[self.at..self.at + n]);
-                self.at += n;
-                if self.at == self.incoming.len() {
-                    self.incoming.clear();
-                    self.at = 0;
-                }
-                return Ok(n);
-            }
-            let (kind, payload) = read_record(&mut self.stream, Some(&mut self.read_keys), None)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-            if kind == 21 {
-                return Ok(0);
-            }
-            if kind != 23 {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "TLS record was not application data"));
-            }
-            if payload.is_empty() {
-                return self.read(buf);
-            }
-            self.incoming = payload;
-            self.at = 0;
-            self.read(buf)
-        }
-    }
-
-    impl Write for ServerConn {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            let end = buf.len().min(RECORD_LIMIT);
-            write_record(&mut self.stream, 23, &buf[..end], Some(&mut self.write_keys))
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-            Ok(end)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.stream.flush()
-        }
-    }
-
-    fn one_handshake(payload: &[u8]) -> Result<Vec<u8>, String> {
-        if payload.len() < 4 || payload[0] == 0 {
-            return Err("TLS handshake message is truncated".into());
-        }
-        let len = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]) as usize;
-        let total = 4usize.checked_add(len).ok_or("TLS handshake message is too large")?;
-        if total != payload.len() {
-            return Err("TLS handshake record did not hold one message".into());
-        }
-        Ok(payload.to_vec())
-    }
-
-    pub fn accept_server(mut stream: TcpStream, common_name: &str) -> Result<ServerConn, String> {
-        stream.set_nodelay(true).ok();
-        stream.set_read_timeout(Some(Duration::from_secs(8))).ok();
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let (kind, payload) = read_record(&mut stream, None, Some(deadline))?;
-        if kind != 22 {
-            return Err("TLS client hello was not received".into());
-        }
-        let client_hello = one_handshake(&payload)?;
-        if client_hello[0] != 1 {
-            return Err("TLS client hello was not received".into());
-        }
-        let body = message_body(&client_hello)?;
-        if body.len() < 34 {
-            return Err("TLS client hello is truncated".into());
-        }
-        let client_random = body[2..34].to_vec();
-        let mut server_random = [0x11u8; 32];
-        server_random[31] = 0x22;
-        let mut hello_body = vec![0x03, 0x03];
-        hello_body.extend_from_slice(&server_random);
-        hello_body.push(0);
-        hello_body.extend_from_slice(&0xc02bu16.to_be_bytes());
-        hello_body.push(0);
-        let server_hello = handshake_message(2, &hello_body);
+    pub fn accept_server(stream: TcpStream, common_name: &str) -> Result<ServerConn, String> {
         let subject = dn(common_name);
         let leaf = certify(&subject, &subject, &[ku(0x80, 7), server_eku()]);
-        let mut list = Vec::new();
-        list.extend_from_slice(&(leaf.len() as u32).to_be_bytes()[1..]);
-        list.extend_from_slice(&leaf);
-        let mut cert_body = Vec::new();
-        cert_body.extend_from_slice(&(list.len() as u32).to_be_bytes()[1..]);
-        cert_body.extend_from_slice(&list);
-        let certificate = handshake_message(11, &cert_body);
-        let mut secret = [0u8; 32];
-        secret[0] = 9;
-        let server_public = x25519(&secret, &X25519_BASE);
-        let mut params = vec![3, 0x00, 0x1d, 32];
-        params.extend_from_slice(&server_public);
-        let mut signed = client_random.clone();
-        signed.extend_from_slice(&server_random);
-        signed.extend_from_slice(&params);
-        let signature = ecdsa_sign(&signed);
-        let mut exchange_body = params;
-        exchange_body.push(4);
-        exchange_body.push(3);
-        exchange_body.extend_from_slice(&(signature.len() as u16).to_be_bytes());
-        exchange_body.extend_from_slice(&signature);
-        let key_exchange = handshake_message(12, &exchange_body);
-        let done = handshake_message(14, &[]);
-        let mut flight = Vec::new();
-        flight.extend_from_slice(&server_hello);
-        flight.extend_from_slice(&certificate);
-        flight.extend_from_slice(&key_exchange);
-        flight.extend_from_slice(&done);
-        write_record(&mut stream, 22, &flight, None)?;
-        let mut transcript = client_hello;
-        transcript.extend_from_slice(&server_hello);
-        transcript.extend_from_slice(&certificate);
-        transcript.extend_from_slice(&key_exchange);
-        transcript.extend_from_slice(&done);
-        let (kind, payload) = read_record(&mut stream, None, Some(deadline))?;
-        if kind != 22 {
-            return Err("TLS client key exchange was not received".into());
-        }
-        let client_exchange = one_handshake(&payload)?;
-        if client_exchange[0] != 16 {
-            return Err("TLS client key exchange was not received".into());
-        }
-        let exchange = message_body(&client_exchange)?;
-        if exchange.len() != 33 || exchange[0] != 32 {
-            return Err("TLS client key exchange is truncated".into());
-        }
-        let mut point = [0u8; 32];
-        point.copy_from_slice(&exchange[1..33]);
-        let shared = x25519_shared(&secret, &point)?;
-        transcript.extend_from_slice(&client_exchange);
-        let (ccs_kind, ccs) = read_record(&mut stream, None, Some(deadline))?;
-        if ccs_kind != 20 || ccs != [1] {
-            return Err("TLS client did not switch ciphers".into());
-        }
-        let (client_key, server_key, client_iv, server_iv) = key_block_12(HashKind::Sha256, &shared, &transcript, CipherKind::Aes128)?;
-        let mut read_keys = Traffic { kind: CipherKind::Aes128, key: pad_key(&client_key), key_len: client_key.len(), iv: client_iv, seq: 0, legacy: true };
-        let mut write_keys = Traffic { kind: CipherKind::Aes128, key: pad_key(&server_key), key_len: server_key.len(), iv: server_iv, seq: 0, legacy: true };
-        let master = master_12(HashKind::Sha256, &shared, &transcript)?;
-        let (fin_kind, fin_payload) = read_record(&mut stream, Some(&mut read_keys), Some(deadline))?;
-        if fin_kind != 22 {
-            return Err("TLS client finished was not received".into());
-        }
-        let client_finished = one_handshake(&fin_payload)?;
-        let got = message_body(&client_finished)?;
-        let expect = prf(HashKind::Sha256, &master, b"client finished", &hash_bytes(HashKind::Sha256, &transcript), 12)?;
-        if got != expect.as_slice() {
-            return Err("TLS client handshake finish did not match".into());
-        }
-        transcript.extend_from_slice(&client_finished);
-        write_record(&mut stream, 20, &[1], None)?;
-        let server_body = prf(HashKind::Sha256, &master, b"server finished", &hash_bytes(HashKind::Sha256, &transcript), 12)?;
-        let server_finished = handshake_message(20, &server_body);
-        write_record(&mut stream, 22, &server_finished, Some(&mut write_keys))?;
-        Ok(ServerConn { stream, read_keys, write_keys, incoming: Vec::new(), at: 0, leaf })
+        let mut private_key = [0u8; 32];
+        private_key[31] = 1;
+        let identity = super::TlsServerIdentity {
+            cert_ders: vec![leaf],
+            private_key,
+        };
+        super::accept_server(stream, &identity)
     }
 }
