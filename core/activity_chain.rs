@@ -4,7 +4,6 @@
 #[path = "activity_chain_model.rs"]
 mod model;
 
-// A direct test of this file runs the chain model. The product crate compiles
-// the tool below against the application types, including during its own tests.
-#[cfg(not(test))]
+// Product embedding always includes the tool host. Model-only unit cases live in
+// activity_chain_model.rs and run under the product test binary as nested tests.
 include!("activity_chain_host.rs");

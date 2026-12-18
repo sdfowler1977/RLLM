@@ -57,6 +57,7 @@ mod tv_lan;
 mod websocket;
 mod tuya_local;
 mod learned_tools;
+mod device_tools;
 mod peer_sync;
 mod artex;
 mod dotnet_evidence;

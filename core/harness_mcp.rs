@@ -163,6 +163,21 @@ fn tool_definitions() -> Vec<Json> {
         ),
     ];
     tools.extend(super::apk_build::TOOLS.iter().map(|name| package_tool(name)));
+    tools.push(tool(
+        crate::device_tools::TOOL,
+        "Install, invoke, list, inspect, disable, or roll back REA GAP-8 device tools under the RLLM data root. Secrets use sealed slots and are never returned.",
+        &[("action", "install, invoke, list, inspect, disable, or rollback")],
+        vec![
+            ("tool_id", obj(vec![("type", s("string")), ("description", s("Installed device tool id"))])),
+            ("blueprint", obj(vec![("description", s("Secret-free blueprint object or JSON string"))])),
+            ("usage_recipe", obj(vec![("type", s("string")), ("description", s("Human usage recipe markdown"))])),
+            ("tool_rs", obj(vec![("type", s("string")), ("description", s("Std-only Rust source for the tool"))])),
+            ("sha256", obj(vec![("type", s("string")), ("description", s("Hex SHA-256 of tool_rs or prebuilt bytes"))])),
+            ("target_triple", obj(vec![("type", s("string")), ("description", s("Rust target triple for the binary"))])),
+            ("args", obj(vec![("type", s("object")), ("description", s("JSON arguments for invoke --run"))])),
+            ("data_root", obj(vec![("type", s("string")), ("description", s("Optional RLLM data root override"))])),
+        ],
+    ));
     tools
 }
 
@@ -238,6 +253,18 @@ fn call(state: &mut Json, vault: &Vault, root: &str, params: &Json, report: &mut
     }
     if name == "rea" {
         return Ok(rea_result(&bound_rea_request(state, args)));
+    }
+    if name == crate::device_tools::TOOL {
+        return Ok(match crate::device_tools::execute(state, args, false) {
+            Ok(result) => obj(vec![
+                ("content", Arr(vec![text_content(&result)])),
+                ("isError", Bool(false)),
+            ]),
+            Err(error) => obj(vec![
+                ("content", Arr(vec![text_content(&error)])),
+                ("isError", Bool(true)),
+            ]),
+        });
     }
     let content = match name.as_str() {
         "connections" => vec![text_content(&connections(state))],

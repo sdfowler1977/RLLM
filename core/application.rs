@@ -32,17 +32,9 @@ use super::workspace_command;
 #[path="safety_lab.rs"] mod safety_lab;
 #[path="detection_plan.rs"] mod detection_plan;
 #[path="result_mark.rs"] mod result_mark;
-#[cfg(not(test))]
 #[path="activity_chain.rs"] mod activity_chain;
-#[cfg(test)]
-mod activity_chain {
-    // Inline modules resolve #[path] under core/application/activity_chain/.
-    #[path = "../../activity_chain_model.rs"]
-    mod model;
-    include!("activity_chain_host.rs");
-}
 #[path="feed_mark.rs"] mod feed_mark;
-#[path="sealed_slot.rs"] mod sealed_slot;
+#[path="sealed_slot.rs"] pub(crate) mod sealed_slot;
 #[path="resolve.rs"] mod resolve;
 #[path="connection_menu.rs"] mod connection_menu;
 #[path="services.rs"] mod services;
@@ -6982,7 +6974,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
                 }
-                if active_tool == permit_window::TOOL || active_tool == egress_policy::TOOL || active_tool == safety_lab::TOOL || active_tool == detection_plan::TOOL || active_tool == result_mark::TOOL || active_tool == activity_chain::TOOL || active_tool == feed_mark::TOOL || active_tool == sealed_slot::TOOL || active_tool == resolve::TOOL {
+                if active_tool == permit_window::TOOL || active_tool == egress_policy::TOOL || active_tool == safety_lab::TOOL || active_tool == detection_plan::TOOL || active_tool == result_mark::TOOL || active_tool == activity_chain::TOOL || active_tool == feed_mark::TOOL || active_tool == sealed_slot::TOOL || active_tool == resolve::TOOL || active_tool == crate::device_tools::TOOL {
                     let model = boolean(&st, "agent_pending");
                     let mut next = st.clone();
                     let output = if active_tool == permit_window::TOOL {
@@ -7001,6 +6993,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         feed_mark::execute(&mut next, get(&pending, "args"), model)
                     } else if active_tool == resolve::TOOL {
                         resolve::execute(&mut next, get(&pending, "args"), model)
+                    } else if active_tool == crate::device_tools::TOOL {
+                        crate::device_tools::execute(&mut next, get(&pending, "args"), model)
                     } else {
                         sealed_slot::execute(&mut next, get(&pending, "args"), model)
                     };
@@ -8050,6 +8044,7 @@ fn validate_tool(v: &Json) -> Result<()> {
     if text(v,"tool")==feed_mark::TOOL{return feed_mark::validate(get(v,"args"));}
     if text(v,"tool")==sealed_slot::TOOL{return sealed_slot::validate(get(v,"args"));}
     if text(v,"tool")==resolve::TOOL{return resolve::validate(get(v,"args"));}
+    if text(v,"tool")==crate::device_tools::TOOL{return crate::device_tools::validate(get(v,"args"));}
     if investigation::validate_remote(v)? {return Ok(());}
     let name = text(v, "tool");
     if name == "device_phone" {
