@@ -178,6 +178,26 @@ fn tool_definitions() -> Vec<Json> {
             ("data_root", obj(vec![("type", s("string")), ("description", s("Optional RLLM data root override"))])),
         ],
     ));
+    tools.push(tool(
+        crate::rea_workshop_bridge::TOOL,
+        "Bridge to REA GAP-8 workshop tools: lookup blueprints, start or resume sessions, harvest lkg artifacts into device_tool install, and submit sanitized live-capture mismatches.",
+        &[("action", "lookup_blueprint, start_or_resume, harvest_artifact, submit_live_mismatch, submit_mismatch_and_refine, or workshop_stop")],
+        vec![
+            ("device_class", obj(vec![("type", s("string")), ("description", s("Device class for blueprint lookup"))])),
+            ("protocol_hint", obj(vec![("type", s("string")), ("description", s("Protocol hint for blueprint lookup"))])),
+            ("session_id", obj(vec![("type", s("string")), ("description", s("REA workshop session id"))])),
+            ("subject_paths", obj(vec![("type", s("array")), ("description", s("Subject paths for workshop start/resume"))])),
+            ("goal", obj(vec![("type", s("string")), ("description", s("Workshop goal"))])),
+            ("read_only_target", obj(vec![("type", s("boolean")), ("description", s("Whether the workshop target is read-only"))])),
+            ("blueprint_id", obj(vec![("type", s("string")), ("description", s("Blueprint id for capture ingest"))])),
+            ("capture_format", obj(vec![("type", s("string")), ("description", s("Capture format label"))])),
+            ("wire_trace", obj(vec![("type", s("string")), ("description", s("Raw failing wire trace to scrub and ingest"))])),
+            ("observed_error", obj(vec![("type", s("string")), ("description", s("Observed live error text"))])),
+            ("expected_outcome", obj(vec![("type", s("string")), ("description", s("Expected successful outcome"))])),
+            ("scrubbed_frames", obj(vec![("type", s("array")), ("description", s("Optional additional capture frames"))])),
+            ("data_root", obj(vec![("type", s("string")), ("description", s("Optional RLLM data root override"))])),
+        ],
+    ));
     tools
 }
 
@@ -256,6 +276,18 @@ fn call(state: &mut Json, vault: &Vault, root: &str, params: &Json, report: &mut
     }
     if name == crate::device_tools::TOOL {
         return Ok(match crate::device_tools::execute(state, args, false) {
+            Ok(result) => obj(vec![
+                ("content", Arr(vec![text_content(&result)])),
+                ("isError", Bool(false)),
+            ]),
+            Err(error) => obj(vec![
+                ("content", Arr(vec![text_content(&error)])),
+                ("isError", Bool(true)),
+            ]),
+        });
+    }
+    if name == crate::rea_workshop_bridge::TOOL {
+        return Ok(match crate::rea_workshop_bridge::execute(state, args, false) {
             Ok(result) => obj(vec![
                 ("content", Arr(vec![text_content(&result)])),
                 ("isError", Bool(false)),
