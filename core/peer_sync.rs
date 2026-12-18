@@ -1,10 +1,16 @@
-//! Optional peer sync of learned playbooks and saved local-device registries.
+//! Optional peer sync of learned playbooks, saved local-device registries,
+//! device-tool blueprints/source, and custom skill_library entries.
 //!
 //! Sync is never required for normal operation. A peer serves only on a loopback,
 //! private LAN, or Tailscale address, and only to a caller that presents the shared
 //! token. The bundle body is sealed with that token through `state_crypto::seal`
 //! before it is written to the socket or to an export file, so a plain HTTP hop
 //! does not carry device local keys in cleartext.
+//!
+//! Hard boundary: sealed-slot ciphertext, `slot-seal.key`, peer sync tokens,
+//! provider API keys, and raw unredacted captures are never read, exported, or
+//! activated from a peer bundle. Receiving nodes re-run RLLM-G2 install checks
+//! before activating a synced device tool.
 use super::{Json, Json::*, Result, obj, parse, s};
 use super::rea_owned::{get, text};
 use std::io::{Read, Write};
@@ -19,6 +25,8 @@ const DEFAULT_PORT: u16 = 38472;
 const TOKEN_FILE: &str = "peer_sync_token";
 const STATE_FILE: &str = "peer_sync_state.json";
 const MAX_BUNDLE: usize = 8 * 1024 * 1024;
+const MAX_DEVICE_TOOLS: usize = 64;
+const MAX_SYNC_SKILLS: usize = 64;
 
 /// Registry files that sync. Anything else in the learned directory, including
 /// the token file and ADB pairing material, stays on the device.
@@ -27,6 +35,25 @@ const ALLOWED_FILES: &[&str] = &[
     "tuya_devices.json",
     "samsung_tv_devices.json",
     "samsung_tv_pairing.json",
+];
+
+/// Path and filename fragments that must never appear in a sync entry name,
+/// tool id, skill name, or synced file path. Matched case-insensitively as
+/// substrings. Content is checked separately: real sealed-slot secrets and
+/// references to these secret paths, not words like "authorization" or "bearer".
+const SECRET_NAME_DENY: &[&str] = &[
+    "slot-seal.key",
+    "sealed-slots",
+    "slots.json",
+    "peer_sync_token",
+];
+
+/// Path/filename references that must never appear inside synced content.
+const SECRET_CONTENT_PATH_DENY: &[&str] = &[
+    "slot-seal.key",
+    "sealed-slots/",
+    "sealed-slots\\",
+    "peer_sync_token",
 ];
 
 struct LearnedInputs {
@@ -175,6 +202,455 @@ fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()>
 
 fn allowed_name(name: &str) -> bool {
     ALLOWED_FILES.contains(&name)
+}
+
+/// Map a peer sync directory (usually the learned dir) to the data root that
+/// holds `device-tools/`, `skill-library/`, and `sealed-slots/`.
+///
+/// Convention: `<data_root>/learned` for the registry files and token. A bare
+/// directory that already contains `device-tools` or `skill-library` is treated
+/// as the data root itself. The default learned directory resolves through
+/// `sealed_slot::resolve_data_root`. Tests point each peer at its own tree by
+/// using that `<data_root>/learned` layout.
+fn sync_data_root(dir: &Path) -> PathBuf {
+    if dir.file_name().and_then(|name| name.to_str()) == Some("learned") {
+        if let Some(parent) = dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    if dir.join("device-tools").is_dir() || dir.join("skill-library").is_dir() {
+        return dir.to_path_buf();
+    }
+    if let Ok(default_learned) = learned_dir() {
+        if default_learned == dir {
+            if let Ok(root) = crate::application::sealed_slot::resolve_data_root() {
+                return root;
+            }
+        }
+    }
+    dir.to_path_buf()
+}
+
+fn denied_secret_name(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    SECRET_NAME_DENY.iter().any(|needle| lower.contains(needle))
+}
+
+fn content_references_secret_path(payload: &str) -> bool {
+    let lower = payload.to_ascii_lowercase();
+    SECRET_CONTENT_PATH_DENY.iter().any(|needle| lower.contains(needle))
+}
+
+fn contains_private_key_block(payload: &str) -> bool {
+    let upper = payload.to_ascii_uppercase();
+    upper.contains("BEGIN PRIVATE KEY")
+        || upper.contains("BEGIN RSA PRIVATE KEY")
+        || upper.contains("BEGIN EC PRIVATE KEY")
+        || upper.contains("BEGIN OPENSSH PRIVATE KEY")
+}
+
+fn refuse_secret_text(data_root: &Path, label: &str, payload: &str) -> Result<()> {
+    if denied_secret_name(label) {
+        return Err(format!("Peer sync refuses secret path {label}"));
+    }
+    if content_references_secret_path(payload) {
+        return Err(format!("Peer sync refuses secret path reference in {label}"));
+    }
+    if contains_private_key_block(payload) {
+        return Err(format!("Peer sync refuses private key material in {label}"));
+    }
+    if crate::application::sealed_slot::contains_any_secret_for_root(data_root, payload) {
+        return Err(format!("Peer sync refuses sealed-slot secret material in {label}"));
+    }
+    Ok(())
+}
+
+fn refuse_traversal(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.contains('\0')
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || Path::new(name).is_absolute()
+    {
+        return Err("Peer sync entry name is not usable".into());
+    }
+    if denied_secret_name(name) {
+        return Err(format!("Peer sync refuses secret path {name}"));
+    }
+    Ok(())
+}
+
+/// Refuse export when a synced tree accidentally contains a denylisted filename.
+/// Never opens `sealed-slots/`.
+fn refuse_denied_files_in_tree(root: &Path, label: &str) -> Result<()> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case("sealed-slots") {
+                continue;
+            }
+            if denied_secret_name(&name) {
+                return Err(format!(
+                    "Peer sync refuses secret file {} under {label}",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or(&name)
+                ));
+            }
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_limited_text(path: &Path, limit: usize) -> Result<Option<String>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    if bytes.len() > limit {
+        return Err(format!("{} is too large to sync", path.display()));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| format!("{} is not utf-8", path.display()))?;
+    Ok(Some(text))
+}
+
+fn device_tools_root(data_root: &Path) -> PathBuf {
+    data_root.join("device-tools")
+}
+
+fn load_device_registry(data_root: &Path) -> Json {
+    let path = device_tools_root(data_root).join("registry.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return obj(vec![("tools", Arr(vec![]))]);
+    };
+    match parse(&raw) {
+        Ok(value @ Obj(_)) => value,
+        _ => obj(vec![("tools", Arr(vec![]))]),
+    }
+}
+
+fn registry_tool_rows(doc: &Json) -> Vec<Json> {
+    match get(doc, "tools") {
+        Arr(rows) => rows.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn tool_enabled(row: &Json) -> bool {
+    !(get(row, "enabled") == &Bool(false) || text(row, "enabled") == "false")
+}
+
+fn active_tool_binary(data_root: &Path, tool_id: &str, active: &str) -> PathBuf {
+    let name = if cfg!(windows) { "tool.exe" } else { "tool" };
+    device_tools_root(data_root).join(tool_id).join(active).join(name)
+}
+
+fn collect_device_tools(data_root: &Path, budget: &mut usize) -> Result<Vec<Json>> {
+    // Never open sealed-slots, slot-seal.key, or the peer sync token from here.
+    let registry = load_device_registry(data_root);
+    refuse_secret_text(data_root, "device-tools/registry.json", &registry.string())?;
+    let mut out = Vec::new();
+    for row in registry_tool_rows(&registry) {
+        if out.len() >= MAX_DEVICE_TOOLS {
+            return Err("Peer sync device tool list is too large".into());
+        }
+        if !tool_enabled(&row) {
+            continue;
+        }
+        let tool_id = text(&row, "tool_id").to_string();
+        if tool_id.starts_with('.') {
+            continue;
+        }
+        refuse_traversal(&tool_id)?;
+        crate::device_tools::accept_tool_id(&tool_id)?;
+        let root = device_tools_root(data_root).join(&tool_id);
+        if !root.is_dir() {
+            continue;
+        }
+        refuse_denied_files_in_tree(&root, &format!("device-tools/{tool_id}"))?;
+        let blueprint = read_limited_text(&root.join("blueprint.json"), MAX_BUNDLE)?
+            .ok_or_else(|| format!("device tool {tool_id} is missing blueprint.json"))?;
+        let usage = read_limited_text(&root.join("usage_recipe.md"), MAX_BUNDLE)?
+            .ok_or_else(|| format!("device tool {tool_id} is missing usage_recipe.md"))?;
+        let tool_rs = read_limited_text(&root.join("tool.rs"), MAX_BUNDLE)?.unwrap_or_default();
+        refuse_secret_text(data_root, &format!("device-tools/{tool_id}/blueprint.json"), &blueprint)?;
+        refuse_secret_text(data_root, &format!("device-tools/{tool_id}/usage_recipe.md"), &usage)?;
+        if !tool_rs.is_empty() {
+            refuse_secret_text(data_root, &format!("device-tools/{tool_id}/tool.rs"), &tool_rs)?;
+        }
+        let sha = text(&row, "sha256").to_string();
+        let target_triple = text(&row, "target_triple").to_string();
+        if sha.is_empty() || target_triple.is_empty() {
+            return Err(format!("device tool {tool_id} registry row is incomplete"));
+        }
+        refuse_secret_text(data_root, &format!("device-tools/{tool_id}/registry"), &row.string())?;
+
+        let active = {
+            let value = text(&row, "active");
+            if value == "candidate" || value == "lkg" {
+                value
+            } else if active_tool_binary(data_root, &tool_id, "lkg").is_file() {
+                "lkg".into()
+            } else {
+                "candidate".into()
+            }
+        };
+        let mut entry = obj(vec![
+            ("tool_id", s(&tool_id)),
+            ("blueprint", s(&blueprint)),
+            ("usage_recipe", s(&usage)),
+            ("tool_rs", s(&tool_rs)),
+            ("sha256", s(&sha)),
+            ("target_triple", s(&target_triple)),
+            ("active", s(&active)),
+        ]);
+        // Optional binary: only when source is absent. When tool.rs is present the
+        // receiver recompiles under G2 checks. Oversized binaries are never truncated.
+        let binary_path = active_tool_binary(data_root, &tool_id, &active);
+        if tool_rs.is_empty() && binary_path.is_file() {
+            let bytes = std::fs::read(&binary_path)
+                .map_err(|e| format!("Could not read {}: {e}", binary_path.display()))?;
+            let encoded = crate::network::b64(&bytes);
+            let binary_sha = crate::self_build::sha256(&bytes);
+            let mut with_binary = entry.clone();
+            put(&mut with_binary, "binary_b64", s(&encoded));
+            put(&mut with_binary, "binary_sha256", s(&binary_sha));
+            if with_binary.string().len() <= *budget {
+                entry = with_binary;
+            } else {
+                return Err(format!(
+                    "device tool {tool_id} binary is too large to sync and tool.rs is absent"
+                ));
+            }
+        }
+        let entry_len = entry.string().len();
+        if entry_len > *budget {
+            return Err(format!("device tool {tool_id} is too large to sync"));
+        }
+        *budget -= entry_len;
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+fn collect_skills(data_root: &Path, budget: &mut usize) -> Result<(Vec<Json>, Vec<Json>)> {
+    refuse_denied_files_in_tree(&data_root.join("skill-library"), "skill-library")?;
+    let (skills, revisions) = crate::application::skill_library::load_persisted_skills(data_root)?;
+    if skills.len() > MAX_SYNC_SKILLS {
+        return Err("Peer sync skill list is too large".into());
+    }
+    for skill in &skills {
+        let name = text(skill, "name");
+        refuse_traversal(&name)?;
+        refuse_secret_text(data_root, &format!("skill:{name}"), &skill.string())?;
+    }
+    for revision in &revisions {
+        let name = text(revision, "name");
+        if !name.is_empty() {
+            refuse_traversal(&name)?;
+        }
+        refuse_secret_text(data_root, "skill_revision", &revision.string())?;
+    }
+    let encoded = obj(vec![
+        ("skills", Arr(skills.clone())),
+        ("skill_revisions", Arr(revisions.clone())),
+    ])
+    .string()
+    .len();
+    if encoded > *budget {
+        return Err("Peer sync skills are too large to sync".into());
+    }
+    *budget -= encoded;
+    Ok((skills, revisions))
+}
+
+fn build_bundle(dir: &Path, external_registry: bool) -> Result<Json> {
+    let files = bundle_documents(dir, external_registry)?;
+    let data_root = sync_data_root(dir);
+    for (name, document) in &files {
+        refuse_secret_text(&data_root, name, &document.string())?;
+    }
+    let mut budget = MAX_BUNDLE.saturating_sub(bundle_json(&files).string().len().saturating_add(256));
+    let device_tools = collect_device_tools(&data_root, &mut budget)?;
+    let (skills, skill_revisions) = collect_skills(&data_root, &mut budget)?;
+    Ok(obj(vec![
+        ("version", Num("1".into())),
+        (
+            "files",
+            Arr(files
+                .iter()
+                .map(|(name, document)| obj(vec![("name", s(name)), ("document", document.clone())]))
+                .collect()),
+        ),
+        ("device_tools", Arr(device_tools)),
+        ("skills", Arr(skills)),
+        ("skill_revisions", Arr(skill_revisions)),
+    ]))
+}
+
+fn parse_device_tools(bundle: &Json) -> Result<Vec<Json>> {
+    match get(bundle, "device_tools") {
+        Null => Ok(Vec::new()),
+        Arr(rows) => {
+            if rows.len() > MAX_DEVICE_TOOLS {
+                return Err("Peer sync bundle has too many device tools".into());
+            }
+            Ok(rows.clone())
+        }
+        _ => Err("Peer sync bundle device_tools must be an array".into()),
+    }
+}
+
+fn parse_skills(bundle: &Json) -> Result<(Vec<Json>, Vec<Json>)> {
+    let skills = match get(bundle, "skills") {
+        Null => Vec::new(),
+        Arr(rows) => {
+            if rows.len() > MAX_SYNC_SKILLS {
+                return Err("Peer sync bundle has too many skills".into());
+            }
+            rows.clone()
+        }
+        _ => return Err("Peer sync bundle skills must be an array".into()),
+    };
+    let revisions = match get(bundle, "skill_revisions") {
+        Null => Vec::new(),
+        Arr(rows) => rows.clone(),
+        _ => return Err("Peer sync bundle skill_revisions must be an array".into()),
+    };
+    Ok((skills, revisions))
+}
+
+fn device_tool_already_synced(data_root: &Path, entry: &Json) -> Result<bool> {
+    let tool_id = text(entry, "tool_id");
+    let want_sha = text(entry, "sha256").trim().to_ascii_lowercase();
+    if want_sha.is_empty() {
+        return Ok(false);
+    }
+    let registry = load_device_registry(data_root);
+    let Some(row) = registry_tool_rows(&registry)
+        .into_iter()
+        .find(|row| text(row, "tool_id") == tool_id)
+    else {
+        return Ok(false);
+    };
+    let have_sha = text(&row, "sha256").trim().to_ascii_lowercase();
+    if have_sha != want_sha {
+        return Ok(false);
+    }
+    // Same source: on-disk tool.rs must match the synced entry (both empty for
+    // prebuilt-only tools).
+    let want_rs = text(entry, "tool_rs");
+    let local_rs = read_limited_text(
+        &device_tools_root(data_root).join(tool_id).join("tool.rs"),
+        MAX_BUNDLE,
+    )?
+    .unwrap_or_default();
+    Ok(local_rs == want_rs)
+}
+
+fn install_synced_device_tool(data_root: &Path, entry: &Json) -> Result<()> {
+    let tool_id = text(entry, "tool_id").to_string();
+    refuse_traversal(&tool_id)?;
+    crate::device_tools::accept_tool_id(&tool_id)?;
+    let blueprint = text(entry, "blueprint").to_string();
+    let usage = text(entry, "usage_recipe").to_string();
+    let tool_rs = text(entry, "tool_rs").to_string();
+    let sha = text(entry, "sha256").to_string();
+    let target_triple = text(entry, "target_triple").to_string();
+    let binary_b64 = text(entry, "binary_b64").to_string();
+    let binary_sha = text(entry, "binary_sha256").to_string();
+    if blueprint.is_empty() || usage.is_empty() || sha.is_empty() || target_triple.is_empty() {
+        return Err(format!("device tool {tool_id} sync entry is incomplete"));
+    }
+    refuse_secret_text(data_root, &format!("device-tools/{tool_id}/blueprint.json"), &blueprint)?;
+    refuse_secret_text(data_root, &format!("device-tools/{tool_id}/usage_recipe.md"), &usage)?;
+    if !tool_rs.is_empty() {
+        refuse_secret_text(data_root, &format!("device-tools/{tool_id}/tool.rs"), &tool_rs)?;
+    }
+    if denied_secret_name(&binary_b64) {
+        return Err(format!("device tool {tool_id} binary payload is refused"));
+    }
+    if !binary_b64.is_empty() && !binary_sha.is_empty() {
+        let bytes = crate::network::unbase64(&binary_b64)
+            .map_err(|_| format!("device tool {tool_id} binary_b64 is not valid base64"))?;
+        let got = crate::self_build::sha256(&bytes);
+        let expect = binary_sha.trim().to_ascii_lowercase();
+        if expect.len() != 64 || !expect.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("device tool {tool_id} binary_sha256 is not a 64-character hex digest"));
+        }
+        if got != expect {
+            return Err(format!(
+                "device tool {tool_id} binary_sha256 mismatch: expected {expect}, got {got}"
+            ));
+        }
+    }
+    let mut args = obj(vec![
+        ("action", s("install")),
+        ("tool_id", s(&tool_id)),
+        ("blueprint", s(&blueprint)),
+        ("usage_recipe", s(&usage)),
+        ("sha256", s(&sha)),
+        ("target_triple", s(&target_triple)),
+        ("data_root", s(&data_root.to_string_lossy())),
+    ]);
+    if !tool_rs.is_empty() {
+        put(&mut args, "tool_rs", s(&tool_rs));
+    } else if !binary_b64.is_empty() {
+        put(&mut args, "prebuilt_b64", s(&binary_b64));
+    } else {
+        return Err(format!("device tool {tool_id} sync entry has no source or binary"));
+    }
+    crate::device_tools::install_for_root(data_root, &args).map(|_| ())
+}
+
+fn apply_device_tools(data_root: &Path, bundle: &Json) -> Result<Vec<String>> {
+    let tools = parse_device_tools(bundle)?;
+    let mut applied = Vec::new();
+    for entry in tools {
+        let tool_id = text(&entry, "tool_id").to_string();
+        if device_tool_already_synced(data_root, &entry).map_err(|error| {
+            format!("Refused device tool {tool_id}: {error}")
+        })? {
+            continue;
+        }
+        install_synced_device_tool(data_root, &entry).map_err(|error| {
+            format!("Refused device tool {tool_id}: {error}")
+        })?;
+        applied.push(format!("device-tools/{tool_id}"));
+    }
+    Ok(applied)
+}
+
+fn apply_skills(data_root: &Path, bundle: &Json) -> Result<Vec<String>> {
+    let (skills, revisions) = parse_skills(bundle)?;
+    if skills.is_empty() && revisions.is_empty() {
+        return Ok(Vec::new());
+    }
+    for skill in &skills {
+        let name = text(skill, "name");
+        refuse_traversal(&name)?;
+        refuse_secret_text(data_root, &format!("skill:{name}"), &skill.string())?;
+    }
+    for revision in &revisions {
+        refuse_secret_text(data_root, "skill_revision", &revision.string())?;
+    }
+    let changed = crate::application::skill_library::merge_persisted_skills(data_root, &skills, &revisions)?;
+    if changed {
+        Ok(vec!["skills".into()])
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 fn updated_of(entry: &Json) -> Option<u64> {
@@ -383,9 +859,13 @@ struct MergeReport {
 }
 
 fn apply_bundle(dir: &Path, bundle: &Json) -> Result<MergeReport> {
+    // Old version-1 peers send only `files`. Missing device_tools/skills arrays
+    // are treated as empty so those bundles still import.
     let remote = bundle_files(bundle)?;
     let mut planned = Vec::new();
     for (name, document) in &remote {
+        refuse_traversal(name)?;
+        refuse_secret_text(&sync_data_root(dir), name, &document.string())?;
         let path = dir.join(name);
         let local = read_json_file(&path)?;
         let merged = merge_document(name, local, document)?;
@@ -398,8 +878,10 @@ fn apply_bundle(dir: &Path, bundle: &Json) -> Result<MergeReport> {
         let changed = current != text.as_bytes();
         planned.push((name.clone(), path, text, changed));
     }
-    let changed = planned.iter().any(|(_, _, _, changed)| *changed);
-    if changed {
+    let data_root = sync_data_root(dir);
+    let mut files: Vec<String> = planned.iter().map(|(name, _, _, _)| name.clone()).collect();
+    let mut changed = planned.iter().any(|(_, _, _, changed)| *changed);
+    if planned.iter().any(|(_, _, _, changed)| *changed) {
         for (name, path, text, file_changed) in &planned {
             if *file_changed {
                 atomic_write(path, text.as_bytes())?;
@@ -408,12 +890,21 @@ fn apply_bundle(dir: &Path, bundle: &Json) -> Result<MergeReport> {
                 }
             }
         }
+    }
+    let tool_files = apply_device_tools(&data_root, bundle)?;
+    if !tool_files.is_empty() {
+        changed = true;
+        files.extend(tool_files);
+    }
+    let skill_files = apply_skills(&data_root, bundle)?;
+    if !skill_files.is_empty() {
+        changed = true;
+        files.extend(skill_files);
+    }
+    if changed {
         write_last_sync(dir, now_secs())?;
     }
-    Ok(MergeReport {
-        changed,
-        files: planned.into_iter().map(|(name, _, _, _)| name).collect(),
-    })
+    Ok(MergeReport { changed, files })
 }
 
 fn mirror_tuya(dir: &Path, bytes: &[u8]) -> Result<()> {
@@ -465,7 +956,7 @@ fn require_token(dir: &Path) -> Result<[u8; 32]> {
 
 fn seal_bundle(dir: &Path, external_registry: bool) -> Result<Vec<u8>> {
     let key = require_token(dir)?;
-    let bundle = bundle_json(&bundle_documents(dir, external_registry)?);
+    let bundle = build_bundle(dir, external_registry)?;
     let plain = bundle.string();
     if plain.len() > MAX_BUNDLE {
         return Err("Peer sync bundle is too large".into());
@@ -1327,5 +1818,416 @@ mod tests {
             assert!(!text(&definition, "description").is_empty());
             assert!(get(&definition, "inputSchema") != &Null);
         }
+    }
+
+    struct ScratchGuard {
+        path: PathBuf,
+    }
+
+    impl ScratchGuard {
+        fn new(label: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let mut root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            for _ in 0..10 {
+                if root.join("core").join("lib.rs").is_file() && root.join("desktop.sh").is_file() {
+                    break;
+                }
+                if !root.pop() {
+                    break;
+                }
+            }
+            let path = root.join("output").join("checks").join(format!(
+                "g7_peer_sync_{label}_{}_{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn host_triple() -> String {
+        let out = std::process::Command::new("rustc").arg("-vV").output().expect("rustc -vV");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("host: ").map(str::trim).map(str::to_string))
+            .expect("rustc host triple")
+    }
+
+    fn g7_sample_tool_rs(slot: &str, revision: &str) -> String {
+        let env_name = format!("RLLM_SECRET_{}", slot.replace('-', "_").to_ascii_uppercase());
+        let describe = format!(
+            r#"{{"name":"g7_sync_tool","description":"g7 peer sync demo","inputSchema":{{"type":"object"}},"required_secret_slots":["{slot}"],"protocol_class":"demo","blueprint_id":"g7-blueprint","revision":"{revision}"}}"#
+        );
+        format!(
+            r##"use std::io::{{self, Read}};
+fn main() {{
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {{
+        Some("--describe") => {{
+            println!("{{}}", r#"{describe}"#);
+        }}
+        Some("--run") => {{
+            let mut input = String::new();
+            let _ = io::stdin().read_to_string(&mut input);
+            let secret = std::env::var("{env_name}").unwrap_or_default();
+            if secret.is_empty() {{
+                println!("{{}}", r#"{{"ok":true,"got_secret":false}}"#);
+            }} else {{
+                println!("{{}}", r#"{{"ok":true,"got_secret":true}}"#);
+            }}
+        }}
+        _ => std::process::exit(2),
+    }}
+}}
+"##
+        )
+    }
+
+    fn encode_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn walk_files(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_no_secret_bytes(label: &str, haystack: &[u8], secret: &str, key_bytes: &[u8], slots_cipher: &[u8]) {
+        let secret_bytes = secret.as_bytes();
+        assert!(
+            !haystack.windows(secret_bytes.len()).any(|window| window == secret_bytes),
+            "{label} contains plaintext secret"
+        );
+        let hex = encode_hex(secret_bytes);
+        assert!(
+            !haystack.windows(hex.len()).any(|window| window == hex.as_bytes()),
+            "{label} contains hex secret"
+        );
+        let b64 = super::super::network::b64(secret_bytes);
+        assert!(
+            !haystack.windows(b64.len()).any(|window| window == b64.as_bytes()),
+            "{label} contains base64 secret"
+        );
+        if !key_bytes.is_empty() {
+            assert!(
+                !haystack.windows(key_bytes.len()).any(|window| window == key_bytes),
+                "{label} contains slot-seal.key bytes"
+            );
+            let key_b64 = super::super::network::b64(key_bytes);
+            assert!(
+                !haystack.windows(key_b64.len()).any(|window| window == key_b64.as_bytes()),
+                "{label} contains base64 slot-seal.key"
+            );
+        }
+        if !slots_cipher.is_empty() {
+            assert!(
+                !haystack.windows(slots_cipher.len()).any(|window| window == slots_cipher),
+                "{label} contains sealed slots.json ciphertext"
+            );
+        }
+    }
+
+    fn real_data_root_markers() -> (PathBuf, Vec<String>) {
+        let root = crate::application::sealed_slot::resolve_data_root()
+            .unwrap_or_else(|_| crate::application::sealed_slot::default_data_root());
+        let names = std::fs::read_dir(&root)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        (root, names)
+    }
+
+    #[test]
+    fn peer_sync_transfers_blueprint_and_never_exports_sealed_slots() {
+        let (real_root, before_names) = real_data_root_markers();
+        let guard = ScratchGuard::new("g7");
+        let peer_a = guard.path().join("peer_a");
+        let peer_b = guard.path().join("peer_b");
+        let learned_a = peer_a.join("learned");
+        let learned_b = peer_b.join("learned");
+        std::fs::create_dir_all(&learned_a).unwrap();
+        std::fs::create_dir_all(&learned_b).unwrap();
+
+        let secret = "G7/PeerSync+Secret~42";
+        let slot = "g7_device_token";
+        crate::application::sealed_slot::set_slot(&peer_a, slot, secret).unwrap();
+        let key_bytes = std::fs::read(peer_a.join("sealed-slots").join("slot-seal.key")).unwrap();
+        let slots_json = std::fs::read(peer_a.join("sealed-slots").join("slots.json")).unwrap();
+        let slots_cipher = {
+            let doc = parse(std::str::from_utf8(&slots_json).unwrap()).unwrap();
+            let Arr(rows) = get(&doc, "slots") else { panic!("slots") };
+            let sealed = text(&rows[0], "sealed");
+            crate::network::unbase64(&sealed).expect("slots ciphertext")
+        };
+
+        let tool_rs = g7_sample_tool_rs(slot, "g7-rev-a");
+        let sha = crate::self_build::sha256(tool_rs.as_bytes());
+        let host = host_triple();
+        crate::device_tools::install_for_root(
+            &peer_a,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("g7_sync_tool")),
+                (
+                    "blueprint",
+                    obj(vec![("id", s("g7-blueprint")), ("class", s("demo"))]),
+                ),
+                ("usage_recipe", s("# G7 sync usage\nInvoke with empty args.\n")),
+                ("tool_rs", s(&tool_rs)),
+                ("sha256", s(&sha)),
+                ("target_triple", s(&host)),
+                ("data_root", s(&peer_a.to_string_lossy())),
+            ]),
+        )
+        .expect("peer A install");
+
+        // Production path: skill_library save mirrors into the peer data root.
+        let mut state_a = obj(vec![("data_root", s(&peer_a.to_string_lossy()))]);
+        let save = parse(
+            r#"{"action":"save","name":"G7 sync skill","when":"When verifying peer sync of custom skills","instructions":"Confirm the skill arrived without sealed slots.","evidence":"Installed on peer A before sync."}"#,
+        )
+        .unwrap();
+        assert!(
+            crate::application::skill_library::execute(&mut state_a, &save)
+                .unwrap()
+                .contains("\"saved\":true")
+        );
+        assert!(peer_a.join("skill-library").join("skills.json").is_file());
+
+        // Pairing-style document that legitimately mentions authorization must sync.
+        let pairing = obj(vec![
+            (
+                "pairings",
+                Arr(vec![obj(vec![
+                    ("name", s("living-room-tv")),
+                    ("device_id", s("tv-g7-1")),
+                    (
+                        "notes",
+                        s("Samsung TV pairing uses a local authorization handshake; no sealed slots."),
+                    ),
+                    ("updated", Num("1".into())),
+                ])]),
+            ),
+        ]);
+        atomic_write(
+            &learned_a.join("samsung_tv_pairing.json"),
+            pairing.string().as_bytes(),
+        )
+        .unwrap();
+
+        let token = [0x41u8; 32];
+        let token_b64 = super::super::network::b64(&token);
+        write_token(&learned_a, &token).unwrap();
+        write_token(&learned_b, &token).unwrap();
+
+        let export_path = guard.path().join("bundle.sealed");
+        let exported_len = export_file(&learned_a, &export_path).expect("export_file");
+        assert!(exported_len > 0);
+        let export_bytes = std::fs::read(&export_path).unwrap();
+        assert_no_secret_bytes("export file", &export_bytes, secret, &key_bytes, &slots_cipher);
+
+        let opened = open_bundle(&export_bytes, &token).expect("open exported bundle");
+        let plain = opened.string();
+        assert_no_secret_bytes("plaintext manifest", plain.as_bytes(), secret, &key_bytes, &slots_cipher);
+        assert!(!plain.contains("slot-seal.key"));
+        assert!(!plain.contains("sealed-slots"));
+        assert!(plain.to_ascii_lowercase().contains("authorization"));
+        assert!(get(&opened, "device_tools") != &Null);
+        assert!(get(&opened, "skills") != &Null);
+        let Arr(skills) = get(&opened, "skills") else { panic!("skills array") };
+        assert!(skills.iter().any(|row| text(row, "name") == "G7 sync skill"));
+
+        let listener = listen(&learned_a, "127.0.0.1", 0).unwrap();
+        let url = format!("http://127.0.0.1:{}{PATH}", listener.port());
+        let (status, wire) = exchange(Ipv4Addr::LOCALHOST, listener.port(), Some(&token_b64)).unwrap();
+        assert_eq!(status, 200);
+        assert_no_secret_bytes("wire payload", &wire, secret, &key_bytes, &slots_cipher);
+
+        let report = pull_url(&learned_b, &url, &token_b64).expect("pull_url");
+        assert!(report.changed);
+        assert!(report.files.iter().any(|name| name.starts_with("device-tools/")));
+        assert!(report.files.iter().any(|name| name == "skills"));
+        assert!(report.files.iter().any(|name| name == "samsung_tv_pairing.json"));
+
+        let tool_root = peer_b.join("device-tools").join("g7_sync_tool");
+        assert!(tool_root.join("blueprint.json").is_file());
+        assert!(tool_root.join("tool.rs").is_file());
+        let bin_name = if cfg!(windows) { "tool.exe" } else { "tool" };
+        let active_bin = if tool_root.join("lkg").join(bin_name).is_file() {
+            tool_root.join("lkg").join(bin_name)
+        } else {
+            tool_root.join("candidate").join(bin_name)
+        };
+        assert!(active_bin.is_file(), "receiver active binary missing");
+        let describe = std::process::Command::new(&active_bin)
+            .arg("--describe")
+            .output()
+            .expect("describe on peer B");
+        assert!(describe.status.success());
+        let describe_json = parse(std::str::from_utf8(&describe.stdout).unwrap().trim()).unwrap();
+        assert_eq!(text(&describe_json, "blueprint_id"), "g7-blueprint");
+
+        let registry = read_json_file(&peer_b.join("device-tools").join("registry.json"))
+            .unwrap()
+            .expect("registry on B");
+        let Arr(rows) = get(&registry, "tools") else { panic!("tools") };
+        let row = rows.iter().find(|row| text(row, "tool_id") == "g7_sync_tool").unwrap();
+        assert_ne!(get(row, "enabled"), &Bool(false));
+        let active_after_first = text(row, "active").to_string();
+        assert!(!active_after_first.is_empty());
+
+        // Synced skill is visible through the real skill_library search/load path.
+        let mut state_b = obj(vec![("data_root", s(&peer_b.to_string_lossy()))]);
+        let search = parse(r#"{"action":"search","query":"peer sync custom skills"}"#).unwrap();
+        let search_out = crate::application::skill_library::execute(&mut state_b, &search).unwrap();
+        assert!(search_out.contains("G7 sync skill"));
+        let load = parse(r#"{"action":"load","name":"G7 sync skill"}"#).unwrap();
+        let loaded = crate::application::skill_library::execute(&mut state_b, &load).unwrap();
+        assert!(loaded.contains("without sealed slots"));
+
+        // A later local save on B must merge into the store, not replace it and
+        // drop the pulled skill.
+        let save_b = parse(
+            r#"{"action":"save","name":"Peer B local skill","when":"When saving on the receiving peer after sync","instructions":"A distinct skill created on peer B after pull.","evidence":"Saved through skill_library after sync."}"#,
+        )
+        .unwrap();
+        assert!(
+            crate::application::skill_library::execute(&mut state_b, &save_b)
+                .unwrap()
+                .contains("\"saved\":true")
+        );
+        let (store_skills, _) =
+            crate::application::skill_library::load_persisted_skills(&peer_b).expect("peer B store");
+        assert!(
+            store_skills
+                .iter()
+                .any(|row| text(row, "name") == "G7 sync skill"),
+            "pulled skill must remain in peer B store after a local save"
+        );
+        assert!(
+            store_skills
+                .iter()
+                .any(|row| text(row, "name") == "Peer B local skill"),
+            "new local skill must be present in peer B store"
+        );
+        let search_after_local = parse(r#"{"action":"search","query":"peer sync custom skills"}"#).unwrap();
+        let search_kept =
+            crate::application::skill_library::execute(&mut state_b, &search_after_local).unwrap();
+        assert!(
+            search_kept.contains("G7 sync skill"),
+            "pulled skill must still appear in skill_library search on B"
+        );
+
+        let pairing_b = read_json_file(&learned_b.join("samsung_tv_pairing.json"))
+            .unwrap()
+            .expect("pairing on B");
+        assert!(pairing_b.string().to_ascii_lowercase().contains("authorization"));
+
+        assert!(!peer_b.join("sealed-slots").join("slots.json").is_file());
+        assert!(!peer_b.join("sealed-slots").join("slot-seal.key").is_file());
+        for path in walk_files(&peer_b) {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            assert_no_secret_bytes(&format!("peer B {}", path.display()), &bytes, secret, &key_bytes, &slots_cipher);
+        }
+
+        // Identical second pull must not re-activate or report changed.
+        let second = pull_url(&learned_b, &url, &token_b64).expect("second pull_url");
+        assert!(!second.changed, "identical second pull must report changed=false");
+        let registry_again = read_json_file(&peer_b.join("device-tools").join("registry.json"))
+            .unwrap()
+            .expect("registry on B after second pull");
+        let Arr(rows_again) = get(&registry_again, "tools") else { panic!("tools") };
+        let row_again = rows_again
+            .iter()
+            .find(|row| text(row, "tool_id") == "g7_sync_tool")
+            .unwrap();
+        assert_eq!(text(row_again, "active"), active_after_first);
+
+        // Negative: a tampered entry named like slot-seal.key is refused.
+        let mut evil = opened.clone();
+        if let Obj(fields) = &mut evil {
+            fields.insert(
+                "device_tools".into(),
+                Arr(vec![obj(vec![
+                    ("tool_id", s("slot-seal.key")),
+                    ("blueprint", s("{}")),
+                    ("usage_recipe", s("x")),
+                    ("tool_rs", s("fn main(){}")),
+                    ("sha256", s(&"0".repeat(64))),
+                    ("target_triple", s(&host)),
+                ])]),
+            );
+        }
+        let evil_plain = evil.string();
+        let evil_sealed = super::super::state_crypto::seal(evil_plain.as_bytes(), &token).unwrap();
+        let evil_path = guard.path().join("evil.sealed");
+        atomic_write(&evil_path, &evil_sealed).unwrap();
+        let refused = pull_file(&learned_b, &evil_path, &token_b64);
+        assert!(refused.is_err(), "slot-seal.key tool_id must be refused");
+
+        // Negative: export refuses when a blueprint embeds an active sealed secret.
+        let poisoned_root = peer_a.join("device-tools").join("g7_sync_tool");
+        let original_blueprint = std::fs::read_to_string(poisoned_root.join("blueprint.json")).unwrap();
+        atomic_write(
+            &poisoned_root.join("blueprint.json"),
+            format!("{{\"id\":\"g7-blueprint\",\"leak\":\"{secret}\"}}").as_bytes(),
+        )
+        .unwrap();
+        let poison_export = export_file(&learned_a, &guard.path().join("poison.sealed"));
+        assert!(poison_export.is_err(), "export must refuse secret-bearing blueprint");
+        atomic_write(&poisoned_root.join("blueprint.json"), original_blueprint.as_bytes()).unwrap();
+
+        // Negative: accidental denylist filename under a synced tool dir refuses export.
+        atomic_write(&poisoned_root.join("slot-seal.key"), b"not-a-real-key").unwrap();
+        let deny_export = export_file(&learned_a, &guard.path().join("deny.sealed"));
+        assert!(deny_export.is_err(), "export must refuse denylisted filename in tool dir");
+        let _ = std::fs::remove_file(poisoned_root.join("slot-seal.key"));
+
+        drop(listener);
+        let (_, after_names) = real_data_root_markers();
+        let created: Vec<_> = after_names
+            .iter()
+            .filter(|name| !before_names.iter().any(|have| have == *name))
+            .cloned()
+            .collect();
+        assert!(
+            created
+                .iter()
+                .all(|name| name.starts_with('.') || name.ends_with(".tmp")),
+            "unit tests must not create durable entries under the real data root; new names: {created:?}"
+        );
+        let _ = real_root;
+        // ScratchGuard cleans the tree on drop.
+        let _ = export_path;
     }
 }

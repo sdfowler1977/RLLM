@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use super::workspace_command;
 #[path="harness.rs"] pub(super) mod harness;
-#[path="skill_library.rs"] mod skill_library;
+#[path="skill_library.rs"] pub(crate) mod skill_library;
 #[path="campaign.rs"] mod campaign;
 #[path="findings.rs"] mod findings;
 #[path="assets.rs"] mod assets;
@@ -7063,6 +7063,13 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 put(&mut effect, "kind", s("tool"));
                 if active_tool=="rea" {
                     put(&mut effect, "rea_binary", s(&text(&st,"rea_binary")));
+                    // Peer sync export/serve read the on-disk skill store; fold
+                    // application-state skills into that store first so older
+                    // local skills are not missing from the sealed bundle.
+                    let rea_name = text(get(&effect, "args"), "name");
+                    if matches!(rea_name.as_str(), "peer_sync_export" | "peer_sync_serve") {
+                        let _ = skill_library::mirror_custom_skills(&st);
+                    }
                 }
                 if text(&effect, "tool").starts_with("phone_") {
                     if text(&st,"phone_access_mode")=="off" {return Err("Device file tools are disabled in Workspace → Setup → Device folders and scope".into());}
