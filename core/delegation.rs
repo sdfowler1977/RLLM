@@ -25,18 +25,28 @@ pub(super) fn target(st:&Json,p:&Json)->Result<Json>{
  if let Some(index)=index_arg(a,"agent")?{if !permitted.contains(&Num(index.to_string())){return Err("This profile does not permit that agent index; use its current callable-agent catalog".into());}let child=agents.get(index).cloned().ok_or("Configured child agent no longer exists")?;prospective(st,p,child.clone())?;return Ok(child);}
  let role=text(a,"role");let (wanted,wanted_sub)=if role.is_empty(){("any".to_string(),String::new())}else{harness_rules::normalize_role_binding(&role,"")?};let specialty=text(a,"specialty");let model=text(a,"model");let connection=index_arg(a,"connection")?;let exact=!model.is_empty()||connection.is_some();let mut candidates=vec![];let mut seen=std::collections::BTreeSet::new();
  for i in permitted{let Num(i)=i else{continue};let Ok(i)=i.parse::<usize>()else{continue};if !seen.insert(i){continue;}let Some(agent)=agents.get(i)else{continue};let agent_role=text(agent,"role");let (declared,declared_sub)=harness_rules::normalize_role_binding(if agent_role.is_empty(){"any"}else{&agent_role},&text(agent,"sub_role")).unwrap_or_else(|_|(String::new(),String::new()));if !wanted.eq_ignore_ascii_case("any")&&(declared!=wanted||(!wanted_sub.is_empty()&&declared_sub!=wanted_sub)){continue;}if !specialty.is_empty()&&!text(agent,"specialty").eq_ignore_ascii_case(&specialty){continue;}
-  if exact{let Ok((_,index))=prospective(st,p,agent.clone())else{continue};let Some(profile)=array(st,"profiles").get(index).cloned()else{continue};if connection.is_some_and(|c|c!=index)||(!model.is_empty()&&model!=text(&profile,"model")&&model!=text(&profile,"name")){continue;}}
-  if !exact&&prospective(st,p,agent.clone()).is_err(){continue;}candidates.push(agent.clone());if !exact{break;}
+  if exact{let prospective_result=prospective(st,p,agent.clone());if let Err(error)=&prospective_result{if error.starts_with(DELEGATION_CYCLE){return Err(error.clone());}}let Ok((_,index))=prospective_result else{continue};let Some(profile)=array(st,"profiles").get(index).cloned()else{continue};if connection.is_some_and(|c|c!=index)||(!model.is_empty()&&model!=text(&profile,"model")&&model!=text(&profile,"name")){continue;}}
+  if !exact{if let Err(error)=prospective(st,p,agent.clone()){if error.starts_with(DELEGATION_CYCLE){return Err(error);}continue;}}candidates.push(agent.clone());if !exact{break;}
  }
  if exact&&candidates.len()>1{return Err("Multiple permitted child profiles match that model/connection; choose the exact agent index from the catalog".into());}
  candidates.into_iter().next().ok_or("No permitted child profile matches. Configured model connections and callable child profiles are distinct; use the exact current catalog. No child was started".into())
 }
-// The depth bound only keeps a delegation tree inside the saved-state budget;
-// the configurable operation allowance (steps) is what limits work per task.
-pub(super) const MAX_DEPTH: usize = 8;
-pub(super) fn slots_available(st:&Json)->bool{array(st,"delegation_stack").len()<MAX_DEPTH&&harness::has_operation_room(st)}
+const DELEGATION_CYCLE: &str = "Delegation cycle: the same child and task are already active on this delegation chain";
+fn delegation_allowed(st:&Json)->bool{harness::has_operation_room(st)}
+fn root_task(st:&Json)->String{array(&chat(st),"messages").iter().find(|message|text(message,"role")=="user").map(|message|text(message,"content")).unwrap_or_default()}
+fn same_child(a:&Json,b:&Json)->bool{a==b||(!text(a,"name").is_empty()&&text(a,"name")==text(b,"name")&&text(a,"model")==text(b,"model"))}
+fn delegation_cycle(st:&Json,agent:&Json,task:&str)->bool{
+ let task=task.trim();if task.is_empty(){return false;}
+ let run=get(st,"task_run");
+ if run!=&Null&&text(run,"task").trim()==task&&same_child(get(run,"agent"),agent){return true;}
+ let stack=array(st,"delegation_stack");
+ if stack.iter().any(|frame|{let run=get(frame,"run");run!=&Null&&text(run,"task").trim()==task&&same_child(get(run,"agent"),agent)}){return true;}
+ !stack.is_empty()&&stack.iter().any(|frame|get(frame,"run")==&Null)&&root_task(st).trim()==task&&same_child(&harness::active_agent(st),agent)
+}
 fn prospective(st:&Json,p:&Json,agent:Json)->Result<(Json,usize)>{
- let mut stack=array(st,"delegation_stack");if !slots_available(st){return Err("Delegation reached its depth or operation limit".into());}
+ let mut stack=array(st,"delegation_stack");
+ if !delegation_allowed(st){return Err("Delegation is not available in direct answer mode".into());}
+ if delegation_cycle(st,&agent,&text(get(p,"args"),"task")){return Err(format!("{DELEGATION_CYCLE}. Do not delegate it again; replan with a different child, a different task, or do the work directly with another approach"));}
  let fallback=harness::agent_role_connection(st,&agent,"subagent").ok_or("This agent profile has no LLM that allows sub-agent work")?;
  let Some(child)=array(st,"profiles").get(fallback).cloned() else{return Err("Subagent connection not found".into());};
  if !super::provider::allows(&child,"subagent"){return Err(format!("{} is set to primary agent only and cannot take delegated work",interaction::connection_label(&child)));}
@@ -88,9 +98,8 @@ fn finish_blocked_error(st:&mut Json,mut next:Json,detail:String)->Result<Json>{
 // or retries a child and cannot turn a rejected selector into execution.
 pub(super) fn blocked(st:&mut Json,error:&str,raw:Option<&str>)->Result<Json>{
  let output=format!("Delegation result: blocked before start. Reason: {}. Select a matching entry from the current callable-agent catalog and use the ordinary review flow.",&error[..error.floor_char_boundary(error.len().min(2048))]);
- let used=boolean(st,"delegate_feedback_used");let mut next=st.clone();record_status(&mut next,"blocked_before_start",&output,"");put(&mut next,"pending",Null);put(&mut next,"agent_pending",Bool(false));put(&mut next,"dialog",Null);put(&mut next,"active_tool",Null);
+ let mut next=st.clone();record_status(&mut next,"blocked_before_start",&output,"");put(&mut next,"pending",Null);put(&mut next,"agent_pending",Bool(false));put(&mut next,"dialog",Null);put(&mut next,"active_tool",Null);
  if get(&next,"task_run")!=&Null{if let Some(raw)=raw{let mut run=get(&next,"task_run").clone();let mut trail=array(&run,"tool_trail");let mut message=obj(vec![("role",s("assistant")),("content",s(raw))]);hosted_decorate(&next,&mut message);trail.push(message);put(&mut run,"tool_trail",Arr(trail));put(&mut next,"task_run",run);}}
- if used{if get(&next,"task_run")==&Null{append(&mut next,"user",&output)?;}return finish_blocked_error(st,next,format!("{error}. Delegation feedback was already returned once for this instruction"));}
  put(&mut next,"delegate_feedback_used",Bool(true));let index=number(st,"request_index");
  let prepared=if get(&next,"task_run")!=&Null{harness::task_tool_result_at(&mut next,&output,Some(index)).and_then(|e|e.ok_or("The requesting task is no longer active".into()))}else{append(&mut next,"user",&output)?;model_effect_at(&mut next,index)};
  let effect=match prepared{Ok(effect)=>effect,Err(reason)=>{return finish_blocked_error(st,next,format!("{error}. Rejection recorded; model continuation preparation failed: {reason}"));}};

@@ -437,7 +437,7 @@ fn agent_task(state: &mut Json, vault: &Vault, root: &str, args: &Json, report: 
     let permissions = mode.map(|mode| SavedPermissions::override_for_task(state, index, mode));
     let mut progress = Progress::new(state, report);
     let sent = advance_tracking(state, root, "send", obj(vec![("draft", s(&task))]), &mut progress);
-    let outcome = sent.and_then(|_| settle_tools(state, root, &mut progress));
+    let outcome = sent.and_then(|_| settle_tools(state, vault, root, &mut progress));
     super::application::clear_caller_feedback();
     if let Some(permissions) = permissions { permissions.restore(state); }
     vault.save(state)?;
@@ -447,10 +447,8 @@ fn agent_task(state: &mut Json, vault: &Vault, root: &str, args: &Json, report: 
     }
     let status = match outcome {
         TaskStop::Complete => return Ok((final_reply(state)?, Some(transcript(state)))),
-        TaskStop::Review => "Task paused for review. To continue, open the saved conversation in the app and review the pending item.".into(),
-        TaskStop::Repeated(operation) => format!("Task stalled after five identical attempts at {operation}. Work so far was saved."),
-        TaskStop::Idle => "Task stalled after ten minutes without progress between operations. Work so far was saved.".into(),
-        TaskStop::Cancelled => "Task cancelled. Work so far was saved.".into(),
+        TaskStop::AwaitingReview => "Task is waiting for your review of the pending item and stays open until it is reviewed. Review the pending item in the saved conversation in the app, then resume the same conversation to continue this task.".to_string(),
+        TaskStop::Cancelled => "Task cancelled. Work so far was saved.".to_string(),
     };
     Ok((task_report(state, &status), None))
 }
@@ -483,26 +481,27 @@ impl SavedPermissions {
     }
 }
 
-enum TaskStop { Complete, Review, Repeated(String), Idle, Cancelled }
+enum TaskStop { Complete, AwaitingReview, Cancelled }
 
 struct Progress<'a> {
     report: &'a mut dyn FnMut(&str),
-    last_output: std::time::Instant,
     last_message: Option<(usize, String)>,
 }
 
 impl<'a> Progress<'a> {
     fn new(state: &Json, report: &'a mut dyn FnMut(&str)) -> Self {
-        let mut progress = Progress { report, last_output: std::time::Instant::now(), last_message: None };
+        let mut progress = Progress { report, last_message: None };
         progress.observe_state(state);
-        progress.last_output = std::time::Instant::now();
         progress
+    }
+
+    fn note(&mut self, message: &str) {
+        (self.report)(message);
     }
 
     fn observe_ui(&mut self, ui: &Json) {
         if let Ok(message) = ui.get("provider_retry").and_then(Json::text) {
             (self.report)(message);
-            self.last_output = std::time::Instant::now();
         }
         let Ok(messages) = get(ui, "messages").array() else { return };
         if let Some((index, message)) = messages.iter().enumerate().rev().find(|(_, message)| boolean(message, "streaming") && text(message, "role") == "assistant") {
@@ -520,12 +519,7 @@ impl<'a> Progress<'a> {
     fn observe(&mut self, index: usize, content: String) {
         if self.last_message.as_ref() != Some(&(index, content.clone())) {
             self.last_message = Some((index, content));
-            self.last_output = std::time::Instant::now();
         }
-    }
-
-    fn stalled(&self) -> bool {
-        self.last_output.elapsed() >= std::time::Duration::from_secs(10 * 60)
     }
 }
 
@@ -537,9 +531,10 @@ fn advance_tracking(state: &mut Json, root: &str, action: &str, inputs: Json, pr
     Ok(ui)
 }
 
-fn settle_tools(state: &mut Json, root: &str, progress: &mut Progress<'_>) -> Result<TaskStop> {
+fn settle_tools(state: &mut Json, vault: &Vault, root: &str, progress: &mut Progress<'_>) -> Result<TaskStop> {
     let mut last_signature = String::new();
     let mut repeated = 0usize;
+    let mut replan: Option<String> = None;
     loop {
         progress.observe_state(state);
         if transport_cancelled() {
@@ -554,30 +549,47 @@ fn settle_tools(state: &mut Json, root: &str, progress: &mut Progress<'_>) -> Re
                 .filter(|message| text(message, "role") == "assistant")
                 .map(|message| text(message, "content")).unwrap_or_default();
             if let Some(result) = tool_result_since(state, before) {
-                if let Some(stop) = result.record_repeat(&proposal, &mut last_signature, &mut repeated) {
-                    return Ok(stop);
+                if let Some(operation) = result.record_repeat(&proposal, &mut last_signature, &mut repeated) {
+                    replan = Some(operation);
                 }
             } else if messages.last().is_some_and(|message| text(message, "role") == "user"
                 && text(message, "content") == super::application::TASK_NARRATION_FEEDBACK)
             {
                 record_progress_signature(&mut last_signature, &mut repeated, format!("progress update\n{proposal}"));
-                if repeated >= 5 {
-                    return Ok(TaskStop::Repeated("the same progress update without a tool call".into()));
+                if repeated >= 2 {
+                    replan = Some("the same progress update without a tool call".into());
                 }
             }
-            if progress.stalled() { return Ok(TaskStop::Idle); }
+            if let Some(operation) = replan.take() {
+                request_replan(state, &operation, repeated)?;
+                progress.note(&format!("Repeated {operation} with the same outcome; asking the model to replan with a different approach"));
+                repeated = 0;
+                last_signature.clear();
+            }
             advance_tracking(state, root, "continue_operation_feedback", Null, progress)?;
             continue;
         }
         if get(state, "pending") == &Null {
+            let dialog = text(state, "dialog");
+            if dialog == "hosted_pause" && continue_hosted_search(state, root, progress)? {
+                continue;
+            }
             if matches!(text(state, "dialog").as_str(), "harness_conflict" | "harness_memory_review" | "harness_report_error" | "hosted_pause") {
-                return Ok(TaskStop::Review);
+                match await_review(state, vault, progress)? {
+                    ReviewWait::Resolved => continue,
+                    ReviewWait::Cancelled => return Ok(TaskStop::Cancelled),
+                    ReviewWait::CallerGone => return Ok(TaskStop::AwaitingReview),
+                }
             }
             return if boolean(state, "busy") { Err(stop_reason(state)) } else { Ok(TaskStop::Complete) };
         }
         let pending = get(state, "pending").clone();
         if text(state, "dialog") != "approval" || boolean(state, "busy") || boolean(&pending, "format_review") {
-            return Ok(TaskStop::Review);
+            match await_review(state, vault, progress)? {
+                ReviewWait::Resolved => continue,
+                ReviewWait::Cancelled => return Ok(TaskStop::Cancelled),
+                ReviewWait::CallerGone => return Ok(TaskStop::AwaitingReview),
+            }
         }
         let before = active_messages(state).len();
         let operation = proposal_signature(&pending);
@@ -589,19 +601,102 @@ fn settle_tools(state: &mut Json, root: &str, progress: &mut Progress<'_>) -> Re
         }
         if cancelled(state) { return Ok(TaskStop::Cancelled); }
         if get(state, "pending") == &pending && active_messages(state).len() == before {
-            return Ok(TaskStop::Review);
+            match await_review(state, vault, progress)? {
+                ReviewWait::Resolved => continue,
+                ReviewWait::Cancelled => return Ok(TaskStop::Cancelled),
+                ReviewWait::CallerGone => return Ok(TaskStop::AwaitingReview),
+            }
         }
         if !super::application::caller_feedback_waiting() {
             if let Some(result) = tool_result_since(state, before) {
-                if let Some(stop) = result.record_repeat(&operation, &mut last_signature, &mut repeated) {
-                    return Ok(stop);
+                if let Some(operation) = result.record_repeat(&operation, &mut last_signature, &mut repeated) {
+                    replan = Some(operation);
                 }
             } else {
                 last_signature.clear();
                 repeated = 0;
             }
         }
-        if progress.stalled() { return Ok(TaskStop::Idle); }
+    }
+}
+
+fn request_replan(state: &mut Json, operation: &str, repeated: usize) -> Result<()> {
+    let instruction = format!("Replan required: {operation} was attempted {repeated} times in a row with the same outcome, so repeating it again will not move the task forward. This is a block to work around, not a reason to stop. Choose a genuinely different approach: a different tool, different arguments, a different source of the information, or a smaller sub-step that reaches the same goal. If an earlier step is wrong, correct it first. Do not repeat the same operation unchanged, and do not give a final answer until the task is finished; end the final report with a line that is exactly TASK_COMPLETE.");
+    let mut current = active_chat(state).clone();
+    if current == Null { return Ok(()); }
+    let mut messages = get(&current, "messages").array().cloned().unwrap_or_default();
+    messages.push(obj(vec![("role", s("user")), ("content", s(&instruction))]));
+    put(&mut current, "messages", Arr(messages));
+    let active = text(state, "active");
+    let mut chats = get(state, "chats").array().cloned().unwrap_or_default();
+    if let Some(chat) = chats.iter_mut().find(|chat| text(chat, "id") == active) {
+        *chat = current;
+    }
+    put(state, "chats", Arr(chats));
+    Ok(())
+}
+
+fn continue_hosted_search(state: &mut Json, root: &str, progress: &mut Progress<'_>) -> Result<bool> {
+    let before = state.string();
+    if advance_tracking(state, root, "hosted_continue", Null, progress).is_err() {
+        return Ok(false);
+    }
+    Ok(state.string() != before && text(state, "dialog") != "hosted_pause")
+}
+
+enum ReviewWait { Resolved, Cancelled, CallerGone }
+
+fn review_signature(state: &Json) -> String {
+    obj(vec![
+        ("active", get(state, "active").clone()),
+        ("pending", get(state, "pending").clone()),
+        ("dialog", get(state, "dialog").clone()),
+        ("busy", get(state, "busy").clone()),
+        ("messages", Num(active_messages(state).len().to_string())),
+        ("notice", get(state, "notice").clone()),
+    ]).string()
+}
+
+fn caller_connected() -> bool {
+    let mut descriptor = StdinPoll { fd: 0, events: 0x0001, revents: 0 };
+    let ready = unsafe { poll_stdin(&mut descriptor) };
+    !(ready > 0 && descriptor.revents & (0x0010 | 0x0008 | 0x0020) != 0)
+}
+
+#[repr(C)]
+struct StdinPoll { fd: i32, events: i16, revents: i16 }
+
+#[cfg(unix)]
+unsafe fn poll_stdin(descriptor: &mut StdinPoll) -> i32 {
+    unsafe extern "C" { fn poll(fds: *mut StdinPoll, nfds: usize, timeout: i32) -> i32; }
+    unsafe { poll(descriptor as *mut StdinPoll, 1, 0) }
+}
+
+#[cfg(windows)]
+unsafe fn poll_stdin(descriptor: &mut StdinPoll) -> i32 {
+    let _ = descriptor;
+    0
+}
+
+fn await_review(state: &mut Json, vault: &Vault, progress: &mut Progress<'_>) -> Result<ReviewWait> {
+    vault.save(state)?;
+    let waiting = review_signature(state);
+    let saved = std::fs::read(&vault.path).ok();
+    progress.note("Waiting for your review of the pending item; the task stays open and continues as soon as it is reviewed");
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if transport_cancelled() { return Ok(ReviewWait::Cancelled); }
+        let current = std::fs::read(&vault.path).ok();
+        if current != saved {
+            if let Some(loaded) = vault.load()?.filter(|loaded| review_signature(loaded) != waiting) {
+                *state = loaded;
+                return Ok(ReviewWait::Resolved);
+            }
+        }
+        if !caller_connected() {
+            vault.save(state)?;
+            return Ok(ReviewWait::CallerGone);
+        }
     }
 }
 
@@ -636,21 +731,21 @@ struct ToolOutcome {
 }
 
 impl ToolOutcome {
-    fn record_repeat(self, proposal: &str, previous: &mut String, repeated: &mut usize) -> Option<TaskStop> {
+    fn record_repeat(self, proposal: &str, previous: &mut String, repeated: &mut usize) -> Option<String> {
         if matches!(self.status.as_str(), "rejected_before_start" | "response_allowance" | "interrupted_response") {
             previous.clear();
             *repeated = 0;
             return None;
         }
         record_progress_signature(previous, repeated, format!("{proposal}\n{}", self.signature));
-        if *repeated < 5 { return None; }
+        if *repeated < 2 { return None; }
         let operation = if self.operation.is_empty() {
             parse(proposal).ok().map(|proposed| text(&proposed, "tool"))
                 .filter(|tool| !tool.is_empty()).unwrap_or_else(|| "the same tool operation".into())
         } else {
             self.operation
         };
-        Some(TaskStop::Repeated(operation))
+        Some(operation)
     }
 }
 
