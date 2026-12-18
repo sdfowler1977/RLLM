@@ -5408,6 +5408,20 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 effect = obj(vec![("kind", s("cancel"))]);
             }
             "failure" => {
+                if text(&st, "active_tool") == crate::runtime_loop::TOOL && get(&st, "runtime_loop_deferred") != &Null {
+                    let deferred = get(&st, "runtime_loop_deferred").clone();
+                    put(&mut st, "runtime_loop_deferred", Null);
+                    let model = boolean(&deferred, "model");
+                    let steps = number(&deferred, "steps") as usize;
+                    let mut next = get(&deferred, "state").clone();
+                    let reason = text(inputs, "error").to_string();
+                    put(&mut st, "pending", get(&deferred, "pending").clone());
+                    put(&mut st, "agent_pending", Bool(model));
+                    put(&mut st, "active_tool", Null);
+                    let _ = &mut next;
+                    effect = synchronous_result(&mut st, next, crate::runtime_loop::TOOL, Err(reason), steps)?;
+                    return Ok(());
+                }
                 if text(inputs,"purpose")=="model" { release_model_route_seat(&mut st); }
                 if text(inputs, "purpose") == "model" && boolean(inputs, "sent")
                     && get(&st, "pending") == &Null
@@ -7199,16 +7213,48 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         crate::device_tools::execute(&mut next, get(&pending, "args"), model)
                     } else if active_tool == crate::rea_workshop_bridge::TOOL {
                         crate::rea_workshop_bridge::execute(&mut next, get(&pending, "args"), model)
+                    } else if active_tool == crate::runtime_loop::TOOL && cfg!(target_os = "android") {
+                        // Android runs application events on the UI thread. Run the goal as a
+                        // tool effect instead, which the Activity executes on its worker lane,
+                        // so the busy Cancel button stays live and cancel_tool can reach the
+                        // workshop poll. Windows/Linux events already run on a worker thread.
+                        let snapshot = next.clone();
+                        put(&mut st, "runtime_loop_deferred", obj(vec![
+                            ("pending", pending.clone()),
+                            ("state", snapshot.clone()),
+                            ("steps", Num(steps.to_string())),
+                            ("model", Bool(model)),
+                        ]));
+                        put(&mut st, "busy", Bool(true));
+                        put(&mut st, "active_tool", s(crate::runtime_loop::TOOL));
+                        put(&mut st, "dialog", Null);
+                        // Approval bookkeeping that the normal fall-through does before
+                        // operation::bind (see the synchronous_tool_completed footer).
+                        synchronous_tool_completed = true;
+                        effect = obj(vec![
+                            ("kind", s("tool")),
+                            ("tool", s(crate::runtime_loop::TOOL)),
+                            ("args", get(&pending, "args").clone()),
+                            ("runtime_state", snapshot),
+                            ("model_origin", Bool(model)),
+                        ]);
+                        // Fall through to the shared footer so operation::bind issues the
+                        // tool ticket and the approval-rule footer runs.
+                        Ok(String::new())
                     } else if active_tool == crate::runtime_loop::TOOL {
                         crate::runtime_loop::execute(&mut next, get(&pending, "args"), model)
                     } else {
                         sealed_slot::execute(&mut next, get(&pending, "args"), model)
                     };
+                    if active_tool == crate::runtime_loop::TOOL && cfg!(target_os = "android") {
+                        // Deferred to the tool effect above; the footer binds its ticket.
+                    } else {
                     synchronous_tool_failed = output.is_err();
                     synchronous_tool_completed = !synchronous_tool_failed;
                     if synchronous_tool_failed { put(&mut st, "approval_rules", previous_rules.clone()); }
                     effect = synchronous_result(&mut st, next, &active_tool, output, steps)?;
                     return Ok(());
+                    }
                 }
                 inquiry::prepare(&mut st,&pending);
                 inquiry::approve_export(&mut st,&mut pending,boolean(&approval_dispatch_base,"agent_pending"))?;
@@ -7262,6 +7308,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     return Ok(());
                 }
                 put(&mut st,"active_tool_args",get(&pending,"args").clone());
+                if !(active_tool == crate::runtime_loop::TOOL && cfg!(target_os = "android") && get(&st, "runtime_loop_deferred") != &Null) {
                 effect = pending;
                 if active_tool == "device_phone" && direct_session {
                     put(&mut effect, "android_ui", Bool(true));
@@ -7311,9 +7358,35 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     "notice",
                     s("Running approved workspace operation…"),
                 );
+                }
             }
             "tool_result" => {
                 let active_tool=text(&st,"active_tool");
+                if active_tool == crate::runtime_loop::TOOL && get(&st, "runtime_loop_deferred") != &Null {
+                    let deferred = get(&st, "runtime_loop_deferred").clone();
+                    put(&mut st, "runtime_loop_deferred", Null);
+                    let reply = parse(&text(inputs, "output")).unwrap_or(Null);
+                    let model = boolean(&deferred, "model");
+                    let steps = number(&deferred, "steps") as usize;
+                    let pending = get(&deferred, "pending").clone();
+                    let next = match get(&reply, "state") {
+                        Obj(_) => get(&reply, "state").clone(),
+                        _ => get(&deferred, "state").clone(),
+                    };
+                    let output: Result<String> = if boolean(&reply, "ok") {
+                        Ok(text(&reply, "output").to_string())
+                    } else if text(&reply, "error").is_empty() {
+                        Err("runtime_loop returned no result".into())
+                    } else {
+                        Err(text(&reply, "error").to_string())
+                    };
+                    // synchronous_result reads the approved pending call and model flag.
+                    put(&mut st, "pending", pending);
+                    put(&mut st, "agent_pending", Bool(model));
+                    put(&mut st, "active_tool", Null);
+                    effect = synchronous_result(&mut st, next, crate::runtime_loop::TOOL, output, steps)?;
+                    return Ok(());
+                }
                 put(&mut st,"active_tool",Null);
                 put(&mut st, "busy", Bool(false));
                 if matches!(active_tool.as_str(), "script_check" | "script_run")
@@ -8801,6 +8874,19 @@ fn tool_access(v:&Json,inspection_access:operation::InspectionAccess)->Result<Js
                 ("source", s(&source)),
                 ("check", Bool(field(v, "tool")? == "script_check")),
             ]));
+        }
+        crate::runtime_loop::TOOL => {
+            // Deferred Android run_goal: execute against the approved state snapshot
+            // and hand back the updated state with the output.
+            let mut next = get(v, "runtime_state").clone();
+            if !matches!(next, Obj(_)) {
+                return Err("runtime_loop effect has no state snapshot".into());
+            }
+            let model = boolean(v, "model_origin");
+            match crate::runtime_loop::execute(&mut next, get(v, "args"), model) {
+                Ok(output) => obj(vec![("ok", Bool(true)), ("output", s(&output)), ("state", next)]).string(),
+                Err(reason) => obj(vec![("ok", Bool(false)), ("error", s(&reason)), ("state", next)]).string(),
+            }
         }
         _ => return Err("Unknown tool".into()),
     };

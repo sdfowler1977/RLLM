@@ -868,20 +868,140 @@ fn workshop_status_in_progress(status: &Json) -> bool {
     )
 }
 
+const WORKSHOP_WAIT_STOP_PREFIX: &str = "workshop_wait_stopped:";
+const WORKSHOP_SLEEP_SLICE_MS: u64 = 15;
+
+fn is_workshop_wait_stop(err: &str) -> bool {
+    err.starts_with(WORKSHOP_WAIT_STOP_PREFIX)
+}
+
+fn user_ceiling_from_doc(doc: &Json) -> Option<usize> {
+    user_ceiling_of(&Null, doc)
+}
+
+/// Observable stop for workshop polling: `execution::cancel` / cancel_tool,
+/// mirrored desktop UI Cancel (`execution::host_stopped`), and test stop flags.
+/// `run_steer` interrupt only writes `run_steer.phase=interrupted` into session
+/// state; that cannot change while a synchronous `run_goal` holds the event, and
+/// no concurrent path runs `run_steer` against the same in-flight poll — Cancel
+/// via cancel_tool / host stop is the stop signal the poll observes.
+fn workshop_stop_requested() -> bool {
+    crate::execution::stop_requested()
+}
+
+fn record_workshop_wait_stop(
+    doc: &mut Json,
+    data_root: &Path,
+    session_id: &str,
+    reason: &str,
+    last_status_label: &str,
+    poll_count: usize,
+    started: Instant,
+) -> Result<()> {
+    let elapsed_ms = started.elapsed().as_millis();
+    let evidence = obj(vec![
+        ("reason", s(reason)),
+        ("last_workshop_status", s(last_status_label)),
+        ("poll_count", Num(poll_count.to_string())),
+        ("elapsed_ms", Num(elapsed_ms.to_string())),
+        ("session_id", s(session_id)),
+    ]);
+    put_field(doc, "workshop_wait_stop", evidence.clone());
+    put_field(
+        doc,
+        "blocking_evidence",
+        s(&format!(
+            "{reason}; last_status={last_status_label}; polls={poll_count}; elapsed_ms={elapsed_ms}; session_id={session_id}"
+        )),
+    );
+    transition(
+        doc,
+        LoopState::ProvenImpossible,
+        &format!("workshop wait stopped: {reason}"),
+    );
+    persist_state(data_root, text(doc, "goal_id"), doc)?;
+    Ok(())
+}
+
+fn interruptible_backoff(delay: Duration, check: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    let slice = Duration::from_millis(WORKSHOP_SLEEP_SLICE_MS);
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        check()?;
+        let step = if remaining > slice { slice } else { remaining };
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    check()
+}
+
 fn wait_for_workshop_ready(
     transport: &dyn WorkshopTransport,
     session_id: &str,
+    doc: &mut Json,
+    data_root: &Path,
+    user_ceiling: Option<usize>,
 ) -> Result<Json> {
     let mut delay = Duration::from_millis(WORKSHOP_POLL_INITIAL_MS);
-    // No fixed round cap: poll until terminal, harvestable legacy artifact, or
-    // transport hard error (`?`). Backoff stays bounded so tests remain fast.
+    let started = Instant::now();
+    let mut poll_count = 0usize;
+    let mut last_status_label = String::new();
+    // No fixed internal round cap: poll until terminal, harvestable legacy
+    // artifact, transport hard error, user cancel/host stop, or explicit
+    // user_ceiling. Backoff stays bounded so tests remain fast.
+    //
+    // Steer note: run_steer interrupt cannot race this synchronous poll; Cancel
+    // (cancel_tool / desktop host stop) is the concurrent stop path.
+    let mut check_stop = |polls: usize, label: &str| -> Result<()> {
+        if workshop_stop_requested() {
+            record_workshop_wait_stop(
+                doc,
+                data_root,
+                session_id,
+                "user cancel/steer",
+                label,
+                polls,
+                started,
+            )?;
+            return Err(format!(
+                "{WORKSHOP_WAIT_STOP_PREFIX}user cancel/steer session={session_id}"
+            )
+            .into());
+        }
+        if let Some(ceiling) = user_ceiling {
+            // The current round was already admitted by run_until_terminal
+            // (rounds >= ceiling stops before the next round), so the doc round
+            // count must not abort the round in progress. The explicit ceiling
+            // bounds this wait by its own poll count instead.
+            if polls >= ceiling {
+                record_workshop_wait_stop(
+                    doc,
+                    data_root,
+                    session_id,
+                    "user_ceiling reached",
+                    label,
+                    polls,
+                    started,
+                )?;
+                return Err(format!(
+                    "{WORKSHOP_WAIT_STOP_PREFIX}user_ceiling reached session={session_id}"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    };
     loop {
+        check_stop(poll_count, &last_status_label)?;
         let status = transport.call_tool(
             "workshop_status",
             &obj(vec![("session_id", s(session_id))]),
         )?;
+        poll_count = poll_count.saturating_add(1);
+        last_status_label = workshop_status_label(&status);
         if workshop_status_in_progress(&status) {
-            std::thread::sleep(delay);
+            check_stop(poll_count, &last_status_label)?;
+            interruptible_backoff(delay, &mut || check_stop(poll_count, &last_status_label))?;
             let next = (delay.as_millis() as u64)
                 .saturating_mul(2)
                 .max(WORKSHOP_POLL_INITIAL_MS);
@@ -902,7 +1022,8 @@ fn wait_for_workshop_ready(
         if workshop_has_harvestable_artifact(&status) {
             return Ok(status);
         }
-        std::thread::sleep(delay);
+        check_stop(poll_count, &last_status_label)?;
+        interruptible_backoff(delay, &mut || check_stop(poll_count, &last_status_label))?;
         let next = (delay.as_millis() as u64)
             .saturating_mul(2)
             .max(WORKSHOP_POLL_INITIAL_MS);
@@ -967,7 +1088,13 @@ fn ensure_tool_id_from_blueprint(
         };
         if !session_from_bp.is_empty() {
             put_field(doc, "rea_session_id", s(&session_from_bp));
-            wait_for_workshop_ready(transport, &session_from_bp)?;
+            wait_for_workshop_ready(
+                transport,
+                &session_from_bp,
+                doc,
+                data_root,
+                user_ceiling_from_doc(doc),
+            )?;
             let harvested = harvest_artifact(transport, &session_from_bp, data_root)?;
             put_field(doc, "harvest", harvested.clone());
             let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
@@ -1010,7 +1137,13 @@ fn ensure_tool_id_from_blueprint(
     let session_id = text(&started, "rea_session_id").to_string();
     put_field(doc, "rea_session_id", s(&session_id));
     put_field(doc, "workshop_start", started);
-    wait_for_workshop_ready(transport, &session_id)?;
+    wait_for_workshop_ready(
+        transport,
+        &session_id,
+        doc,
+        data_root,
+        user_ceiling_from_doc(doc),
+    )?;
     let harvested = harvest_artifact(transport, &session_id, data_root)?;
     put_field(doc, "harvest", harvested.clone());
     let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
@@ -1044,7 +1177,13 @@ fn harvest_with_resume(
         0,
         &obj(vec![("rea_session_id", s(&session_id))]),
     )?;
-    wait_for_workshop_ready(transport, &session_id)?;
+    wait_for_workshop_ready(
+        transport,
+        &session_id,
+        doc,
+        data_root,
+        user_ceiling_from_doc(doc),
+    )?;
     let harvested = harvest_artifact(transport, &session_id, data_root)?;
     put_field(doc, "harvest", harvested.clone());
     let tool_id = text(get(&harvested, "install"), "tool_id").to_string();
@@ -1136,6 +1275,11 @@ fn advance_once(
                         "harvested tool installed"
                     };
                     transition(doc, LoopState::ExecuteTool, note);
+                }
+                Err(error) if is_workshop_wait_stop(&error.to_string()) => {
+                    // wait_for_workshop_ready already recorded evidence and
+                    // transitioned to ProvenImpossible; do not stall/retry.
+                    return Ok(());
                 }
                 Ok(_) | Err(_) => {
                     if bump_empty_tool_stall(doc) {
@@ -1831,6 +1975,7 @@ pub(crate) fn execute(st: &mut Json, args: &Json, model_origin: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -3325,6 +3470,27 @@ fn main() {{
         }
     }
 
+    /// Transport that never leaves an empty/unknown status (no terminal, no artifact).
+    struct ForeverUnknownTransport {
+        polls: Arc<Mutex<usize>>,
+    }
+
+    impl WorkshopTransport for ForeverUnknownTransport {
+        fn call_tool(&self, name: &str, _arguments: &Json) -> Result<Json> {
+            match name {
+                "workshop_status" => {
+                    let mut c = self.polls.lock().unwrap();
+                    *c = c.saturating_add(1);
+                    Ok(obj(vec![
+                        ("status", s("")),
+                        ("session_id", s("forever-unknown")),
+                    ]))
+                }
+                other => Err(format!("unexpected tool {other}").into()),
+            }
+        }
+    }
+
     #[test]
     fn wait_for_workshop_ready_survives_more_than_200_in_progress_polls() {
         let tool_rs = "fn main() {}";
@@ -3341,14 +3507,230 @@ fn main() {{
             ready_after: 210,
             artifact,
         };
-        let status = wait_for_workshop_ready(&transport, "delayed-ready")
-            .expect("must complete after >200 in_progress polls without a fixed round cap");
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let mut doc = seed_goal_doc(
+            &obj(vec![
+                ("goal", s("long poll no ceiling")),
+                ("device_class", s("g4_loopback_switch")),
+                ("protocol_hint", s("http")),
+            ]),
+            "goal-long-wait",
+        );
+        persist_state(&data_root, "goal-long-wait", &doc).unwrap();
+        let status = wait_for_workshop_ready(
+            &transport,
+            "delayed-ready",
+            &mut doc,
+            &data_root,
+            None,
+        )
+        .expect("must complete after >200 in_progress polls without a fixed round cap");
         assert_eq!(workshop_status_label(&status), "completed");
         assert!(workshop_has_harvestable_artifact(&status));
         let seen = *polls.lock().unwrap();
         assert!(
             seen >= 210,
             "expected at least 210 workshop_status polls, got {seen}"
+        );
+    }
+
+    #[test]
+    fn wait_for_workshop_ready_stops_on_cancel_from_other_thread() {
+        let polls = Arc::new(Mutex::new(0usize));
+        let transport = ForeverUnknownTransport {
+            polls: Arc::clone(&polls),
+        };
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let mut doc = seed_goal_doc(
+            &obj(vec![
+                ("goal", s("cancel mid poll")),
+                ("device_class", s("g4_loopback_switch")),
+                ("protocol_hint", s("http")),
+            ]),
+            "goal-cancel-wait",
+        );
+        persist_state(&data_root, "goal-cancel-wait", &doc).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        crate::execution::install_test_stop_flag(Arc::clone(&stop));
+        let stopper = {
+            let stop = Arc::clone(&stop);
+            let polls = Arc::clone(&polls);
+            thread::spawn(move || {
+                loop {
+                    if *polls.lock().unwrap() >= 3 {
+                        stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let started = Instant::now();
+        let err = wait_for_workshop_ready(
+            &transport,
+            "forever-unknown",
+            &mut doc,
+            &data_root,
+            None,
+        )
+        .expect_err("cancel must stop an endless unknown-status poll");
+        let _ = stopper.join();
+        crate::execution::clear_test_stop_flag();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancel must stop promptly"
+        );
+        assert!(
+            is_workshop_wait_stop(&err.to_string()),
+            "expected workshop_wait_stopped error, got {err}"
+        );
+        assert_eq!(text(&doc, "state"), "ProvenImpossible");
+        assert_eq!(text(get(&doc, "workshop_wait_stop"), "reason"), "user cancel/steer");
+        assert!(!text(&doc, "blocking_evidence").is_empty());
+        assert!(field_usize(get(&doc, "workshop_wait_stop"), "poll_count") >= 3);
+    }
+
+    #[test]
+    fn wait_for_workshop_ready_stops_on_user_ceiling() {
+        let polls = Arc::new(Mutex::new(0usize));
+        let transport = ForeverUnknownTransport {
+            polls: Arc::clone(&polls),
+        };
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let mut doc = seed_goal_doc(
+            &obj(vec![
+                ("goal", s("ceiling mid poll")),
+                ("device_class", s("g4_loopback_switch")),
+                ("protocol_hint", s("http")),
+                ("user_ceiling", s("5")),
+            ]),
+            "goal-ceiling-wait",
+        );
+        put_field(&mut doc, "rounds", Num("0".into()));
+        persist_state(&data_root, "goal-ceiling-wait", &doc).unwrap();
+        let started = Instant::now();
+        let err = wait_for_workshop_ready(
+            &transport,
+            "forever-unknown",
+            &mut doc,
+            &data_root,
+            Some(5),
+        )
+        .expect_err("user_ceiling must stop an endless unknown-status poll");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "ceiling must stop promptly"
+        );
+        assert!(is_workshop_wait_stop(&err.to_string()), "{err}");
+        assert_eq!(text(&doc, "state"), "ProvenImpossible");
+        assert_eq!(
+            text(get(&doc, "workshop_wait_stop"), "reason"),
+            "user_ceiling reached"
+        );
+        let polls_seen = field_usize(get(&doc, "workshop_wait_stop"), "poll_count");
+        assert!(
+            polls_seen >= 5,
+            "expected at least 5 polls before ceiling stop, got {polls_seen}"
+        );
+    }
+
+    /// Blueprint lookup returns a session that never leaves empty status.
+    struct ForeverUnknownEscalateTransport {
+        polls: Arc<Mutex<usize>>,
+    }
+
+    impl WorkshopTransport for ForeverUnknownEscalateTransport {
+        fn call_tool(&self, name: &str, _arguments: &Json) -> Result<Json> {
+            match name {
+                "workshop_list_blueprints" => Ok(obj(vec![(
+                    "blueprints",
+                    Arr(vec![obj(vec![
+                        ("blueprint_id", s("bp-forever")),
+                        ("session_id", s("forever-unknown")),
+                    ])]),
+                )])),
+                "workshop_status" => {
+                    let mut c = self.polls.lock().unwrap();
+                    *c = c.saturating_add(1);
+                    Ok(obj(vec![
+                        ("status", s("")),
+                        ("session_id", s("forever-unknown")),
+                    ]))
+                }
+                other => Err(format!("unexpected tool {other}").into()),
+            }
+        }
+    }
+
+    #[test]
+    fn run_goal_unknown_status_ends_on_cancel() {
+        let polls = Arc::new(Mutex::new(0usize));
+        let transport = ForeverUnknownEscalateTransport {
+            polls: Arc::clone(&polls),
+        };
+        let scratch = Scratch::new();
+        let data_root = scratch.path.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let mut st = obj(vec![
+            ("data_root", s(&data_root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+            ("skills", Arr(vec![])),
+        ]);
+        let mut doc = seed_goal_doc(
+            &obj(vec![
+                ("goal", s("run_goal cancel unknown workshop")),
+                ("device_class", s("g4_unknown_device")),
+                ("protocol_hint", s("http")),
+                ("host", s("127.0.0.1")),
+                ("port", s("9")),
+            ]),
+            "goal-run-cancel",
+        );
+        put_field(
+            &mut doc,
+            "state",
+            s(LoopState::EscalateToREAWorkshop.as_str()),
+        );
+        persist_state(&data_root, "goal-run-cancel", &doc).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        crate::execution::install_test_stop_flag(Arc::clone(&stop));
+        let stopper = {
+            let stop = Arc::clone(&stop);
+            let polls = Arc::clone(&polls);
+            thread::spawn(move || {
+                loop {
+                    if *polls.lock().unwrap() >= 2 {
+                        stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let started = Instant::now();
+        run_until_terminal(&mut st, &data_root, &mut doc, &transport, None)
+            .expect("cancel stop must end the run without hard error");
+        let _ = stopper.join();
+        crate::execution::clear_test_stop_flag();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "run_goal-level cancel must stop promptly"
+        );
+        assert_eq!(text(&doc, "state"), "ProvenImpossible");
+        assert_eq!(
+            text(get(&doc, "workshop_wait_stop"), "reason"),
+            "user cancel/steer"
+        );
+        // Escalation must not have stalled/retried past the stop.
+        assert!(
+            text(&doc, "active_strategy") == "local_tools"
+                || get(&doc, "workshop_wait_stop") != &Null
         );
     }
 

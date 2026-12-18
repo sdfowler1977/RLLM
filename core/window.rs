@@ -1525,7 +1525,7 @@ fn launch(action: String) {
     let prepared = with_app(|app| {
         if app.busy {
             if action == "cancel" {
-                super::CANCEL.store(true, Ordering::Relaxed);
+                super::set_cancel_flag(true);
                 toast(app, "Cancelling…");
                 place(app);
                 invalidate(app.frame);
@@ -1545,7 +1545,7 @@ fn launch(action: String) {
                 put(&mut inputs, key, if value.parse::<i64>().is_ok() { Num(value.to_string()) } else { s(value) });
             }
         }
-        super::CANCEL.store(false, Ordering::Relaxed);
+        super::set_cancel_flag(false);
         app.busy = true;
         app.tick = 0;
         app.menu = false;

@@ -545,10 +545,9 @@ fn install(data_root: &Path, args: &Json) -> Result<Json> {
     // - When only a prebuilt is supplied, `sha256` is the digest of the prebuilt bytes.
     // - When tool_rs AND a prebuilt are both supplied and the prebuilt path is taken
     //   (foreign target or rustc unavailable): `sha256` still verifies tool_rs.
-    //   Optional `binary_sha256`, when present, verifies the prebuilt bytes. Without
-    //   `binary_sha256` there is no digest field for the prebuilt; integrity is then
-    //   limited to host `--describe` execution (host target) or ELF e_machine matching
-    //   (foreign known-ELF target). Foreign-target prebuilts are never executed.
+    //   `binary_sha256` is required and verifies the prebuilt bytes — no path installs
+    //   an unverified prebuilt when tool_rs is also supplied. Producers (harvest,
+    //   peer-sync) compute and pass the digest when the source omitted it.
     // - Manifest `sha256` records the caller-supplied `sha256` value (tool_rs digest when
     //   tool_rs was supplied; prebuilt digest when only a prebuilt was supplied), so it
     //   stays meaningful for the artifact the caller attested. Manifest also records
@@ -575,6 +574,12 @@ fn install(data_root: &Path, args: &Json) -> Result<Json> {
     } else if has_prebuilt {
         if has_tool_rs {
             verify_sha256(&sha, tool_rs.as_bytes())?;
+            if binary_sha_arg.is_empty() {
+                return Err(
+                    "binary_sha256 is required when installing tool_rs with a prebuilt binary"
+                        .into(),
+                );
+            }
         }
         let bytes = read_prebuilt_bytes(&prebuilt_path, &prebuilt_b64)?;
         if !binary_sha_arg.is_empty() {
@@ -584,8 +589,6 @@ fn install(data_root: &Path, args: &Json) -> Result<Json> {
             // Prebuilt-only install: sha256 attests the binary bytes.
             verify_sha256(&sha, &bytes)?;
         }
-        // else: tool_rs + prebuilt without binary_sha256 — tool_rs digest checked above;
-        // prebuilt digest is NOT verified (no field). Structural/execution checks below.
         static N: AtomicU64 = AtomicU64::new(0);
         let scratch = data_root.join("scratch").join(format!(
             "prebuilt-{}-{}-{}",
@@ -1530,6 +1533,52 @@ fn main() {{
         .expect("manifest json");
         assert_eq!(text(&manifest, "sha256"), sha);
         assert_eq!(text(&manifest, "binary_sha256"), sha);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_tool_rs_plus_prebuilt_without_binary_sha256_refuses() {
+        let root = test_root();
+        let host = current_host_triple();
+        assert!(
+            host != "aarch64-linux-android",
+            "test assumes host is not aarch64-linux-android"
+        );
+        let foreign = "aarch64-linux-android";
+        let prebuilt = minimal_elf64(183);
+        let tool_rs = sample_tool_rs("device_token", "rev-missing-bin-sha", false, false);
+        let sha_rs = crate::self_build::sha256(tool_rs.as_bytes());
+        let prebuilt_b64 = crate::network::b64(&prebuilt);
+        let mut st = obj(vec![
+            ("data_root", s(&root.to_string_lossy())),
+            ("permission_mode", s("yolo")),
+        ]);
+        let err = execute(
+            &mut st,
+            &obj(vec![
+                ("action", s("install")),
+                ("tool_id", s("both_no_bin_sha")),
+                ("blueprint", s(r#"{"id":"demo-blueprint"}"#)),
+                ("usage_recipe", s("# usage")),
+                ("tool_rs", s(&tool_rs)),
+                ("prebuilt_b64", s(&prebuilt_b64)),
+                ("sha256", s(&sha_rs)),
+                ("target_triple", s(foreign)),
+                ("data_root", s(&root.to_string_lossy())),
+            ]),
+            false,
+        )
+        .expect_err("tool_rs+prebuilt without binary_sha256 must refuse");
+        assert!(
+            err.contains("binary_sha256 is required"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !root.join("device-tools").join("both_no_bin_sha").exists(),
+            "refused install must leave no tool tree"
+        );
+        let registry = load_registry(&root);
+        assert!(find_registry_row(&registry, "both_no_bin_sha").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

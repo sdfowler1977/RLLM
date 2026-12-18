@@ -516,6 +516,26 @@ fn collect_device_tools(data_root: &Path, budget: &mut usize) -> Result<Vec<Json
             ("target_triple", s(&target_triple)),
             ("active", s(&active)),
         ]);
+        // Export manifest required_secret_slots / commands at top level so the
+        // peer install path does not depend on them living only inside blueprint.
+        let manifest_path = device_tools_root(data_root)
+            .join(&tool_id)
+            .join(&active)
+            .join("manifest.json");
+        if let Ok(Some(manifest_text)) = read_limited_text(&manifest_path, MAX_BUNDLE) {
+            if let Ok(manifest) = parse(&manifest_text) {
+                if get(&manifest, "required_secret_slots") != &Null {
+                    put(
+                        &mut entry,
+                        "required_secret_slots",
+                        get(&manifest, "required_secret_slots").clone(),
+                    );
+                }
+                if get(&manifest, "commands") != &Null {
+                    put(&mut entry, "commands", get(&manifest, "commands").clone());
+                }
+            }
+        }
         // Export BOTH tool.rs (when present) and the active prebuilt binary so
         // Android peers without rustc can install. Oversized binaries are never
         // truncated: keep source-only when it fits, else error.
@@ -734,6 +754,16 @@ fn install_synced_device_tool(data_root: &Path, entry: &Json) -> Result<()> {
         put(&mut args, "prebuilt_b64", s(&binary_b64));
     } else {
         return Err(format!("device tool {tool_id} sync entry has no source or binary"));
+    }
+    if get(entry, "required_secret_slots") != &Null {
+        put(
+            &mut args,
+            "required_secret_slots",
+            get(entry, "required_secret_slots").clone(),
+        );
+    }
+    if get(entry, "commands") != &Null {
+        put(&mut args, "commands", get(entry, "commands").clone());
     }
     crate::device_tools::install_for_root(data_root, &args).map(|_| ())?;
     Ok(())
@@ -2864,6 +2894,75 @@ fn main() {{
         assert!(!encoded.contains("slot-seal.key"));
         assert!(!encoded.contains("sealed-slots"));
         assert!(!encoded.contains("marker-key"));
+        // Manifest slots must also export at the bundle entry top level.
+        let slots = match get(entry, "required_secret_slots") {
+            Arr(rows) => rows.clone(),
+            other => panic!("expected top-level required_secret_slots, got {other:?}"),
+        };
+        assert!(
+            slots.iter().any(|row| row.string().contains("g7_bin_slot")),
+            "top-level required_secret_slots missing g7_bin_slot: {slots:?}"
+        );
+    }
+
+    #[test]
+    fn install_synced_device_tool_forwards_top_level_secret_slots() {
+        let host = host_triple();
+        assert!(
+            host != "aarch64-linux-android",
+            "test assumes host is not aarch64-linux-android"
+        );
+        let guard = ScratchGuard::new("sync-slots");
+        let root = guard.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let foreign = "aarch64-linux-android";
+        let tool_rs = g7_sample_tool_rs("sync_slot_a", "sync-slot-rev");
+        let sha_rs = crate::self_build::sha256(tool_rs.as_bytes());
+        let prebuilt = minimal_elf64_em(183);
+        let sha_bin = crate::self_build::sha256(&prebuilt);
+        let prebuilt_b64 = crate::network::b64(&prebuilt);
+        install_synced_device_tool(
+            &root,
+            &obj(vec![
+                ("tool_id", s("sync_slots_tool")),
+                ("blueprint", s(r#"{"id":"demo-blueprint"}"#)),
+                ("usage_recipe", s("# usage")),
+                ("tool_rs", s(&tool_rs)),
+                ("sha256", s(&sha_rs)),
+                ("target_triple", s(foreign)),
+                ("binary_b64", s(&prebuilt_b64)),
+                ("binary_sha256", s(&sha_bin)),
+                ("binary_target_triple", s(foreign)),
+                (
+                    "required_secret_slots",
+                    Arr(vec![s("sync_slot_a"), s("sync_slot_b")]),
+                ),
+                (
+                    "commands",
+                    Arr(vec![obj(vec![("name", s("ping")), ("args", Arr(vec![]))])]),
+                ),
+            ]),
+        )
+        .expect("top-level slots must install");
+        let manifest = parse(
+            &std::fs::read_to_string(
+                root.join("device-tools")
+                    .join("sync_slots_tool")
+                    .join("lkg")
+                    .join("manifest.json"),
+            )
+            .expect("manifest"),
+        )
+        .expect("manifest json");
+        let slots = match get(&manifest, "required_secret_slots") {
+            Arr(rows) => rows
+                .iter()
+                .map(|row| row.string().trim_matches('"').to_string())
+                .collect::<Vec<_>>(),
+            _ => panic!("manifest missing required_secret_slots"),
+        };
+        assert!(slots.iter().any(|s| s == "sync_slot_a"), "{slots:?}");
+        assert!(slots.iter().any(|s| s == "sync_slot_b"), "{slots:?}");
     }
 
     #[test]

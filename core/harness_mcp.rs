@@ -42,7 +42,7 @@ pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
                     let request_id = get(get(request, "params"), "requestId");
                     let mut tasks = reading.lock().unwrap();
                     if tasks.active.as_ref() == Some(request_id) {
-                        CANCEL.store(true, std::sync::atomic::Ordering::Relaxed);
+                        set_cancel_flag(true);
                     } else if let Some((_, cancelled)) = tasks.queued.iter_mut().find(|(id, _)| id == request_id) {
                         *cancelled = true;
                     }
@@ -65,7 +65,7 @@ pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
                         .is_some_and(|index| tasks.queued.remove(index).1);
                     if ready {
                         tasks.active = Some(id.clone());
-                        CANCEL.store(cancelled, std::sync::atomic::Ordering::Relaxed);
+                        set_cancel_flag(cancelled);
                     }
                     ready
                 });
@@ -86,7 +86,7 @@ pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
                 if tracking {
                     let mut tasks = tasks.lock().unwrap();
                     tasks.active = None;
-                    CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
+                    set_cancel_flag(false);
                 }
                 response
             }

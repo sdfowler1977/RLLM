@@ -1588,7 +1588,7 @@ fn set_focus(app: &mut App, focus: Focus) {
 fn launch(app: &mut App, action: String) {
     if app.busy {
         if action == "cancel" {
-            super::CANCEL.store(true, Ordering::Relaxed);
+            super::set_cancel_flag(true);
             toast(app, "Cancelling…");
             place(app);
             app.dirty = true;
@@ -1608,7 +1608,7 @@ fn launch(app: &mut App, action: String) {
             put(&mut inputs, key, if value.parse::<i64>().is_ok() { Num(value.to_string()) } else { s(value) });
         }
     }
-    super::CANCEL.store(false, Ordering::Relaxed);
+    super::set_cancel_flag(false);
     app.busy = true;
     app.tick = 0;
     app.menu = false;

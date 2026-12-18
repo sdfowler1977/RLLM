@@ -75,7 +75,7 @@ impl Drop for Task {
         if self.0 {
             let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
             if active.as_ref().is_some_and(|r| r.cancelling) {
-                CANCEL.store(false, Ordering::Relaxed);
+                set_cancel_flag(false);
             }
             *active = None;
         }
@@ -176,7 +176,7 @@ fn answer(request: &Json) -> Result<Json> {
                 "resume" => r.paused = false,
                 "cancel" => {
                     r.cancelling = true;
-                    CANCEL.store(true, Ordering::Relaxed);
+                    set_cancel_flag(true);
                 }
                 _ => return Err("Unknown task command".into()),
             }

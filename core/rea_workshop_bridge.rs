@@ -410,7 +410,7 @@ pub fn harvest_artifact(
     let mut args = vec![
         ("action", s("install")),
         ("tool_id", s(&tool_id)),
-        ("blueprint", blueprint),
+        ("blueprint", blueprint.clone()),
         ("usage_recipe", s(&usage_recipe)),
         ("sha256", s(&sha)),
         ("target_triple", s(&target_triple)),
@@ -430,6 +430,29 @@ pub fn harvest_artifact(
     let binary_sha = text(&artifact, "binary_sha256").to_string();
     if !binary_sha.is_empty() {
         args.push(("binary_sha256", s(&binary_sha)));
+    } else if !tool_rs.is_empty() && !prebuilt_b64.is_empty() {
+        // tool_rs+prebuilt installs require binary_sha256; compute at the
+        // producer when the workshop omitted it.
+        let bytes = crate::network::unbase64(&prebuilt_b64)
+            .map_err(|_| "workshop artifact prebuilt_b64 is not valid base64".to_string())?;
+        args.push(("binary_sha256", s(&crate::self_build::sha256(&bytes))));
+    }
+    // Top-level slots/commands survive even when not nested inside blueprint.
+    if get(&artifact, "required_secret_slots") != &Null {
+        args.push((
+            "required_secret_slots",
+            get(&artifact, "required_secret_slots").clone(),
+        ));
+    } else if get(&blueprint, "required_secret_slots") != &Null {
+        args.push((
+            "required_secret_slots",
+            get(&blueprint, "required_secret_slots").clone(),
+        ));
+    }
+    if get(&artifact, "commands") != &Null {
+        args.push(("commands", get(&artifact, "commands").clone()));
+    } else if get(&blueprint, "commands") != &Null {
+        args.push(("commands", get(&blueprint, "commands").clone()));
     }
     let mut st = obj(vec![
         ("data_root", s(&data_root.to_string_lossy())),
@@ -1668,6 +1691,69 @@ fn main() {
         assert_eq!(
             text(&manifest, "target_triple"),
             crate::device_tools::current_host_triple()
+        );
+    }
+
+    #[test]
+    fn harvest_forwards_top_level_required_secret_slots() {
+        let scratch = Scratch::new();
+        let host = crate::device_tools::current_host_triple();
+        assert!(
+            host != "aarch64-linux-android",
+            "test assumes host is not aarch64-linux-android"
+        );
+        let foreign = "aarch64-linux-android";
+        let prebuilt = minimal_elf64(183);
+        let tool_rs = "fn main() { println!(\"describe-only\"); }";
+        let sha_rs = crate::self_build::sha256(tool_rs.as_bytes());
+        let sha_bin = crate::self_build::sha256(&prebuilt);
+        let prebuilt_b64 = crate::network::b64(&prebuilt);
+        let artifact = obj(vec![
+            ("tool_id", s("harvest_slots")),
+            ("name", s("harvest_slots")),
+            ("tool_rs", s(tool_rs)),
+            ("prebuilt_b64", s(&prebuilt_b64)),
+            ("sha256", s(&sha_rs)),
+            ("binary_sha256", s(&sha_bin)),
+            ("target_triple", s(foreign)),
+            ("blueprint_id", s("harvest-slots-bp")),
+            ("blueprint", obj(vec![("id", s("harvest-slots-bp"))])),
+            ("usage_recipe", s("# harvest slots\n")),
+            (
+                "required_secret_slots",
+                Arr(vec![s("harvest_slot_a")]),
+            ),
+            (
+                "commands",
+                Arr(vec![obj(vec![("name", s("status")), ("args", Arr(vec![]))])]),
+            ),
+        ]);
+        let transport = ArtifactTransport { artifact };
+        let harvested = harvest_artifact(&transport, "harvest-slots", &scratch.path)
+            .expect("harvest must forward top-level slots");
+        assert_eq!(text(get(&harvested, "install"), "tool_id"), "harvest_slots");
+        let manifest = parse(
+            &std::fs::read_to_string(
+                scratch
+                    .path
+                    .join("device-tools")
+                    .join("harvest_slots")
+                    .join("lkg")
+                    .join("manifest.json"),
+            )
+            .expect("manifest"),
+        )
+        .expect("manifest json");
+        let slots = match get(&manifest, "required_secret_slots") {
+            Arr(rows) => rows
+                .iter()
+                .map(|row| row.string().trim_matches('"').to_string())
+                .collect::<Vec<_>>(),
+            _ => panic!("manifest missing required_secret_slots"),
+        };
+        assert!(
+            slots.iter().any(|s| s == "harvest_slot_a"),
+            "expected harvest_slot_a in {slots:?}"
         );
     }
 }

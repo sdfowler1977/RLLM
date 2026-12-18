@@ -1083,6 +1083,11 @@ fn response_budget(effect: &Json) -> usize {
 
 /// Set by the window when the user cancels; the transport stops at its next wait.
 static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Mirror into `execution::HOST_STOP` so runtime_loop (and other lib paths) see Cancel.
+fn set_cancel_flag(stop: bool) {
+    CANCEL.store(stop, std::sync::atomic::Ordering::Relaxed);
+    execution::set_host_stop(stop);
+}
 const CANCELLED: &str = "Cancelled";
 const SILENCE_MS: u128 = 120_000;
 const RESPONSE_SILENCE: &str = "the response was silent for two minutes";
@@ -3844,7 +3849,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                         ("network_result", callback)
                     }
                     Err(error) if error.message == CANCELLED => {
-                        CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
+                        set_cancel_flag(false);
                         ("cancel", obj(vec![("elapsed_ms", Num(started.elapsed().as_millis().to_string()))]))
                     }
                     Err(error) => {
@@ -7632,7 +7637,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         if !text(&state,"link_status").contains("Listening on "){return Err("Configure task sharing with link_start before starting --linked".into());}
         loop{
             if task_host::session::waiting(){
-                CANCEL.store(false,std::sync::atomic::Ordering::Relaxed);
+                set_cancel_flag(false);
                 let draft=text(&state,"draft");
                 advance(&mut state,&root,"__linked",obj(vec![("draft",s(&draft))]))?;
                 vault.save(&state)?;
@@ -7656,7 +7661,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     });
     loop {
         if task_host::session::waiting(){
-            CANCEL.store(false,std::sync::atomic::Ordering::Relaxed);
+            set_cancel_flag(false);
             let draft=text(&state,"draft");
             advance(&mut state,&root,"__linked",obj(vec![("draft",s(&draft))]))?;
             vault.save(&state)?;

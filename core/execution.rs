@@ -11,6 +11,10 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::{io::AsRawFd, process::CommandExt};
 static CANCEL: AtomicBool = AtomicBool::new(false);
+/// UI/host stop mirrored from desktop `CANCEL` (window, MCP, task_host) so
+/// `runtime_loop` can observe Cancel on every build that links this module,
+/// including Android/headless where the desktop static does not exist.
+static HOST_STOP: AtomicBool = AtomicBool::new(false);
 // A new worker may reset the legacy flag; it cannot revive an older owner.
 static CANCEL_GENERATION: AtomicU64 = AtomicU64::new(0);
 const SCOPED_BIT:u64=1<<63;
@@ -56,11 +60,46 @@ thread_local! {
     // The process-wide flag is the product signal. Parallel tests each set it,
     // so a test thread keeps its own view and does not observe another test's cancel.
     static CANCEL_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Cross-thread stop for workshop-poll tests: the poll thread installs an
+    // Arc, a helper thread stores true into it. Isolated from other tests.
+    static TEST_STOP: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Mirror desktop UI/host Cancel into a flag visible from lib.rs builds.
+pub fn set_host_stop(stop: bool) {
+    HOST_STOP.store(stop, Ordering::SeqCst);
+}
+pub fn host_stopped() -> bool {
+    HOST_STOP.load(Ordering::SeqCst)
+}
+/// True when the user cancel path, mirrored desktop Cancel, or a test stop flag is set.
+pub fn stop_requested() -> bool {
+    if cancelled() {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        // Ignore process-wide HOST_STOP in tests (parallel suites share the process).
+        // Cross-thread poll stops use install_test_stop_flag instead.
+        return TEST_STOP.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        });
+    }
+    #[cfg(not(test))]
+    {
+        host_stopped()
+    }
 }
 pub fn reset() {
     CANCEL.store(false, Ordering::SeqCst);
+    HOST_STOP.store(false, Ordering::SeqCst);
     #[cfg(test)]
-    CANCEL_LOCAL.with(|slot| slot.set(false));
+    {
+        CANCEL_LOCAL.with(|slot| slot.set(false));
+        TEST_STOP.with(|slot| *slot.borrow_mut() = None);
+    }
 }
 pub fn cancelled() -> bool {
     #[cfg(test)]
@@ -71,12 +110,21 @@ pub fn cancelled() -> bool {
 pub fn cancel() {
     let _=CANCEL_GENERATION.try_update(Ordering::SeqCst,Ordering::SeqCst,|n|Some(if n<SCOPED_BIT-1{n+1}else{u64::MAX}));
     CANCEL.store(true, Ordering::SeqCst);
+    HOST_STOP.store(true, Ordering::SeqCst);
     #[cfg(test)]
     CANCEL_LOCAL.with(|slot| slot.set(true));
 }
 #[cfg(test)]
 pub(crate) fn clear_thread_cancel() {
     CANCEL_LOCAL.with(|slot| slot.set(false));
+}
+#[cfg(test)]
+pub(crate) fn install_test_stop_flag(flag: std::sync::Arc<AtomicBool>) {
+    TEST_STOP.with(|slot| *slot.borrow_mut() = Some(flag));
+}
+#[cfg(test)]
+pub(crate) fn clear_test_stop_flag() {
+    TEST_STOP.with(|slot| *slot.borrow_mut() = None);
 }
 const PROCESS_IDLE: Duration = Duration::from_secs(120);
 const SCRIPT_CAPTURE: usize = 32 * 1024 * 1024;
@@ -126,6 +174,7 @@ fn idle_stop(program: &str) -> String {
 #[cfg(unix)]
 pub fn run(v: &Json) -> Result<Json> {
     CANCEL.store(false, Ordering::SeqCst);
+    HOST_STOP.store(false, Ordering::SeqCst);
     let source = field(v, "source")?;
     if source.len() > 128 * 1024 {
         return Err("Shell program exceeds 128 KiB".into());
