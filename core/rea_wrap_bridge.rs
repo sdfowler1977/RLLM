@@ -6,19 +6,21 @@ extern "C" {
     fn rllm_rea_free(reply: *mut c_char);
 }
 
+fn c_text(value: &str) -> Option<CString> {
+    CString::new(value.replace('\0', "")).ok()
+}
+
 pub fn exchange(root: &Path, line: &str) -> String {
     let root_text = root.to_string_lossy();
-    let root_c = match CString::new(root_text.as_bytes()) {
-        Ok(value) => value,
-        Err(_) => return String::new(),
+    let Some(root_c) = c_text(root_text.as_ref()) else {
+        return "REA bridge could not encode the data directory".into();
     };
-    let line_c = match CString::new(line) {
-        Ok(value) => value,
-        Err(_) => return String::new(),
+    let Some(line_c) = c_text(line) else {
+        return "REA bridge could not encode the request".into();
     };
     let reply = unsafe { rllm_rea_exchange(root_c.as_ptr(), line_c.as_ptr()) };
     if reply.is_null() {
-        return String::new();
+        return "REA bridge received a null reply from the REA core".into();
     }
     let text = unsafe { CStr::from_ptr(reply) }.to_string_lossy().into_owned();
     unsafe { rllm_rea_free(reply) };

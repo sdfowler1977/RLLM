@@ -139,15 +139,23 @@ pub(super) fn discover_tools_arguments(args: &Json) -> Json {
             out.push(("category", super::s(c.trim())));
         }
     }
+    if let Some(Arr(names)) = fields.get("names") {
+        let names: Vec<Json> = names.iter().filter(|v| matches!(v, Str(n) if !n.trim().is_empty())).take(20).cloned().collect();
+        if !names.is_empty() {
+            out.push(("names", Arr(names)));
+        }
+    }
+    if let Some(Num(n)) = fields.get("offset") {
+        if n.parse::<u64>().is_ok() {
+            out.push(("offset", Num(n.clone())));
+        }
+    }
     if let Some(Num(n)) = fields.get("limit") {
         if let Ok(limit) = n.parse::<u32>() {
             if limit > 0 {
                 out.push(("limit", Num(limit.to_string())));
             }
         }
-    }
-    if let Some(Bool(inc)) = fields.get("include_schema") {
-        out.push(("include_schema", Bool(*inc)));
     }
     super::obj(out)
 }
@@ -163,7 +171,7 @@ fn validate_discovered_tool(tool: &Json) -> Option<Json> {
         Some(_) => return None,
         None => super::s(""),
     };
-    let input = match fields.get("inputSchema") {
+    let input = match fields.get("inputSchema").or_else(|| fields.get("input_schema")) {
         Some(schema) => {
             shape(schema).ok()?;
             schema.clone()

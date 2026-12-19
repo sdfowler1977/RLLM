@@ -1292,17 +1292,25 @@ fn provider_stream_completion(id: &Json, eof: bool) -> Result<Vec<u8>> {
 }
 #[no_mangle]
 pub unsafe extern "C" fn client_process(data: *const u8, len: usize) -> *mut c_char {
-    let result = std::panic::catch_unwind(|| {
-        if data.is_null() || len > 8 * 1024 * 1024 {
-            return "{\"error\":\"Invalid input size\"}".to_string();
-        }
-        match std::str::from_utf8(std::slice::from_raw_parts(data, len)) {
-            Ok(v) => envelope(v),
-            Err(_) => "{\"error\":\"Invalid UTF-8\"}".into(),
+    std::panic::catch_unwind(|| {
+        let result = if data.is_null() || len > 8 * 1024 * 1024 {
+            "{\"error\":\"Invalid input size\"}".to_string()
+        } else {
+            match std::str::from_utf8(std::slice::from_raw_parts(data, len)) {
+                Ok(v) => envelope(v),
+                Err(_) => "{\"error\":\"Invalid UTF-8\"}".into(),
+            }
+        };
+        match CString::new(result.replace('\0', "")) {
+            Ok(value) => value.into_raw(),
+            Err(_) => std::ptr::null_mut(),
         }
     })
-    .unwrap_or_else(|_| "{\"error\":\"Core operation failed\"}".into());
-    CString::new(result).unwrap().into_raw()
+    .unwrap_or_else(|_| {
+        CString::new("{\"error\":\"Core operation failed\"}")
+            .map(|value| value.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn client_free(ptr: *mut c_char) {

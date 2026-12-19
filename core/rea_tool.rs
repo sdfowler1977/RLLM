@@ -275,18 +275,155 @@ fn discover_rpc(arguments: Json, execution: &str) -> Result<String> {
     Ok(result)
 }
 
-fn discover(args: &Json) -> Result<String> {
-    let arguments = super::mcp_schema::discover_tools_arguments(args);
-    let execution = text_of(args, "execution");
-    match discover_rpc(arguments.clone(), &execution) {
+fn discover_unavailable(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    lower.contains("-32602")
+        || lower.contains("-32601")
+        || lower.contains("not advertised")
+        || lower.contains("unknown tool")
+        || lower.contains("method not found")
+        || (lower.contains("discover_tools") && (lower.contains("unknown") || lower.contains("not found") || lower.contains("disabled")))
+}
+
+fn catalog_advertises_discover(raw: &str) -> bool {
+    let Ok(parsed) = parse(raw) else { return true; };
+    let Ok(tools) = jget(&parsed, "tools").array() else { return true; };
+    tools.iter().any(|tool| text_of(tool, "name") == "discover_tools")
+}
+
+fn discover_number(args: &Json, key: &str) -> Option<usize> {
+    match jget(args, key) {
+        Json::Num(n) => n.parse::<usize>().ok(),
+        Str(n) => n.parse::<usize>().ok(),
+        _ => None,
+    }
+}
+
+fn discover_locally(arguments: &Json) -> Result<String> {
+    let raw = cached_catalog()?;
+    let parsed = parse(&raw).map_err(|error| format!("REA catalog parse failed: {error}"))?;
+    let tools = jget(&parsed, "tools").array().map_err(|_| "REA catalog has no tools array".to_string())?;
+    let query = text_of(arguments, "query").trim().to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().filter(|word| !word.is_empty()).collect();
+    let category = text_of(arguments, "category").trim().to_lowercase();
+    let names: Vec<String> = match jget(arguments, "names").array() {
+        Ok(items) => items.iter().filter_map(|item| item.text().ok().map(|v| v.to_string())).collect(),
+        Err(_) => Vec::new(),
+    };
+    let mut matches: Vec<&Json> = Vec::new();
+    for tool in tools {
+        let name = text_of(tool, "name");
+        if name.is_empty() || name == "discover_tools" {
+            continue;
+        }
+        if !names.is_empty() && !names.iter().any(|wanted| wanted == &name) {
+            continue;
+        }
+        let own_category = {
+            let given = text_of(tool, "category").to_lowercase();
+            if given.is_empty() { name.split('_').next().unwrap_or(&name).to_lowercase() } else { given }
+        };
+        if !category.is_empty() && own_category != category {
+            continue;
+        }
+        let description = text_of(tool, "description").to_lowercase();
+        let haystack = format!("{} {}", name.to_lowercase(), description);
+        if names.is_empty() && !words.iter().all(|word| haystack.contains(word)) {
+            continue;
+        }
+        matches.push(tool);
+    }
+    if names.is_empty() {
+        matches.sort_by(|left, right| {
+            let score = |tool: &Json| {
+                let name = text_of(tool, "name").to_lowercase();
+                words.iter().filter(|word| name.contains(*word)).count()
+            };
+            score(right).cmp(&score(left)).then_with(|| text_of(left, "name").cmp(&text_of(right, "name")))
+        });
+    }
+    let offset = discover_number(arguments, "offset").unwrap_or(0);
+    let limit = discover_number(arguments, "limit").filter(|n| *n > 0).unwrap_or(3);
+    let page: Vec<&Json> = if names.is_empty() {
+        matches.iter().copied().skip(offset).take(limit).collect()
+    } else {
+        matches.clone()
+    };
+    let mut listed = Vec::with_capacity(page.len());
+    let mut cacheable = Vec::with_capacity(page.len());
+    for tool in &page {
+        let name = text_of(tool, "name");
+        let description = text_of(tool, "description");
+        let own_category = {
+            let given = text_of(tool, "category");
+            if given.is_empty() { name.split('_').next().unwrap_or(&name).to_string() } else { given }
+        };
+        let schema = match jget(tool, "inputSchema") {
+            Null => jget(tool, "input_schema").clone(),
+            value => value.clone(),
+        };
+        let schema = if matches!(schema, Null) { obj(vec![("type", s("object"))]) } else { schema };
+        listed.push(obj(vec![
+            ("name", s(&name)),
+            ("description", s(&description)),
+            ("category", s(&own_category)),
+            ("input_schema", schema.clone()),
+        ]));
+        cacheable.push(obj(vec![
+            ("name", s(&name)),
+            ("description", s(&description)),
+            ("inputSchema", schema),
+        ]));
+    }
+    let root = data_dir();
+    let offload_url = offload::active_url(&root);
+    let rev = super::mcp_schema::catalog_revision(&parsed);
+    cache_discovered_tools(&root, &offload_url, &cacheable, rev.as_deref());
+    let next_offset = if !names.is_empty() || offset + page.len() >= matches.len() {
+        Null
+    } else {
+        Json::Num((offset + page.len()).to_string())
+    };
+    let body = obj(vec![
+        ("profile", s("full")),
+        ("inventory_count", Json::Num(tools.len().to_string())),
+        ("total_matches", Json::Num(matches.len().to_string())),
+        ("next_offset", next_offset),
+        ("tools", Json::Arr(listed)),
+        ("source", s("tools/list")),
+    ]);
+    Ok(obj(vec![
+        ("content", Json::Arr(vec![obj(vec![("type", s("text")), ("text", s(&body.string()))])])),
+        ("isError", Json::Bool(false)),
+    ]).string())
+}
+
+fn discover_with_fallback(arguments: Json, execution: &str) -> Result<String> {
+    if let Ok(raw) = cached_catalog() {
+        if !catalog_advertises_discover(&raw) {
+            return discover_locally(&arguments);
+        }
+    }
+    match discover_rpc(arguments.clone(), execution) {
         Ok(result) => Ok(result),
         Err(error) if super::mcp_schema::is_stale_error(&error) => {
             invalidate_catalog_cache();
             let _ = cached_catalog();
-            discover_rpc(arguments, &execution)
+            match discover_rpc(arguments.clone(), execution) {
+                Ok(result) => Ok(result),
+                Err(retry) if discover_unavailable(&retry) => discover_locally(&arguments),
+                Err(retry) => Err(retry),
+            }
         }
+        Err(error) if discover_unavailable(&error) => discover_locally(&arguments),
         Err(error) => Err(error),
     }
+}
+
+fn discover(args: &Json) -> Result<String> {
+    let arguments = super::mcp_schema::discover_tools_arguments(args);
+    let execution = text_of(args, "execution");
+    discover_with_fallback(arguments, &execution)
 }
 
 fn find_tool_in_catalog(raw: &str, name: &str) -> Option<Json> {
@@ -327,10 +464,9 @@ fn schema_with(name: &str, execution: &str) -> Result<String> {
         }
         let query_args = obj(vec![
             ("query", s(name)),
-            ("include_schema", Json::Bool(true)),
             ("limit", Json::Num("8".into())),
         ]);
-        match discover_rpc(query_args, execution) {
+        match discover_with_fallback(query_args, execution) {
             Ok(_) => {
                 if let Some(found) = lookup_discovered_schema(&root, &offload_url, name) {
                     return Ok(found.string());

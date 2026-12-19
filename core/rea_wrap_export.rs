@@ -10,7 +10,7 @@ pub extern "C" fn rllm_rea_exchange(root: *const c_char, message: *const c_char)
     let root = unsafe { CStr::from_ptr(root) }.to_string_lossy();
     let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let reply = rea_native::exchange(Path::new(root.as_ref()), message.as_ref());
-    match CString::new(reply) {
+    match CString::new(reply.replace('\0', "")) {
         Ok(text) => text.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
