@@ -167,31 +167,33 @@ if /i not "%CLIENT_UNSIGNED%"=="1" (
 )
 
 set "ndk_bin=%CLIENT_NDK%\toolchains\llvm\prebuilt\windows-x86_64\bin"
-for %%i in ("aarch64-linux-android arm64-v8a" "x86_64-linux-android x86_64") do (
-  for /f "tokens=1,2" %%a in (%%i) do (
-    rem The real in-process core is linked when REA_CORE names it and that
-    rem crate builds for this Android target. Otherwise the stand-in is
-    rem compiled into this staticlib only, so heavy local work can fall
-    rem through to offload and the built-in tools stay on the phone.
-    set "rea_flags=--cfg rllm_android_rea_stub"
-    set "rea_link=0"
-    if defined REA_CORE if exist "!REA_CORE!" set "rea_link=1"
-    if "!rea_link!"=="1" (
-      echo Linking the REA core into the %%b staticlib.
-      rustc --edition=2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort "!REA_CORE!" -o "%out%\librea-%%b.rlib"
-      if errorlevel 1 goto :failed
-      set "rea_flags=--extern rea_native=%out%\librea-%%b.rlib"
-    ) else (
-      echo REA_CORE is not set; compiling the REA stand-in into the %%b staticlib.
+for %%i in ("aarch64-linux-android arm64-v8a aarch64-unknown-linux-musl" "x86_64-linux-android x86_64 x86_64-unknown-linux-musl") do (
+  for /f "tokens=1,2,3" %%a in (%%i) do (
+    if not defined REA_CORE (
+      echo Set REA_CORE to the REA core service.rs. The Android package links the real REA core.
+      goto :refused
     )
-    rustc --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort !rea_flags! "%project_dir%\core\lib.rs" -o "%out%\lib-%%b.a"
+    if not exist "!REA_CORE!" (
+      echo REA_CORE does not name an existing file.
+      goto :refused
+    )
+    rustc --edition=2021 --crate-name rea_native --crate-type rlib --remap-path-prefix "%project_dir%=RLLM" --target %%c -C opt-level=z -C codegen-units=1 -C panic=abort "!REA_CORE!" -o "%out%\librea-%%b.rlib"
     if errorlevel 1 goto :failed
-    call "%ndk_bin%\%%a26-clang.cmd" -shared -fPIC -Oz "%project_dir%\platform\jni\bridge.c" "%out%\lib-%%b.a" -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 -Wl,-z,relro,-z,now -ldl -lm -llog -o "%out%\stage\lib\%%b\libclient.so"
+    rustc --edition=2021 --crate-name rllm_rea_wrap --crate-type staticlib --remap-path-prefix "%project_dir%=RLLM" --target %%c -C opt-level=z -C panic=abort --extern rea_native="%out%\librea-%%b.rlib" "%project_dir%\core\rea_wrap_export.rs" -o "%out%\librea-wrap-%%b.a"
+    if errorlevel 1 goto :failed
+    call "%ndk_bin%\%%a35-clang.cmd" -shared -fPIC -O2 "%project_dir%\platform\jni\rea_musl_glue.c" "-Wl,--whole-archive" "%out%\librea-wrap-%%b.a" "-Wl,--no-whole-archive" "-Wl,--gc-sections" "-Wl,--version-script=%project_dir%\platform\jni\rea_wrap.map" "-Wl,--no-undefined" "-Wl,-soname,librea_wrap.so" "-Wl,-z,max-page-size=16384" -ldl -lm -llog -o "%out%\stage\lib\%%b\librea_wrap.so"
+    if errorlevel 1 goto :failed
+    "%ndk_bin%\llvm-strip.exe" --strip-unneeded "%out%\stage\lib\%%b\librea_wrap.so"
+    if errorlevel 1 goto :failed
+    rustc --edition=2021 --crate-name client --crate-type staticlib --remap-path-prefix "%project_dir%=RLLM" --target %%a -C opt-level=z -C codegen-units=1 -C panic=abort --cfg rllm_android_rea_wrap "%project_dir%\core\lib.rs" -o "%out%\lib-%%b.a"
+    if errorlevel 1 goto :failed
+    call "%ndk_bin%\%%a26-clang.cmd" -shared -fPIC -Oz "%project_dir%\platform\jni\bridge.c" "%out%\lib-%%b.a" "-L%out%\stage\lib\%%b" -lrea_wrap -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 -Wl,-z,relro,-z,now -ldl -lm -llog -o "%out%\stage\lib\%%b\libclient.so"
     if errorlevel 1 goto :failed
     "%ndk_bin%\llvm-strip.exe" --strip-unneeded "%out%\stage\lib\%%b\libclient.so"
     if errorlevel 1 goto :failed
   )
 )
+
 
 "%CLIENT_TOOLS%\aapt2.exe" compile --dir "%project_dir%\res" -o "%out%\resources.zip"
 if errorlevel 1 goto :failed
@@ -264,7 +266,7 @@ for /l %%n in (1,1,!dex_count!) do (
   )
   if %%n GTR 1 set "dex_entries=!dex_entries! !dex_name!"
 )
-for %%p in (lib\arm64-v8a\libclient.so lib\x86_64\libclient.so) do (
+for %%p in (lib\arm64-v8a\libclient.so lib\arm64-v8a\librea_wrap.so lib\x86_64\libclient.so lib\x86_64\librea_wrap.so) do (
   if not exist "%out%\stage\%%p" (
     echo Missing APK payload: %%p
     goto :failed
@@ -275,7 +277,7 @@ for %%p in (lib\arm64-v8a\libclient.so lib\x86_64\libclient.so) do (
   )
 )
 pushd "%out%\stage"
-"%CLIENT_TOOLS%\aapt.exe" add "%out%\package.apk" !dex_entries! lib/arm64-v8a/libclient.so lib/x86_64/libclient.so >nul
+"%CLIENT_TOOLS%\aapt.exe" add "%out%\package.apk" !dex_entries! lib/arm64-v8a/libclient.so lib/arm64-v8a/librea_wrap.so lib/x86_64/libclient.so lib/x86_64/librea_wrap.so >nul
 set "added=%errorlevel%"
 popd
 if not "%added%"=="0" goto :failed

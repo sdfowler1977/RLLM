@@ -18,6 +18,10 @@ use std::sync::Mutex;
 #[path = "rea_cabi_stub.rs"]
 mod rea_native;
 
+#[cfg(rllm_android_rea_wrap)]
+#[path = "rea_wrap_bridge.rs"]
+mod rea_native;
+
 fn jget<'a>(v: &'a Json, k: &str) -> &'a Json {
     match v {
         Obj(o) => o.get(k).unwrap_or(&Null),
