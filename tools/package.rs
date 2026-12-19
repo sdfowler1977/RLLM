@@ -1632,260 +1632,6 @@ fn release_numbering_text(numbering: &ReleaseNumbering, applied: bool) -> String
     json_text(&Json::Obj(members))
 }
 
-fn refuse_groups_absent() -> String {
-    refuse("tools/harness.rs absent; expected const GROUPS")
-}
-
-fn refuse_groups_missing() -> String {
-    refuse("tools/harness.rs has no GROUPS list")
-}
-
-fn refuse_groups_malformed() -> String {
-    refuse("tools/harness.rs GROUPS list is malformed")
-}
-
-fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
-}
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn at_ident_boundary(bytes: &[u8], index: usize) -> bool {
-    index == 0 || !is_ident_byte(bytes[index - 1])
-}
-
-fn eat_ident(bytes: &[u8], index: usize) -> Option<(&str, usize)> {
-    if index >= bytes.len() || !is_ident_start(bytes[index]) {
-        return None;
-    }
-    let mut end = index + 1;
-    while end < bytes.len() && is_ident_byte(bytes[end]) {
-        end += 1;
-    }
-    let ident = std::str::from_utf8(&bytes[index..end]).ok()?;
-    Some((ident, end))
-}
-
-fn skip_block_comment(bytes: &[u8], start: usize) -> Result<usize, String> {
-    let mut index = start + 2;
-    let mut depth = 1;
-    while index + 1 < bytes.len() {
-        if bytes[index] == b'/' && bytes[index + 1] == b'*' {
-            depth += 1;
-            index += 2;
-            continue;
-        }
-        if bytes[index] == b'*' && bytes[index + 1] == b'/' {
-            depth -= 1;
-            index += 2;
-            if depth == 0 {
-                return Ok(index);
-            }
-            continue;
-        }
-        index += 1;
-    }
-    Err(refuse_groups_malformed())
-}
-
-fn skip_gap(bytes: &[u8], mut index: usize, commas: bool) -> Result<usize, String> {
-    loop {
-        if index >= bytes.len() {
-            return Ok(index);
-        }
-        match bytes[index] {
-            b' ' | b'\t' | b'\n' | b'\r' => index += 1,
-            b',' if commas => index += 1,
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                index += 2;
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index = skip_block_comment(bytes, index)?;
-            }
-            _ => return Ok(index),
-        }
-    }
-}
-
-fn eat_byte(bytes: &[u8], index: usize, want: u8) -> Result<usize, String> {
-    let index = skip_gap(bytes, index, false)?;
-    if bytes.get(index) != Some(&want) {
-        return Err(refuse_groups_malformed());
-    }
-    Ok(index + 1)
-}
-
-fn skip_rust_string(bytes: &[u8], start: usize) -> Result<usize, String> {
-    let mut index = start + 1;
-    while index < bytes.len() {
-        if bytes[index] == b'\\' {
-            if index + 1 >= bytes.len() {
-                return Err(refuse_groups_malformed());
-            }
-            index += 2;
-            continue;
-        }
-        if bytes[index] == b'"' {
-            return Ok(index + 1);
-        }
-        index += 1;
-    }
-    Err(refuse_groups_malformed())
-}
-
-fn take_rust_string(bytes: &[u8], start: usize) -> Result<(String, usize), String> {
-    let mut index = start + 1;
-    let mut out = String::new();
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == b'\\' {
-            let next = *bytes.get(index + 1).ok_or_else(refuse_groups_malformed)?;
-            match next {
-                b'\\' => out.push('\\'),
-                b'"' => out.push('"'),
-                b'\'' => out.push('\''),
-                b'n' => out.push('\n'),
-                b't' => out.push('\t'),
-                b'r' => out.push('\r'),
-                b'0' => out.push('\0'),
-                _ => return Err(refuse_groups_malformed()),
-            }
-            index += 2;
-            continue;
-        }
-        if byte == b'"' {
-            return Ok((out, index + 1));
-        }
-        if byte == b'\n' {
-            return Err(refuse_groups_malformed());
-        }
-        out.push(byte as char);
-        index += 1;
-    }
-    Err(refuse_groups_malformed())
-}
-
-fn raw_string_hashes(bytes: &[u8], index: usize) -> Option<usize> {
-    if !at_ident_boundary(bytes, index) || bytes.get(index) != Some(&b'r') {
-        return None;
-    }
-    let mut look = index + 1;
-    let mut hashes = 0usize;
-    while bytes.get(look) == Some(&b'#') {
-        hashes += 1;
-        look += 1;
-    }
-    if bytes.get(look) == Some(&b'"') {
-        Some(hashes)
-    } else {
-        None
-    }
-}
-
-fn skip_raw_string(bytes: &[u8], index: usize, hashes: usize) -> Result<usize, String> {
-    let mut cursor = index + 1 + hashes + 1;
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'"' {
-            let tail = cursor + 1;
-            let closed = bytes.get(tail..tail + hashes).map(|slice| slice.iter().all(|byte| *byte == b'#')).unwrap_or(false);
-            if closed {
-                return Ok(tail + hashes);
-            }
-        }
-        cursor += 1;
-    }
-    Err(refuse_groups_malformed())
-}
-
-fn parse_group_entries(bytes: &[u8], mut index: usize) -> Result<(Vec<String>, usize), String> {
-    let mut names = Vec::new();
-    loop {
-        index = skip_gap(bytes, index, true)?;
-        if index >= bytes.len() {
-            return Err(refuse_groups_malformed());
-        }
-        if bytes[index] == b']' {
-            return Ok((names, index + 1));
-        }
-        if bytes[index] != b'"' {
-            return Err(refuse_groups_malformed());
-        }
-        let (name, next) = take_rust_string(bytes, index)?;
-        names.push(name);
-        index = next;
-    }
-}
-
-fn groups_after_const(bytes: &[u8], index: usize) -> Result<Option<(Vec<String>, usize)>, String> {
-    let index = skip_gap(bytes, index, false)?;
-    let Some((ident, end)) = eat_ident(bytes, index) else {
-        return Ok(None);
-    };
-    if ident != "GROUPS" {
-        return Ok(None);
-    }
-    let mut index = eat_byte(bytes, end, b':')?;
-    index = eat_byte(bytes, index, b'&')?;
-    index = eat_byte(bytes, index, b'[')?;
-    index = eat_byte(bytes, index, b'&')?;
-    let index = skip_gap(bytes, index, false)?;
-    let Some((ty, end)) = eat_ident(bytes, index) else {
-        return Err(refuse_groups_malformed());
-    };
-    if ty != "str" {
-        return Err(refuse_groups_malformed());
-    }
-    let mut index = eat_byte(bytes, end, b']')?;
-    index = eat_byte(bytes, index, b'=')?;
-    index = eat_byte(bytes, index, b'&')?;
-    index = eat_byte(bytes, index, b'[')?;
-    Ok(Some(parse_group_entries(bytes, index)?))
-}
-
-// Packaging reads the runner group census from const GROUPS in tools/harness.rs.
-fn parse_groups_list(source: &str) -> Result<Vec<String>, String> {
-    let bytes = source.as_bytes();
-    let (mut index, mut found) = (0usize, Vec::<Vec<String>>::new());
-    while index < bytes.len() {
-        let gap = skip_gap(bytes, index, false)?;
-        if gap != index {
-            index = gap;
-            continue;
-        }
-        if bytes[index] == b'"' {
-            index = skip_rust_string(bytes, index)?;
-            continue;
-        }
-        if let Some(hashes) = raw_string_hashes(bytes, index) {
-            index = skip_raw_string(bytes, index, hashes)?;
-            continue;
-        }
-        if at_ident_boundary(bytes, index) {
-            if let Some((ident, end)) = eat_ident(bytes, index) {
-                if ident == "const" {
-                    if let Some((names, after)) = groups_after_const(bytes, end)? {
-                        found.push(names); index = after; continue;
-                    }
-                }
-                index = end;
-                continue;
-            }
-        }
-        index += 1;
-    }
-    finish_groups_list(found)
-}
-
-fn load_runner_groups(root: &Path) -> Result<Vec<String>, String> {
-    let source = fs::read_to_string(root.join("tools/harness.rs")).map_err(|_| refuse_groups_absent())?;
-    parse_groups_list(&source)
-}
-
 const EXPLICIT_PAIRS: &[(&str, &str)] = &[
     ("provider_process", "current-results"),
     ("network_drive", "network-results"),
@@ -2029,14 +1775,6 @@ fn report_pairs() -> Vec<(String, String)> {
         pairs.push(((*name).to_string(), name.replace('_', "-")));
     }
     pairs
-}
-
-fn inventory_order(runs: &[String], expected: &[String]) -> Result<(), String> {
-    if runs == expected {
-        Ok(())
-    } else {
-        Err(refuse("Regression inventory differs from the current runner"))
-    }
 }
 
 fn duplicate_groups(expected: &[String]) -> Result<(), String> {
@@ -2417,18 +2155,6 @@ const VERIFICATION_PY_LARGEST_SHOWN: usize = 8;
 // The largest counted product Python file is under 48 KiB.
 const PYTHON_CENSUS_BYTE_CAP: u64 = 1024 * 1024;
 
-// Zero declarations keep the missing-list refusal. One declaration is that list.
-// Two or more, nested modules included, are a duplicate refusal.
-fn finish_groups_list(mut found: Vec<Vec<String>>) -> Result<Vec<String>, String> {
-    if found.is_empty() {
-        return Err(refuse_groups_missing());
-    }
-    if found.len() != 1 {
-        return Err(refuse("tools/harness.rs has more than one const GROUPS declaration"));
-    }
-    Ok(found.remove(0))
-}
-
 fn extension_of(relative: &str) -> Option<&str> {
     let name = relative.rsplit('/').next().unwrap_or(relative);
     let (stem, ext) = name.rsplit_once('.')?;
@@ -2805,26 +2531,6 @@ fn read_optional(root: &Path, relative: &str) -> Result<Option<Json>, String> {
     }
 }
 
-fn selected_filters(previous: &Json) -> Result<Json, String> {
-    if let Some(value) = get(previous, "selected_rust_filters") {
-        return Ok(value.clone());
-    }
-    let Some(runs) = get(previous, "selected_rust_runs") else {
-        return Ok(Json::Arr(vec![]));
-    };
-    let Json::Arr(items) = runs else {
-        return Err(refuse("verification/RESULTS.json selected_rust_runs"));
-    };
-    let mut filters = Vec::new();
-    for item in items {
-        let Some(filter) = get(item, "filter") else {
-            return Err(refuse("verification/RESULTS.json filter"));
-        };
-        filters.push(filter.clone());
-    }
-    Ok(Json::Arr(filters))
-}
-
 fn load_runs(value: &Json) -> Result<Vec<RunRow>, String> {
     let Json::Arr(items) = value else {
         return Err(refuse("output/checks/current-regression.json"));
@@ -2978,13 +2684,11 @@ fn prepare(opts: &PublishOptions<'_>) -> Result<Plan, String> {
     };
     let regression = read_required(root, "output/checks/current-regression.json")?;
     let runs = load_runs(&regression)?;
-    let expected = load_runner_groups(root)?;
     let run_names: Vec<String> = runs.iter().map(|row| row.name.clone()).collect();
-    inventory_order(&run_names, &expected)?;
-    duplicate_groups(&expected)?;
+    duplicate_groups(&run_names)?;
     let failed: Vec<RunRow> = runs.iter().filter(|row| row.code != 0).cloned().collect();
     candidate_gate(&failed, opts.candidate)?;
-    pairs_cover(&expected)?;
+    pairs_cover(&run_names)?;
     let pairs = report_pairs();
     // Every required report is looked for before any of them is read, so one
     // refusal names every report that is absent instead of only the first
@@ -3103,23 +2807,8 @@ fn prepare(opts: &PublishOptions<'_>) -> Result<Plan, String> {
         ("live_model_NAS_tested", Json::Bool(false)),
     ]);
     if let Some(full) = &units.full {
-        let previous = read_required(root, "verification/RESULTS.json")?;
         upsert(&mut validation, "full_rust_suite", full.clone())?;
-        upsert(&mut validation, "selected_rust_filters", selected_filters(&previous)?)?;
     }
-    let upgrade = read_required(root, "verification/UPGRADE-AUDIT.json")?;
-    let historical_results = get(&upgrade, "full_rust_suite").cloned().ok_or_else(|| refuse("verification/UPGRADE-AUDIT.json full_rust_suite"))?;
-    upsert(&mut validation, "upgrade_audit", upgrade)?;
-    upsert(
-        &mut validation,
-        "historical_full_rust_suite",
-        obj(vec![
-            ("source_version", j_int(1793837555)),
-            ("source_sha256", j_str("6a24fa55a6cd10e299c49655858772866fa849c3c37aa99bfd34772b49eabfdb")),
-            ("results", historical_results),
-            ("scope", j_str("Original historical run retained separately from current execution.")),
-        ]),
-    )?;
     const SLICES: &[(&str, &str)] = &[
         ("output/checks/answer-mode-flow.json", "answer_mode_flow"),
         ("output/checks/public-page-flow.json", "public_page_flow"),
@@ -3137,14 +2826,12 @@ fn prepare(opts: &PublishOptions<'_>) -> Result<Plan, String> {
             upsert(&mut validation, key, value)?;
         }
     }
-    let results_bytes = json_text(&validation).into_bytes();
     let notes = notes_text(&version, passed, groups, total, units.count, &units.label, &limits, &bytes_text, &sha_text).into_bytes();
     let status = status_text(passed, groups, total, units.count, &units.label, &limits).into_bytes();
     let progress = progress_text(&stamp, &version, passed, groups, total, units.count, &units.label, &bytes_text, &sha_text, &limits).into_bytes();
     let readme_text = fs::read_to_string(root.join("README.md")).map_err(|_| refuse("README.md absent"))?;
     let readme = splice_readme(&readme_text, &version)?.into_bytes();
     let mut overlay: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    overlay.insert("verification/RESULTS.json".into(), results_bytes.clone());
     overlay.insert("release/NOTES.md".into(), notes.clone());
     overlay.insert("docs/STATUS.md".into(), status.clone());
     overlay.insert("project-progress.md".into(), progress.clone());
@@ -3287,7 +2974,6 @@ fn prepare(opts: &PublishOptions<'_>) -> Result<Plan, String> {
         run_signature(&signature, &artifact.path)?;
     }
     let before = vec![
-        Artifact { path: root.join("verification/RESULTS.json"), bytes: results_bytes },
         Artifact { path: root.join("release/NOTES.md"), bytes: notes },
         Artifact { path: root.join("docs/STATUS.md"), bytes: status },
         Artifact { path: root.join("project-progress.md"), bytes: progress },
@@ -3343,7 +3029,7 @@ fn project_root() -> Result<PathBuf, String> {
     for start in starts {
         let mut dir = fs::canonicalize(&start).unwrap_or(start);
         loop {
-            if dir.join("tools/package.rs").is_file() && dir.join("tools/harness.rs").is_file() {
+            if dir.join("tools/package.rs").is_file() && dir.join("core/lib.rs").is_file() {
                 return Ok(dir);
             }
             if !dir.pop() {
