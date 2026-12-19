@@ -476,15 +476,15 @@ fn merge_saved_state(base: &Json, ours: &Json, theirs: &Json) -> Json {
             }
             merged
         }
-        (_, Arr(ours), Arr(theirs)) if ours.iter().chain(theirs.iter()).all(|item| matches!(item, Obj(_)) && !text(item, "name").is_empty()) => {
+        (_, Arr(ours), Arr(theirs)) if ours.iter().chain(theirs.iter()).all(|item| matches!(item, Obj(_)) && !merge_key(item).is_empty()) => {
             let base_items: &[Json] = match base {
                 Arr(items) => items,
                 _ => &[],
             };
-            let find = |items: &[Json], name: &str| items.iter().find(|item| text(item, "name") == name).cloned();
+            let find = |items: &[Json], name: &str| items.iter().find(|item| merge_key(item) == name).cloned();
             let mut names: Vec<String> = Vec::new();
             for item in theirs.iter().chain(ours.iter()) {
-                let name = text(item, "name");
+                let name = merge_key(item);
                 if !names.contains(&name) {
                     names.push(name);
                 }
@@ -519,7 +519,24 @@ fn merge_saved_state(base: &Json, ours: &Json, theirs: &Json) -> Json {
             }
             Arr(merged)
         }
+        (Arr(base), Arr(ours), Arr(theirs)) if ours.starts_with(base) && theirs.starts_with(base) => {
+            let mut merged = ours.clone();
+            merged.extend(theirs[base.len()..].iter().cloned());
+            Arr(merged)
+        }
         _ => ours.clone(),
+    }
+}
+
+fn merge_key(item: &Json) -> String {
+    let field = |key: &str| match get(item, key) {
+        Str(raw) | Num(raw) if !raw.is_empty() => Some(raw.clone()),
+        _ => None,
+    };
+    match (field("id"), field("name")) {
+        (Some(id), _) => format!("id:{id}"),
+        (None, Some(name)) => format!("name:{name}"),
+        (None, None) => String::new(),
     }
 }
 

@@ -194,6 +194,15 @@ fn prior_rea_turn(st:&Json)->bool{
  let previous=get(st,"answer_turn");
  get(previous,"chat")==get(st,"active")&&boolean(previous,"rea")
 }
+fn recent_rea_turn(st:&Json)->bool{
+ let previous=get(st,"answer_turn");
+ get(previous,"chat")==get(st,"active")&&(boolean(previous,"rea")||boolean(previous,"rea_recent"))
+}
+fn continuation(parts:&[&str])->bool{
+ let command=parts.strip_prefix(&["please"]).unwrap_or(parts);
+ let command=command.strip_suffix(&["please"]).unwrap_or(command);
+ matches!(command,["continue"|"proceed"|"resume"]|["keep","going"|"on"]|["go","on"|"ahead"]|["carry","on"])
+}
 pub(super) fn local_media_request(prompt: &str) -> bool {
     let lower = prompt.to_lowercase();
     let parts = words(&lower);
@@ -312,10 +321,11 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
  else if selected==Mode::Adaptive&&!phone{classify(prompt,attachments)}else{selected};
  let requested=rea_question(&parts)||owned_tool_named(&lower)||attached_re_file(prompt)||crate::artex::goal_open();
- let continued=!requested&&!trivial_turn(prompt)&&prior_rea_turn(st);
+ let recent=recent_rea_turn(st);
+ let continued=!requested&&((!trivial_turn(prompt)&&prior_rea_turn(st))||(continuation(&parts)&&recent));
  let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&(requested||continued);
  put(st,"answer_turn",obj(vec![("chat",get(st,"active").clone()),("source",get(get(st,"harness_native_source"),"id").clone()),
-  ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
+  ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("rea_recent",Bool(rea||(recent&&mode==Mode::Direct))),("phone_app",Bool(phone)),
   ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
   ("polytopia",Bool(parts.contains(&"polytopia"))),
   ("launch_name",s(&named)),("calendar_draft",event),("email_compose",Bool(email_request(&parts))),

@@ -191,7 +191,7 @@ public final class Activity extends android.app.Activity {
         transferStore=new TransferStore(getFilesDir());
         pendingExportTicket=bundle==null?null:bundle.getString("export_ticket");
         pendingCalendarEffect=bundle==null?null:bundle.getString("calendar_effect");
-        documentJobs.execute(()->{try{JSONObject loadedFromDisk=load();final JSONObject loaded=(stateRecovered&&loadedFromDisk==null)?new JSONObject():loadedFromDisk;if(stateRecovered){loaded.put("notice","Saved state was incomplete and was kept as state.dat.corrupt. A fresh saved state was started.").put("notice_error",true);}String selected=loaded==null?"":loaded.optString("workspace_selected");if(!selected.isEmpty()&&!selected.matches("[0-9]{1,24}-[0-9]{1,2}"))throw new IllegalStateException("Invalid workspace selection");File selectedWorkspace=new File(getFilesDir(),selected.isEmpty()?"workspace":"workspace-"+selected);if(!selectedWorkspace.isDirectory()&&!selectedWorkspace.mkdirs())throw new IOException("Workspace directory could not be opened");JSONObject recovered=new JSONObject();try{JSONObject record=exportStore.load(key());recovered.put("export_record",record==null?new JSONObject():ExportStore.metadata(record)).put("export_empty",record==null);}catch(Exception problem){try{recovered.put("export_error",safe(problem));}catch(JSONException ignored){}}try{transferRecovery(recovered);}catch(Exception problem){try{recovered.put("project_error",safe(problem));}catch(JSONException ignored){}}if(stateRecovered)recovered.put("state_recovered","state.dat.corrupt");runOnUiThread(()->{if(!closed){state=loaded;storageAccess();dispatch("resume",recovered);rebindTurn();deliverPendingAnnouncement();authorizationReturn(getIntent());requestConversation(getIntent());openRequestedConversation();}});}catch(Throwable e){runOnUiThread(()->{if(!closed)fatal("Saved state could not be opened. It has not been overwritten.\n"+safe(e));});}});
+        documentJobs.execute(()->{try{JSONObject loadedFromDisk=load();final JSONObject loaded=(stateRecovered&&loadedFromDisk==null)?new JSONObject():loadedFromDisk;if(stateRecovered){loaded.put("notice","Saved state could not be read and was kept as "+recoveredStateName+". A fresh saved state was started.").put("notice_error",true);}String selected=loaded==null?"":loaded.optString("workspace_selected");if(!selected.isEmpty()&&!selected.matches("[0-9]{1,24}-[0-9]{1,2}"))throw new IllegalStateException("Invalid workspace selection");File selectedWorkspace=new File(getFilesDir(),selected.isEmpty()?"workspace":"workspace-"+selected);if(!selectedWorkspace.isDirectory()&&!selectedWorkspace.mkdirs())throw new IOException("Workspace directory could not be opened");JSONObject recovered=new JSONObject();try{JSONObject record=exportStore.load(key());recovered.put("export_record",record==null?new JSONObject():ExportStore.metadata(record)).put("export_empty",record==null);}catch(Exception problem){try{recovered.put("export_error",safe(problem));}catch(JSONException ignored){}}try{transferRecovery(recovered);}catch(Exception problem){try{recovered.put("project_error",safe(problem));}catch(JSONException ignored){}}if(stateRecovered)recovered.put("state_recovered",recoveredStateName);runOnUiThread(()->{if(!closed){state=loaded;storageAccess();dispatch("resume",recovered);rebindTurn();deliverPendingAnnouncement();authorizationReturn(getIntent());requestConversation(getIntent());openRequestedConversation();}});}catch(Throwable e){runOnUiThread(()->{if(!closed)fatal("Saved state could not be opened. It has not been overwritten.\n"+safe(e));});}});
     }
     private void prepareWindow(){
         if(android.os.Build.VERSION.SDK_INT>=30){
@@ -335,6 +335,7 @@ public final class Activity extends android.app.Activity {
     private void fatal(String text){TextView v=label(text,18);v.setPadding(dp(24),dp(40),dp(24),dp(24));setContentView(v);}
     private static final Object KEYSTORE_LOCK=new Object();
     private volatile boolean stateRecovered;
+    private volatile String recoveredStateName="state.dat.corrupt";
     private SecretKey key() throws Exception {
         synchronized(KEYSTORE_LOCK){
         KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);
@@ -347,22 +348,31 @@ public final class Activity extends android.app.Activity {
             if(!vault.getBaseFile().exists()&&!new File(vault.getBaseFile()+".bak").exists())return null;
             byte[] bytes;try(InputStream in=vault.openRead()){bytes=read(in,8*1024*1024);}
             if(bytes.length<29){
-                File base=vault.getBaseFile();
-                File kept=new File(base.getPath()+".corrupt");
-                if(!kept.exists()){
-                    File source=base.exists()?base:new File(base.getPath()+".bak");
-                    try(InputStream in=new FileInputStream(source);FileOutputStream out=new FileOutputStream(kept)){byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))>0)out.write(buffer,0,n);out.getFD().sync();}
-                    catch(IOException problem){android.util.Log.e("RLLM","Incomplete saved state could not be backed up",problem);}
-                }
-                if(!kept.exists())throw new IOException("Encrypted state is incomplete and could not be backed up");
-                vault.delete();
-                stateRecovered=true;
-                android.util.Log.e("RLLM","Saved state was incomplete ("+bytes.length+" bytes) and was kept as "+kept.getName()+"; a fresh saved state was started");
+                keepCorruptState();
+                android.util.Log.e("RLLM","Saved state was incomplete ("+bytes.length+" bytes) and was kept as "+recoveredStateName+"; a fresh saved state was started");
                 return null;
             }
             Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.DECRYPT_MODE,key(),new GCMParameterSpec(128,Arrays.copyOfRange(bytes,0,12)));
-            return new JSONObject(new String(cipher.doFinal(Arrays.copyOfRange(bytes,12,bytes.length)),StandardCharsets.UTF_8));
+            byte[] plain=cipher.doFinal(Arrays.copyOfRange(bytes,12,bytes.length));
+            try{return new JSONObject(new String(plain,StandardCharsets.UTF_8));}
+            catch(JSONException problem){
+                keepCorruptState();
+                android.util.Log.e("RLLM","Saved state decrypted but was not a valid state document and was kept as "+recoveredStateName+"; a fresh saved state was started",problem);
+                return null;
+            }
         }
+    }
+    private void keepCorruptState() throws IOException {
+        File base=vault.getBaseFile();
+        File kept=new File(base.getPath()+".corrupt");
+        if(kept.exists())kept=new File(base.getPath()+".corrupt."+System.currentTimeMillis());
+        File source=base.exists()?base:new File(base.getPath()+".bak");
+        try(InputStream in=new FileInputStream(source);FileOutputStream out=new FileOutputStream(kept)){byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))>0)out.write(buffer,0,n);out.getFD().sync();}
+        catch(IOException problem){android.util.Log.e("RLLM","Unreadable saved state could not be backed up",problem);}
+        if(!kept.exists())throw new IOException("Saved state is unreadable and could not be backed up");
+        vault.delete();
+        recoveredStateName=kept.getName();
+        stateRecovered=true;
     }
     private final Object saveOrder=new Object();
     private final Object stateFile=new Object();
