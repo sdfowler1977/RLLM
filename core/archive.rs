@@ -531,7 +531,6 @@ mod source {
         let directory_len=out.len() as u64-directory_at;
         super::finish_archive(&mut out,directory_at,directory_len,order.len() as u64)?;
         if out.len() as u64 != length {return Err("Archive length mismatch".into());}
-                // Re-open every pinned entry from the held root. A rename cannot redirect
         // the no-follow walk, and a replaced binding cannot pass the identity check.
         for i in 0..nodes.len() {
             let current=super::EntryFile::new(reopen(&root_file,&nodes,i)?);

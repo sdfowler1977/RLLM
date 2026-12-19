@@ -15,4 +15,3 @@ for tool in alignment readback checkpoint signature apk toolchain gate package h
   printf 'tool: %s
 ' "$output/$tool"
 done
-bash "$project_dir/tools/build-verification.sh" "$project_dir" "$(dirname "$output")/verification"

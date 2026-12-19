@@ -1,6 +1,5 @@
 //! Typed machines for Deep, plan-and-execute, and supervisor turns.
 //!
-//! The model owns mode selection, numbered plans, and review
 //! outcomes. It performs no I/O and never reads JSON. A missing record is an
 //! empty machine. An unknown mode name is refused and leaves stored progress
 //! unchanged.

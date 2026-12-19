@@ -2906,34 +2906,3 @@ fn query_has_credential(query: &str) -> bool {
     })
 }
 
-mod tests {
-    use super::*;
-
-    const NOW: i64 = 1_767_225_600;
-
-    
-    
-    
-    fn draft(kind: Kind, value: &str, tags: &[&str]) -> Draft {
-        Draft {
-            kind,
-            value: value.into(),
-            tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
-            source: "owner".into(),
-            confidence: Some(60),
-            expiry: None,
-            seen: NOW,
-            active: true,
-        }
-    }
-
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    }

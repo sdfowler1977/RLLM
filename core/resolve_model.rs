@@ -1,9 +1,6 @@
 //! Coverage ledger for one resolve tool.
 //!
 //! A probe key is recorded once. A later call for the same key returns the
-//! recorded result and does not probe again. The loop stops only on a verified
-//! verdict, a user cancel, or a genuine can't-continue error.
-//! It does not stop on a miss.
 
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,7 +94,6 @@ pub fn accept_label(label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A verdict the caller may record.
 pub fn accept_verdict(reason: &str, evidence: &str) -> Result<(), String> {
     if secret_shaped(evidence) {
         return Err("evidence must not carry a secret".into());
@@ -117,7 +113,6 @@ pub fn room_for(ledger: &Ledger) -> bool {
     !ledger.terminal()
 }
 
-/// Record one method. Returns false only when the ledger already holds a verdict.
 /// A recorded method is not probed again.
 pub fn note_method(ledger: &mut Ledger, attempt: Attempt) -> bool {
     if !room_for(ledger) {
@@ -127,7 +122,6 @@ pub fn note_method(ledger: &mut Ledger, attempt: Attempt) -> bool {
     true
 }
 
-/// Count one finished or resumed find. A miss does not close the loop.
 pub fn finish_find(ledger: &mut Ledger, summary: Option<Attempt>) {
     if let Some(mut summary) = summary {
         summary.method = "summary".into();

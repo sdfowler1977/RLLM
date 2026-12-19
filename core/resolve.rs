@@ -2,8 +2,6 @@
 //!
 //! Every method it tries is written into the exploration record. A repeated
 //! probe returns that record and does not run again. A miss keeps the loop
-//! open. The loop stops only on a verified verdict, a user cancel, or a genuine
-//! can't-continue error.
 
 use super::*;
 use std::net::ToSocketAddrs;
