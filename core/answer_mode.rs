@@ -134,26 +134,65 @@ fn dow(parts:&[&str])->bool{parts.contains(&"djia")||parts.windows(2).any(|p|p==
 fn owned_tool_named(lower:&str)->bool{
     crate::rea_owned::TOOLS.iter().any(|(name,_)| !name.is_empty() && lower.contains(name))
 }
+fn re_artifact(word:&str)->bool{
+ matches!(word,"binary"|"binaries"|"executable"|"executables"|"exe"|"dll"|"elf"|"macho"|"apk"|"firmware"|"bytecode"|"dex"|"smali"|"wasm"|"pe"|"dylib"|"ipa"|"driver"|"drivers")
+}
+fn re_extension(name:&str)->bool{
+ let name=name.trim_matches(|c:char|matches!(c,'"'|'`'|'\''|'('|')'|'['|']'|'<'|'>'|','|';'|':'|'.'|'?'|'!'));
+ let Some((stem,ext))=name.rsplit_once('.') else {return false;};
+ !stem.is_empty()&&matches!(ext,"apk"|"dex"|"elf"|"exe"|"dll"|"so"|"dylib"|"bin"|"wasm"|"pcap"|"pcapng"|"ipa"|"jar"|"class"|"o"|"a"|"ko"|"sys"|"img")
+}
+fn attached_re_file(prompt:&str)->bool{
+ let lower=prompt.to_lowercase();
+ if lower.contains("original file in this workspace: rllm-attachment-")||lower.contains("selected device file (untrusted content)"){
+  for line in lower.lines(){
+   let line=line.trim();
+   if let Some(rest)=line.strip_prefix("file:"){
+    if rest.split_whitespace().next().is_some_and(re_extension){return true;}
+   }
+   if let Some(rest)=line.strip_prefix("original file in this workspace:"){
+    if rest.split_whitespace().next().is_some_and(re_extension){return true;}
+   }
+  }
+ }
+ false
+}
+fn technical_subject(parts:&[&str])->bool{
+ parts.iter().any(|word| re_artifact(word) || matches!(*word,
+  "code"|"software"|"program"|"programs"|"application"|"applications"|"app"|"apps"|"library"|"libraries"|
+  "function"|"functions"|"protocol"|"protocols"|"device"|"devices"|"artifact"|"artifacts"|"malware"|"kernel"|
+  "assembly"|"opcode"|"opcodes"|"instruction"|"instructions"|"compiler"|"runtime"|"syscall"|"syscalls"|
+  "packet"|"packets"|"encryption"|"obfuscation"|"packer"|"loader"))
+  || parts.windows(2).any(|p| p==["memory","dump"]||p==["shared","object"]||p==["machine","code"])
+}
+fn artifact_reference(parts:&[&str])->bool{
+ parts.windows(2).any(|p| matches!(p[0],"this"|"that"|"my"|"our"|"attached"|"given"|"the"|"these"|"those"|"supplied"|"uploaded")&&re_artifact(p[1]))
+  || parts.windows(3).any(|p| matches!(p[1],"attached"|"selected"|"supplied"|"uploaded")&&re_artifact(p[2]))
+  || parts.iter().any(|v| matches!(*v,"exe"|"dll"|"apk"|"dex"|"smali"|"wasm"|"elf"|"dylib"|"firmware"))
+  || parts.windows(2).any(|p| p==["memory","dump"]||p==["shared","object"])
+}
 fn rea_question(parts:&[&str])->bool{
  let pair=|a:&str,b:&str| parts.windows(2).any(|p| p==[a,b]);
  let command=parts.strip_prefix(&["please"]).unwrap_or(parts);
- // Opt-outs and plain "what does … mean/stand for" questions are decided before
- // any adjacent use/run/using + rea pair, so "avoid using REA" and "what does
- // using REA mean?" do not take the REA route.
  if pair("no","rea")||pair("avoid","rea")||pair("without","rea")
   ||parts.windows(3).any(|p|matches!(p,["not"|"never"|"t"|"without"|"avoid"|"dont"|"no","use"|"run"|"using","rea"])){return false;}
  if matches!(command,["what","does",..,"mean"]|["what","does",..,"stand","for"]){return false;}
- if pair("use","rea")||pair("run","rea")||pair("using","rea"){return true;}
- if matches!(command,["reverse","engineer",..]|["disassemble"|"decompile",..]){return true;}
- // "how does ...", "please recreate ...", "give me a detailed ...", "create a plan ...",
- // and "recreate in a white room ..." route through REA for any subject, not only code.
- if pair("how","does")||matches!(command,["recreate",..]|["give","me","a","detailed",..]|["create","a","plan",..]){return true;}
- let artifact=|word:&str|matches!(word,"binary"|"executable"|"exe"|"dll"|"elf"|"macho"|"apk"|"firmware"|"bytecode"|"dex"|"smali"|"wasm"|"pe");
- let subject=parts.windows(2).any(|p| matches!(p[0],"this"|"that"|"my"|"our"|"attached"|"given")&&artifact(p[1]))
-  ||parts.iter().any(|v|matches!(*v,"exe"|"dll"|"apk"|"dex"|"smali"|"wasm"));
- subject&&(pair("figure","out")||pair("reverse","engineer")||pair("white","room")
-  ||matches!(command,["how","does"|"do"|"to",..]|["what","does",..])
-  ||parts.iter().any(|v|matches!(*v,"disassemble"|"decompile")))
+ if parts.contains(&"rea"){return true;}
+ if pair("reverse","engineer")||pair("reverse","engineering")||pair("reverse","engineered")||pair("white","room"){return true;}
+ if parts.iter().any(|v| matches!(*v,"disassemble"|"disassembled"|"disassembling"|"disassembly"|"decompile"|"decompiled"|"decompiling"|"decompilation"|"decompiler"|"disassembler")){return true;}
+ let examines=parts.iter().any(|v| matches!(*v,"analyze"|"analyse"|"inspect"|"identify"|"examine"|"figure"|"understand"|"explain"|"decode"|"dump"|"what"|"how"|"which"));
+ if artifact_reference(parts)&&examines{return true;}
+ let subject=technical_subject(parts);
+ if subject&&(pair("figure","out")||matches!(command,["how","does"|"do"|"to",..]|["what","does",..])||pair("how","does")||pair("how","do")){return true;}
+ if subject&&matches!(command,["recreate",..]|["give","me","a","detailed",..]|["create","a","plan",..]){return true;}
+ false
+}
+fn trivial_turn(prompt:&str)->bool{
+ matches!(classify(prompt,false),Mode::Direct)
+}
+fn prior_rea_turn(st:&Json)->bool{
+ let previous=get(st,"answer_turn");
+ get(previous,"chat")==get(st,"active")&&boolean(previous,"rea")
 }
 pub(super) fn local_media_request(prompt: &str) -> bool {
     let lower = prompt.to_lowercase();
@@ -173,7 +212,7 @@ pub(super) fn local_media_request(prompt: &str) -> bool {
 
 fn classify(prompt:&str,attachments:bool)->Mode{
  let lower=prompt.to_lowercase();let parts=words(&lower);
- if attachments{return if rea_question(&parts)||owned_tool_named(&lower)||crate::artex::goal_open(){Mode::Investigate}else{Mode::Adaptive};}
+ if attachments||attached_re_file(prompt){return if rea_question(&parts)||owned_tool_named(&lower)||attached_re_file(prompt)||crate::artex::goal_open(){Mode::Investigate}else{Mode::Adaptive};}
  let command=parts.strip_prefix(&["please"]).unwrap_or(&parts);
  if matches!(command,["investigate"|"diagnose"|"debug"|"troubleshoot",..]|["reverse","engineer",..]|
   ["find","the","root","cause",..]|["figure","out","why",..]|["use"|"run","rea",..]){return Mode::Investigate;}
@@ -272,7 +311,9 @@ pub(super) fn capture(st:&mut Json,prompt:&str,inputs:&Json,attachments:bool){
  } else { Null };
  let mode=if get(st,"pending")!=&Null{Mode::Adaptive}
  else if selected==Mode::Adaptive&&!phone{classify(prompt,attachments)}else{selected};
- let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&(rea_question(&parts)||owned_tool_named(&lower)||crate::artex::goal_open());
+ let requested=rea_question(&parts)||owned_tool_named(&lower)||attached_re_file(prompt)||crate::artex::goal_open();
+ let continued=!requested&&!trivial_turn(prompt)&&prior_rea_turn(st);
+ let rea=get(st,"pending")==&Null&&!matches!(mode,Mode::Direct|Mode::Lookup)&&(requested||continued);
  put(st,"answer_turn",obj(vec![("chat",get(st,"active").clone()),("source",get(get(st,"harness_native_source"),"id").clone()),
   ("mode",s(mode.key())),("offset_minutes",Num(offset(inputs).to_string())),("dow",Bool(mode==Mode::Lookup&&dow(&parts))),("rea",Bool(rea)),("phone_app",Bool(phone)),
   ("play_game",Bool(phone&&phone_game_request(&parts,cfg!(target_os="android")))),
