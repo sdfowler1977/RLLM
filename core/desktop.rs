@@ -283,8 +283,9 @@ fn publish_regular_file(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(error);
     }
     #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
+    {
+        let dir = std::fs::File::open(parent).map_err(|error| format!("State directory: {error}"))?;
+        dir.sync_all().map_err(|error| format!("State directory: {error}"))?;
     }
     Ok(())
 }
@@ -359,6 +360,169 @@ struct Vault {
     key: [u8; 32],
 }
 
+struct VaultSeen {
+    bytes: Option<Vec<u8>>,
+    state: Json,
+    disk: Json,
+}
+
+static VAULT_SEEN: std::sync::Mutex<Vec<(PathBuf, VaultSeen)>> = std::sync::Mutex::new(Vec::new());
+
+fn vault_seen_key(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|dir| dir.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    };
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent).map(|real| real.join(name)).unwrap_or(absolute),
+        _ => absolute,
+    }
+}
+
+fn vault_remember(path: &Path, bytes: Option<Vec<u8>>, state: &Json, disk: &Json) {
+    let key = vault_seen_key(path);
+    if let Ok(mut seen) = VAULT_SEEN.lock() {
+        seen.retain(|(known, _)| *known != key);
+        seen.push((key, VaultSeen { bytes, state: state.clone(), disk: disk.clone() }));
+    }
+}
+
+fn vault_recall(path: &Path) -> Option<(Option<Vec<u8>>, Json, Json)> {
+    let key = vault_seen_key(path);
+    let seen = VAULT_SEEN.lock().ok()?;
+    seen.iter().find(|(known, _)| *known == key).map(|(_, entry)| (entry.bytes.clone(), entry.state.clone(), entry.disk.clone()))
+}
+
+fn vault_decode(sealed: &[u8], key: &[u8; 32]) -> Result<Json> {
+    let plain = state_crypto::open(sealed, key).map_err(|error| format!("Saved state: {error}"))?;
+    let text = String::from_utf8(plain).map_err(|_| "Saved state is not UTF-8".to_string())?;
+    match parse(&text)? {
+        Obj(fields) => Ok(Obj(fields)),
+        _ => Err("Saved state is not an object".into()),
+    }
+}
+
+fn vault_disk_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match path_kind(path).map_err(|error| format!("Saved state: {error}"))? {
+        PathKind::Missing => Ok(None),
+        PathKind::Other => Err("Saved state is not a regular file".into()),
+        PathKind::Regular => std::fs::read(path).map(Some).map_err(|error| format!("Saved state: {error}")),
+    }
+}
+
+struct VaultLock {
+    file: std::fs::File,
+}
+
+impl VaultLock {
+    fn acquire(path: &Path) -> Result<VaultLock> {
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|error| format!("State directory: {error}"))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(parent.join("state.lock"))
+            .map_err(|error| format!("Saved state lock: {error}"))?;
+        file.lock().map_err(|error| format!("Saved state lock: {error}"))?;
+        Ok(VaultLock { file })
+    }
+}
+
+impl Drop for VaultLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn b_missing_empty(b: Option<&Json>, o: Option<&Json>, t: Option<&Json>) -> bool {
+    b.is_none() && matches!(o, Some(Arr(items)) if items.is_empty()) && matches!(t, Some(Arr(items)) if !items.is_empty())
+}
+
+fn merge_saved_state(base: &Json, ours: &Json, theirs: &Json) -> Json {
+    if ours == base {
+        return theirs.clone();
+    }
+    if theirs == base || ours == theirs {
+        return ours.clone();
+    }
+    match (base, ours, theirs) {
+        (Obj(base), Obj(ours), Obj(theirs)) => {
+            let mut keys: Vec<String> = Vec::new();
+            for (key, _) in base.0.iter().chain(ours.0.iter()).chain(theirs.0.iter()) {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+            let mut merged = Obj(JsonObject::new());
+            for key in keys {
+                match (base.get(&key), ours.get(&key), theirs.get(&key)) {
+                    (Some(b), Some(o), Some(t)) => {
+                        put(&mut merged, &key, merge_saved_state(b, o, t));
+                    }
+                    (_, o, t) => {
+                        let fresh_empty = b_missing_empty(base.get(&key), o, t);
+                        let chosen = if fresh_empty || o == base.get(&key) { t } else { o };
+                        if let Some(value) = chosen {
+                            put(&mut merged, &key, value.clone());
+                        }
+                    }
+                }
+            }
+            merged
+        }
+        (_, Arr(ours), Arr(theirs)) if ours.iter().chain(theirs.iter()).all(|item| matches!(item, Obj(_)) && !text(item, "name").is_empty()) => {
+            let base_items: &[Json] = match base {
+                Arr(items) => items,
+                _ => &[],
+            };
+            let find = |items: &[Json], name: &str| items.iter().find(|item| text(item, "name") == name).cloned();
+            let mut names: Vec<String> = Vec::new();
+            for item in theirs.iter().chain(ours.iter()) {
+                let name = text(item, "name");
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            let mut merged = Vec::new();
+            for name in names {
+                let b = find(base_items, &name);
+                let o = find(ours, &name);
+                let t = find(theirs, &name);
+                let chosen = match (&b, &o, &t) {
+                    (Some(b), Some(o), Some(t)) => Some(merge_saved_state(b, o, t)),
+                    (Some(_), None, Some(t)) => {
+                        if Some(t) == b.as_ref() {
+                            None
+                        } else {
+                            Some(t.clone())
+                        }
+                    }
+                    (Some(_), Some(o), None) => {
+                        if Some(o) == b.as_ref() {
+                            None
+                        } else {
+                            Some(o.clone())
+                        }
+                    }
+                    (None, o, t) => o.clone().or_else(|| t.clone()),
+                    (Some(_), None, None) => None,
+                };
+                if let Some(value) = chosen {
+                    merged.push(value);
+                }
+            }
+            Arr(merged)
+        }
+        _ => ours.clone(),
+    }
+}
+
 impl Vault {
     /// A missing file is a fresh vault. A sealed file that fails authentication
     /// is refused rather than trusted: its bytes are kept beside the vault under
@@ -366,8 +530,12 @@ impl Vault {
     /// fresh vault. The tag check itself is never weakened, so truly altered
     /// bytes are refused the same way, and nothing is discarded silently.
     fn load(&self) -> Result<Option<Json>> {
+        let _guard = VaultLock::acquire(&self.path)?;
         match path_kind(&self.path).map_err(|error| format!("Saved state: {error}"))? {
-            PathKind::Missing => return Ok(None),
+            PathKind::Missing => {
+                vault_remember(&self.path, None, &Null, &Null);
+                return Ok(None);
+            }
             PathKind::Other => return Err("Saved state is not a regular file".into()),
             PathKind::Regular => {}
         }
@@ -385,12 +553,20 @@ impl Vault {
         })?;
         let plain = match state_crypto::open(&sealed, &self.key) {
             Ok(plain) => plain,
-            Err(error) => return self.refuse_sealed_state(&error).map(Some),
+            Err(error) => {
+                let fresh = self.refuse_sealed_state(&error)?;
+                vault_remember(&self.path, vault_disk_bytes(&self.path)?, &fresh, &fresh);
+                return Ok(Some(fresh));
+            }
         };
         let text = String::from_utf8(plain).map_err(|_| "Saved state is not UTF-8".to_string())?;
         // One parse. The saved vault is the largest synchronous read on the click path.
         match parse(&text)? {
-            Obj(fields) => Ok(Some(Obj(fields))),
+            Obj(fields) => {
+                let state = Obj(fields);
+                vault_remember(&self.path, Some(sealed), &state, &state);
+                Ok(Some(state))
+            }
             _ => Err("Saved state is not an object".into()),
         }
     }
@@ -439,8 +615,54 @@ impl Vault {
     }
 
     fn save(&self, state: &Json) -> Result<()> {
-        let sealed = state_crypto::seal(state.string().as_bytes(), &self.key)?;
-        publish_regular_file(&self.path, &sealed)
+        let _guard = VaultLock::acquire(&self.path)?;
+        let disk = vault_disk_bytes(&self.path)?;
+        let Some((seen_bytes, base, seen_disk)) = vault_recall(&self.path) else {
+            let sealed = state_crypto::seal(state.string().as_bytes(), &self.key)?;
+            publish_regular_file(&self.path, &sealed)?;
+            vault_remember(&self.path, vault_disk_bytes(&self.path)?, state, state);
+            return Ok(());
+        };
+        let foreign = if seen_bytes == disk {
+            seen_disk
+        } else {
+            match &disk {
+                Some(sealed) => match vault_decode(sealed, &self.key) {
+                    Ok(theirs) => theirs,
+                    Err(_) => {
+                        let sealed = state_crypto::seal(state.string().as_bytes(), &self.key)?;
+                        publish_regular_file(&self.path, &sealed)?;
+                        vault_remember(&self.path, vault_disk_bytes(&self.path)?, state, state);
+                        return Ok(());
+                    }
+                },
+                None => Null,
+            }
+        };
+        if seen_bytes == disk && foreign == base {
+            if base == *state {
+                return Ok(());
+            }
+            let sealed = state_crypto::seal(state.string().as_bytes(), &self.key)?;
+            publish_regular_file(&self.path, &sealed)?;
+            vault_remember(&self.path, vault_disk_bytes(&self.path)?, state, state);
+            return Ok(());
+        }
+        if base == *state {
+            vault_remember(&self.path, disk, &base, &foreign);
+            return Ok(());
+        }
+        let empty = Obj(JsonObject::new());
+        let merge_base = if base == Null && matches!(foreign, Obj(_)) { &empty } else { &base };
+        let merged = merge_saved_state(merge_base, state, &foreign);
+        if merged == foreign && disk.is_some() {
+            vault_remember(&self.path, disk, state, &foreign);
+            return Ok(());
+        }
+        let sealed = state_crypto::seal(merged.string().as_bytes(), &self.key)?;
+        publish_regular_file(&self.path, &sealed)?;
+        vault_remember(&self.path, vault_disk_bytes(&self.path)?, state, &merged);
+        Ok(())
     }
 }
 
@@ -7489,6 +7711,27 @@ fn main() {
     {
         attach_parent_console();
     }
+    if has_flag(&args, "--help") || has_flag(&args, "-h") {
+        #[cfg(windows)]
+        attach_parent_console();
+        print!(
+            "RLLM-Desktop
+
+Usage: RLLM-Desktop [options]
+
+Options:
+  --mcp            Serve the harness over MCP on standard input and output
+  --stdio          Drive the runtime one JSON action per line on standard input
+  --check          Run the self-test against a scratch vault
+  --linked         Wait for shared tasks (requires link_start)
+  --state <path>   Saved state file (default: state.bin in the data directory)
+  --key <path>     State key file (default: key in the data directory)
+  --root <path>    Workspace root (default: the current directory)
+  --help, -h       Show this help and exit
+"
+        );
+        return;
+    }
     if has_flag(&args, "--self-continue") {
         println!("{}", self_build::continuation_report());
         return;
@@ -7646,6 +7889,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         }
     }
     println!("{}", ui.string());
+    let mut mutated = false;
     // The text surface drives the runtime one action at a time; the sealed
     // vault is rewritten after every settled action so a crash cannot lose a turn.
     let limit = host_byte_budget().min(isize::MAX as u64) as usize;
@@ -7665,6 +7909,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
             let draft=text(&state,"draft");
             advance(&mut state,&root,"__linked",obj(vec![("draft",s(&draft))]))?;
             vault.save(&state)?;
+            mutated = false;
         }
         let line=match reader.recv_timeout(Duration::from_millis(120)){
             Ok(Ok(Some(line)))=>line,
@@ -7682,7 +7927,9 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
                 return device_folder_tool(get(&request, "inputs"), &root).map(|value| s(&value));
             }
             let ui = advance(&mut state, &root, &action, get(&request, "inputs").clone())?;
+            mutated = true;
             vault.save(&state)?;
+            mutated = false;
             Ok(ui)
         })();
         match outcome {
@@ -7690,7 +7937,9 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
             Err(error) => eprintln!("{error}"),
         }
     }
-    vault.save(&state)?;
+    if mutated {
+        vault.save(&state)?;
+    }
     Ok(())
 }
 

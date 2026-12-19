@@ -2896,7 +2896,6 @@ fn prepare(opts: &PublishOptions<'_>) -> Result<Plan, String> {
         &mut manifest,
         "validation",
         obj(vec![
-            ("path", j_str("verification/RESULTS.json")),
             ("connected", connected),
             ("rust_cases", j_int(units.count as i64)),
             ("rust_scope", j_str(&units.label)),

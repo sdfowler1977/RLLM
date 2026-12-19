@@ -13,7 +13,10 @@ final class Core {
     static void bindFiles(java.io.File files) {
         if (files == null) return;
         java.io.File dir = new java.io.File(files, "rea");
-        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) return;
+        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
+            android.util.Log.e("RLLM", "REA data directory could not be created: " + dir.getAbsolutePath());
+            return;
+        }
         dir.setReadable(true, true);
         dir.setWritable(true, true);
         dir.setExecutable(true, true);
