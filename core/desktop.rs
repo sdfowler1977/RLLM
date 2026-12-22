@@ -4200,7 +4200,8 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                 return Ok(reply.get("ui")?.clone());
             }
             "document" if picker() => {
-                let (next, callback) = attachment(root, get(&effect, "document_ticket"));
+                let mode = if text(&effect, "mode") == "read" { "read" } else { "attach" };
+                let (next, callback) = attachment(root, get(&effect, "document_ticket"), mode);
                 action = next.into();
                 inputs = callback;
             }
@@ -7359,9 +7360,10 @@ fn export_clear(ticket: &str) -> Result<()> {
     }
 }
 /// Prepare the selected file for the same conversation callback used on Android.
-fn attachment(root: &str, ticket: &Json) -> (&'static str, Json) {
+/// Documents attach as files by default; read mode keeps the bounded text preview.
+fn attachment(root: &str, ticket: &Json, mode: &str) -> (&'static str, Json) {
     let failed = |error: String| ("document_failure", obj(vec![("document_ticket", ticket.clone()), ("error", s(&error))]));
-    let path = match choose_file("Attach image or file", Files::Attachment) {
+    let path = match choose_file("Attach image or document", Files::Attachment) {
         Ok(Some(path)) => path,
         Ok(None) => return ("document_cancel", obj(vec![("document_ticket", ticket.clone())])),
         Err(error) => return failed(error),
@@ -7396,30 +7398,52 @@ fn attachment(root: &str, ticket: &Json) -> (&'static str, Json) {
             ]),
         );
     }
+    if mode != "read" {
+        let stored = match stage_attachment(root, &name, &bytes) {
+            Ok(stored) => stored,
+            Err(error) => return failed(error),
+        };
+        let mime = file_attachment::mime(&name, &bytes);
+        return (
+            "document_result",
+            obj(vec![
+                ("document_ticket", ticket.clone()),
+                ("name", s(&name)),
+                ("mime", s(&mime)),
+                ("bytes", Num(bytes.len().to_string())),
+                ("stored", s(&stored)),
+            ]),
+        );
+    }
     let content = match file_attachment::inline(&bytes) {
         Some(text) => text.to_owned(),
         None => {
-            let extension = Path::new(&name).extension().and_then(|s| s.to_str())
-                .filter(|s| s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or("bin");
-            let suffix = match state_crypto::random_bytes(12) {
-                Ok(bytes) => bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            let stored = match stage_attachment(root, &name, &bytes) {
+                Ok(stored) => stored,
                 Err(error) => return failed(error),
             };
-            let stored = format!("rllm-attachment-{suffix}.{extension}");
-            let destination = Path::new(root).join(&stored);
-            let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&destination) {
-                Ok(file) => file,
-                Err(error) => return failed(format!("Could not stage attachment: {error}")),
-            };
-            if let Err(error) = std::io::Write::write_all(&mut file, &bytes).and_then(|_| file.sync_all()) {
-                drop(file);
-                let _ = std::fs::remove_file(destination);
-                return failed(format!("Could not save the complete attachment: {error}"));
-            }
             file_attachment::preview(&name, &stored, &bytes, "")
         }
     };
     ("document_result", obj(vec![("document_ticket", ticket.clone()), ("content", s(&content))]))
+}
+
+/// Write the complete original into the workspace under a fresh staged name.
+fn stage_attachment(root: &str, name: &str, bytes: &[u8]) -> std::result::Result<String, String> {
+    let extension = Path::new(name).extension().and_then(|s| s.to_str())
+        .filter(|s| s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or("bin");
+    let suffix = state_crypto::random_bytes(12)?;
+    let suffix = suffix.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let stored = format!("rllm-attachment-{suffix}.{extension}");
+    let destination = Path::new(root).join(&stored);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&destination)
+        .map_err(|error| format!("Could not stage attachment: {error}"))?;
+    if let Err(error) = std::io::Write::write_all(&mut file, bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(destination);
+        return Err(format!("Could not save the complete attachment: {error}"));
+    }
+    Ok(stored)
 }
 
 fn prove(root: &str, tool: &str, args: Json) -> Result<String> {
