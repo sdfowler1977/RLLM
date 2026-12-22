@@ -1520,7 +1520,7 @@ pub(super) fn parent_request_images(st:&Json)->Result<Vec<Json>>{
  let run=get(st,"task_run");let mut images=Vec::new();
  if run!=&Null{images=array(run,"attachments");}
  else{let c=chat(st);let skip=mcp_history::summary_count(&c);for message in array(&c,"messages").into_iter().skip(skip){images.extend(crate::attachments::images(&message)?);}}
- let wrapper=obj(vec![("role",s("user")),("content",s("")),("attachments",Arr(images))]);crate::attachments::encoded_bytes(&[wrapper.clone()])?;crate::attachments::images(&wrapper)
+ let wrapper=obj(vec![("role",s("user")),("content",s("")),("attachments",Arr(images))]);crate::attachments::encoded_bytes(&[wrapper.clone()])?;crate::attachments::list(&wrapper)
 }
 // Native web tool gate for parallel lanes. A lane receives declared native web
 // operations only when it is a parallel lane, the selected connection speaks
@@ -1592,7 +1592,7 @@ pub(super) fn request_messages(st:&Json,mut messages:Vec<Json>)->Result<Vec<Json
   prompt.push_str(&historical_experience(run));
  }
  let mut messages=vec![obj(vec![("role",s("system")),("content",s(&system))]),obj(vec![("role",s("user")),("content",s(&prompt))])];
- if phase=="compact"{for mut original in array(&chat(st),"messages").into_iter().take(number(run,"count")){mcp_history::project(&mut original);let images=crate::attachments::images(&original)?;let mut item=obj(vec![("role",s("user")),("content",s(&format!("Original {} message:\n{}",text(&original,"role"),text(&original,"content"))))]);if !images.is_empty(){put(&mut item,"attachments",Arr(images));}messages.push(item);}}
+ if phase=="compact"{for mut original in array(&chat(st),"messages").into_iter().take(number(run,"count")){mcp_history::project(&mut original);let attached=crate::attachments::list(&original)?;let mut item=obj(vec![("role",s("user")),("content",s(&format!("Original {} message:\n{}",text(&original,"role"),text(&original,"content"))))]);if !attached.is_empty(){put(&mut item,"attachments",Arr(attached));}messages.push(item);}}
  else if !array(run,"attachments").is_empty(){put(&mut messages[1],"attachments",Arr(array(run,"attachments")));}
  messages.extend(array(run,"tool_trail"));crate::attachments::encoded_bytes(&messages)?;Ok(messages)
 }

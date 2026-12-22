@@ -718,6 +718,16 @@ fn verify_row(pen: &mut Pen, message: &Json, inner: i32) -> Option<VerifyRow> {
     Some(VerifyRow { title, expanded, body, row, body_height })
 }
 
+fn size_label(bytes: i64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KiB", (bytes + 1023) / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: [i32; 2]) {
     let pal = pen.pal;
     let ui = view.ui;
@@ -744,7 +754,11 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
     for (index, item) in rows(ui, "draft_attachments").iter().enumerate().rev() {
         let high = pen.d(36);
         floor -= high;
-        let name = format!("{} · {}×{}", text(item, "name"), number(item, "width"), number(item, "height"));
+        let name = if text(item, "kind") == "document" {
+            format!("{} · {}", text(item, "name"), size_label(number(item, "bytes")))
+        } else {
+            format!("{} · {}×{}", text(item, "name"), number(item, "width"), number(item, "height"))
+        };
         pen.text([cx + pen.d(12), floor, cw - pen.d(120), high], SMALL, pal.ink, &name, 0);
         pen.button([cx + cw - pen.d(96), floor + pen.d(2), pen.d(92), high - pen.d(4)], "Remove", &format!("attachment_remove#index={index}"), Style::Ghost, !busy);
     }
@@ -870,8 +884,12 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
             pen.text([cx + pad, y + pen.d(10), inner, role], LABEL, if user { pal.muted } else { pal.accent }, &speaker, 0);
             pen.text([cx + pad, y + pen.d(14) + role, inner, *body], BODY, pal.ink, shown, WRAP);
             let mut below = y + pen.d(14) + role + body;
-            for image in elements(message, "attachments") {
-                let name = format!("Image: {} · {}×{}", text(image, "name"), number(image, "width"), number(image, "height"));
+            for item in elements(message, "attachments") {
+                let name = if text(item, "kind") == "document" {
+                    format!("Document: {} · {}", text(item, "name"), size_label(number(item, "bytes")))
+                } else {
+                    format!("Image: {} · {}×{}", text(item, "name"), number(item, "width"), number(item, "height"))
+                };
                 pen.text([cx + pad, below, inner, small + pen.d(2)], SMALL, pal.muted, &name, 0);
                 below += small + pen.d(2);
             }
