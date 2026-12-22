@@ -47,6 +47,7 @@ public final class Activity extends android.app.Activity {
     private String pendingCalendarEffect;
     private String documentTicket="";
     private int documentGeneration;
+    private boolean documentRead=false;
     private Uri pendingDeviceProviderDocument;
     private int pendingDeviceProviderFlags;
     private boolean pendingDeviceProviderGrant;
@@ -1212,12 +1213,8 @@ public final class Activity extends android.app.Activity {
                 if(text.chars().noneMatch(c->Character.isISOControl(c)&&!Character.isWhitespace(c)))return text;
             }catch(CharacterCodingException binary){/* Preserve the original bytes below. */}
         }
-        int dot=name.lastIndexOf('.');
-        String suffix=dot>=0?name.substring(dot):".bin";
-        if(!suffix.matches("\\.[A-Za-z0-9]{1,12}"))suffix=".bin";
-        File file=File.createTempFile("rllm-attachment-",suffix,new File(workspace));
+        File file=stageAttachment(bytes,name,workspace);
         try{
-            try(FileOutputStream output=new FileOutputStream(file)){output.write(bytes);}
             String pageText="";
             if(pdf && android.os.Build.VERSION.SDK_INT>=35){
                 try{pageText=pdfPageText(file);}catch(IOException|RuntimeException unsupported){/* The Rust preview also handles PDF streams. */}
@@ -1225,6 +1222,23 @@ public final class Activity extends android.app.Activity {
             return (String)Core.call(new JSONObject().put("op","attachment_preview").put("root",workspace)
                 .put("stored",file.getName()).put("name",name).put("page_text",pageText));
         }catch(Exception failure){file.delete();throw failure;}
+    }
+    private File stageAttachment(byte[] bytes,String name,String workspace) throws IOException {
+        int dot=name.lastIndexOf('.');
+        String suffix=dot>=0?name.substring(dot):".bin";
+        if(!suffix.matches("\\.[A-Za-z0-9]{1,12}"))suffix=".bin";
+        File file=File.createTempFile("rllm-attachment-",suffix,new File(workspace));
+        try(FileOutputStream output=new FileOutputStream(file)){output.write(bytes);}
+        catch(IOException failure){file.delete();throw failure;}
+        return file;
+    }
+    private String attachmentMime(String declared,byte[] bytes,String name){
+        if(declared!=null&&!declared.isEmpty()&&!declared.equals("application/octet-stream"))return declared;
+        if(bytes.length>=5&&bytes[0]=='%'&&bytes[1]=='P'&&bytes[2]=='D'&&bytes[3]=='F'&&bytes[4]=='-')return "application/pdf";
+        if(bytes.length>=4&&bytes[0]=='P'&&bytes[1]=='K'&&(bytes[2]==3||bytes[2]==5))return "application/zip";
+        int dot=name.lastIndexOf('.');
+        if(dot>=0){String type=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot+1).toLowerCase(java.util.Locale.ROOT));if(type!=null&&!type.isEmpty())return type;}
+        return "application/octet-stream";
     }
     @android.annotation.TargetApi(35)
     private static String pdfPageText(File file) throws IOException {
@@ -1243,7 +1257,7 @@ public final class Activity extends android.app.Activity {
         }
         return text.toString();
     }
-    private void readPickedAttachment(Uri uri,String ticket,int token,int limit,boolean releaseGrant){
+    private void readPickedAttachment(Uri uri,String ticket,int token,int limit,boolean releaseGrant,boolean readMode){
         final String workspace=root();
         try{workers.execute(()->{
             try{
@@ -1269,9 +1283,14 @@ public final class Activity extends android.app.Activity {
                     JSONObject result=new JSONObject().put("document_ticket",ticket).put("name",selectedName).put("mime",selectedImage.mime)
                         .put("bytes",selectedImage.bytes.length).put("data",Base64.encodeToString(selectedImage.bytes,Base64.NO_WRAP));
                     deliverPickedDocument(token,()->{documentTicket="";dispatch("image_result",result);});
-                }else{
+                }else if(readMode){
                     String text=attachmentContent(bytes,selectedName,contentType,workspace);
                     JSONObject result=new JSONObject().put("document_ticket",ticket).put("content",text);
+                    deliverPickedDocument(token,()->{documentTicket="";dispatch("document_result",result);});
+                }else{
+                    File staged=stageAttachment(bytes,selectedName,workspace);
+                    String documentMime=attachmentMime(contentType,bytes,selectedName);
+                    JSONObject result=new JSONObject().put("document_ticket",ticket).put("name",selectedName).put("mime",documentMime).put("bytes",bytes.length).put("stored",staged.getName());
                     deliverPickedDocument(token,()->{documentTicket="";dispatch("document_result",result);});
                 }
             }catch(Exception problem){failPickedAttachment(ticket,token,problem);}
@@ -1730,6 +1749,7 @@ public final class Activity extends android.app.Activity {
             if(width!=viewportWidth||height!=viewportHeight){viewportWidth=width;viewportHeight=height;dispatch("viewport");}
         };decor.postDelayed(viewportUpdate,120);
     }
+    private static String sizeLabel(long bytes){if(bytes>=1024L*1024L)return String.format(java.util.Locale.ROOT,"%.1f MiB",bytes/(1024.0*1024.0));if(bytes>=1024L)return ((bytes+1023L)/1024L)+" KiB";return bytes+" B";}
     private TextView summary(String text,int size,int lines,String description){TextView view=label(text,size);view.setPadding(dp(4),0,dp(4),0);view.setMaxLines(lines);view.setEllipsize(android.text.TextUtils.TruncateAt.END);view.setContentDescription(description);view.setTooltipText(description);return view;}
     private final Map<String,int[]> conversationScroll=new HashMap<>();
     private ListView conversationList;
@@ -1857,7 +1877,7 @@ public final class Activity extends android.app.Activity {
         JSONObject voice=ui.optJSONObject("voice_status");
         if(voice!=null){appendKey(out,voice.optString("phase"));appendKey(out,voice.optString("label"));appendKey(out,voice.optBoolean("resume_available")?"1":"0");}
         JSONArray attached=ui.optJSONArray("draft_attachments");
-        if(attached!=null)for(int i=0;i<attached.length();i++){JSONObject item=attached.optJSONObject(i);if(item==null)continue;appendKey(out,item.optString("name"));appendKey(out,String.valueOf(item.optInt("width")));appendKey(out,String.valueOf(item.optInt("height")));}
+        if(attached!=null)for(int i=0;i<attached.length();i++){JSONObject item=attached.optJSONObject(i);if(item==null)continue;appendKey(out,item.optString("name"));appendKey(out,item.optString("kind"));appendKey(out,String.valueOf(item.optInt("width")));appendKey(out,String.valueOf(item.optInt("height")));appendKey(out,String.valueOf(item.optLong("bytes")));}
         JSONArray artifacts=ui.optJSONArray("service_artifacts");
         if(artifacts!=null)for(int i=0;i<artifacts.length();i++){JSONObject item=artifacts.optJSONObject(i);if(item==null)continue;appendKey(out,item.optString("name"));appendKey(out,item.optString("kind"));appendKey(out,String.valueOf(item.optLong("bytes")));}
         appendModalKey(out,ui.optJSONObject("modal"));
@@ -2099,7 +2119,7 @@ public final class Activity extends android.app.Activity {
         if(page.equals("chat")){
             JSONArray messages=ui.optJSONArray("messages");final JSONArray entries=messages==null?new JSONArray():messages;final JSONArray artifacts=ui.optJSONArray("service_artifacts")==null?new JSONArray():ui.optJSONArray("service_artifacts");displayedMessages=entries;displayedConversation=ui.optString("conversation_id");
             if(entries.length()==0){StableScroll welcome=scroller();welcome.setFillViewport(true);LinearLayout intro=column();intro.setGravity(Gravity.CENTER_VERTICAL);intro.setPadding(dp(16),dp(20),dp(16),dp(20));TextView brand=label("Start a conversation",22);brand.setGravity(Gravity.CENTER);brand.setTypeface(proseFont,Typeface.BOLD);intro.addView(brand);TextView help=label(ui.optBoolean("connected_profile")?ui.optString("connection_label"):"Connect any LLM with its URL, model name and optional API key. Your conversations and tools stay here.",15);help.setTextColor(muted);help.setGravity(Gravity.CENTER);intro.addView(help);if(!ui.optBoolean("connected_profile"))intro.addView(button("Connect to LLM",()->dispatch("profile_new")));if(!ui.optBoolean("connected_profile"))intro.addView(button("Workspace",()->dispatch("workspace")));welcome.addView(intro);main.addView(welcome,new LinearLayout.LayoutParams(-1,-1));}
-            else{ListView list=new ListView(this);conversationList=list;list.setDivider(null);list.setClipToPadding(false);list.setPadding(0,dp(12),0,dp(12));list.setAdapter(new BaseAdapter(){public int getCount(){return entries.length()+artifacts.length();}public Object getItem(int position){return position<entries.length()?entries.optJSONObject(position):artifacts.optJSONObject(position-entries.length());}public long getItemId(int position){return position;}public View getView(int position,View recycled,android.view.ViewGroup parent){if(position>=entries.length()){final int index=position-entries.length();JSONObject artifact=artifacts.optJSONObject(index);Button file=button("File: "+artifact.optString("name")+" · "+artifact.optString("kind")+" · "+artifact.optLong("bytes")+" bytes",()->dispatch("media_artifact:"+index));file.setContentDescription("Open returned "+artifact.optString("kind")+" file: "+artifact.optString("name"));file.setEnabled(!busy);return file;}JSONObject message=entries.optJSONObject(position);LinearLayout box=column();box.setPadding(dp(12),dp(5),dp(12),dp(5));box.setMinimumHeight(dp(48));boolean user=message.optString("role").equals("user");box.setBackground(user?framed(card,12):panel(Color.TRANSPARENT,0));TextView role=label(message.optString("speaker",user?"You":"Assistant"),12);role.setTextColor(user?muted:accent);role.setTypeface(proseFont,Typeface.BOLD);role.setPadding(dp(8),0,dp(8),0);box.addView(role);TextView body=label(message.optString("content"),16);body.setLineSpacing(dp(3),1f);body.setPadding(dp(8),dp(2),dp(8),dp(2));if(!message.optBoolean("streaming"))box.setOnClickListener(v->dispatch("branch:"+position));box.setOnLongClickListener(v->{((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(android.content.ClipData.newPlainText("Message",message.optString("content")));Toast.makeText(Activity.this,"Message copied",Toast.LENGTH_SHORT).show();return true;});box.addView(body);JSONObject section=message.optJSONObject("verification_section");if(section!=null){final int messageIndex=position;String title=section.optString("title");if(title.isEmpty())title="Verification";boolean open=verificationExpanded(displayedConversation,messageIndex,section);Button toggle=button((open?"- ":"+ ")+title,()->toggleVerification(messageIndex));toggle.setSingleLine(true);toggle.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);toggle.setContentDescription(open?"Collapse "+title:"Expand "+title);toggle.setMinHeight(dp(48));toggle.setMinimumHeight(dp(48));LinearLayout.LayoutParams toggleBounds=new LinearLayout.LayoutParams(-1,dp(48));toggleBounds.topMargin=dp(4);box.addView(toggle,toggleBounds);if(open){TextView detail=label(section.optString("body"),16);detail.setLineSpacing(dp(3),1f);detail.setPadding(dp(8),dp(2),dp(8),dp(2));detail.setTextIsSelectable(true);box.addView(detail);}}JSONArray images=message.optJSONArray("attachments");if(images!=null)for(int imageIndex=0;imageIndex<images.length();imageIndex++){JSONObject item=images.optJSONObject(imageIndex);if(item!=null){TextView imageLabel=label("Image: "+item.optString("name")+" · "+item.optInt("width")+"×"+item.optInt("height"),13);imageLabel.setTextColor(muted);box.addView(imageLabel);}}return box;}});FrameLayout viewport=new FrameLayout(this);viewport.addView(list,new FrameLayout.LayoutParams(-1,-1));
+            else{ListView list=new ListView(this);conversationList=list;list.setDivider(null);list.setClipToPadding(false);list.setPadding(0,dp(12),0,dp(12));list.setAdapter(new BaseAdapter(){public int getCount(){return entries.length()+artifacts.length();}public Object getItem(int position){return position<entries.length()?entries.optJSONObject(position):artifacts.optJSONObject(position-entries.length());}public long getItemId(int position){return position;}public View getView(int position,View recycled,android.view.ViewGroup parent){if(position>=entries.length()){final int index=position-entries.length();JSONObject artifact=artifacts.optJSONObject(index);Button file=button("File: "+artifact.optString("name")+" · "+artifact.optString("kind")+" · "+artifact.optLong("bytes")+" bytes",()->dispatch("media_artifact:"+index));file.setContentDescription("Open returned "+artifact.optString("kind")+" file: "+artifact.optString("name"));file.setEnabled(!busy);return file;}JSONObject message=entries.optJSONObject(position);LinearLayout box=column();box.setPadding(dp(12),dp(5),dp(12),dp(5));box.setMinimumHeight(dp(48));boolean user=message.optString("role").equals("user");box.setBackground(user?framed(card,12):panel(Color.TRANSPARENT,0));TextView role=label(message.optString("speaker",user?"You":"Assistant"),12);role.setTextColor(user?muted:accent);role.setTypeface(proseFont,Typeface.BOLD);role.setPadding(dp(8),0,dp(8),0);box.addView(role);TextView body=label(message.optString("content"),16);body.setLineSpacing(dp(3),1f);body.setPadding(dp(8),dp(2),dp(8),dp(2));if(!message.optBoolean("streaming"))box.setOnClickListener(v->dispatch("branch:"+position));box.setOnLongClickListener(v->{((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(android.content.ClipData.newPlainText("Message",message.optString("content")));Toast.makeText(Activity.this,"Message copied",Toast.LENGTH_SHORT).show();return true;});box.addView(body);JSONObject section=message.optJSONObject("verification_section");if(section!=null){final int messageIndex=position;String title=section.optString("title");if(title.isEmpty())title="Verification";boolean open=verificationExpanded(displayedConversation,messageIndex,section);Button toggle=button((open?"- ":"+ ")+title,()->toggleVerification(messageIndex));toggle.setSingleLine(true);toggle.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);toggle.setContentDescription(open?"Collapse "+title:"Expand "+title);toggle.setMinHeight(dp(48));toggle.setMinimumHeight(dp(48));LinearLayout.LayoutParams toggleBounds=new LinearLayout.LayoutParams(-1,dp(48));toggleBounds.topMargin=dp(4);box.addView(toggle,toggleBounds);if(open){TextView detail=label(section.optString("body"),16);detail.setLineSpacing(dp(3),1f);detail.setPadding(dp(8),dp(2),dp(8),dp(2));detail.setTextIsSelectable(true);box.addView(detail);}}JSONArray images=message.optJSONArray("attachments");if(images!=null)for(int imageIndex=0;imageIndex<images.length();imageIndex++){JSONObject item=images.optJSONObject(imageIndex);if(item!=null){TextView imageLabel=label(item.optString("kind").equals("document")?"Document: "+item.optString("name")+" · "+sizeLabel(item.optLong("bytes")):"Image: "+item.optString("name")+" · "+item.optInt("width")+"×"+item.optInt("height"),13);imageLabel.setTextColor(muted);box.addView(imageLabel);}}return box;}});FrameLayout viewport=new FrameLayout(this);viewport.addView(list,new FrameLayout.LayoutParams(-1,-1));
                 latestReply=button("Latest ↓",()->restoreConversation(list,null,true));latestReply.setContentDescription("Scroll to latest reply");latestReply.setBackground(framed(card,12));latestReply.setVisibility(View.GONE);
                 FrameLayout.LayoutParams latestBounds=new FrameLayout.LayoutParams(-2,dp(48),Gravity.BOTTOM|Gravity.END);latestBounds.setMargins(dp(8),dp(8),dp(12),dp(8));viewport.addView(latestReply,latestBounds);main.addView(viewport,new LinearLayout.LayoutParams(-1,-1));
                 list.setTranscriptMode(AbsListView.TRANSCRIPT_MODE_DISABLED);
@@ -2150,7 +2170,7 @@ public final class Activity extends android.app.Activity {
         }
         if(page.equals("chat")){
             JSONObject voiceStatus=ui.optJSONObject("voice_status");if(voiceStatus!=null){LinearLayout voiceRow=row();TextView voiceLabel=label("Voice: "+voiceStatus.optString("label"),14);voiceRow.addView(voiceLabel,new LinearLayout.LayoutParams(0,dp(48),1));if(voiceStatus.optString("phase").equals("paused")){Button resumeVoice=button("Resume microphone",()->dispatch("voice_listen"));resumeVoice.setEnabled(voiceStatus.optBoolean("resume_available",false));voiceRow.addView(resumeVoice,new LinearLayout.LayoutParams(-2,dp(48)));}voiceRow.addView(button("Stop voice",()->dispatch("voice_stop")),new LinearLayout.LayoutParams(-2,dp(48)));contentSurface.addView(voiceRow,new LinearLayout.LayoutParams(-1,dp(48)));}
-            JSONArray attached=ui.optJSONArray("draft_attachments");if(attached!=null)for(int i=0;i<attached.length();i++){final int index=i;JSONObject item=attached.getJSONObject(i);LinearLayout attachment=row();attachment.setPadding(dp(12),0,dp(8),0);String description=item.optString("name")+" · "+item.optInt("width")+"×"+item.optInt("height");TextView attachmentName=summary(description,13,2,description);attachmentName.setGravity(Gravity.CENTER_VERTICAL);attachment.addView(attachmentName,new LinearLayout.LayoutParams(0,dp(48),1));Button remove=button("Remove",()->{try{dispatch("attachment_remove",new JSONObject().put("index",index));}catch(JSONException ignored){}});remove.setEnabled(!busy);remove.setContentDescription("Remove attachment: "+item.optString("name"));attachment.addView(remove,new LinearLayout.LayoutParams(-2,dp(48)));contentSurface.addView(attachment);}
+            JSONArray attached=ui.optJSONArray("draft_attachments");if(attached!=null)for(int i=0;i<attached.length();i++){final int index=i;JSONObject item=attached.getJSONObject(i);LinearLayout attachment=row();attachment.setPadding(dp(12),0,dp(8),0);String description=item.optString("kind").equals("document")?item.optString("name")+" · "+sizeLabel(item.optLong("bytes")):item.optString("name")+" · "+item.optInt("width")+"×"+item.optInt("height");TextView attachmentName=summary(description,13,2,description);attachmentName.setGravity(Gravity.CENTER_VERTICAL);attachment.addView(attachmentName,new LinearLayout.LayoutParams(0,dp(48),1));Button remove=button("Remove",()->{try{dispatch("attachment_remove",new JSONObject().put("index",index));}catch(JSONException ignored){}});remove.setEnabled(!busy);remove.setContentDescription("Remove attachment: "+item.optString("name"));attachment.addView(remove,new LinearLayout.LayoutParams(-2,dp(48)));contentSurface.addView(attachment);}
             LinearLayout composer=row();activeComposer=composer;composer.setGravity(Gravity.BOTTOM);composer.setPadding(dp(4),dp(4),dp(4),dp(4));composer.setBackground(framed(card,12));
             ImageButton menu=icon("addition","Conversation actions",()->{});composerMenu=menu;composerBusy=busy;menu.setEnabled(!busy);composer.addView(menu,new LinearLayout.LayoutParams(dp(48),dp(48)));
             draft=new EditText(this);draft.setTextColor(ink);draft.setHintTextColor(muted);draft.setTextSize(16*textScale);draft.setTypeface(proseFont);draft.setHint("Ask anything");draft.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);draft.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN);draft.setMinLines(1);draft.setMaxLines(viewportHeight>0&&viewportHeight<350?1:3);draft.setMinHeight(dp(48));draft.setBackgroundColor(Color.TRANSPARENT);draft.setPadding(dp(8),dp(10),dp(8),dp(10));draft.setText(ui.optString("draft"));composer.addView(draft,new LinearLayout.LayoutParams(0,-2,1));ImageButton submit=icon(busy?"cancellation":"arrow_up",busy?"Cancel":"Send",()->dispatch(busy?"cancel":"send"));submit.setEnabled(!ui.optBoolean("capture_active"));submit.setBackground(framed(accent,10));submit.setImageTintList(android.content.res.ColorStateList.valueOf(surface));composer.addView(submit,new LinearLayout.LayoutParams(dp(48),dp(48)));LinearLayout.LayoutParams composerBounds=new LinearLayout.LayoutParams(-1,-2);composerBounds.setMargins(dp(8),0,dp(8),dp(8));contentSurface.addView(composer,composerBounds);
@@ -2444,15 +2464,15 @@ public final class Activity extends android.app.Activity {
         if(kind.equals("conversation_document")){Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(intent,46);return;}
         if(kind.equals("archive_clear")){pendingImport=null;return;}
         if(kind.equals("document")){
-            documentTicket=e.getString("document_ticket");documentGeneration=generation;
+            documentTicket=e.getString("document_ticket");documentGeneration=generation;documentRead=e.optString("mode").equals("read");
             if(pendingDeviceProviderDocument!=null){
                 Uri uri=pendingDeviceProviderDocument;int flags=pendingDeviceProviderFlags;boolean acquired=pendingDeviceProviderGrant;
                 pendingDeviceProviderDocument=null;pendingDeviceProviderFlags=0;pendingDeviceProviderGrant=false;
-                readPickedAttachment(uri,documentTicket,documentGeneration,32*1024*1024,acquired);return;
+                readPickedAttachment(uri,documentTicket,documentGeneration,32*1024*1024,acquired,documentRead);return;
             }
             DeviceBrowser browser=deviceBrowser;
             if(browser!=null&&browser.selectedItem!=null){
-                try{readPickedAttachment(browser.entryUri(browser.selectedItem),documentTicket,documentGeneration,32*1024*1024,false);}
+                try{readPickedAttachment(browser.entryUri(browser.selectedItem),documentTicket,documentGeneration,32*1024*1024,false,documentRead);}
                 catch(Exception problem){failPickedAttachment(documentTicket,documentGeneration,problem);}
                 return;
             }
@@ -3182,7 +3202,7 @@ public final class Activity extends android.app.Activity {
         if(!"content".equals(uri.getScheme())||uri.getAuthority()==null){if(request==41){String failedTicket=documentTicket;documentTicket="";try{dispatch("document_failure",new JSONObject().put("document_ticket",failedTicket).put("error","Choose a document on the device storage; this URI is unsupported"));}catch(JSONException ignored){}}else Toast.makeText(this,"Choose a document on the device storage; this URI is unsupported",Toast.LENGTH_LONG).show();return;}
         if(request==47){try{getContentResolver().takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);dispatch("wallpaper_result",new JSONObject().put("uri",uri.toString()));}catch(Exception e){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}return;}
         if(request==43){try{if(DocumentAccess.provider(uri)&&DocumentsContract.isTreeUri(uri)){DocumentAccess.ProviderShare.acceptProviderTree(getContentResolver(),uri,data.getFlags());}else{DocumentAccess.requireLocalTree(uri);getContentResolver().takePersistableUriPermission(uri,data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION));}dispatch("folder_result",new JSONObject().put("uri",uri.toString()));}catch(Exception e){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}return;}
-        if(request==41){readPickedAttachment(uri,documentTicket,documentGeneration,32*1024*1024,false);return;}
+        if(request==41){readPickedAttachment(uri,documentTicket,documentGeneration,32*1024*1024,false,documentRead);return;}
         if(request!=45&&request!=46)return;
         final int token=generation;
         workers.execute(()->{try{
