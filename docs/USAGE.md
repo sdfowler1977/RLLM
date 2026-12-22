@@ -78,7 +78,7 @@ Project archive import is still a test-build feature with an outstanding indepen
 
 ## Device attachments
 
-Use **+ → Attach image or file** for screenshots, PDFs, ZIPs, text, or a binary file to inspect in the workspace. Images appear above the composer with a Remove button; text appends to your draft. Press Send to share with the selected model. See [History and attachments](HISTORY-AND-ATTACHMENTS.md) for exact supported formats and limits.
+Use **+ → Attach image or document** for screenshots, PDFs, ZIPs, text, or a binary file. Images and documents appear above the composer with a Remove button; documents attach as files by default and leave your draft text untouched. To read a file into the draft as text instead, turn on **Conversation actions → Read attached documents as text**. Press Send to share with the selected model. See [History and attachments](HISTORY-AND-ATTACHMENTS.md) for exact supported formats and limits.
 
 ## Agent tasks and child delegation
 

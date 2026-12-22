@@ -839,13 +839,43 @@ pub fn probe_result(p:&Json,body:&str)->Result<String> {
     Ok(if present {format!("Server reachable. Model {target} is listed. Return to Chat to send a message.")}else{format!("Server reachable; {} models listed. {target} was not listed. Check the model name; some servers hide or alias models. Generation has not been tested.",list.len())})
 }
 
-/// Add validated original image bytes to already-normalized provider messages.
-/// No capability is inferred from a model name; server rejection stays explicit.
+fn document_note(doc:&Json)->String{
+    let note=text(doc,"note");
+    if !note.trim().is_empty(){format!("Attached document (untrusted content):\n\n{note}")}
+    else{format!("Attached document: {} ({}, {} bytes)\nOriginal file in this workspace: {}",text(doc,"name"),text(doc,"mime"),text(doc,"bytes"),text(doc,"stored"))}
+}
+fn document_data(doc:&Json)->Option<String>{
+    match doc.get("data"){Ok(value)=>value.text().ok().filter(|data|!data.is_empty()).map(str::to_string),Err(_)=>None}
+}
+fn native_document_block(protocol:&str,doc:&Json)->Result<Option<Json>>{
+    let mime=text(doc,"mime");
+    if !attachments::native_document(protocol,&mime){return Ok(None);}
+    let Some(data)=document_data(doc) else {return Ok(None);};
+    let name=text(doc,"name");
+    Ok(Some(match protocol{
+        "chat"=>obj(vec![("type",s("file")),("file",obj(vec![("filename",s(&name)),("file_data",s(&format!("data:{mime};base64,{data}")))]))]),
+        "messages" if mime.starts_with("text/")=>{
+            let Ok(raw)=network::unbase64(&data) else{return Ok(None);};
+            let Ok(plain)=String::from_utf8(raw) else{return Ok(None);};
+            obj(vec![("type",s("document")),("source",obj(vec![("type",s("text")),("media_type",s(&mime)),("data",s(&plain))]))])
+        }
+        "messages"=>obj(vec![("type",s("document")),("source",obj(vec![("type",s("base64")),("media_type",s(&mime)),("data",s(&data))]))]),
+        "content"=>obj(vec![("inlineData",obj(vec![("mimeType",s(&mime)),("data",s(&data))]))]),
+        _=>return Ok(None),
+    }))
+}
+/// Add validated image and document attachments to already-normalized provider
+/// messages. Documents travel as native document content where the protocol and
+/// format allow it; otherwise a bounded readable note with the workspace path is
+/// added to the message text. No capability is inferred from a model name;
+/// server rejection stays explicit.
 pub fn apply_attachments(body:&mut Json,source:&[Json],protocol:&str)->Result<()> {
-    let encoded=attachments::encoded_bytes(source)?;
-    if encoded==0{return Ok(());}
-    if crate::ondevice::is_ondevice(protocol){return Err(format!("{} image attachments must use its native image-input request path.",crate::ondevice::label(protocol)).into());}
-    if !["chat","local","messages","content"].contains(&protocol){return Err("This API cannot transport image attachments".into());}
+    let _=attachments::encoded_bytes(source)?;
+    let mut present=false;
+    for message in source{if !attachments::images(message)?.is_empty()||!attachments::documents(message)?.is_empty(){present=true;break;}}
+    if !present{return Ok(());}
+    if crate::ondevice::is_ondevice(protocol){return Err(format!("{} attachments must use its native attachment request path.",crate::ondevice::label(protocol)).into());}
+    if !["chat","local","messages","content"].contains(&protocol){return Err("This API cannot transport attachments".into());}
     // Work transactionally so a malformed projection cannot partially replace text.
     let mut next=body.clone();
     let key=if protocol=="content"{"contents"}else{"messages"};
@@ -857,27 +887,44 @@ pub fn apply_attachments(body:&mut Json,source:&[Json],protocol:&str)->Result<()
     for message in source{
         if text(message,"role")=="system"&&!["chat","local"].contains(&protocol){continue;}
         let images=attachments::images(message)?;
+        let documents=attachments::documents(message)?;
         let target=match &mut projected[index]{Obj(v)=>v,_=>return Err("Invalid provider message".into())};index+=1;
-        if images.is_empty(){continue;}
-        let original=field(message,"content")?;
+        if images.is_empty()&&documents.is_empty(){continue;}
+        let original=field(message,"content")?.to_string();
         match protocol{
-            "local"=>{target.insert("images".into(),Arr(images.iter().map(|v|s(text(v,"data"))).collect()));},
+            "local"=>{
+                if !images.is_empty(){target.insert("images".into(),Arr(images.iter().map(|v|s(text(v,"data"))).collect()));}
+                let notes:Vec<String>=documents.iter().map(document_note).collect();
+                if !notes.is_empty(){
+                    let mut content=original;
+                    if !content.is_empty(){content.push_str("\n\n");}
+                    content.push_str(&notes.join("\n\n"));
+                    target.insert("content".into(),s(&content));
+                }
+            },
             "chat"=>{
-                let mut parts=vec![obj(vec![("type",s("text")),("text",s(original))])];
-                for image in images{parts.push(obj(vec![("type",s("image_url")),("image_url",obj(vec![("url",s(&format!("data:{};base64,{}",text(&image,"mime"),text(&image,"data"))))]))]));}
+                let mut parts=vec![obj(vec![("type",s("text")),("text",s(&original))])];
+                for image in &images{parts.push(obj(vec![("type",s("image_url")),("image_url",obj(vec![("url",s(&format!("data:{};base64,{}",text(image,"mime"),text(image,"data"))))]))]));}
+                let mut notes=Vec::new();
+                for document in &documents{match native_document_block(protocol,document)?{Some(block)=>parts.push(block),None=>notes.push(document_note(document))}}
+                if !notes.is_empty(){parts.push(obj(vec![("type",s("text")),("text",s(&notes.join("\n\n")))]));}
                 target.insert("content".into(),Arr(parts));
             },
             "messages"=>{
-                let mut parts=Vec::new();for image in images{parts.push(obj(vec![("type",s("image")),("source",obj(vec![("type",s("base64")),("media_type",s(text(&image,"mime"))),("data",s(text(&image,"data")))]))]));}
-                if !original.is_empty(){parts.push(obj(vec![("type",s("text")),("text",s(original))]));}
+                let mut parts=Vec::new();
+                for document in &documents{match native_document_block(protocol,document)?{Some(block)=>parts.push(block),None=>parts.push(obj(vec![("type",s("text")),("text",s(&document_note(document)))]))}}
+                for image in &images{parts.push(obj(vec![("type",s("image")),("source",obj(vec![("type",s("base64")),("media_type",s(text(image,"mime"))),("data",s(text(image,"data")))]))]));}
+                if !original.is_empty(){parts.push(obj(vec![("type",s("text")),("text",s(&original))]));}
                 target.insert("content".into(),Arr(parts));
             },
             "content"=>{
-                let mut parts=vec![obj(vec![("text",s(original))])];for image in images{parts.push(obj(vec![("inlineData",obj(vec![("mimeType",s(text(&image,"mime"))),("data",s(text(&image,"data")))]))]));}
+                let mut parts=vec![obj(vec![("text",s(&original))])];
+                for image in &images{parts.push(obj(vec![("inlineData",obj(vec![("mimeType",s(text(image,"mime"))),("data",s(text(image,"data")))]))]));}
+                for document in &documents{match native_document_block(protocol,document)?{Some(block)=>parts.push(block),None=>parts.push(obj(vec![("text",s(&document_note(document)))]))}}
                 target.insert("parts".into(),Arr(parts));
             },_=>unreachable!()
         }
     }
-    if next.string().len()>4*1024*1024{return Err("Request including images exceeds 4 MiB".into());}
+    if next.string().len()>4*1024*1024{return Err("Request including attachments exceeds 4 MiB".into());}
     *body=next;Ok(())
 }

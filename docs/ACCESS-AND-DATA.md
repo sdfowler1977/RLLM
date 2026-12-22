@@ -6,7 +6,7 @@ Choose source access in Workspace → Setup → Access permissions. Configure de
 | --- | --- |
 | Browse device files | Primary shared storage through the device's broad file grant. Select limited folder browsing for a folder-specific scope, or turn device file tools off. Device settings also control the broad grant. |
 | Use an SD card or document provider | Grant a folder through Android's picker. Selected-folder tools list/read that folder and create files or update text through the revision workflow. |
-| Attach an image or text document | Select the document from the composer. Review the draft and attachments, then Send to the selected model. |
+| Attach an image or document | Select the file from the composer. Images and documents attach as attachments by default; turn on Read attached documents as text to append text to the draft instead. Review the draft and attachments, then Send to the selected model. |
 | Save replies and project files | Choose a WebDAV destination or selected device folder under Storage. Save each completed reply controls autosave. Manual saves use the displayed destination. |
 | Use a model connection | Configure its endpoint, model and credentials. Messages and approved tool results follow the assigned connection. Resources → Pause remote model requests keeps local file actions available. |
 | Use a callable child | Link the child in the parent agent's profile and choose its model. Each request includes configured model identities and callable child indexes. Reviewed delegation returns the child's response or error to its captured parent. |

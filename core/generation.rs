@@ -59,7 +59,7 @@ pub fn apply(body:&mut Json,p:&Json,protocol:&str,messages:&[Json])->Result<()> 
   if let Some(limit)=limit {set(body,"context_bytes_limit",Num(limit.to_string()));}
  } else {
   let bytes=content_bytes_for(messages,protocol)?;
-  if let Some(limit)=limit{if bytes>limit{return Err(format!("Request has {bytes} UTF-8 text plus encoded image bytes, above this connection's {limit}-byte context budget. No messages were trimmed. Compact context explicitly or adjust this connection; the server's token capacity is unchanged."))}}
+  if let Some(limit)=limit{if bytes>limit{return Err(format!("Request has {bytes} UTF-8 text plus encoded attachment bytes, above this connection's {limit}-byte context budget. No messages were trimmed. Compact context explicitly or adjust this connection; the server's token capacity is unchanged."))}}
  }
  let output=integer(p,"output_tokens",i32::MAX as usize)?;
  let r=value(p,"reasoning")?;

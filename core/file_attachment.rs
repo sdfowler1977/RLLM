@@ -29,6 +29,38 @@ pub fn inline(bytes: &[u8]) -> Option<&str> {
 fn zip(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
 }
+/// Classify a selected document from its bytes and filename. The original
+/// bytes are staged unchanged; this name only selects the transport format.
+pub fn mime(name: &str, bytes: &[u8]) -> String {
+    if bytes.starts_with(b"%PDF-") { return "application/pdf".into(); }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return "image/png".into(); }
+    if bytes.starts_with(b"\xff\xd8") { return "image/jpeg".into(); }
+    if bytes.starts_with(b"GIF8") { return "image/gif".into(); }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { return "image/webp".into(); }
+    let lower = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let by_extension = match lower.as_str() {
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "rtf" => "application/rtf",
+        "epub" => "application/epub+zip",
+        "zip" => "application/zip",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "text" | "log" | "ini" | "cfg" | "conf" | "yaml" | "yml" | "toml" | "sql" | "css" | "js" | "ts" | "rs" | "py" | "java" | "c" | "h" | "cpp" | "hpp" | "go" | "rb" | "php" | "sh" | "ps1" | "bat" | "cmd" => "text/plain",
+        _ => { if zip(bytes) { "application/zip" } else { "application/octet-stream" } }
+    };
+    by_extension.into()
+}
 
 fn text_bytes(bytes: &[u8]) -> String {
     if bytes.starts_with(b"\xfe\xff") || bytes.starts_with(b"\xff\xfe") {
