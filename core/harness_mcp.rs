@@ -219,6 +219,36 @@ fn tool_definitions() -> Vec<Json> {
             ("data_root", obj(vec![("type", s("string")), ("description", s("Optional RLLM data root override"))])),
         ],
     ));
+    tools.push(tool(
+        crate::application::traffic_map::TOOL,
+        crate::application::traffic_map::REFERENCE,
+        &[("action", "ingest, classify_waf, label, link, delete, remove, list, search, query, export, import, surface_params, or compare_identity")],
+        vec![
+            ("id", obj(vec![("type", s("string")), ("description", s("Recorded exchange id for label, link, delete, or remove"))])),
+            ("method", obj(vec![("type", s("string")), ("description", s("HTTP method for ingest"))])),
+            ("url", obj(vec![("type", s("string")), ("description", s("HTTP URL for ingest"))])),
+            ("status", obj(vec![("type", s("integer")), ("description", s("Recorded HTTP status code (100-599) for ingest or classify_waf"))])),
+            ("request_digest", obj(vec![("type", s("string")), ("description", s("64-hex SHA-256 request digest for ingest"))])),
+            ("response_digest", obj(vec![("type", s("string")), ("description", s("64-hex SHA-256 response digest for ingest"))])),
+            ("role", obj(vec![("type", s("string")), ("description", s("Optional session role label"))])),
+            ("credential", obj(vec![("type", s("string")), ("description", s("Optional session credential label (not a secret)"))])),
+            ("finding", obj(vec![("type", s("string")), ("description", s("Optional findings evidence id"))])),
+            ("response_headers", obj(vec![("description", s("Optional recorded HTTP response headers (object or array) for capture-time passive WAF classification; values are never stored"))])),
+            ("response_cookies", obj(vec![("type", s("array")), ("description", s("Optional recorded HTTP response cookie names for capture-time passive WAF classification; values are never stored"))])),
+            ("response_body", obj(vec![("type", s("string")), ("description", s("Optional recorded HTTP response body text (<=64 KiB prefix scanned) for capture-time passive WAF classification; body text is never stored"))])),
+            ("waf", obj(vec![("type", s("object")), ("description", s("Optional pre-classified passive WAF assessment (waf-passive-v1)"))])),
+            ("host", obj(vec![("type", s("string")), ("description", s("Host filter for list, search, query, delete, or remove"))])),
+            ("path", obj(vec![("type", s("string")), ("description", s("Path filter for list, search, or query"))])),
+            ("waf_vendor", obj(vec![("type", s("string")), ("description", s("Optional passive WAF vendor filter (any, cloudflare, aws-waf, akamai, imperva, modsecurity-crs, safeline, alibaba-cloud-waf)"))])),
+            ("limit", obj(vec![("type", s("integer")), ("description", s("Optional result limit for list (1-100)"))])),
+            ("document", obj(vec![("type", s("string")), ("description", s("Session map JSON document for import"))])),
+            ("input", obj(vec![("type", s("string")), ("description", s("URL, query, or form body for surface_params"))])),
+            ("left", obj(vec![("type", s("string")), ("description", s("Hex body for compare_identity"))])),
+            ("right", obj(vec![("type", s("string")), ("description", s("Hex body for compare_identity"))])),
+            ("left_encoding", obj(vec![("type", s("string")), ("description", s("Optional encoding for compare_identity left"))])),
+            ("right_encoding", obj(vec![("type", s("string")), ("description", s("Optional encoding for compare_identity right"))])),
+        ],
+    ));
     tools
 }
 
@@ -325,6 +355,30 @@ fn call(state: &mut Json, vault: &Vault, root: &str, params: &Json, report: &mut
                 ("content", Arr(vec![text_content(&result)])),
                 ("isError", Bool(false)),
             ]),
+            Err(error) => obj(vec![
+                ("content", Arr(vec![text_content(&error)])),
+                ("isError", Bool(true)),
+            ]),
+        });
+    }
+    if name == crate::application::traffic_map::TOOL {
+        let mut next = state.clone();
+        return Ok(match crate::application::traffic_map::execute(&mut next, args, false) {
+            Ok(result) => {
+                if !crate::application::traffic_map::read_only(args) {
+                    if let Err(error) = vault.save(&next) {
+                        return Ok(obj(vec![
+                            ("content", Arr(vec![text_content(&error)])),
+                            ("isError", Bool(true)),
+                        ]));
+                    }
+                    *state = next;
+                }
+                obj(vec![
+                    ("content", Arr(vec![text_content(&result)])),
+                    ("isError", Bool(false)),
+                ])
+            }
             Err(error) => obj(vec![
                 ("content", Arr(vec![text_content(&error)])),
                 ("isError", Bool(true)),
@@ -877,4 +931,170 @@ fn rpc_error(id: &Json, code: i64, message: &str) -> Json {
         ("id", id.clone()),
         ("error", obj(vec![("code", Num(code.to_string())), ("message", s(message))])),
     ])
+}
+
+#[cfg(test)]
+mod traffic_map_mcp_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_advertises_and_executes_traffic_map_waf_and_delete_cascade() {
+        let dir = std::env::temp_dir().join(format!(
+            "rllm-mcp-waf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault {
+            path: dir.join("state.bin"),
+            key: [0x42u8; 32],
+        };
+        let mut state = obj(vec![
+            ("version", Num("1".into())),
+            ("page", s("chat")),
+            ("chats", Arr(vec![])),
+            ("profiles", Arr(vec![])),
+        ]);
+        let mut initialized = false;
+        let mut ready = false;
+        let mut noop = |_: &str| {};
+
+        let init = handle(
+            &mut state,
+            &vault,
+            dir.to_str().unwrap(),
+            &obj(vec![
+                ("jsonrpc", s("2.0")),
+                ("id", Num("1".into())),
+                ("method", s("initialize")),
+                ("params", obj(vec![])),
+            ]),
+            &mut initialized,
+            &mut ready,
+            &mut noop,
+        )
+        .unwrap();
+        assert!(get(&init, "result") != &Null);
+        let _ = handle(
+            &mut state,
+            &vault,
+            dir.to_str().unwrap(),
+            &obj(vec![
+                ("jsonrpc", s("2.0")),
+                ("method", s("notifications/initialized")),
+            ]),
+            &mut initialized,
+            &mut ready,
+            &mut noop,
+        );
+        assert!(ready);
+
+        // tools/list advertises traffic_map
+        let listed = handle(
+            &mut state,
+            &vault,
+            dir.to_str().unwrap(),
+            &obj(vec![
+                ("jsonrpc", s("2.0")),
+                ("id", Num("2".into())),
+                ("method", s("tools/list")),
+            ]),
+            &mut initialized,
+            &mut ready,
+            &mut noop,
+        )
+        .unwrap();
+        let tools = get(get(&listed, "result"), "tools").array().unwrap();
+        assert!(
+            tools.iter().any(|t| text(t, "name") == "traffic_map"),
+            "MCP tools/list must advertise traffic_map"
+        );
+
+        // Ingest Akamai block via MCP tools/call and verify vault persistence
+        let ingest_res = handle(
+            &mut state,
+            &vault,
+            dir.to_str().unwrap(),
+            &obj(vec![
+                ("jsonrpc", s("2.0")),
+                ("id", Num("3".into())),
+                ("method", s("tools/call")),
+                (
+                    "params",
+                    obj(vec![
+                        ("name", s("traffic_map")),
+                        (
+                            "arguments",
+                            obj(vec![
+                                ("action", s("ingest")),
+                                ("method", s("GET")),
+                                ("url", s("https://edge.akamai.example/cart")),
+                                ("status", Num("403".into())),
+                                ("request_digest", s(&"a".repeat(64))),
+                                ("response_digest", s(&"b".repeat(64))),
+                                (
+                                    "response_headers",
+                                    obj(vec![
+                                        ("Server", s("AkamaiGHost")),
+                                        ("akamai-grn", s("0.SECRET_MCP_GRN")),
+                                    ]),
+                                ),
+                                (
+                                    "response_body",
+                                    s("<h1>Access Denied</h1><p>Reference #18.SECRET_MCP_REF</p>"),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+            &mut initialized,
+            &mut ready,
+            &mut noop,
+        )
+        .unwrap();
+        let result = get(&ingest_res, "result");
+        assert!(!boolean(result, "isError"));
+        let payload_text = text(&get(result, "content").array().unwrap()[0], "text");
+        assert!(!payload_text.contains("SECRET_MCP_GRN"));
+        assert!(!payload_text.contains("SECRET_MCP_REF"));
+        let payload = parse(&payload_text).unwrap();
+        let ex_id = text(&payload, "id");
+        assert_eq!(text(get(get(&payload, "exchange"), "waf"), "vendor"), "akamai");
+
+        // Reload encrypted vault and verify WAF persisted
+        let reloaded = vault.load().unwrap().expect("saved vault");
+        assert!(reloaded.string().contains("akamai"));
+        assert!(!reloaded.string().contains("SECRET_MCP_GRN"));
+
+        // Delete via MCP and verify delete-cascade persisted in vault
+        let del_res = handle(
+            &mut state,
+            &vault,
+            dir.to_str().unwrap(),
+            &obj(vec![
+                ("jsonrpc", s("2.0")),
+                ("id", Num("4".into())),
+                ("method", s("tools/call")),
+                (
+                    "params",
+                    obj(vec![
+                        ("name", s("traffic_map")),
+                        ("arguments", obj(vec![("action", s("delete")), ("id", s(&ex_id))])),
+                    ]),
+                ),
+            ]),
+            &mut initialized,
+            &mut ready,
+            &mut noop,
+        )
+        .unwrap();
+        assert!(!boolean(get(&del_res, "result"), "isError"));
+        let reloaded_after = vault.load().unwrap().expect("saved vault after delete");
+        assert!(!reloaded_after.string().contains("akamai"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

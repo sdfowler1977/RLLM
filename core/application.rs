@@ -10,7 +10,7 @@ use super::workspace_command;
 #[path="authoring.rs"] mod authoring;
 #[path="evidence_gates.rs"] mod evidence_gates;
 #[path="wstg_route.rs"] mod wstg_route;
-#[path="traffic_map.rs"] mod traffic_map;
+#[path="traffic_map.rs"] pub(crate) mod traffic_map;
 #[path="progressive_skills.rs"] mod progressive_skills;
 #[path="interrupt_steer.rs"] mod interrupt_steer;
 #[path="findings_rag.rs"] mod findings_rag;
@@ -1044,6 +1044,7 @@ fn capture(st: &mut Json, inputs: &Json) {
         "mcp_client_call",
         "investigation",
         "investigation_records",
+        "traffic_map",
         "claim_editor",
         "inquiry_new",
         "inquiry_plan",
@@ -1083,6 +1084,7 @@ fn capture(st: &mut Json, inputs: &Json) {
                 if dialog=="agent_models" && !k.starts_with("profile_model_") {continue;}
                 if dialog=="phone_update_editor" && !["path","content"].contains(&k.as_str()) {continue;}
                 if dialog=="investigation_records" && k!="query" {continue;}
+                if dialog=="traffic_map" && !["host","path","waf_vendor"].contains(&k.as_str()) {continue;}
                 if dialog=="reconstruction_editor" && !["record","snapshot","node","mode","output"].contains(&k.as_str()){continue;}
                 if dialog=="experiment_editor" && !["experiment_claim","experiment_tool","experiment_content","path","other","source_snapshot","source_path_hex","left_snapshot","left_path_hex","right_snapshot","right_path_hex"].contains(&k.as_str()){continue;}
                 if dialog=="claim_editor" && !["question","hypothesis","criterion_method","source_record","source_snapshot","source_node","expected","other_record","other_snapshot","other_node"].contains(&k.as_str()){continue;}
@@ -9168,6 +9170,308 @@ mod list_directory_page_tests {
         )
         .unwrap_err();
         assert!(error.contains("limit"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod passive_waf_integration_tests {
+    use super::*;
+
+    fn temp_workspace(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rllm-waf-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn base_state(root: &Path) -> Json {
+        let meta = fs::metadata(root).unwrap();
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            format!("{}:{}", meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let identity = {
+            use crate::host_fs::MetadataExt;
+            format!("{}:{}", meta.dev(), meta.ino())
+        };
+        obj(vec![
+            ("version", Num("1".into())),
+            ("page", s("chat")),
+            ("approval_root", s(&root.to_string_lossy())),
+            ("approval_root_identity", s(&identity)),
+            ("chats", Arr(vec![])),
+            ("profiles", Arr(vec![])),
+        ])
+    }
+
+    #[test]
+    fn observation_records_har_waf_exposure_gui_and_delete_cascade() {
+        let dir = temp_workspace("obs");
+        let har_body = r#"{"log":{"entries":[{"request":{"method":"GET","url":"https://edge.example/secret","headers":[]},"response":{"status":403,"headers":[{"name":"Server","value":"cloudflare SECRET_OBS_SRV"},{"name":"cf-ray","value":"abc-SECRET_OBS_RAY"},{"name":"cf-mitigated","value":"block"}],"cookies":[],"content":{"size":60,"mimeType":"text/html","text":"<title>Attention Required! | Cloudflare</title>SECRET_OBS_BODY"}}}]}}"#;
+        fs::write(dir.join("capture.har"), har_body).unwrap();
+
+        let inspect_res = tool(&obj(vec![
+            ("op", s("tool")),
+            ("root", s(&dir.to_string_lossy())),
+            ("tool", s("inspect")),
+            ("args", obj(vec![("path", s("capture.har"))])),
+        ]))
+        .unwrap();
+        let report = inspect_res.text().unwrap().to_string();
+        assert!(report.contains("Saved capture file\n"));
+        assert!(report.contains("\"vendor\":\"cloudflare\""));
+        let capture_section = super::har_evidence::section_capture(&report)
+            .expect("inspect report carries valid Saved capture file section")
+            .string();
+        for secret in ["SECRET_OBS_SRV", "SECRET_OBS_RAY", "SECRET_OBS_BODY"] {
+            assert!(
+                !capture_section.contains(secret),
+                "dynamic value {secret} leaked into Saved capture file section"
+            );
+        }
+
+        let mut st = base_state(&dir);
+        let desc = observation_records::descriptor(
+            &st,
+            &obj(vec![
+                ("tool", s("inspect")),
+                ("args", obj(vec![("path", s("capture.har"))])),
+            ]),
+            "obs-waf-1",
+        );
+        observation_records::retain(&mut st, &desc, &report, &Null, "");
+
+        // Query by search term exposes waf_detections in listing
+        let listed = parse(
+            &observation_records::query(&st, &obj(vec![("query", s("cloudflare"))]), false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(number(&listed, "matching"), 1);
+        let rec = &array(&listed, "records")[0];
+        let dets = array(rec, "waf_detections");
+        assert_eq!(dets.len(), 1);
+        assert_eq!(text(get(&dets[0], "waf"), "vendor"), "cloudflare");
+
+        // Query by exact id exposes saved_capture with WAF assessment
+        let shown = parse(
+            &observation_records::query(&st, &obj(vec![("id", s("obs-waf-1"))]), false).unwrap(),
+        )
+        .unwrap();
+        let sc_entries = array(get(&shown, "saved_capture"), "entries");
+        assert_eq!(text(get(&sc_entries[0], "waf"), "vendor"), "cloudflare");
+
+        // Native GUI: investigation_records list shows WAF badge, detail modal shows Passive WAF detections
+        let list_ev = event(&obj(vec![
+            ("op", s("event")),
+            ("action", s("investigation_records")),
+            ("state", st.clone()),
+            ("inputs", obj(vec![])),
+            ("root", s(&dir.to_string_lossy())),
+        ]))
+        .unwrap();
+        st = get(&list_ev, "state").clone();
+        let list_modal = get(get(&list_ev, "ui"), "modal");
+        assert!(
+            array(list_modal, "buttons")
+                .iter()
+                .any(|b| text(b, "label").contains("WAF: Cloudflare (block)")),
+            "list modal missing WAF badge"
+        );
+
+        let detail_ev = event(&obj(vec![
+            ("op", s("event")),
+            ("action", s("investigation_record:obs-waf-1")),
+            ("state", st.clone()),
+            ("inputs", obj(vec![])),
+            ("root", s(&dir.to_string_lossy())),
+        ]))
+        .unwrap();
+        st = get(&detail_ev, "state").clone();
+        let detail_modal = get(get(&detail_ev, "ui"), "modal");
+        let waf_field = array(detail_modal, "fields")
+            .into_iter()
+            .find(|f| text(f, "key") == "waf")
+            .expect("detail modal missing Passive WAF detections field");
+        assert!(text(&waf_field, "value").contains("Cloudflare (cloudflare)"));
+        assert!(text(&waf_field, "value").contains("waf-passive-v1"));
+        assert!(!text(&waf_field, "value").contains("SECRET_OBS_BODY"));
+
+        // Delete-cascade in observation_records deletes both the record and its WAF assessment
+        let del_review = event(&obj(vec![
+            ("op", s("event")),
+            ("action", s("investigation_record_delete")),
+            ("state", st.clone()),
+            ("inputs", obj(vec![])),
+            ("root", s(&dir.to_string_lossy())),
+        ]))
+        .unwrap();
+        st = get(&del_review, "state").clone();
+        let del_done = event(&obj(vec![
+            ("op", s("event")),
+            ("action", s("investigation_record_delete_confirm")),
+            ("state", st.clone()),
+            ("inputs", obj(vec![])),
+            ("root", s(&dir.to_string_lossy())),
+        ]))
+        .unwrap();
+        st = get(&del_done, "state").clone();
+
+        assert!(observation_records::query(&st, &obj(vec![("id", s("obs-waf-1"))]), false).is_err());
+        let after_list = parse(
+            &observation_records::query(&st, &obj(vec![("query", s("cloudflare"))]), false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(number(&after_list, "matching"), 0);
+        assert!(!get(&st, "investigation_records").string().contains("cloudflare"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_gui_traffic_map_renders_waf_and_cascades_deletion() {
+        let dir = temp_workspace("gui-tm");
+        let mut st = base_state(&dir);
+
+        // Ingest via standalone JSONL op::traffic_map
+        let op_res = crate::operation(
+            &obj(vec![
+                ("op", s("traffic_map")),
+                ("state", st.clone()),
+                (
+                    "args",
+                    obj(vec![
+                        ("action", s("ingest")),
+                        ("method", s("GET")),
+                        ("url", s("https://waf.example/check")),
+                        ("status", Num("429".into())),
+                        ("request_digest", s(&"a".repeat(64))),
+                        ("response_digest", s(&"b".repeat(64))),
+                        (
+                            "response_headers",
+                            obj(vec![
+                                ("x-amzn-requestid", s("req-SECRET_GUI")),
+                                ("x-amzn-waf-action", s("block")),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+            .string(),
+        )
+        .unwrap();
+        st = get(&op_res, "state").clone();
+        let ex_id = text(get(&op_res, "output"), "id");
+        assert_eq!(
+            text(get(get(get(&op_res, "output"), "exchange"), "waf"), "interception_type"),
+            "rate_limit"
+        );
+
+        // Open Traffic map modal via native GUI event
+        let open_ev = event(&obj(vec![
+            ("op", s("event")),
+            ("action", s("traffic_map_view")),
+            ("state", st.clone()),
+            ("inputs", obj(vec![])),
+            ("root", s(&dir.to_string_lossy())),
+        ]))
+        .unwrap();
+        st = get(&open_ev, "state").clone();
+        let modal = get(get(&open_ev, "ui"), "modal");
+        assert_eq!(text(modal, "title"), "Traffic map");
+        assert!(
+            array(modal, "buttons")
+                .iter()
+                .any(|b| text(b, "label").contains("WAF: AWS WAF (rate_limit")),
+            "traffic_map GUI list must show WAF badge"
+        );
+
+        // Open exchange detail modal
+        let ex_ev = event(&obj(vec![
+            ("op", s("event")),
+            ("action", s(&format!("traffic_map_exchange:{ex_id}"))),
+            ("state", st.clone()),
+            ("inputs", obj(vec![])),
+            ("root", s(&dir.to_string_lossy())),
+        ]))
+        .unwrap();
+        st = get(&ex_ev, "state").clone();
+        let ex_modal = get(get(&ex_ev, "ui"), "modal");
+        let waf_field = array(ex_modal, "fields")
+            .into_iter()
+            .find(|f| text(f, "key") == "waf")
+            .expect("exchange modal missing waf field");
+        assert!(text(&waf_field, "value").contains("AWS WAF (aws-waf)"));
+        assert!(text(&waf_field, "value").contains("rate_limit"));
+        assert!(!text(&waf_field, "value").contains("SECRET_GUI"));
+
+        // Delete exchange via GUI confirmation and verify delete-cascade
+        let del_req = event(&obj(vec![
+            ("op", s("event")),
+            ("action", s("traffic_map_delete")),
+            ("state", st.clone()),
+            ("inputs", obj(vec![])),
+            ("root", s(&dir.to_string_lossy())),
+        ]))
+        .unwrap();
+        st = get(&del_req, "state").clone();
+        let del_confirm = event(&obj(vec![
+            ("op", s("event")),
+            ("action", s("traffic_map_delete_confirm")),
+            ("state", st.clone()),
+            ("inputs", obj(vec![])),
+            ("root", s(&dir.to_string_lossy())),
+        ]))
+        .unwrap();
+        st = get(&del_confirm, "state").clone();
+        let after_modal = get(get(&del_confirm, "ui"), "modal");
+        assert!(
+            array(after_modal, "buttons")
+                .iter()
+                .all(|b| !text(b, "label").contains("AWS WAF")),
+            "deleted exchange WAF badge must not remain in GUI"
+        );
+        assert!(!get(&st, "traffic_map").string().contains("aws-waf"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jsonl_classify_waf_and_har_sender_expose_passive_waf() {
+        let res = crate::operation(
+            &obj(vec![
+                ("op", s("classify_waf")),
+                ("status", Num("403".into())),
+                ("response_headers", obj(vec![("x-waf-event-id", s("evt-1"))])),
+                ("response_body", s("Sorry, your request has been blocked.")),
+            ])
+            .string(),
+        )
+        .unwrap();
+        assert!(boolean(&res, "classified"));
+        assert_eq!(text(get(&res, "waf"), "vendor"), "alibaba-cloud-waf");
+        assert_eq!(text(get(&res, "waf"), "vendor_name"), "Alibaba Cloud WAF");
+
+        let dir = temp_workspace("har-sender");
+        let har_path = dir.join("trace.har");
+        let har_json = r#"{"log":{"entries":[{"request":{"method":"GET","url":"https://api.example/v1","headers":[],"cookies":[],"queryString":[]},"response":{"status":403,"headers":[{"name":"x-mod-security","value":"3.0"}],"cookies":[],"content":{"size":42,"mimeType":"text/html","text":"<h1>Not Acceptable!</h1>ModSecurity block"}}}]}}"#;
+        fs::write(&har_path, har_json).unwrap();
+        let inspected = crate::har_sender::inspect(&obj(vec![
+            ("path", s(&har_path.to_string_lossy())),
+            ("source_root", s(&dir.to_string_lossy())),
+        ]))
+        .unwrap();
+        assert_eq!(number(&inspected, "waf_detected_count"), 1);
+        let reqs = array(&inspected, "requests");
+        assert_eq!(text(get(&reqs[0], "waf"), "vendor"), "modsecurity-crs");
         let _ = fs::remove_dir_all(&dir);
     }
 }

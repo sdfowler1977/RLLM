@@ -115,7 +115,7 @@ enum Loc {
     TooLong,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Row {
     index: usize,
     method: String,
@@ -131,6 +131,7 @@ struct Row {
     loc: Loc,
     request_member: Option<String>,
     response_member: Option<String>,
+    waf: Option<super::waf_classifier::WafAssessment>,
 }
 
 #[derive(Clone, Debug)]
@@ -858,6 +859,84 @@ fn required<'a>(value: &'a Json, index: usize) -> Result<Required<'a>, Read> {
     Ok(Required { method, url, status, mime, bytes })
 }
 
+fn decode_base64_prefix(encoded: &str, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for byte in encoded.bytes() {
+        if out.len() >= max_bytes {
+            break;
+        }
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => break,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+/// Passively classify a HAR entry's recorded HTTP response at capture/parse time.
+/// Raw header values, cookie values, and body bytes are discarded immediately after
+/// classification; only fixed catalog signal strings can appear in the returned assessment.
+fn classify_har_response(status: u16, response: &Json, content: &Json) -> Result<Option<super::waf_classifier::WafAssessment>, Read> {
+    if !super::waf_classifier::is_eligible_status(status) {
+        return Ok(None);
+    }
+    let mut raw_headers = Vec::new();
+    if let Some(Arr(items)) = at(response, "headers") {
+        for (seen, item) in items.iter().enumerate() {
+            if seen % 32 == 0 && operation_stopped() {
+                return Err(stopped_read());
+            }
+            if let (Some(Str(name)), Some(Str(value))) = (at(item, "name"), at(item, "value")) {
+                raw_headers.push((name.clone(), value.clone()));
+            }
+        }
+    }
+    let mut raw_cookies = Vec::new();
+    if let Some(Arr(items)) = at(response, "cookies") {
+        for (seen, item) in items.iter().enumerate() {
+            if seen % 32 == 0 && operation_stopped() {
+                return Err(stopped_read());
+            }
+            if let Some(Str(name)) = at(item, "name") {
+                raw_cookies.push(name.clone());
+            }
+        }
+    }
+    let decoded_storage: Vec<u8>;
+    let body_prefix: &[u8] = match at(content, "text") {
+        Some(Str(text)) => {
+            let is_base64 = matches!(at(content, "encoding"), Some(Str(enc)) if enc.eq_ignore_ascii_case("base64"));
+            if is_base64 {
+                decoded_storage = decode_base64_prefix(text, super::waf_classifier::MAX_BODY_PREFIX);
+                &decoded_storage
+            } else {
+                let bytes = text.as_bytes();
+                &bytes[..bytes.len().min(super::waf_classifier::MAX_BODY_PREFIX)]
+            }
+        }
+        _ => &[],
+    };
+    Ok(super::waf_classifier::classify(status, &raw_headers, &raw_cookies, body_prefix))
+}
+
 fn entry(value: &Json, index: usize) -> Result<Row, Read> {
     let req = required(value, index)?;
     let Some(request) = at(value, "request") else {
@@ -876,6 +955,7 @@ fn entry(value: &Json, index: usize) -> Result<Row, Read> {
     if !is_redirect(req.status) {
         loc = Loc::Absent;
     }
+    let waf = classify_har_response(req.status, response, content)?;
     Ok(Row {
         index,
         method: req.method.to_string(),
@@ -891,6 +971,7 @@ fn entry(value: &Json, index: usize) -> Result<Row, Read> {
         loc,
         request_member: None,
         response_member: None,
+        waf,
     })
 }
 
@@ -1474,6 +1555,38 @@ fn pairing_statements(rows: &[Row], saz: bool, index_present: bool, orphans: &[O
     out
 }
 
+fn waf_statements(rows: &[Row]) -> Vec<Stated> {
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(ref waf) = row.waf else { continue };
+        let signal_ids = waf
+            .signals
+            .iter()
+            .map(|sig| sig.id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let line = format!(
+            "WAF {} vendor {} ({}) type {} confidence {} policy {} signals {}.",
+            row.index,
+            waf.vendor,
+            waf.vendor_name,
+            waf.interception_type,
+            super::waf_classifier::format_score(waf.confidence),
+            waf.policy_version,
+            signal_ids,
+        );
+        out.push(stated(
+            line,
+            obj(vec![
+                ("kind", s("waf")),
+                ("index", Num(row.index.to_string())),
+                ("waf", super::waf_classifier::to_json(waf)),
+            ]),
+        ));
+    }
+    out
+}
+
 fn statements(rows: &[Row], saz: bool, index_present: bool, orphans: &[Orphan]) -> Result<Vec<Stated>, Read> {
     if rows.is_empty() && !saz {
         return Ok(Vec::new());
@@ -1481,6 +1594,8 @@ fn statements(rows: &[Row], saz: bool, index_present: bool, orphans: &[Orphan]) 
     guard_running()?;
     let mut out = Vec::new();
     out.extend(status_statements(rows));
+    guard_running()?;
+    out.extend(waf_statements(rows));
     guard_running()?;
     out.extend(redirect_statements(rows));
     guard_running()?;
@@ -2564,7 +2679,28 @@ fn join_scheme(scheme: &str, authority: &str, path: &str) -> String {
     url
 }
 
-fn response_facts(index: usize, bytes: &[u8]) -> Result<(u16, String, u64, BodyFact, Headers, Loc), Read> {
+fn classify_http_response(status: u16, head: &str, body: &[u8]) -> Result<Option<super::waf_classifier::WafAssessment>, Read> {
+    if !super::waf_classifier::is_eligible_status(status) {
+        return Ok(None);
+    }
+    let mut raw_headers = Vec::new();
+    for (seen, line) in head.lines().skip(1).enumerate() {
+        if seen % 32 == 0 && operation_stopped() {
+            return Err(stopped_read());
+        }
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = split_field(line) {
+            raw_headers.push((name.to_string(), value.trim().to_string()));
+        }
+    }
+    let bounded = &body[..body.len().min(super::waf_classifier::MAX_BODY_PREFIX)];
+    Ok(super::waf_classifier::classify(status, &raw_headers, &[], bounded))
+}
+
+fn response_facts(index: usize, bytes: &[u8]) -> Result<(u16, String, u64, BodyFact, Headers, Loc, Option<super::waf_classifier::WafAssessment>), Read> {
     let Some((head, body)) = split_message(bytes)? else {
         return Err(refuse_field(index, "response.content.size"));
     };
@@ -2578,8 +2714,9 @@ fn response_facts(index: usize, bytes: &[u8]) -> Result<(u16, String, u64, BodyF
         return Err(refuse_field(index, "response.content.mimeType"));
     }
     let (headers, loc) = http_headers(head)?;
+    let waf = classify_http_response(status, head, body)?;
     let body_len = u64::try_from(body.len()).map_err(|_| Read::Refused(READER_LIMIT.into()))?;
-    Ok((status, mime, body_len, raw_body(body)?, headers, loc))
+    Ok((status, mime, body_len, raw_body(body)?, headers, loc, waf))
 }
 
 fn request_parts(index: usize, bytes: &[u8], scheme: &str) -> Result<(String, String, Headers, BodyFact), Read> {
@@ -2597,7 +2734,7 @@ fn request_parts(index: usize, bytes: &[u8], scheme: &str) -> Result<(String, St
 
 fn session_row(index: usize, request_name: &str, request: &[u8], response_name: &str, response: &[u8], timing: TimingFact, scheme: &str) -> Result<Row, Read> {
     let (method, url, request_headers, request_body) = request_parts(index, request, scheme)?;
-    let (status, mime, bytes, response_body, response_headers, mut loc) = response_facts(index, response)?;
+    let (status, mime, bytes, response_body, response_headers, mut loc, waf) = response_facts(index, response)?;
     if !is_redirect(status) {
         loc = Loc::Absent;
     }
@@ -2616,6 +2753,7 @@ fn session_row(index: usize, request_name: &str, request: &[u8], response_name: 
         loc,
         request_member: Some(request_name.to_string()),
         response_member: Some(response_name.to_string()),
+        waf,
     })
 }
 
@@ -3007,14 +3145,18 @@ fn view(rows: &[Row], caps: &[&str], refusal: Option<&str>, report: &str, observ
     let entries = rows
         .iter()
         .map(|row| {
-            obj(vec![
+            let mut fields = vec![
                 ("index", Num(row.index.to_string())),
                 ("method", s(&row.method)),
                 ("url", s(&row.url)),
                 ("status", Num(row.status.to_string())),
                 ("mime", s(&row.mime)),
                 ("bytes", Num(row.bytes.to_string())),
-            ])
+            ];
+            if let Some(ref waf) = row.waf {
+                fields.push(("waf", super::waf_classifier::to_json(waf)));
+            }
+            obj(fields)
         })
         .collect();
     obj(vec![
@@ -3085,8 +3227,18 @@ fn section_view(value: &Json) -> bool {
         && matches!(report, Str(_))
         && caps.iter().all(|item| matches!(item, Str(_)))
         && entries.iter().all(|row| {
-            ["index", "status", "bytes"].iter().all(|key| matches!(row.get(key), Ok(Num(_))))
-                && ["method", "url", "mime"].iter().all(|key| matches!(row.get(key), Ok(Str(_))))
+            let base_ok = ["index", "status", "bytes"].iter().all(|key| matches!(row.get(key), Ok(Num(_))))
+                && ["method", "url", "mime"].iter().all(|key| matches!(row.get(key), Ok(Str(_))));
+            if !base_ok {
+                return false;
+            }
+            match row.get("waf") {
+                Err(_) | Ok(Null) => true,
+                Ok(waf_val) => {
+                    let status = row.get("status").ok().and_then(whole).and_then(|v| u16::try_from(v).ok());
+                    super::waf_classifier::from_json(waf_val, status).is_ok()
+                }
+            }
         })
 }
 
@@ -3098,3 +3250,166 @@ pub(super) fn section_capture(report: &str) -> Option<Json> {
     section_view(&value).then_some(value)
 }
 
+
+#[cfg(test)]
+mod har_waf_tests {
+    use super::*;
+
+    fn har_entry_json(status: u16, headers: &[(&str, &str)], cookies: &[(&str, &str)], body: &str) -> String {
+        let hdrs = headers
+            .iter()
+            .map(|(n, v)| format!("{{\"name\":{},\"value\":{}}}", super::super::quote(n), super::super::quote(v)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let cks = cookies
+            .iter()
+            .map(|(n, v)| format!("{{\"name\":{},\"value\":{}}}", super::super::quote(n), super::super::quote(v)))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"request\":{{\"method\":\"GET\",\"url\":\"https://app.example/api\",\"headers\":[]}},\"response\":{{\"status\":{status},\"headers\":[{hdrs}],\"cookies\":[{cks}],\"content\":{{\"size\":{},\"mimeType\":\"text/html\",\"text\":{}}}}}}}",
+            body.len(),
+            super::super::quote(body),
+        )
+    }
+
+    fn build_store_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        let mut zip = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in members {
+            let offset = zip.len() as u32;
+            let crc = crc32(data);
+            let len = data.len() as u32;
+            let nlen = name.len() as u16;
+            zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&crc.to_le_bytes());
+            zip.extend_from_slice(&len.to_le_bytes());
+            zip.extend_from_slice(&len.to_le_bytes());
+            zip.extend_from_slice(&nlen.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name.as_bytes());
+            zip.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&nlen.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = zip.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = members.len() as u16;
+        zip.extend_from_slice(&central);
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&count.to_le_bytes());
+        zip.extend_from_slice(&count.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn har_capture_classifies_waf_without_leaking_dynamic_values() {
+        let blocked = har_entry_json(
+            403,
+            &[
+                ("Server", "cloudflare SECRET_HAR_SRV"),
+                ("cf-ray", "99aabb-SECRET_HAR_RAY"),
+                ("cf-mitigated", "block; ref=SECRET_HAR_MIT"),
+            ],
+            &[],
+            "<title>Attention Required! | Cloudflare</title>SECRET_HAR_BODY",
+        );
+        let generic_403 = har_entry_json(
+            403,
+            &[("Server", "cloudflare"), ("cf-ray", "88ccdd-SFO")],
+            &[],
+            "{\"error\":\"generic app forbidden\"}",
+        );
+        let cdn_200 = har_entry_json(
+            200,
+            &[("Server", "cloudflare"), ("cf-ray", "77eeff-LAX")],
+            &[],
+            "<html><body>OK</body></html>",
+        );
+        let har = format!("{{\"log\":{{\"entries\":[{blocked},{generic_403},{cdn_200}]}}}}");
+        let capture = saved_capture(har.as_bytes()).expect("parsed HAR capture");
+        let serialized = capture.string();
+        for secret in ["SECRET_HAR_SRV", "SECRET_HAR_RAY", "SECRET_HAR_MIT", "SECRET_HAR_BODY"] {
+            assert!(!serialized.contains(secret), "dynamic value {secret} leaked into HAR evidence");
+        }
+        let entries = capture.get("entries").unwrap().array().unwrap();
+        assert_eq!(entries.len(), 3);
+        let waf0 = entries[0].get("waf").expect("entry 0 has waf");
+        assert_eq!(waf0.get("vendor").unwrap().text().unwrap(), "cloudflare");
+        assert_eq!(waf0.get("interception_type").unwrap().text().unwrap(), "block");
+        assert_eq!(waf0.get("policy_version").unwrap().text().unwrap(), "waf-passive-v1");
+        assert!(entries[1].get("waf").is_err(), "generic app 403 behind CDN must not classify");
+        assert!(entries[2].get("waf").is_err(), "ordinary CDN 200 must not classify");
+
+        let report = capture.get("report").unwrap().text().unwrap();
+        assert!(report.contains("WAF 0 vendor cloudflare (Cloudflare) type block"));
+        let section = file_section(&capture);
+        let roundtrip = section_capture(&section).expect("section_capture validates WAF entries");
+        assert_eq!(roundtrip, capture);
+    }
+
+    #[test]
+    fn saz_capture_classifies_waf_without_leaking_dynamic_values() {
+        let req = b"GET /admin HTTP/1.1\r\nHost: shop.example\r\n\r\n";
+        let resp = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nx-iinfo: 99-SECRET_SAZ_IINFO\r\nx-cdn: Incapsula\r\nSet-Cookie: incap_ses_11=SECRET_SAZ_COOKIE; Path=/\r\n\r\n<iframe src=\"/_Incapsula_Resource?SWJIYLWA=SECRET_SAZ_BODY\"></iframe>";
+        let saz = build_store_zip(&[("raw/001_c.txt", req), ("raw/001_s.txt", resp)]);
+        let capture = file_capture(&saz, true);
+        assert_eq!(capture.get("refusal").unwrap(), &Null);
+        let serialized = capture.string();
+        for secret in ["SECRET_SAZ_IINFO", "SECRET_SAZ_COOKIE", "SECRET_SAZ_BODY"] {
+            assert!(!serialized.contains(secret), "dynamic value {secret} leaked into SAZ evidence");
+        }
+        let entries = capture.get("entries").unwrap().array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let waf = entries[0].get("waf").expect("SAZ entry has Imperva WAF");
+        assert_eq!(waf.get("vendor").unwrap().text().unwrap(), "imperva");
+        assert_eq!(waf.get("vendor_name").unwrap().text().unwrap(), "Imperva");
+        assert_eq!(waf.get("interception_type").unwrap().text().unwrap(), "challenge");
+    }
+
+    #[test]
+    fn section_capture_preserves_legacy_compatibility_and_rejects_bad_waf() {
+        let legacy = "Saved capture file\n{\"entries\":[{\"index\":0,\"method\":\"GET\",\"url\":\"https://a.example/\",\"status\":200,\"mime\":\"text/plain\",\"bytes\":2}],\"caps\":[],\"refusal\":null,\"report\":\"ok\",\"observations\":[]}\n";
+        assert!(section_capture(legacy).is_some(), "legacy saved capture without waf remains readable");
+
+        let tampered = "Saved capture file\n{\"entries\":[{\"index\":0,\"method\":\"GET\",\"url\":\"https://a.example/\",\"status\":200,\"mime\":\"text/plain\",\"bytes\":2,\"waf\":{\"vendor\":\"cloudflare\",\"vendor_name\":\"Cloudflare\",\"confidence\":0.8,\"interception_type\":\"block\",\"signals\":[{\"id\":\"cf_header_mitigated_block\",\"evidence\":\"response cf-mitigated header indicates block\",\"weight\":0.8}],\"policy_version\":\"waf-passive-v1\"}}],\"caps\":[],\"refusal\":null,\"report\":\"ok\",\"observations\":[]}\n";
+        assert!(section_capture(tampered).is_none(), "WAF assessment on 200 status must be rejected");
+    }
+}

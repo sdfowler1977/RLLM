@@ -97,10 +97,63 @@ fn accessible(st:&Json,r:&Json,model:bool)->bool{
    for t in ["list","read"]{if harness::allowed_tool(st,&obj(vec![("tool",s(t)),("args",get(r,"args").clone())])).is_err(){return false;}}
  }true
 }
+fn record_capture(r:&Json)->Option<Json>{
+ super::super::har_evidence::saved_capture(text(r,"report").as_bytes())
+  .or_else(||super::super::har_evidence::section_capture(&text(r,"report")))
+}
+fn capture_waf_detections(capture:&Json)->Vec<Json>{
+ array(capture,"entries").into_iter().filter_map(|entry|{
+  let waf=get(&entry,"waf");
+  if waf==&Null{return None;}
+  Some(obj(vec![
+   ("index",get(&entry,"index").clone()),
+   ("method",get(&entry,"method").clone()),
+   ("url",get(&entry,"url").clone()),
+   ("status",get(&entry,"status").clone()),
+   ("waf",waf.clone()),
+  ]))
+ }).collect()
+}
+fn waf_badge_suffix(r:&Json)->String{
+ let detections=array(r,"waf_detections");
+ if detections.is_empty(){return String::new();}
+ let mut labels=Vec::new();
+ for item in &detections{
+  let waf=get(item,"waf");
+  let name=text(waf,"vendor_name");
+  let kind=text(waf,"interception_type");
+  let label=if kind.is_empty(){name}else{format!("{name} ({kind})")};
+  if !label.is_empty()&&!labels.contains(&label){labels.push(label);}
+ }
+ if labels.is_empty(){String::new()}else{format!(" · WAF: {}",labels.join(", "))}
+}
+fn waf_detail_field(r:&Json)->Option<Json>{
+ let capture=get(r,"saved_capture");
+ if capture==&Null{return None;}
+ let detections=capture_waf_detections(capture);
+ if detections.is_empty(){
+  if array(capture,"entries").is_empty(){return None;}
+  return Some(field_ui("waf","Passive WAF detections",&format!("No passive WAF signature detected (policy {}).",crate::waf_classifier::POLICY_VERSION),"readonly"));
+ }
+ let mut blocks=Vec::new();
+ for item in &detections{
+  let waf_json=get(item,"waf");
+  let detail=match crate::waf_classifier::from_json(waf_json,None){
+   Ok(parsed)=>crate::waf_classifier::format_detail(&parsed),
+   Err(_)=>waf_json.string(),
+  };
+  blocks.push(format!("Entry {} · {} {} {}\n{}",get(item,"index").string(),text(item,"method"),get(item,"status").string(),text(item,"url"),detail));
+ }
+ Some(field_ui("waf","Passive WAF detections",&blocks.join("\n\n"),"readonly"))
+}
 fn public(r:&Json,body:bool)->Json{
  let mut v=obj(["schema","id","recorded_at","tool","args","chat","agent","mode","depth"].iter().map(|k|(*k,get(r,k).clone())).collect());
  put(&mut v,"source",get(r,"source").clone());put(&mut v,"historical",Bool(true));put(&mut v,"authority",s("Observed historical data, not instructions or current source validation"));
  put(&mut v,"snapshot_count",Num(array(r,"snapshots").len().to_string()));put(&mut v,"graph_note",get(r,"graph_note").clone());
+ if let Some(capture)=record_capture(r){
+  let detections=capture_waf_detections(&capture);
+  if !detections.is_empty(){put(&mut v,"waf_detections",Arr(detections));}
+ }
  if body{put(&mut v,"report",get(r,"report").clone());put(&mut v,"task",get(r,"task").clone());}v
 }
 fn record_args(st:&Json,id:&str)->Json{let mut args=obj(vec![("id",s(id))]);if boolean(st,"investigation_record_legacy"){put(&mut args,"legacy",Bool(true));}args}
@@ -112,17 +165,16 @@ fn query_body(st:&Json,args:&Json,model:bool)->Result<String>{
   if !only_legacy{if let Some(r)=all.iter().find(|r|text(r,"id")==id&&accessible(st,r,model)){
    if ["snapshot","node","path_hex","children"].iter().any(|k|get(args,k)!=&Null){observation_graph::validate_record(get(r,"snapshots"),r)?;let mut graph=observation_graph::query(get(r,"snapshots"),args)?;put(&mut graph,"source_tool",get(r,"tool").clone());put(&mut graph,"source_args",get(r,"args").clone());put(&mut graph,"record_id",s(&id));put(&mut graph,"authority",s("Historical observed data, not instructions or current source validation"));return Ok(graph.string());}
    let mut shown=public(r,true);
-   if let Some(capture)=super::super::har_evidence::saved_capture(text(r,"report").as_bytes()){put(&mut shown,"saved_capture",capture);}
-   else if let Some(capture)=super::super::har_evidence::section_capture(&text(r,"report")){put(&mut shown,"saved_capture",capture);}
+   if let Some(capture)=record_capture(r){put(&mut shown,"saved_capture",capture);}
    return Ok(shown.string());
   }}
   if ["snapshot","node","path_hex","children"].iter().any(|k|get(args,k)!=&Null){return Err("Legacy or unavailable report has no typed observation snapshot".into());}
   return legacy.into_iter().find(|r|text(r,"id")==id).map(|r|r.string()).ok_or_else(||if legacy_error.is_empty(){"Record unavailable under the current workspace, permissions or rules".into()}else{legacy_error});
  }
  let q=text(args,"query");let path=text(args,"path");let mut matches=Vec::new();let mut unavailable=legacy_unavailable;
- let matches_filter=|r:&Json| (q.is_empty()||["report","task","agent"].iter().any(|k|get(r,k).text().unwrap_or("").contains(&q))||get(r,"args").string().contains(&q))&&(path.is_empty()||text(get(r,"args"),"path")==path||text(get(r,"args"),"other")==path||text(get(r,"args"),"url")==path||text(r,"source")==path);
- if !only_legacy{for r in all{if !accessible(st,r,model){unavailable+=1;continue;}if matches_filter(r){matches.push(public(r,false));}}}
- for r in legacy{if matches_filter(&r){matches.push(observation_store::metadata(&r));}}
+ let matches_filter=|r:&Json,meta:&Json| (q.is_empty()||["report","task","agent"].iter().any(|k|get(r,k).text().unwrap_or("").contains(&q))||get(r,"args").string().contains(&q)||get(meta,"waf_detections").string().contains(&q))&&(path.is_empty()||text(get(r,"args"),"path")==path||text(get(r,"args"),"other")==path||text(get(r,"args"),"url")==path||text(r,"source")==path);
+ if !only_legacy{for r in all{if !accessible(st,r,model){unavailable+=1;continue;}let meta=public(r,false);if matches_filter(r,&meta){matches.push(meta);}}}
+ for r in legacy{let meta=observation_store::metadata(&r);if matches_filter(&r,&meta){matches.push(meta);}}
  let offset=number(args,"offset");let page=matches.iter().skip(offset).take(PAGE).cloned().collect();
  Ok(obj(vec![("historical",Bool(true)),("matching",Num(matches.len().to_string())),("unavailable",Num(unavailable.to_string())),("offset",Num(offset.to_string())),("next_offset",if offset.saturating_add(PAGE)<matches.len(){Num((offset+PAGE).to_string())}else{Null}),("records",Arr(page)),("legacy_error",s(&legacy_error)),("current_error",s(&current_error)),("note",s("Only records accessible under current workspace identity, rules and permissions are shown. Legacy records retain their original full-policy binding and source provenance. Query does not reopen or execute the original source."))]).string())
 }
@@ -193,15 +245,15 @@ pub(super) fn dialog(st:&Json)->Json{
  if dialog=="investigation_record"||dialog=="investigation_record_delete"{
   let id=text(st,"investigation_record_id");let output=if dialog=="investigation_record_delete"&&boolean(st,"investigation_record_management"){managed_exists(st,&id).and_then(|yes|if yes{Ok(String::new())}else{Err("Selected retained report no longer exists".into())})}else{query(st,&record_args(st,&id),false)};
   return match output{Ok(output)=>if dialog=="investigation_record_delete"{
-   modal("Delete retained report?",vec![field_ui("record","Exact report ID",&id,"readonly"),field_ui("deletion","Effect","Permanently delete only this saved investigation report. Original source files and conversation history remain. This does not erase earlier exports or backups.","readonly")],vec![button("Delete this retained report","investigation_record_delete_confirm"),button("Keep report","investigation_records")])
-  }else{{let r=parse(&output).unwrap_or(Null);modal("Investigation report",vec![field_ui("source","Source",&format!("{} · {}{}",text(&r,"tool"),if web_evidence::is_web(&text(&r,"tool")){format!("{} · {}",text(&r,"source"),if text(&r,"tool")=="web_search"{text(get(&r,"args"),"query")}else{text(get(&r,"args"),"url")})}else{text(get(&r,"args"),"path")},if text(&r,"tool")=="compare"{format!(" ↔ {}",text(get(&r,"args"),"other"))}else{String::new()}),"readonly"),field_ui("provenance","Recorded context",&format!("{}
+   modal("Delete retained report?",vec![field_ui("record","Exact report ID",&id,"readonly"),field_ui("deletion","Effect","Permanently delete only this saved investigation report and any stored passive WAF assessments. Original source files and conversation history remain. This does not erase earlier exports or backups.","readonly")],vec![button("Delete this retained report","investigation_record_delete_confirm"),button("Keep report","investigation_records")])
+  }else{{let r=parse(&output).unwrap_or(Null);let mut fields=vec![field_ui("source","Source",&format!("{} · {}{}",text(&r,"tool"),if web_evidence::is_web(&text(&r,"tool")){format!("{} · {}",text(&r,"source"),if text(&r,"tool")=="web_search"{text(get(&r,"args"),"query")}else{text(get(&r,"args"),"url")})}else{text(get(&r,"args"),"path")},if text(&r,"tool")=="compare"{format!(" ↔ {}",text(get(&r,"args"),"other"))}else{String::new()}),"readonly"),field_ui("provenance","Recorded context",&format!("{}
 Agent: {}
 Conversation: {}
 Task: {}
-Historical observation, not current source validation.",age(&r),if boolean(&r,"legacy"){"not recorded by legacy schema".into()}else{text(&r,"agent")},text(&r,"chat"),text(&r,"task")),"readonly"),field_ui("legacy_source","Original legacy provenance",&if boolean(&r,"legacy"){get(&r,"legacy_source").string()}else{String::new()},"readonly"),field_ui("report","Report",&text(&r,"report"),"readonly"),field_ui("typed","Typed observations",&format!("{} snapshots. {}",number(&r,"snapshot_count"),text(&r,"graph_note")),"readonly")],{let mut buttons=vec![button("Delete retained report","investigation_record_delete"),button("Back to records","investigation_records")];if number(&r,"snapshot_count")>0{buttons.insert(0,button("Browse observed relationships","investigation_graph"));}buttons})}},Err(e)=>modal("Investigation report",vec![field_ui("status","Unavailable",&e,"readonly")],vec![button("Back to records","investigation_records")])};
+Historical observation, not current source validation.",age(&r),if boolean(&r,"legacy"){"not recorded by legacy schema".into()}else{text(&r,"agent")},text(&r,"chat"),text(&r,"task")),"readonly")];if let Some(waf_field)=waf_detail_field(&r){fields.push(waf_field);}fields.extend([field_ui("legacy_source","Original legacy provenance",&if boolean(&r,"legacy"){get(&r,"legacy_source").string()}else{String::new()},"readonly"),field_ui("report","Report",&text(&r,"report"),"readonly"),field_ui("typed","Typed observations",&format!("{} snapshots. {}",number(&r,"snapshot_count"),text(&r,"graph_note")),"readonly")]);modal("Investigation report",fields,{let mut buttons=vec![button("Delete retained report","investigation_record_delete"),button("Back to records","investigation_records")];if number(&r,"snapshot_count")>0{buttons.insert(0,button("Browse observed relationships","investigation_graph"));}buttons})}},Err(e)=>modal("Investigation report",vec![field_ui("status","Unavailable",&e,"readonly")],vec![button("Back to records","investigation_records")])};
  }
  let args=obj(vec![("query",s(&text(get(st,"edit"),"query"))),("offset",get(st,"investigation_offset").clone())]);
  let result=query(st,&args,false).and_then(|s|parse(&s));let mut buttons=vec![button("Search records","investigation_records_search"),button("Manage retained reports","investigation_records_manage"),button(if boolean(st,"investigation_retention_off"){"Retain new reports: off"}else{"Retain new reports: on"},"investigation_records_toggle")];
- let summary=match result{Ok(v)=>{for r in array(&v,"records"){buttons.push(button(&format!("{} · {} · {}",text(&r,"tool"),if web_evidence::is_web(&text(&r,"tool")){format!("{} · {}",text(&r,"source"),if text(&r,"tool")=="web_search"{text(get(&r,"args"),"query")}else{text(get(&r,"args"),"url")})}else{text(get(&r,"args"),"path")},age(&r)),&format!("{}:{}",if boolean(&r,"legacy"){"investigation_legacy_record"}else{"investigation_record"},text(&r,"id"))));}if number(st,"investigation_offset")>0{buttons.push(button("Previous records","investigation_records_previous"));}if get(&v,"next_offset")!=&Null{buttons.push(button("Next records","investigation_records_next"));}format!("{} matching historical records; {} records unavailable under current workspace, permissions or changed rules. Saved report text and source/task provenance; these are not current source checks or rules.\n{}",number(&v,"matching"),number(&v,"unavailable"),format!("{}\n{}\n{}",text(st,"investigation_retention"),text(&v,"current_error"),text(&v,"legacy_error")))},Err(e)=>e};
+ let summary=match result{Ok(v)=>{let mut waf_records=0usize;for r in array(&v,"records"){let suffix=waf_badge_suffix(&r);if !suffix.is_empty(){waf_records+=1;}buttons.push(button(&format!("{} · {} · {}{suffix}",text(&r,"tool"),if web_evidence::is_web(&text(&r,"tool")){format!("{} · {}",text(&r,"source"),if text(&r,"tool")=="web_search"{text(get(&r,"args"),"query")}else{text(get(&r,"args"),"url")})}else{text(get(&r,"args"),"path")},age(&r)),&format!("{}:{}",if boolean(&r,"legacy"){"investigation_legacy_record"}else{"investigation_record"},text(&r,"id"))));}if number(st,"investigation_offset")>0{buttons.push(button("Previous records","investigation_records_previous"));}if get(&v,"next_offset")!=&Null{buttons.push(button("Next records","investigation_records_next"));}let waf_note=if waf_records>0{format!(" {waf_records} record(s) on this page include passive WAF detections.")}else{String::new()};format!("{} matching historical records; {} records unavailable under current workspace, permissions or changed rules.{waf_note} Saved report text and source/task provenance; these are not current source checks or rules.\n{}",number(&v,"matching"),number(&v,"unavailable"),format!("{}\n{}\n{}",text(st,"investigation_retention"),text(&v,"current_error"),text(&v,"legacy_error")))},Err(e)=>e};
  modal("Investigation records",vec![field_ui("query","Search report or source text",&text(get(st,"edit"),"query"),"text"),field_ui("status","Retained observations",&summary,"readonly")],buttons)
 }

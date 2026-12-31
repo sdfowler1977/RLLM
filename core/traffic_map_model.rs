@@ -1,8 +1,11 @@
-//! Recorded HTTP exchange digests, endpoint inventory, and session labels.
+//! Recorded HTTP exchange digests, endpoint inventory, session labels, and passive WAF assessments.
 //!
 //! The model performs no I/O. It does not open a socket, accept a connection,
 //! or crawl. Digests are hex the owner already measured. Role and credential
-//! values are short labels, not secrets.
+//! values are short labels, not secrets. Passive WAF assessments contain only
+//! fixed catalog signal strings, never raw header values or response bodies.
+
+use crate::waf_classifier::{self, WafAssessment, WafSignal};
 
 pub const MAX_EXCHANGES: usize = 256;
 pub const MAX_URL: usize = 2048;
@@ -20,7 +23,7 @@ pub const CREATES_PENDING: bool = false;
 const DIGEST_LEN: usize = 64;
 const ID_LEN: usize = 32;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
     pub method: String,
     pub url: String,
@@ -30,9 +33,10 @@ pub struct Draft {
     pub role: String,
     pub credential: String,
     pub finding_id: String,
+    pub waf: Option<WafAssessment>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Exchange {
     pub id: String,
     pub method: String,
@@ -45,9 +49,10 @@ pub struct Exchange {
     pub roles: Vec<String>,
     pub credentials: Vec<String>,
     pub finding_ids: Vec<String>,
+    pub waf: Option<WafAssessment>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Endpoint {
     pub method: String,
     pub host: String,
@@ -55,9 +60,10 @@ pub struct Endpoint {
     pub exchange_ids: Vec<String>,
     pub roles: Vec<String>,
     pub credentials: Vec<String>,
+    pub waf: Vec<WafAssessment>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Map {
     pub exchanges: Vec<Exchange>,
     pub endpoints: Vec<Endpoint>,
@@ -67,6 +73,14 @@ pub struct Map {
 pub struct IngestOutcome {
     pub added: bool,
     pub id: String,
+    pub exchanges: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveOutcome {
+    pub removed: usize,
+    pub removed_ids: Vec<String>,
+    pub removed_waf: usize,
     pub exchanges: usize,
 }
 
@@ -131,19 +145,90 @@ pub fn link_finding(map: &mut Map, id: &str, finding_id: &str) -> Result<(), Str
     Ok(())
 }
 
+pub fn remove_exchange(map: &mut Map, id: &str) -> Result<RemoveOutcome, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("Exchange id is empty".into());
+    }
+    let index = map
+        .exchanges
+        .iter()
+        .position(|row| row.id == id)
+        .ok_or_else(|| format!("No exchange has the id {id}"))?;
+    let removed = map.exchanges.remove(index);
+    let removed_waf = usize::from(removed.waf.is_some());
+    rebuild(map);
+    Ok(RemoveOutcome {
+        removed: 1,
+        removed_ids: vec![removed.id],
+        removed_waf,
+        exchanges: map.exchanges.len(),
+    })
+}
+
+pub fn remove_host(map: &mut Map, host: &str) -> Result<RemoveOutcome, String> {
+    let host_key = normalize_host_query(host)?;
+    let mut removed_ids = Vec::new();
+    let mut removed_waf = 0usize;
+    let mut kept = Vec::with_capacity(map.exchanges.len());
+    for row in map.exchanges.drain(..) {
+        if row.host == host_key {
+            if row.waf.is_some() {
+                removed_waf += 1;
+            }
+            removed_ids.push(row.id);
+        } else {
+            kept.push(row);
+        }
+    }
+    map.exchanges = kept;
+    if removed_ids.is_empty() {
+        return Err(format!("No exchange has the host {host_key}"));
+    }
+    rebuild(map);
+    Ok(RemoveOutcome {
+        removed: removed_ids.len(),
+        removed_ids,
+        removed_waf,
+        exchanges: map.exchanges.len(),
+    })
+}
+
+pub fn normalize_waf_vendor_query(raw: &str) -> Result<Option<String>, String> {
+    let value = raw.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value == "any" || waf_classifier::vendor_display_name(&value).is_some() {
+        return Ok(Some(value));
+    }
+    Err(format!("Unknown WAF vendor filter {value}"))
+}
+
 pub fn search(map: &Map, host: &str, path: &str) -> Result<Vec<Exchange>, String> {
+    search_filtered(map, host, path, "")
+}
+
+pub fn search_filtered(map: &Map, host: &str, path: &str, waf_vendor: &str) -> Result<Vec<Exchange>, String> {
     let host = host.trim();
     let path = path.trim();
-    if host.is_empty() && path.is_empty() {
-        return Err("Search needs a host or a path".into());
+    let waf_vendor = waf_vendor.trim();
+    if host.is_empty() && path.is_empty() && waf_vendor.is_empty() {
+        return Err("Search needs a host, a path, or a waf_vendor".into());
     }
     let host_key = if host.is_empty() { None } else { Some(normalize_host_query(host)?) };
     let path_key = if path.is_empty() { None } else { Some(normalize_path_query(path)?) };
+    let waf_key = normalize_waf_vendor_query(waf_vendor)?;
     Ok(map
         .exchanges
         .iter()
         .filter(|row| host_key.as_ref().is_none_or(|host| &row.host == host))
         .filter(|row| path_key.as_ref().is_none_or(|path| path_matches(&row.path, path)))
+        .filter(|row| match waf_key.as_deref() {
+            None => true,
+            Some("any") => row.waf.is_some(),
+            Some(vendor) => row.waf.as_ref().is_some_and(|waf| waf.vendor == vendor),
+        })
         .cloned()
         .collect())
 }
@@ -214,6 +299,9 @@ fn build_exchange(draft: &Draft) -> Result<Exchange, String> {
     if let Some(finding_id) = finding_of(&draft.finding_id)? {
         push_unique(&mut finding_ids, &finding_id, "finding")?;
     }
+    if let Some(ref waf) = draft.waf {
+        waf_classifier::validate_assessment(waf, Some(draft.status))?;
+    }
     let id = exchange_id(&method, &parts.url, draft.status, &request_digest, &response_digest);
     Ok(Exchange {
         id,
@@ -227,6 +315,7 @@ fn build_exchange(draft: &Draft) -> Result<Exchange, String> {
         roles,
         credentials,
         finding_ids,
+        waf: draft.waf.clone(),
     })
 }
 
@@ -240,6 +329,15 @@ fn merge_labels(existing: &mut Exchange, incoming: &Exchange) -> Result<(), Stri
     for finding_id in &incoming.finding_ids {
         push_unique(&mut existing.finding_ids, finding_id, "finding")?;
     }
+    if let Some(ref incoming_waf) = incoming.waf {
+        let replace = match &existing.waf {
+            None => true,
+            Some(current) => incoming_waf.confidence >= current.confidence,
+        };
+        if replace {
+            existing.waf = Some(incoming_waf.clone());
+        }
+    }
     Ok(())
 }
 
@@ -252,6 +350,21 @@ fn push_unique(list: &mut Vec<String>, value: &str, kind: &str) -> Result<(), St
     }
     list.push(value.to_string());
     Ok(())
+}
+
+fn merge_endpoint_waf(target: &mut Vec<WafAssessment>, incoming: &WafAssessment) {
+    if let Some(existing) = target
+        .iter_mut()
+        .find(|item| item.vendor == incoming.vendor && item.interception_type == incoming.interception_type)
+    {
+        if incoming.confidence > existing.confidence
+            || (incoming.confidence == existing.confidence && incoming.signals.len() > existing.signals.len())
+        {
+            *existing = incoming.clone();
+        }
+    } else {
+        target.push(incoming.clone());
+    }
 }
 
 fn rebuild(map: &mut Map) {
@@ -271,7 +384,14 @@ fn rebuild(map: &mut Map) {
                     endpoint.credentials.push(credential.clone());
                 }
             }
+            if let Some(ref waf) = exchange.waf {
+                merge_endpoint_waf(&mut endpoint.waf, waf);
+            }
         } else {
+            let mut waf_list = Vec::new();
+            if let Some(ref waf) = exchange.waf {
+                waf_list.push(waf.clone());
+            }
             endpoints.push(Endpoint {
                 method: exchange.method.clone(),
                 host: exchange.host.clone(),
@@ -279,6 +399,7 @@ fn rebuild(map: &mut Map) {
                 exchange_ids: vec![exchange.id.clone()],
                 roles: exchange.roles.clone(),
                 credentials: exchange.credentials.clone(),
+                waf: waf_list,
             });
         }
     }
@@ -481,9 +602,38 @@ fn path_matches(path: &str, needle: &str) -> bool {
     path == needle || path.starts_with(&format!("{needle}/"))
 }
 
-fn exchange_json(row: &Exchange) -> String {
+fn waf_signal_json(sig: &WafSignal) -> String {
     format!(
-        "{{\"id\":{},\"method\":{},\"url\":{},\"host\":{},\"path\":{},\"status\":{},\"request_digest\":{},\"response_digest\":{},\"roles\":{},\"credentials\":{},\"finding_ids\":{}}}",
+        "{{\"id\":{},\"evidence\":{},\"weight\":{}}}",
+        quote(&sig.id),
+        quote(&sig.evidence),
+        waf_classifier::format_score(sig.weight),
+    )
+}
+
+fn waf_assessment_json(waf: &WafAssessment) -> String {
+    let mut signals = String::from("[");
+    for (index, sig) in waf.signals.iter().enumerate() {
+        if index > 0 {
+            signals.push(',');
+        }
+        signals.push_str(&waf_signal_json(sig));
+    }
+    signals.push(']');
+    format!(
+        "{{\"vendor\":{},\"vendor_name\":{},\"confidence\":{},\"interception_type\":{},\"signals\":{},\"policy_version\":{}}}",
+        quote(&waf.vendor),
+        quote(&waf.vendor_name),
+        waf_classifier::format_score(waf.confidence),
+        quote(&waf.interception_type),
+        signals,
+        quote(&waf.policy_version),
+    )
+}
+
+fn exchange_json(row: &Exchange) -> String {
+    let mut out = format!(
+        "{{\"id\":{},\"method\":{},\"url\":{},\"host\":{},\"path\":{},\"status\":{},\"request_digest\":{},\"response_digest\":{},\"roles\":{},\"credentials\":{},\"finding_ids\":{}",
         quote(&row.id),
         quote(&row.method),
         quote(&row.url),
@@ -495,19 +645,37 @@ fn exchange_json(row: &Exchange) -> String {
         string_array(&row.roles),
         string_array(&row.credentials),
         string_array(&row.finding_ids),
-    )
+    );
+    if let Some(ref waf) = row.waf {
+        out.push_str(",\"waf\":");
+        out.push_str(&waf_assessment_json(waf));
+    }
+    out.push('}');
+    out
 }
 
 fn endpoint_json(row: &Endpoint) -> String {
-    format!(
-        "{{\"method\":{},\"host\":{},\"path\":{},\"exchange_ids\":{},\"roles\":{},\"credentials\":{}}}",
+    let mut out = format!(
+        "{{\"method\":{},\"host\":{},\"path\":{},\"exchange_ids\":{},\"roles\":{},\"credentials\":{}",
         quote(&row.method),
         quote(&row.host),
         quote(&row.path),
         string_array(&row.exchange_ids),
         string_array(&row.roles),
         string_array(&row.credentials),
-    )
+    );
+    if !row.waf.is_empty() {
+        out.push_str(",\"waf\":[");
+        for (index, waf) in row.waf.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&waf_assessment_json(waf));
+        }
+        out.push(']');
+    }
+    out.push('}');
+    out
 }
 
 fn string_array(values: &[String]) -> String {
@@ -602,7 +770,7 @@ fn sha256(bytes: &[u8]) -> String {
 enum Val {
     Null,
     Bool(bool),
-    Num(u64),
+    Num(String),
     Str(String),
     Arr(Vec<Val>),
     Obj(Vec<(String, Val)>),
@@ -710,20 +878,20 @@ impl<'a> Cur<'a> {
         if !self.eat(b'"') {
             return Err("Expected text".into());
         }
-        let mut out = String::new();
+        let mut out = Vec::new();
         loop {
             let byte = *self.bytes.get(self.index).ok_or_else(|| "Unterminated text".to_string())?;
             self.index += 1;
             match byte {
-                b'"' => return Ok(out),
+                b'"' => return String::from_utf8(out).map_err(|_| "Invalid UTF-8".to_string()),
                 b'\\' => {
                     let escaped = *self.bytes.get(self.index).ok_or_else(|| "Missing escape".to_string())?;
                     self.index += 1;
                     match escaped {
-                        b'"' | b'\\' | b'/' => out.push(escaped as char),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                        b'"' | b'\\' | b'/' => out.push(escaped),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
                         b'u' => {
                             if self.index + 4 > self.bytes.len() {
                                 return Err("Short unicode escape".into());
@@ -731,13 +899,15 @@ impl<'a> Cur<'a> {
                             let hex = std::str::from_utf8(&self.bytes[self.index..self.index + 4]).map_err(|_| "Invalid unicode".to_string())?;
                             self.index += 4;
                             let code = u32::from_str_radix(hex, 16).map_err(|_| "Invalid unicode escape".to_string())?;
-                            out.push(char::from_u32(code).ok_or_else(|| "Invalid unicode escape".to_string())?);
+                            let ch = char::from_u32(code).ok_or_else(|| "Invalid unicode escape".to_string())?;
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                         }
                         _ => return Err("Invalid escape".into()),
                     }
                 }
                 byte if byte < 0x20 => return Err("Unescaped control character".into()),
-                _ => out.push(byte as char),
+                _ => out.push(byte),
             }
         }
     }
@@ -757,12 +927,31 @@ impl<'a> Cur<'a> {
         } else {
             return Err("Expected a number".into());
         }
-        if self.bytes.get(self.index).is_some_and(|byte| matches!(byte, b'.' | b'e' | b'E')) {
-            return Err("Expected a whole number".into());
+        if self.bytes.get(self.index) == Some(&b'.') {
+            self.index += 1;
+            let frac_start = self.index;
+            while self.bytes.get(self.index).is_some_and(|byte| byte.is_ascii_digit()) {
+                self.index += 1;
+            }
+            if self.index == frac_start {
+                return Err("Expected digits after decimal point".into());
+            }
+        }
+        if self.bytes.get(self.index).is_some_and(|byte| matches!(byte, b'e' | b'E')) {
+            self.index += 1;
+            if self.bytes.get(self.index).is_some_and(|byte| matches!(byte, b'+' | b'-')) {
+                self.index += 1;
+            }
+            let exp_start = self.index;
+            while self.bytes.get(self.index).is_some_and(|byte| byte.is_ascii_digit()) {
+                self.index += 1;
+            }
+            if self.index == exp_start {
+                return Err("Expected exponent digits".into());
+            }
         }
         let text = std::str::from_utf8(&self.bytes[start..self.index]).map_err(|_| "Invalid number".to_string())?;
-        let value = text.parse::<u64>().map_err(|_| "Number is out of range".to_string())?;
-        Ok(Val::Num(value))
+        Ok(Val::Num(text.to_string()))
     }
 }
 
@@ -793,9 +982,50 @@ fn field_str(fields: &[(String, Val)], key: &str) -> Result<String, String> {
 
 fn field_num(fields: &[(String, Val)], key: &str) -> Result<u64, String> {
     match field(fields, key)? {
-        Val::Num(value) => Ok(*value),
+        Val::Num(text) => text.parse::<u64>().map_err(|_| format!("{key} must be a whole number")),
         _ => Err(format!("{key} must be a whole number")),
     }
+}
+
+fn field_f64(fields: &[(String, Val)], key: &str) -> Result<f64, String> {
+    match field(fields, key)? {
+        Val::Num(text) => text.parse::<f64>().map_err(|_| format!("{key} must be a number")),
+        _ => Err(format!("{key} must be a number")),
+    }
+}
+
+fn optional_field<'a>(fields: &'a [(String, Val)], key: &str) -> Option<&'a Val> {
+    fields.iter().find(|(name, _)| name == key).map(|(_, value)| value)
+}
+
+fn parse_waf_assessment(value: &Val, status: Option<u16>) -> Result<WafAssessment, String> {
+    let fields = object_fields(value, "waf")?;
+    require_only(fields, &["vendor", "vendor_name", "confidence", "interception_type", "signals", "policy_version"])?;
+    let vendor = field_str(fields, "vendor")?;
+    let vendor_name = field_str(fields, "vendor_name")?;
+    let confidence = field_f64(fields, "confidence")?;
+    let interception_type = field_str(fields, "interception_type")?;
+    let policy_version = field_str(fields, "policy_version")?;
+    let mut signals = Vec::new();
+    for item in field_arr(fields, "signals")? {
+        let sig_fields = object_fields(item, "waf signal")?;
+        require_only(sig_fields, &["id", "evidence", "weight"])?;
+        signals.push(WafSignal {
+            id: field_str(sig_fields, "id")?,
+            evidence: field_str(sig_fields, "evidence")?,
+            weight: field_f64(sig_fields, "weight")?,
+        });
+    }
+    let assessment = WafAssessment {
+        vendor,
+        vendor_name,
+        confidence,
+        interception_type,
+        signals,
+        policy_version,
+    };
+    waf_classifier::validate_assessment(&assessment, status)?;
+    Ok(assessment)
 }
 
 fn field_arr<'a>(fields: &'a [(String, Val)], key: &str) -> Result<&'a [Val], String> {
@@ -821,16 +1051,22 @@ fn string_list(value: &Val, key: &str) -> Result<Vec<String>, String> {
 
 fn parse_exchange(value: &Val) -> Result<Exchange, String> {
     let fields = object_fields(value, "exchange")?;
-    require_only(fields, &["id", "method", "url", "host", "path", "status", "request_digest", "response_digest", "roles", "credentials", "finding_ids"])?;
+    require_only(fields, &["id", "method", "url", "host", "path", "status", "request_digest", "response_digest", "roles", "credentials", "finding_ids", "waf"])?;
+    let status = u16::try_from(field_num(fields, "status")?).map_err(|_| "Status is out of range".to_string())?;
+    let waf = match optional_field(fields, "waf") {
+        None | Some(Val::Null) => None,
+        Some(item) => Some(parse_waf_assessment(item, Some(status))?),
+    };
     let draft = Draft {
         method: field_str(fields, "method")?,
         url: field_str(fields, "url")?,
-        status: u16::try_from(field_num(fields, "status")?).map_err(|_| "Status is out of range".to_string())?,
+        status,
         request_digest: field_str(fields, "request_digest")?,
         response_digest: field_str(fields, "response_digest")?,
         role: String::new(),
         credential: String::new(),
         finding_id: String::new(),
+        waf,
     };
     let mut exchange = build_exchange(&draft)?;
     exchange.roles = string_list(field(fields, "roles")?, "roles")?;
@@ -859,7 +1095,17 @@ fn parse_exchange(value: &Val) -> Result<Exchange, String> {
 
 fn parse_endpoint(value: &Val) -> Result<Endpoint, String> {
     let fields = object_fields(value, "endpoint")?;
-    require_only(fields, &["method", "host", "path", "exchange_ids", "roles", "credentials"])?;
+    require_only(fields, &["method", "host", "path", "exchange_ids", "roles", "credentials", "waf"])?;
+    let mut waf = Vec::new();
+    match optional_field(fields, "waf") {
+        None | Some(Val::Null) => {}
+        Some(Val::Arr(items)) => {
+            for item in items {
+                waf.push(parse_waf_assessment(item, None)?);
+            }
+        }
+        Some(_) => return Err("waf must be an array".into()),
+    }
     Ok(Endpoint {
         method: field_str(fields, "method")?,
         host: field_str(fields, "host")?,
@@ -867,6 +1113,7 @@ fn parse_endpoint(value: &Val) -> Result<Endpoint, String> {
         exchange_ids: string_list(field(fields, "exchange_ids")?, "exchange_ids")?,
         roles: string_list(field(fields, "roles")?, "roles")?,
         credentials: string_list(field(fields, "credentials")?, "credentials")?,
+        waf,
     })
 }
 

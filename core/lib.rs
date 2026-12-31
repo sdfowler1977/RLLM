@@ -44,6 +44,7 @@ mod mcp_lifecycle;
 mod mcp_schema;
 mod mcp_identity;
 mod document;
+pub(crate) mod waf_classifier;
 mod har_evidence;
 mod rea_owned;
 mod usb_protocol;
@@ -1244,6 +1245,8 @@ fn operation(input: &str) -> Result<Json> {
         "peer_sync_files" => peer_sync::note_files_dir(&v),
         "two_level" => two_level_operation(&v),
         "turn" => turn_operation(&v),
+        "classify_waf" => waf_classifier::operation(&v),
+        "traffic_map" => application::traffic_map::operation(&v),
         _ => Err("Unknown operation".into()),
     }
 }

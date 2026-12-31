@@ -36,10 +36,10 @@ pub fn inspect(a:&Json)->Result<Json>{
     let root=Path::new(text(a,"source_root"));
     let trace=if text(a,"trace").is_empty(){Arr(vec![])}else{read_json(text(a,"trace"))?};
     let trace_rows=if matches!(trace,Arr(_)){arr(&trace)}else{arr(get(&trace,"events"))};
-    let mut used=std::collections::BTreeSet::new();let mut rows=Vec::new();let mut attributed=0;
+    let mut used=std::collections::BTreeSet::new();let mut rows=Vec::new();let mut attributed=0;let mut waf_detected=0usize;
     let sites=if root.exists(){super::har_code::sites(root)?}else{vec![]};
     for (index,entry) in entries.iter().enumerate(){
-        let request=get(entry,"request");let mut evidence=Vec::new();let mut problems=Vec::new();
+        let request=get(entry,"request");let response=get(entry,"response");let mut evidence=Vec::new();let mut problems=Vec::new();
         // The trace is taken at the actual HTTP send boundary, not reconstructed from URL templates.
         for (ti,event) in trace_rows.iter().enumerate(){
             if used.contains(&ti)||!same_request(request,event){continue;}
@@ -71,7 +71,23 @@ pub fn inspect(a:&Json)->Result<Json>{
                 for (ln,line) in source.lines().enumerate(){if !url.is_empty() && line.contains(url){leads.push(obj(vec![("file",s(&file.to_string_lossy())),("line",n(ln+1)),("code",s(line)),("interpretation",s("URL occurrence; runtime initiator or send trace needed"))]));}}
             }
         }
-        rows.push(obj(vec![("har_index",n(index+1)),("method",get(request,"method").clone()),("url",get(request,"url").clone()),("headers",get(request,"headers").clone()),("cookies",get(request,"cookies").clone()),("query",get(request,"queryString").clone()),("post_data",get(request,"postData").clone()),("response_status",get(get(entry,"response"),"status").clone()),("sending_code",Arr(evidence.clone())),("status",s(if evidence.is_empty(){"UNRESOLVED"}else{"ATTRIBUTED"})),("leads",Arr(leads)),("diagnostics",Arr(problems))]));
+        let resp_status = u16::try_from(num(response, "status")).unwrap_or(0);
+        let resp_headers: Vec<(String, String)> = arr(get(response, "headers"))
+            .iter()
+            .map(|h| (text(h, "name").to_string(), text(h, "value").to_string()))
+            .collect();
+        let resp_cookies: Vec<String> = arr(get(response, "cookies"))
+            .iter()
+            .map(|c| text(c, "name").to_string())
+            .collect();
+        let resp_body = text(get(response, "content"), "text");
+        let waf = super::waf_classifier::classify(resp_status, &resp_headers, &resp_cookies, resp_body.as_bytes());
+        if waf.is_some() { waf_detected += 1; }
+        let mut row_fields = vec![("har_index",n(index+1)),("method",get(request,"method").clone()),("url",get(request,"url").clone()),("headers",get(request,"headers").clone()),("cookies",get(request,"cookies").clone()),("query",get(request,"queryString").clone()),("post_data",get(request,"postData").clone()),("response_status",get(response,"status").clone()),("sending_code",Arr(evidence.clone())),("status",s(if evidence.is_empty(){"UNRESOLVED"}else{"ATTRIBUTED"})),("leads",Arr(leads)),("diagnostics",Arr(problems))];
+        if let Some(ref assessment) = waf {
+            row_fields.push(("waf", super::waf_classifier::to_json(assessment)));
+        }
+        rows.push(obj(row_fields));
     }
-    Ok(obj(vec![("har_sha256",s(&digest(&bytes))),("request_count",n(entries.len())),("attributed_count",n(attributed)),("unresolved_count",n(entries.len()-attributed)),("requests",Arr(rows)),("trace_contract",s("JSON array: method, url, headers, postData.text, boundary=http_send, optional har_index (1-based), stack=[{file,line,source_sha256}]. Collect at the application HTTP send boundary. All languages use the same byte and stack contract; URL occurrences alone remain unresolved."))]))
+    Ok(obj(vec![("har_sha256",s(&digest(&bytes))),("request_count",n(entries.len())),("attributed_count",n(attributed)),("unresolved_count",n(entries.len()-attributed)),("waf_detected_count",n(waf_detected)),("requests",Arr(rows)),("trace_contract",s("JSON array: method, url, headers, postData.text, boundary=http_send, optional har_index (1-based), stack=[{file,line,source_sha256}]. Collect at the application HTTP send boundary. All languages use the same byte and stack contract; URL occurrences alone remain unresolved."))]))
 }
