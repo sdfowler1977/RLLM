@@ -921,7 +921,7 @@ fn ui(st: &Json) -> Json {
  "drive"=>{let d=get(st,"drive");let header=text(d,"auth_header");let prefix=if get(d,"auth_prefix")==&Null{"Bearer".to_string()}else{text(d,"auth_prefix")};modal("Network drive connection",vec![field_ui("url","WebDAV folder URL, port and share path",&text(d,"url"),"uri"),field_ui("tls_name","Certificate DNS hostname",&text(d,"tls_name"),"text"),field_ui("user","Username",&text(d,"user"),"text"),field_ui("password","Password",&text(d,"password"),"secret"),field_ui("key","Access key/token (optional; overrides username/password)",&text(d,"key"),"secret"),field_ui("auth_header","Key/token header name",if header.is_empty(){"Authorization"}else{&header},"text"),field_ui("auth_prefix","Header value prefix (empty sends the raw key)",&prefix,"text"),field_ui("auth_status","Current saved method",&if boolean(d,"oauth_enabled"){network::storage_authorization(d).map(|_|"Storage authorization active; manual credentials retained".to_string()).unwrap_or_else(|e|e)}else if !text(d,"key").is_empty(){"Key/token header active; username/password retained".into()}else if !text(d,"user").is_empty(){"Username/password credentials active".into()}else{"No network credentials configured".into()},"readonly"),field_ui("plain","Allow HTTP on this LAN or VPN",if boolean(d,"plain"){"true"}else{"false"},"check"),field_ui("access","Allow network storage access",if workspace::allowed(st,"network"){"true"}else{"false"},"check")],vec![button("Save network connection","drive_save"),button("Connection authorization","storage_oauth_settings")])},
  "remote_save_review"=>{let r=get(st,"remote_save");modal("Pending remote save",vec![field_ui("target","Destination",&endpoint_summary(&text(r,"target")),"readonly"),field_ui("phase","Verification state",&text(r,"phase"),"readonly"),field_ui("warning","Status","Not reported as saved until an exact GET readback matches the encrypted pending snapshot.","readonly")],vec![button("Verify existing destination","remote_save_verify"),button("Retry save (verify before creating)","remote_save_retry"),button("Discard pending snapshot","remote_save_discard")])},
  "resources"=>{let r=get(st,"resources");let percent=text(r,"percent");modal("Resources and mode",vec![field_ui("performance","Performance mode",if boolean(r,"performance"){"true"}else{"false"},"check"),field_ui("percent","Performance memory limit: 50–95% of measured heap",if percent.is_empty(){"75"}else{&percent},"text"),field_ui("local","Pause remote model requests (keep file tools available)",if text(st,"capability_mode")=="local"{"true"}else{"false"},"check"),field_ui("fallback","Use next compatible profile if connection fails before sending",if boolean(r,"fallback"){"true"}else{"false"},"check"),field_ui("measurement","Current policy",&get(st,"policy").string(),"readonly")],vec![button("Apply and stop gateway","resources_save")])},
- "link_home"|"link_share"|"link_codes"|"link_add"|"link_view"|"link_settings"=>task_link::dialog(st),
+ "link_home"|"link_share"|"link_codes"|"link_add"|"link_view"|"link_settings"|"link_devices"|"link_device_code"=>task_link::dialog(st),
  "gateway"=>{let g=get(st,"gateway");modal("Device API gateway",vec![field_ui("listen","Listen address: 127.0.0.1 or 0.0.0.0",&text(g,"listen"),"text"),field_ui("port","TCP port",&text(g,"port"),"text"),field_ui("token","Client bearer token",&text(g,"token"),"secret"),field_ui("lan","Allow unencrypted traffic from LAN clients",if boolean(g,"lan"){"true"}else{"false"},"check"),field_ui("a2a","Enable read-only A2A for this workspace (127.0.0.1 only)",if boolean(g,"a2a"){"true"}else{"false"},"check"),field_ui("workspace","A2A scope: the currently selected workspace; inspect and compare only",&text(st,"approval_root"),"readonly"),field_ui("status","Current service status",&text(st,"gateway_status"),"readonly")],vec![button("Start gateway","gateway_start"),button("Stop gateway","gateway_stop")])},
  "instructions"=>modal("Agent instructions",vec![field_ui("instructions","Instructions included with each request",&text(st,"instructions"),"multiline")],vec![button("Save instructions","instructions_save")]),
  "phone_update_editor"=>modal("Device text update",vec![field_ui("path","Existing path relative to selected device folder",&text(edit,"path"),"text"),field_ui("content","Replacement UTF-8 text",&text(edit,"content"),"multiline")],vec![button("Load existing device text","phone_update_load"),button("Review device revision and update","phone_update_review")]),
@@ -4543,7 +4543,9 @@ fn finish_event(v: &Json, mut result: Json) -> Result<Json> {
   let effect=get(&result,"effect").clone();if !text(&effect,"capture_token").is_empty(){capture_job::cancel(&text(&effect,"capture_token"));}
   if let Obj(fields)=&mut result{if let Some(state)=fields.get_mut("state"){operation::interrupt(state);}}
   return Err(reason);
- }if let Obj(fields)=&mut result{if let Some(state)=fields.get_mut("state"){harness_rules::adopt_current(state)?;risk_guard::flush(state);}}}Ok(result)
+ }if let Obj(fields)=&mut result{if let Some(state)=fields.get_mut("state"){harness_rules::adopt_current(state)?;risk_guard::flush(state);}}}
+ if task_link::remote_active(get(&result,"state")){let local=get(&result,"ui").clone();let shown=task_link::remote_ui(get(&result,"state"),local);put(&mut result,"ui",shown);}
+ Ok(result)
 }
 pub fn harness_policy_commit(v:&Json)->Result<Json>{let state=get(v,"state");if !matches!(state,Obj(_))||get(state,"version")!=&Num("1".into()){return Err("Policy commit requires the actual application state object with version1".into());}let mut imported=state.clone();connection_migration::apply(&mut imported);harness_rules::publish_global(&imported)?;Ok(Null)}
 pub(super) fn gateway_policy_current(config:&Json)->Result<Json>{harness_rules::gateway_current(get(config,"harness_global"))}
@@ -4641,6 +4643,19 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     }}
     if matches!(requested_action,"network_result"|"failure")&&text(&inputs_owned,"purpose")=="model"&&text(&st,"request_protocol")=="aicore"&&get(&st,"aicore_expected_handle")!=&Null&&get(&st,"aicore_expected_handle")==get(&inputs_owned,"handle")&&!text(&st,"model_expected").is_empty(){put(&mut inputs_owned,"model_ticket",s(&text(&st,"model_expected")));}
     let inputs = &inputs_owned;
+    // Full remote control: controls shown from the linked host run on the
+    // host. Local platform callbacks continue below against the local state.
+    if task_link::remote_active(&st) && (requested_action.starts_with("link_remote_") || task_link::remote_forwards(&st, requested_action)) {
+        let effect = match task_link::remote_event(&mut st, requested_action, inputs) {
+            Ok(effect) => effect,
+            Err(error) => {
+                put(&mut st, "link_remote_note", s(&error));
+                Null
+            }
+        };
+        let display = ui(&st);
+        return Ok(obj(vec![("state", st), ("ui", display), ("effect", effect)]));
+    }
     let callback_original=st.clone();
     let observation_descriptor=get(get(&st,"operation_expected"),"observation").clone();
     let experiment_descriptor=get(get(&st,"operation_expected"),"experiment").clone();

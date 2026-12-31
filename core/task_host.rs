@@ -45,6 +45,13 @@ pub(super) fn apply(state: &mut Json) {
                 ("listen", s(&ip)),
                 ("port", Num(link::PORT.to_string())),
                 ("key", get(host, "key").clone()),
+                (
+                    "devices",
+                    Arr(match get(host, "devices") {
+                        Arr(list) => list.iter().map(|d| get(d, "key").clone()).collect(),
+                        _ => Vec::new(),
+                    }),
+                ),
             ]);
             let status = start_service(&config, slot);
             listening |= status.starts_with("Listening on ");
@@ -228,12 +235,37 @@ pub(super) fn exchange(stream: &mut TcpStream, config: &Json, header: &str) -> R
         stream
             .read_exact(&mut body)
             .map_err(|_| "Incomplete task request")?;
-        let key = link::key(field(config, "key")?)?;
-        match link::open(
-            std::str::from_utf8(&body).map_err(|_| "Invalid packet")?,
-            &key,
-        )
+        let packet = std::str::from_utf8(&body).map_err(|_| "Invalid packet")?;
+        // The shared code and each paired device's own code. Revoking a device
+        // removes its key from the listener configuration.
+        let mut keys = vec![link::key(field(config, "key")?)?];
+        if let Arr(devices) = get(config, "devices") {
+            for device in devices {
+                if let Ok(key) = device.text().map_err(|_| ()).and_then(|k| link::key(k).map_err(|_| ())) {
+                    keys.push(key);
+                }
+            }
+        }
+        let mut key = keys[0];
+        let opened = keys
+            .iter()
+            .find_map(|k| link::open(packet, k).ok().map(|r| (r, *k)))
+            .map(|(r, k)| {
+                key = k;
+                r
+            })
+            .ok_or_else(|| "Unknown link key".to_string());
+        match opened
         .and_then(|r| {
+            if text(&r, "command") == "ui" && boolean(&r, "wait") {
+                let want = text(&r, "ui_rev");
+                for _ in 0..30 {
+                    if session::ui_revision() != want {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
             let info = answer(&r)?;
             if boolean(&info, "accepted") && boolean(&info, "queued") {
                 for _ in 0..15 {
