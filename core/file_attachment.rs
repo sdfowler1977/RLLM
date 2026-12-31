@@ -317,7 +317,7 @@ pub fn android_preview(v: &super::Json) -> Result<super::Json> {
     }
     let mut data = Vec::new();
     std::fs::File::open(path)
-        .and_then(|f| f.read_to_end(&mut data))
+        .and_then(|mut f| f.read_to_end(&mut data))
         .map_err(|e| e.to_string())?;
     Ok(super::s(&preview(
         super::field(v, "name")?,
