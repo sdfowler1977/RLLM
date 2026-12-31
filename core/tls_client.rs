@@ -986,7 +986,7 @@ fn read_record(stream: &mut TcpStream, keys: Option<&mut Traffic>, deadline: Opt
         reject_record_seq_wrap(keys)?;
     }
     let mut header = [0u8; 5];
-    read_exact(stream, &mut header, deadline)?;
+    read_exact(stream, &mut header, deadline, deadline.is_none())?;
     let kind = header[0];
     let len = u16::from_be_bytes([header[3], header[4]]) as usize;
     if len > RECORD_LIMIT + 256 {
@@ -1002,7 +1002,7 @@ fn read_record(stream: &mut TcpStream, keys: Option<&mut Traffic>, deadline: Opt
         return Err("TLS record exceeds the memory budget".into());
     }
     let mut payload = vec![0u8; len];
-    read_exact(stream, &mut payload, deadline)?;
+    read_exact(stream, &mut payload, deadline, false)?;
     if let Some(keys) = keys {
         // A compatibility change-cipher-spec is the single unencrypted byte 0x01.
         if !keys.legacy && kind == 20 {
@@ -1109,7 +1109,7 @@ fn open_legacy(keys: &Traffic, header: &[u8], payload: &[u8]) -> Result<Vec<u8>,
     aead_open(keys, &nonce, &aad, &payload[8..])
 }
 
-fn read_exact(stream: &mut TcpStream, buf: &mut [u8], deadline: Option<Instant>) -> Result<(), String> {
+fn read_exact(stream: &mut TcpStream, buf: &mut [u8], deadline: Option<Instant>, allow_poll_timeout: bool) -> Result<(), String> {
     let mut at = 0;
     while at < buf.len() {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -1120,7 +1120,12 @@ fn read_exact(stream: &mut TcpStream, buf: &mut [u8], deadline: Option<Instant>)
             Ok(read) => at += read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::TimedOut || error.kind() == io::ErrorKind::WouldBlock => {
-                return Err("TLS handshake timed out".into());
+                if deadline.is_some() {
+                    return Err("TLS handshake timed out".into());
+                }
+                if allow_poll_timeout && at == 0 {
+                    return Err("TLS read poll timed out".into());
+                }
             }
             Err(error) => return Err(format!("TLS read: {error}")),
         }
@@ -1202,7 +1207,7 @@ impl Read for Client {
         }
         let mut skipped = 0usize;
         loop {
-            let (kind, payload) = read_record(&mut self.stream, Some(&mut self.read), None).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let (kind, payload) = read_record(&mut self.stream, Some(&mut self.read), None).map_err(|error| io::Error::new(if error == "TLS read poll timed out" { io::ErrorKind::TimedOut } else { io::ErrorKind::InvalidData }, error))?;
             if kind == 21 {
                 match alert_description(&payload) {
                     Ok(0) => return Ok(0),

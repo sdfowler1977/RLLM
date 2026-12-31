@@ -2147,6 +2147,14 @@ fn validate_with(args: &Json, carried_job: &str, carried_instruction: &str) -> R
     }
     bound_carried(&text(args, "job"), carried_job, JOB_MAX, "job")?;
     bound_carried(&text(args, "instruction"), carried_instruction, INSTRUCTION_MAX, "instruction")?;
+    let builder = text(args, "builder");
+    if !builder.is_empty() {
+        require_sanctioned("builder", &builder, &strings(args, "builder_args")?)?;
+    }
+    let gate = text(args, "gate");
+    if !gate.is_empty() {
+        require_sanctioned("gate", &gate, &strings(args, "gate_args")?)?;
+    }
     Ok(())
 }
 pub(crate) fn validate(args: &Json) -> Result<()> {
@@ -2401,7 +2409,11 @@ fn classify_sanctioned(program: &str, args: &[String]) -> Option<SanctionedKind>
     }
 }
 fn require_sanctioned(role: &str, program: &str, args: &[String]) -> Result<SanctionedKind> {
-    classify_sanctioned(program, args).ok_or_else(|| format!("{role} is not one of the sanctioned commands"))
+    classify_sanctioned(program, args).ok_or_else(|| {
+        format!(
+            "{role} is not one of the sanctioned commands. self_build is strictly for rebuilding RLLM itself (headless.sh, tools/build-units.sh, or the desktop rustc gate). To compile, build, or run user projects or build scripts in the workspace (such as .bat/.cmd/.ps1/.sh scripts, csc, dotnet, cargo, make, gcc, or python), use run_shell_command or script_run instead."
+        )
+    })
 }
 /// Reload, timeout, builder argv, gate argv, and the binary path are settled
 /// before any workspace write. A shape the seam will not run leaves the source,

@@ -25,7 +25,7 @@ pub(super) fn envelope_contract(tools:&[String])->String {
 }
 
 fn envelope(value: &Json) -> bool {
-    matches!(value,Obj(o) if o.len()==2 && matches!(o.get("tool"),Some(Str(name)) if harness::known_tool(name)) && matches!(o.get("args"),Some(Obj(_))))
+    matches!(value,Obj(o) if o.len()==2 && matches!(o.get("tool"),Some(Str(name)) if harness::known_tool(name) || name == workspace_command::TOOL) && matches!(o.get("args"),Some(Obj(_))))
 }
 // Scan balanced data as a single unit. Nested config examples cannot become
 // proposals. A single candidate is data for an explicit user review action;

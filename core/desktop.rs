@@ -12,7 +12,7 @@ use std::io::{Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
-const EFFECT_HOPS: usize = 32;
+const EFFECT_HOPS: usize = 256;
 // Counts the platform work the host really performed, so a verification leg
 // cannot pass by never running.
 static EXECUTED_TOOLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -729,6 +729,13 @@ impl WriteDeadline {
         }
     }
 
+    fn disarm(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(worker) = self.worker.as_ref() {
+            worker.thread().unpark();
+        }
+    }
+
     fn expired(&self) -> bool {
         matches!(*self.phase.lock().unwrap(), ExchangeDeadline::Expired)
     }
@@ -949,8 +956,9 @@ impl ExchangeFailure {
     }
 }
 
-const PROVIDER_ATTEMPTS: u32 = 10;
+const PROVIDER_ATTEMPTS: u32 = 3;
 const PROVIDER_SERVER_ERROR_ATTEMPTS: u32 = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 120;
 
 enum ExchangeProgress<'a> {
     Preview(&'a str, u128),
@@ -1001,14 +1009,20 @@ fn exchange(
             attempt_limit = attempt + (PROVIDER_SERVER_ERROR_ATTEMPTS - server_attempts);
         }
         let delay = match failure.retry {
-            Some(RetryDelay::After(delay)) => delay,
+            Some(RetryDelay::After(delay)) => delay.min(Duration::from_secs(MAX_RETRY_AFTER_SECS)),
             Some(RetryDelay::ServerFailure) => Duration::from_millis(if progress_attempt == 1 { 250 } else { 500 }),
             Some(RetryDelay::Backoff) if server_failure_seen => Duration::from_millis(if progress_attempt == 1 { 250 } else { 500 }),
-            Some(RetryDelay::Backoff) => Duration::from_secs(match attempt {
-                1 => 60,
-                2 => 120,
-                3 => 240,
-                _ => 300,
+            Some(RetryDelay::Backoff) => Duration::from_secs(if failure.message == RESPONSE_SILENCE {
+                match attempt {
+                    1 => 10,
+                    _ => 20,
+                }
+            } else {
+                match attempt {
+                    1 => 5,
+                    2 => 15,
+                    _ => 30,
+                }
             }),
             None if attempt == 1 => return Err(failure),
             None if provider_calls::rejection(&failure.message).is_some()
@@ -1125,16 +1139,23 @@ fn converse<S: Read + Write>(
         return Err(ExchangeFailure::transient(UPLOAD_STALL));
     }
     stream.flush().map_err(|error| ExchangeFailure::transient(format!("peer closed early: {error}")))?;
-    let mut reader = ResponseReader { stream, received_bytes: 0, deadline: provider.then_some(&guard) };
+    let streaming = boolean(effect, "stream");
+    let mut reader = ResponseReader { stream, received_bytes: 0, deadline: (provider || streaming).then_some(&guard) };
     let outcome = if provider {
         // Wake even a read inside TLS, where the HTTP polling loop cannot run.
         guard.begin_response();
         let response = read_provider_response(&mut reader, effect, heard);
-        if guard.expired() { Err(ExchangeFailure::transient(RESPONSE_SILENCE)) } else { response }
-    } else if boolean(effect, "stream") {
-        read_stream(&mut reader, effect, heard, deadline).map_err(ExchangeFailure::permanent)
+        guard.disarm();
+        if response.is_err() && guard.expired() { Err(ExchangeFailure::transient(RESPONSE_SILENCE)) } else { response }
+    } else if streaming {
+        guard.begin_response();
+        let response = read_stream(&mut reader, effect, heard, deadline).map_err(ExchangeFailure::permanent);
+        guard.disarm();
+        if response.is_err() && guard.expired() { Err(ExchangeFailure::permanent(RESPONSE_SILENCE)) } else { response }
     } else {
-        collect_until(&mut reader, response_budget(effect), deadline).map_err(ExchangeFailure::permanent)
+        let response = collect_until(&mut reader, response_budget(effect), deadline).map_err(ExchangeFailure::permanent);
+        guard.disarm();
+        response
     };
     outcome.map_err(|mut failure| {
         failure.received_bytes = reader.received_bytes;
@@ -4109,18 +4130,32 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                 inputs = callback;
             }
             "tool" => {
-                let output = if text(&effect, "tool") == workspace_command::TOOL {
+                let tool_name = text(&effect, "tool");
+                let output = if tool_name == workspace_command::TOOL {
                     let mut request = effect.clone();
                     put(&mut request, "root", s(root));
                     EXECUTED_TOOLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let output = application::shell_tool(&request, transport_cancelled);
                     if transport_cancelled() {
+                        set_cancel_flag(false);
                         action = "cancel".into();
                         inputs = Null;
                         continue;
                     }
                     output
-                } else if text(&effect, "tool").starts_with("phone_") {
+                } else if matches!(tool_name.as_str(), "script_check" | "script_run") {
+                    let mut request = effect.clone();
+                    put(&mut request, "root", s(root));
+                    EXECUTED_TOOLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let output = application::script_tool(&request, transport_cancelled);
+                    if transport_cancelled() {
+                        set_cancel_flag(false);
+                        action = "cancel".into();
+                        inputs = Null;
+                        continue;
+                    }
+                    output
+                } else if tool_name.starts_with("phone_") {
                     device_folder_tool(&effect, root).map(|listed| s(&listed))
                 } else {
                     let mut request = effect.clone();
@@ -4371,7 +4406,19 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                         }
                         let mut handles = Vec::new();
                         for (index, request) in wave {
-                            handles.push((index, std::thread::spawn(move || exchange(&request, &mut |_| {}))));
+                            handles.push((index, std::thread::spawn(move || {
+                                exchange(&request, &mut |update| {
+                                    if let ExchangeProgress::Retry { failed, limit, delay, idle } = update {
+                                        let reason = if idle { " after two minutes without model output" } else { "" };
+                                        let wait = if delay < Duration::from_secs(1) {
+                                            format!("{} ms", delay.as_millis())
+                                        } else {
+                                            format!("{} seconds", delay.as_secs())
+                                        };
+                                        eprintln!("[rllm parallel lane {index}] Provider attempt {failed} of {limit} failed{reason}. Retrying in {wait}.");
+                                    }
+                                })
+                            })));
                         }
                         for (index, handle) in handles {
                             match handle.join() {
@@ -4387,6 +4434,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                             }
                         }
                         if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+                            set_cancel_flag(false);
                             cancelled = true;
                         }
                     }
@@ -7943,7 +7991,14 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
             if action == "native_file" {
                 return device_folder_tool(get(&request, "inputs"), &root).map(|value| s(&value));
             }
-            let ui = advance(&mut state, &root, &action, get(&request, "inputs").clone())?;
+            set_cancel_flag(false);
+            let ui = advance_shown(&mut state, &root, &action, get(&request, "inputs").clone(), &mut |surface| {
+                if let Ok(retry) = surface.get("provider_retry").and_then(Json::text) {
+                    if !retry.is_empty() {
+                        eprintln!("[rllm] {retry}");
+                    }
+                }
+            })?;
             mutated = true;
             vault.save(&state)?;
             mutated = false;

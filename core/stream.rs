@@ -400,19 +400,17 @@ impl Transfer {
         if self.messages {return self.message_event(&parse(data)?, &event_name);}
         if data == "[DONE]" {
             let reason = self.finish_reason.as_ref().ok_or("Stream ended without a completed choice")?;
-            let mut message=obj(vec![("role",s("assistant")),("content",Str(copy_document_text(&self.text)?))]);
-            if !super::provider::limit_reason("chat",reason){
-                let calls=self.call_fragments.complete()?;
-                if !calls.is_empty(){if let Obj(fields)=&mut message{fields.insert("tool_calls".into(),Arr(calls));}}
-            }
-            let mut fields = vec![("choices",Arr(vec![obj(vec![("index",Num("0".into())),("message",message),("finish_reason",s(reason))])]))];
-            if let Some(usage) = &self.usage {fields.push(("usage",usage.clone()));}
-            self.terminal = Some(obj(fields)); return Ok(());
+            self.terminal = Some(self.build_chat_terminal(reason)?);
+            return Ok(());
         }
         let record = parse(data)?;
         if let Ok(error) = record.get("error") {return Err(format!("Server error: {}",error.string()));}
         for choice in record.get("choices")?.array()? {
-            if choice.get("index")? != &Num("0".into()) {continue;}
+            match choice.get("index") {
+                Ok(Num(v)) if v == "0" => {}
+                Ok(Null) | Err(_) => {}
+                Ok(_) => continue,
+            }
             let delta = choice.get("delta")?;
             if let Some(completed)=&self.finish_reason {
                 // Some compatible servers include an empty choice alongside
@@ -422,7 +420,10 @@ impl Transfer {
                 // A repeat names the same completion reason; only then may it
                 // restate the assistant role, as MiniMax's repeated marker does.
                 let repeat=choice.get("finish_reason").ok().and_then(|reason|reason.text().ok())==Some(completed.as_str());
-                let empty=matches!(delta,Obj(fields) if fields.iter().all(|(key,value)| value==&Null || (key=="content" && value==&Str(String::new())) || (repeat && key=="role" && value==&Str("assistant".into()))));
+                let empty=matches!(delta,Obj(fields) if fields.iter().all(|(key,value)| value==&Null
+                    || (matches!(key.as_str(), "content" | "reasoning_content" | "reasoning" | "thinking" | "thought") && value==&Str(String::new()))
+                    || (matches!(key.as_str(), "reasoning_details" | "tool_calls") && matches!(value, Arr(items) if items.is_empty()))
+                    || (repeat && key=="role" && value==&Str("assistant".into()))));
                 if !empty{return Err("Choice data followed its completion".into());}
                 if let Ok(reason)=choice.get("finish_reason") {if reason!=&Null && reason.text()?!=completed{return Err("Choice completion reason changed after completion".into());}}
                 continue;
@@ -447,6 +448,26 @@ impl Transfer {
         }
         if let Ok(usage) = record.get("usage") {if matches!(usage,Obj(_)) {self.usage=Some(usage.clone());}}
         Ok(())
+    }
+    fn build_chat_terminal(&self, reason: &str) -> Result<Json> {
+        let mut message = obj(vec![("role", s("assistant")), ("content", Str(copy_document_text(&self.text)?))]);
+        if !super::provider::limit_reason("chat", reason) {
+            let calls = self.call_fragments.complete()?;
+            if !calls.is_empty() {
+                if let Obj(fields) = &mut message {
+                    fields.insert("tool_calls".into(), Arr(calls));
+                }
+            }
+        }
+        let mut fields = vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", message),
+            ("finish_reason", s(reason)),
+        ])]))];
+        if let Some(usage) = &self.usage {
+            fields.push(("usage", usage.clone()));
+        }
+        Ok(obj(fields))
     }
     fn cursor_event(&mut self){
         if let Some(id)=self.event_id.take(){self.pending_cursor=Some(id);}
@@ -810,6 +831,11 @@ impl Transfer {
             let mut built=obj(fields);
             super::provider::stream_reply("content", &mut built)?;
             return serialize_stream_document(&built);
+        }
+        if self.chat && !self.messages && !self.content && !self.mcp && self.terminal.is_none() {
+            if let Some(reason) = self.finish_reason.clone() {
+                self.terminal = Some(self.build_chat_terminal(&reason)?);
+            }
         }
         let mut complete = self.terminal.take().ok_or("Connection ended before the model completed its reply")?;
         let protocol=if self.messages{"messages"}else if self.chat{"chat"}else{"local"};
@@ -1383,7 +1409,7 @@ fn chat_reasoning_progress(delta: &Json) -> bool {
             _ => false,
         }
     }
-    ["reasoning_content", "reasoning", "reasoning_details"].iter().any(|key| delta.get(*key).ok().is_some_and(nonempty))
+    ["reasoning_content", "reasoning", "reasoning_details", "thinking", "thought"].iter().any(|key| delta.get(*key).ok().is_some_and(nonempty))
 }
 
 fn content_part(part:&Json)->Result<Option<&str>> {
@@ -1558,9 +1584,13 @@ pub fn operation(v: &Json) -> Result<Json> {
         if action=="stream_resume"{sessions.next=reservation_token.checked_add(1).ok_or("MCP reservation ticket exhausted")?;let lease=sessions.lease.as_mut().unwrap();lease.token=reservation_token;lease.reserved=Some(field(v,"owner")?.into());}return Ok(e);
     }
     if action == "stream_open" {
-        if sessions.entries.len() >= 4 { return Err("Too many active reply streams".into()); }
-        let id = sessions.next; sessions.next = id.checked_add(1).ok_or("Stream identifier exhausted")?;
         let protocol=v.get("protocol").and_then(Json::text).unwrap_or("local");
+        let is_mcp = protocol == "mcp" || protocol == "mcp_server";
+        let mcp_active = sessions.entries.values().filter(|t| t.mcp).count();
+        if (is_mcp && mcp_active >= 4) || sessions.entries.len() >= 16 {
+            return Err("Too many active reply streams".into());
+        }
+        let id = sessions.next; sessions.next = id.checked_add(1).ok_or("Stream identifier exhausted")?;
         if let Some(row)=super::ondevice::for_protocol(protocol){if !super::ondevice_capability::runnable(row.record){return Err(super::ondevice_capability::refusal(row.record).into());}}
         if !["local","chat","mcp","mcp_server","messages","content"].contains(&protocol) && !super::ondevice::is_ondevice(protocol) {return Err("Unsupported incremental API format".into());}
         let control=if protocol=="mcp"||protocol=="mcp_server" {match v.get("mcp_control") {Ok(context)=>{

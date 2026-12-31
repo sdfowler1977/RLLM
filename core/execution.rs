@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use std::{
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -10,6 +10,8 @@ use std::{
 };
 #[cfg(unix)]
 use std::os::unix::{io::AsRawFd, process::CommandExt};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 static CANCEL: AtomicBool = AtomicBool::new(false);
 /// UI/host stop mirrored from desktop `CANCEL` (window, MCP, task_host) so
 /// `runtime_loop` can observe Cancel on every build that links this module,
@@ -137,12 +139,14 @@ pub fn run(v: &Json) -> Result<Json> {
         return Err("Shell program exceeds 128 KiB".into());
     }
     let check = v.get("check")? == &Bool(true);
-    let mut command = Command::new("/system/bin/sh");
+    let shell_bin = if cfg!(target_os = "android") { "/system/bin/sh" } else { "/bin/sh" };
+    let shell_path = if cfg!(target_os = "android") { "/system/bin" } else { "/usr/local/bin:/usr/bin:/bin" };
+    let mut command = Command::new(shell_bin);
     command
         .arg(if check { "-n" } else { "-s" })
         .process_group(0)
         .env_clear()
-        .env("PATH", "/system/bin")
+        .env("PATH", shell_path)
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -215,25 +219,18 @@ pub(super) struct BoundedOutput {
 /// Run one child in its own process group and stop it when the time limit or cancellation hits.
 /// The caller keeps any bytes it needs; this function does not remove files.
 #[cfg(unix)]
-pub(super) fn bounded_process(
+fn spawn_unix_bounded(
     program: &str,
-    args: &[String],
-    cwd: &Path,
+    mut command: Command,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
+    capture_limit: usize,
 ) -> Result<BoundedOutput> {
-    if timeout.is_zero() || timeout > Duration::from_secs(900) {
-        return Err("Child process limit must be from 1 millisecond through 900 seconds".into());
-    }
-    let mut command = Command::new(program);
     command
-        .args(args)
         .process_group(0)
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::application::shell_env::strip_child(&mut command);
     let mut child = command
         .spawn()
         .map_err(|e| format!("Cannot start {program}: {e}"))?;
@@ -249,8 +246,8 @@ pub(super) fn bounded_process(
             return Err("Unable to configure bounded output".into());
         }
     }
-    let mut out = Capture::new(CHILD_CAPTURE);
-    let mut err = Capture::new(CHILD_CAPTURE);
+    let mut out = Capture::new(capture_limit);
+    let mut err = Capture::new(capture_limit);
     let start = Instant::now();
     let mut last_output = Instant::now();
     let status = loop {
@@ -284,6 +281,23 @@ pub(super) fn bounded_process(
         stderr: String::from_utf8_lossy(&err.bytes).into_owned(),
         truncated: out.truncated || err.truncated,
     })
+}
+
+#[cfg(unix)]
+pub(super) fn bounded_process(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<BoundedOutput> {
+    if timeout.is_zero() || timeout > Duration::from_secs(900) {
+        return Err("Child process limit must be from 1 millisecond through 900 seconds".into());
+    }
+    let mut command = Command::new(program);
+    command.args(args).current_dir(cwd);
+    crate::application::shell_env::strip_child(&mut command);
+    spawn_unix_bounded(program, command, timeout, cancelled, CHILD_CAPTURE)
 }
 
 #[cfg(windows)]
@@ -329,6 +343,12 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
         priority_class: u32,
         scheduling_class: u32,
     }
+    #[repr(C)]
+    struct ExtendedLimit {
+        basic: BasicLimit,
+        io: [u64; 6],
+        memory: [usize; 4],
+    }
     unsafe extern "system" {
         fn CreateJobObjectW(attrs: *const u8, name: *const u16) -> isize;
         fn SetInformationJobObject(job: isize, class: i32, info: *const u8, len: u32) -> i32;
@@ -340,21 +360,13 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
     if job == 0 {
         return Err(format!("Cannot start {program}: process job unavailable"));
     }
-    let info = BasicLimit {
-        per_process: 0,
-        per_job: 0,
-        limit_flags: 0x2000,
-        min_ws: 0,
-        max_ws: 0,
-        active_process: 0,
-        affinity: 0,
-        priority_class: 0,
-        scheduling_class: 0,
-    };
-    if unsafe { SetInformationJobObject(job, 2, &info as *const BasicLimit as *const u8, std::mem::size_of::<BasicLimit>() as u32) } == 0 {
+    let mut info: ExtendedLimit = unsafe { std::mem::zeroed() };
+    info.basic.limit_flags = 0x2000;
+    if unsafe { SetInformationJobObject(job, 9, &info as *const ExtendedLimit as *const u8, std::mem::size_of::<ExtendedLimit>() as u32) } == 0 {
         unsafe { CloseHandle(job); }
         return Err(format!("Cannot start {program}: process job unavailable"));
     }
+    command.creation_flags(0x0800_0000);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -480,6 +492,428 @@ pub(super) fn bounded_process(
     command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     crate::application::shell_env::strip_child(&mut command);
     spawn_bounded(program, command, timeout, cancelled, CHILD_CAPTURE)
+}
+
+#[cfg(not(target_os = "android"))]
+enum DesktopScriptKind {
+    PowerShell,
+    Batch,
+    Python,
+    Node,
+    Shell(String),
+    Shebang(String, Option<String>),
+}
+
+#[cfg(not(target_os = "android"))]
+fn clean_desktop_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str() {
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(target_os = "android"))]
+fn detect_desktop_script_kind(script: &Path, source: &str) -> DesktopScriptKind {
+    let ext = script
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "ps1" => return DesktopScriptKind::PowerShell,
+        "bat" | "cmd" => return DesktopScriptKind::Batch,
+        "py" | "pyw" => return DesktopScriptKind::Python,
+        "js" | "mjs" | "cjs" => return DesktopScriptKind::Node,
+        "bash" => return DesktopScriptKind::Shell("bash".into()),
+        "zsh" => return DesktopScriptKind::Shell("zsh".into()),
+        "ksh" => return DesktopScriptKind::Shell("ksh".into()),
+        "dash" => return DesktopScriptKind::Shell("dash".into()),
+        "sh" => return DesktopScriptKind::Shell(if cfg!(windows) { "sh".into() } else { "/bin/sh".into() }),
+        _ => {}
+    }
+    if let Some(first) = source.lines().next().and_then(|line| line.strip_prefix("#!")) {
+        let mut parts = first.trim().split_whitespace();
+        if let Some(first_token) = parts.next() {
+            let base = Path::new(first_token)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(first_token)
+                .to_ascii_lowercase();
+            let (interp, extra) = if base == "env" {
+                let mut next = parts.next();
+                while let Some(tok) = next {
+                    if tok.starts_with('-') {
+                        next = parts.next();
+                    } else {
+                        break;
+                    }
+                }
+                match next {
+                    Some(prog) => (prog.to_string(), parts.next().map(str::to_string)),
+                    None => (first_token.to_string(), None),
+                }
+            } else {
+                (first_token.to_string(), parts.next().map(str::to_string))
+            };
+            let name = Path::new(&interp)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&interp)
+                .to_ascii_lowercase();
+            if name.starts_with("python") {
+                return DesktopScriptKind::Python;
+            }
+            if name == "node" || name == "nodejs" {
+                return DesktopScriptKind::Node;
+            }
+            if name == "pwsh" || name == "powershell" || name == "powershell.exe" {
+                return DesktopScriptKind::PowerShell;
+            }
+            if matches!(name.as_str(), "sh" | "bash" | "dash" | "zsh" | "ksh") {
+                return DesktopScriptKind::Shell(interp);
+            }
+            return DesktopScriptKind::Shebang(interp, extra);
+        }
+    }
+    if cfg!(windows) {
+        DesktopScriptKind::Batch
+    } else {
+        DesktopScriptKind::Shell("/bin/sh".into())
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn check_batch_syntax(source: &str) -> String {
+    let mut errors = Vec::new();
+    if source.contains('\0') {
+        errors.push("Line 1: script contains NUL byte".to_string());
+    }
+    let mut labels = std::collections::BTreeSet::new();
+    let mut gotos: Vec<(usize, String)> = Vec::new();
+    let mut paren_depth: i32 = 0;
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("::") {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "rem" || lower.starts_with("rem ") || lower.starts_with("rem\t") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(':') {
+            let label = rest.split_whitespace().next().unwrap_or("");
+            if !label.is_empty() {
+                labels.insert(label.to_ascii_lowercase());
+            }
+            continue;
+        }
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'^' && !in_quotes {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = !in_quotes;
+            } else if !in_quotes {
+                if b == b'(' {
+                    paren_depth += 1;
+                } else if b == b')' {
+                    paren_depth -= 1;
+                    if paren_depth < 0 {
+                        errors.push(format!("Line {line_no}: unmatched closing ')'"));
+                        paren_depth = 0;
+                    }
+                }
+            }
+            i += 1;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0].eq_ignore_ascii_case("goto") {
+                let target = pair[1].trim_start_matches(':').trim_end_matches(&[')', '&', '|'][..]);
+                if !target.is_empty()
+                    && !target.eq_ignore_ascii_case("eof")
+                    && !target.contains('%')
+                    && !target.contains('!')
+                {
+                    gotos.push((line_no, target.to_ascii_lowercase()));
+                }
+            }
+        }
+        if let Some(first) = tokens.first() {
+            if first.eq_ignore_ascii_case("for")
+                && !tokens.iter().any(|tok| tok.eq_ignore_ascii_case("do"))
+            {
+                errors.push(format!("Line {line_no}: FOR statement is missing DO"));
+            }
+        }
+    }
+    if paren_depth > 0 {
+        errors.push(format!("Unclosed '(' block ({paren_depth} unclosed)"));
+    }
+    for (line_no, target) in gotos {
+        if !labels.contains(&target) {
+            errors.push(format!("Line {line_no}: goto target ':{target}' is not defined"));
+        }
+    }
+    if errors.is_empty() {
+        "Syntax check: exit 0\n\n".into()
+    } else {
+        format!("Syntax check: exit 1\n\n{}\n", errors.join("\n"))
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn spawn_desktop_script_command(
+    program: &str,
+    command: Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<BoundedOutput> {
+    #[cfg(unix)]
+    {
+        spawn_unix_bounded(program, command, timeout, cancelled, SCRIPT_CAPTURE)
+    }
+    #[cfg(windows)]
+    {
+        spawn_bounded(program, command, timeout, cancelled, SCRIPT_CAPTURE)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_desktop_candidates(
+    candidates: &[(&str, Vec<String>, Vec<(&str, String)>)],
+    cwd: &Path,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<BoundedOutput> {
+    let mut last_error = String::new();
+    for (program, args, extra_env) in candidates {
+        let mut command = Command::new(program);
+        command.args(args).current_dir(cwd);
+        #[cfg(windows)]
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        crate::application::shell_env::strip_child(&mut command);
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
+        match spawn_desktop_script_command(program, command, timeout, cancelled) {
+            Ok(output) => return Ok(output),
+            Err(error) => {
+                let not_found = error.contains("No such file or directory")
+                    || error.contains("The system cannot find the file specified")
+                    || error.contains("program not found")
+                    || error.contains("os error 2");
+                last_error = error;
+                if !not_found {
+                    return Err(last_error);
+                }
+            }
+        }
+    }
+    Err(if last_error.is_empty() {
+        "No matching script interpreter is available on this host".into()
+    } else {
+        last_error
+    })
+}
+
+/// Execute or syntax-check a reviewed workspace script on the desktop host
+/// (Windows and Linux/macOS), inside the workspace root, with bounded output,
+/// idle watchdog, wall timeout, and live cancellation.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn run_desktop_script(
+    root: &Path,
+    script: &Path,
+    source: &str,
+    check: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    if source.len() > 128 * 1024 {
+        return Err("Shell program exceeds 128 KiB".into());
+    }
+    if cancelled() || stop_requested() {
+        return Err("Script execution cancelled".into());
+    }
+    let work_root = clean_desktop_path(root);
+    let script_path = clean_desktop_path(script);
+    let script_str = script_path
+        .to_str()
+        .ok_or("Script path must be representable as UTF-8 text")?
+        .to_string();
+    let timeout = if check {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(1200).min(crate::application::tool_bound::wall())
+    };
+    let kind = detect_desktop_script_kind(&script_path, source);
+    let output = match kind {
+        DesktopScriptKind::Batch => {
+            if check {
+                return Ok(check_batch_syntax(source));
+            }
+            #[cfg(windows)]
+            {
+                let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+                let cmd_exe = Path::new(&system)
+                    .join("System32")
+                    .join("cmd.exe")
+                    .to_string_lossy()
+                    .into_owned();
+                let candidates = vec![(
+                    cmd_exe.as_str(),
+                    vec!["/d".into(), "/c".into(), script_str.clone()],
+                    vec![],
+                )];
+                run_desktop_candidates(&candidates, &work_root, timeout, cancelled)?
+            }
+            #[cfg(not(windows))]
+            {
+                return Err("Windows batch scripts (.bat/.cmd) require Windows to execute".into());
+            }
+        }
+        DesktopScriptKind::PowerShell => {
+            let args: Vec<String> = if check {
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:RLLM_SCRIPT_CHECK_PATH, [ref]$null, [ref]$e); if ($e.Count -gt 0) { $e | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }".into(),
+                ]
+            } else {
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-ExecutionPolicy".into(),
+                    "Bypass".into(),
+                    "-File".into(),
+                    script_str.clone(),
+                ]
+            };
+            let env = if check {
+                vec![("RLLM_SCRIPT_CHECK_PATH", script_str.clone())]
+            } else {
+                vec![]
+            };
+            #[cfg(windows)]
+            let win_ps = {
+                let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+                Path::new(&system)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            #[cfg(windows)]
+            let candidates = vec![
+                ("pwsh.exe", args.clone(), env.clone()),
+                ("powershell.exe", args.clone(), env.clone()),
+                (win_ps.as_str(), args, env),
+            ];
+            #[cfg(not(windows))]
+            let candidates = vec![("pwsh", args, env)];
+            run_desktop_candidates(&candidates, &work_root, timeout, cancelled)?
+        }
+        DesktopScriptKind::Python => {
+            let args: Vec<String> = if check {
+                vec![
+                    "-B".into(),
+                    "-c".into(),
+                    "import ast, os; p = os.environ['RLLM_SCRIPT_CHECK_PATH']; ast.parse(open(p, 'rb').read(), filename=p)".into(),
+                ]
+            } else {
+                vec!["-B".into(), script_str.clone()]
+            };
+            let env = if check {
+                vec![("RLLM_SCRIPT_CHECK_PATH", script_str.clone())]
+            } else {
+                vec![]
+            };
+            #[cfg(windows)]
+            let candidates = vec![
+                ("python.exe", args.clone(), env.clone()),
+                ("python3.exe", args.clone(), env.clone()),
+                ("py.exe", args, env),
+            ];
+            #[cfg(not(windows))]
+            let candidates = vec![
+                ("python3", args.clone(), env.clone()),
+                ("python", args, env),
+            ];
+            run_desktop_candidates(&candidates, &work_root, timeout, cancelled)?
+        }
+        DesktopScriptKind::Node => {
+            let args = if check {
+                vec!["--check".into(), script_str.clone()]
+            } else {
+                vec![script_str.clone()]
+            };
+            let candidates = vec![("node", args, vec![])];
+            run_desktop_candidates(&candidates, &work_root, timeout, cancelled)?
+        }
+        DesktopScriptKind::Shell(shell) => {
+            let args = if check {
+                vec!["-n".into(), script_str.clone()]
+            } else {
+                vec![script_str.clone()]
+            };
+            let candidates = vec![(shell.as_str(), args, vec![])];
+            run_desktop_candidates(&candidates, &work_root, timeout, cancelled)?
+        }
+        DesktopScriptKind::Shebang(interp, extra) => {
+            let base = Path::new(&interp)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&interp)
+                .to_ascii_lowercase();
+            let mut args = Vec::new();
+            if check {
+                match base.as_str() {
+                    "perl" => args.push("-c".into()),
+                    "ruby" => args.push("-c".into()),
+                    "php" => args.push("-l".into()),
+                    _ => return Err(format!("Syntax check is not supported for interpreter {interp}")),
+                }
+            } else if let Some(arg) = extra {
+                args.push(arg);
+            }
+            args.push(script_str.clone());
+            let candidates = vec![(interp.as_str(), args, vec![])];
+            run_desktop_candidates(&candidates, &work_root, timeout, cancelled)?
+        }
+    };
+    let note = if output.truncated {
+        "\nOutput capture stopped at 32 MiB."
+    } else {
+        ""
+    };
+    Ok(format!(
+        "{}: exit {}\n{}\n{}{note}",
+        if check { "Syntax check" } else { "Execution" },
+        output
+            .code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "signal".into()),
+        output.stdout,
+        output.stderr
+    ))
 }
 
 /// Replace this process with the successor image. Returns only when exec fails.

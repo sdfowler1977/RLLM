@@ -257,7 +257,7 @@ pub(super) fn stream_reply(protocol: &str, body: &mut Json) -> Result<Reply> {
  let proposal=if interrupted||wire_protocol=="responses"{None}else{super::provider_calls::proposal(wire_protocol,body)?};
  let proposal=if super::ondevice::is_ondevice(protocol){proposal.map(|value|normalize_ondevice_web_calls(protocol,value)).transpose()?}else{proposal};
  if text.trim().is_empty()&&!interrupted&&proposal.is_none(){return Err(EMPTY_REPLY.into());}
- if proposal.is_some() && match wire_protocol{"chat"=>reason.as_deref()!=Some("tool_calls"),"messages"=>reason.as_deref()!=Some("tool_use"),"content"=>reason.as_deref()!=Some("STOP"),"local"=>body.get("done")!=Ok(&Bool(true)),_=>false}{return Err("Tool proposal has no completed provider turn".into());}
+ if proposal.is_some() && match wire_protocol{"chat"=>!matches!(reason.as_deref(),Some("tool_calls"|"stop"|"function_call")),"messages"=>reason.as_deref()!=Some("tool_use"),"content"=>reason.as_deref()!=Some("STOP"),"local"=>body.get("done")!=Ok(&Bool(true)),_=>false}{return Err("Tool proposal has no completed provider turn".into());}
  Ok(Reply{text,stop_reason:reason,interrupted,proposal})
 }
 

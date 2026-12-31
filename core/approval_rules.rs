@@ -80,7 +80,7 @@ pub(super) fn candidate(st:&Json,lifetime:&str)->Result<Json>{
  if boolean(get(st,"pending"),"format_review"){return Err("A recovered request requires one-time approval; no session or always rule was saved".into());}
  if text(st,"dialog")!="approval"||get(st,"pending")==&Null||boolean(st,"busy"){return Err("No current operation is awaiting approval".into());}
  if root(st).is_empty(){return Err("Open the current workspace before saving an approval rule".into());}
- let p=get(st,"pending");if harness_rules::review_required(st,p){return Err("A higher harness rule requires review once; no session/always grant saved".into());}validate_tool(p)?;if boolean(st,"agent_pending"){harness::allowed_tool(st,p)?;}
+ let p=get(st,"pending");if harness_rules::review_required(st,p){return Err("A higher harness rule requires review once; no session/always grant saved".into());}validate_tool(p)?;if boolean(st,"agent_pending"){allowed_proposal(st,p)?;}
  let tool=text(p,"tool");let args=get(p,"args");let sc=scope(&tool,args,&selected(st,p))?;
  let serial=SERIAL.try_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|"Approval identity counter exhausted; approve once")?;
  let rule=obj(vec![("schema",Num("1".into())),("id",s(&format!("{}-{serial}",now()))),("lifetime",s(lifetime)),("tool",s(&tool)),("label",s(&description(&tool,&sc))),("binding",binding(st)),("scope",sc),("sample",args.clone())]);
@@ -94,7 +94,7 @@ pub(super) fn save_always(st:&mut Json,r:Json){let mut rows=array(st,"approval_r
 pub(super) fn save_session(r:Json)->Result<()>{let mut rows=sessions().lock().map_err(|_|"Session approvals are unavailable")?;if rows.len()>=MAX_RULES||rows.iter().map(|r|r.string().len()).sum::<usize>()+r.string().len()>MAX_BYTES{return Err("Process session approvals are full; remove a rule or approve once".into());}rows.push(r);Ok(())}
 pub(super) fn matches(st:&Json)->bool{
  if harness_rules::review_required(st,get(st,"pending")){return false;}
- let p=get(st,"pending");if root(st).is_empty()||text(st,"dialog")!="approval"||validate_tool(p).is_err()||(boolean(st,"agent_pending")&&harness::allowed_tool(st,p).is_err()){return false;}
+ let p=get(st,"pending");if root(st).is_empty()||text(st,"dialog")!="approval"||validate_tool(p).is_err()||(boolean(st,"agent_pending")&&allowed_proposal(st,p).is_err()){return false;}
  let owner=binding(st);let tool=text(p,"tool");let args=get(p,"args");records(st).iter().any(|r|{
  if !valid(r)||get(r,"binding")!=&owner||text(r,"tool")!=tool{return false;}
  let saved=get(r,"scope");if text(saved,"kind")=="folder"{

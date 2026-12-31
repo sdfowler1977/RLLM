@@ -269,28 +269,76 @@ pub(super) fn declare_phone_chat(body: &mut Json, protocol: &str, tools: &[Strin
     Ok(())
 }
 
+fn shell_tool_parameters() -> Json {
+    use super::workspace_command::{DEFAULT_TIMEOUT, MAX_TIMEOUT};
+    obj(vec![
+        ("type", s("object")),
+        ("properties", obj(vec![
+            ("command", obj(vec![("type", s("string")), ("description", s("Exact command line in the platform shell's syntax."))])),
+            ("working_directory", obj(vec![("type", s("string")), ("description", s("Existing directory inside the workspace root. Accepts a root-relative path or an absolute path. Windows also accepts backslashes. Defaults to the workspace root."))])),
+            ("timeout_seconds", obj(vec![("type", s("integer")), ("minimum", Num("1".into())),
+                ("maximum", Num(MAX_TIMEOUT.to_string())), ("default", Num(DEFAULT_TIMEOUT.to_string()))])),
+        ])),
+        ("required", Arr(vec![s("command")])),
+        ("additionalProperties", Bool(false)),
+    ])
+}
+
+const SHELL_TOOL_DESCRIPTION: &str = "Run a workspace shell command. Returns its status, available exit code, and captured stdout and stderr. Use it (or script_run) to build, test, and run user projects in the workspace. For large output, the result includes previews and a path to the captured transcript, with any capture limits reported. A command that produces no output for two minutes is stopped.";
+
+pub(super) fn declare_shell(body: &mut Json, protocol: &str) -> Result<()> {
+    use super::workspace_command::TOOL;
+    let parameters = shell_tool_parameters();
+    let Obj(fields) = body else { return Err("Invalid request body".into()); };
+    let mut tools = match fields.get("tools") {
+        Some(Arr(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    match protocol {
+        "chat" | "local" => {
+            tools.insert(0, chat_function(TOOL, SHELL_TOOL_DESCRIPTION, parameters));
+            fields.insert("tools".into(), Arr(tools));
+        }
+        _ if crate::ondevice::is_ondevice(protocol) => {
+            tools.insert(0, chat_function(TOOL, SHELL_TOOL_DESCRIPTION, parameters));
+            fields.insert("tools".into(), Arr(tools));
+        }
+        "messages" => {
+            tools.insert(0, obj(vec![
+                ("name", s(TOOL)),
+                ("description", s(SHELL_TOOL_DESCRIPTION)),
+                ("input_schema", parameters),
+            ]));
+            fields.insert("tools".into(), Arr(tools));
+        }
+        "content" => {
+            let func = obj(vec![
+                ("name", s(TOOL)),
+                ("description", s(SHELL_TOOL_DESCRIPTION)),
+                ("parameters", parameters),
+            ]);
+            if let Some(Obj(first)) = tools.first_mut() {
+                if let Some(Arr(decls)) = first.get_mut("functionDeclarations") {
+                    decls.insert(0, func);
+                    fields.insert("tools".into(), Arr(tools));
+                    return Ok(());
+                }
+            }
+            tools.insert(0, obj(vec![("functionDeclarations", Arr(vec![func]))]));
+            fields.insert("tools".into(), Arr(tools));
+        }
+        _ => return Err("Unknown structured proposal format".into()),
+    }
+    Ok(())
+}
+
 pub(super) fn declare_task_chat(body: &mut Json, tools: &[String], shell: bool) -> Result<()> {
     let mut unique = tools.to_vec();
     unique.sort();
     unique.dedup();
     declare(body, "chat", &unique)?;
     if shell {
-        use super::workspace_command::{DEFAULT_TIMEOUT, MAX_TIMEOUT, TOOL};
-        let parameters = obj(vec![
-            ("type", s("object")),
-            ("properties", obj(vec![
-                ("command", obj(vec![("type", s("string")), ("description", s("Exact command line in the platform shell's syntax."))])),
-                ("working_directory", obj(vec![("type", s("string")), ("description", s("Existing directory inside the task root. Accepts a root-relative path or an absolute path. Windows also accepts backslashes. Defaults to the task root."))])),
-                ("timeout_seconds", obj(vec![("type", s("integer")), ("minimum", Num("1".into())),
-                    ("maximum", Num(MAX_TIMEOUT.to_string())), ("default", Num(DEFAULT_TIMEOUT.to_string()))])),
-            ])),
-            ("required", Arr(vec![s("command")])),
-            ("additionalProperties", Bool(false)),
-        ]);
-        let mut tools = value(body, "tools").array().cloned().unwrap_or_default();
-        tools.insert(0, chat_function(TOOL, "Run a workspace shell command. Returns its status, available exit code, and captured stdout and stderr. For large output, the result includes previews and a path to the captured transcript, with any capture limits reported. A command that produces no output for two minutes is stopped.", parameters));
-        let Obj(fields) = body else { return Err("Invalid chat request body".into()); };
-        fields.insert("tools".into(), Arr(tools));
+        declare_shell(body, "chat")?;
     }
     Ok(())
 }
@@ -416,21 +464,56 @@ impl Fragments {
         if calls==&Null{return Ok(false);}
         let mut progressed = false;
         for call in calls.array()? {
-            let Num(index) = call.get("index")? else { return Err("Invalid streamed tool index".into()); };
-            let index = index.parse::<usize>().map_err(|_| "Invalid streamed tool index")?;
+            if let Ok(kind)=call.get("type") {if kind!=&Null&&kind!=&s("function"){return Err("Unsupported streamed tool type".into());}}
+            let incoming_id = match value(call, "id") {
+                Null => None,
+                Num(id) => Some((true, id.clone())),
+                id => {
+                    let clean = id.text()?.trim_matches(|c: char| c.is_whitespace() || c.is_control()).to_string();
+                    if clean.is_empty() { None } else { Some((false, clean)) }
+                }
+            };
+            let raw_index = match value(call, "index") {
+                Null => None,
+                Num(index) => Some(index.parse::<usize>().map_err(|_| "Invalid streamed tool index")?),
+                _ => return Err("Invalid streamed tool index".into()),
+            };
+            let index = if let Some((_, ref id_str)) = incoming_id {
+                if let Some((&existing_idx, _)) = self.0.iter().find(|(_, f)| f.provider_id() == Some(id_str.as_str())) {
+                    existing_idx
+                } else if let Some(idx) = raw_index {
+                    if self.0.get(&idx).and_then(Fragment::provider_id).is_some_and(|existing| existing != id_str.as_str()) {
+                        self.0.keys().next_back().map_or(0, |k| k + 1)
+                    } else {
+                        idx
+                    }
+                } else {
+                    self.0.keys().next_back().map_or(0, |k| k + 1)
+                }
+            } else if let Some(idx) = raw_index {
+                idx
+            } else {
+                self.0.keys().next_back().copied().unwrap_or(0)
+            };
             let fragment = self.0.entry(index).or_default();
             let previous = (fragment.id.len(), fragment.name.len(), fragment.input.len());
-            if let Ok(kind)=call.get("type") {if kind!=&Null&&kind!=&s("function"){return Err("Unsupported streamed tool type".into());}}
-            match value(call, "id") {
-                Null => {},
-                Num(id) => {
-                    progressed |= fragment.numeric_id.as_ref() != Some(id);
-                    fragment.numeric_id = Some(id.clone());
+            if let Some((numeric, id_val)) = incoming_id {
+                if numeric {
+                    progressed |= fragment.numeric_id.as_ref() != Some(&id_val);
+                    fragment.numeric_id = Some(id_val);
+                } else if fragment.id != id_val {
+                    fragment.id.push_str(&id_val);
                 }
-                id => fragment.id.push_str(id.text()?.trim_matches(|c: char| c.is_whitespace() || c.is_control())),
             }
             if let Ok(f)=call.get("function") {
-                if let Ok(name)=f.get("name") {if name!=&Null{fragment.name.push_str(name.text()?);}}
+                if let Ok(name)=f.get("name") {
+                    if name!=&Null {
+                        let name = name.text()?;
+                        if !name.is_empty() && fragment.name != name {
+                            fragment.name.push_str(name);
+                        }
+                    }
+                }
                 if let Ok(input)=f.get("arguments") {if input!=&Null{fragment.input.push_str(input.text()?);}}
             }
             if fragment.name.len()>64 {return Err("Invalid streamed tool name".into());}
@@ -465,9 +548,10 @@ impl Fragment {
     }
 
     fn complete(&self, id: &str)->Result<Json> {
-        canonical(&self.name,&parse(&self.input)?)?;
+        let raw_args = if self.input.trim().is_empty() { "{}" } else { self.input.as_str() };
+        canonical(&self.name,&parse(raw_args)?)?;
         if id.chars().any(char::is_control) {return Err("Invalid streamed tool identity".into());}
-        Ok(obj(vec![("id",s(id)),("type",s("function")),("function",obj(vec![("name",s(&self.name)),("arguments",s(&self.input))]))]))
+        Ok(obj(vec![("id",s(id)),("type",s("function")),("function",obj(vec![("name",s(&self.name)),("arguments",s(raw_args))]))]))
     }
 }
 
