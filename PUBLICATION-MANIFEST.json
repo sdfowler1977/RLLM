@@ -1,62 +1,62 @@
 {
-  "state": "in_progress; signed candidate",
+  "state": "published",
   "version": 1794270237,
-  "distributed_baseline": 2026122001,
+  "distributed_baseline": 2026123102,
   "distributed_baselines": {
-    "com.local.client.lab": 2026122001
+    "com.local.client.lab": 2026123102
   },
   "published_releases": {
-    "source_commit": "976b346d9dd5769b7ce3bf6d154a9439d52e2b55",
+    "source_commit": "73c24005a22b77751633832815397e38defcd663",
     "android_lab": {
-      "tag": "RLLM__Android-Lab__2026-12-20__00-42-30Z",
-      "version_code": 2026122001,
+      "tag": "RLLM__2026-12-31__08-53-53Z",
+      "version_code": 2026123102,
       "package": "com.local.client.lab",
       "assets": {
-        "RLLM-Lab-2026122001.apk": {
-          "sha256": "37323bb7ba5ff6f964587f3790be07f8bee1139984867743edc82d26f29864a0",
-          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__Android-Lab__2026-12-20__00-42-30Z/RLLM-Lab-2026122001.apk"
+        "RLLM-Lab-2026123102.apk": {
+          "sha256": "4cb7144768de721c62d1da8f8ae34cf85873b6f223d0a24955a07d6ffb6ffd49",
+          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__2026-12-31__08-53-53Z/RLLM-Lab-2026123102.apk"
         }
       }
     },
     "windows_desktop": {
-      "tag": "RLLM__Windows-Desktop__2026-12-20__00-42-30Z",
+      "tag": "RLLM__2026-12-31__08-53-53Z",
       "assets": {
         "RLLM-Desktop-arm64.exe": {
           "sha256": "e08d4a23be65ec76e048798d25f2ff2fdca6ec903efca621417537ebddfca7ed",
           "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__Windows-Desktop__2026-12-20__00-42-30Z/RLLM-Desktop-arm64.exe"
         },
         "RLLM-Desktop-x64.exe": {
-          "sha256": "6b02c61a0e19e3dee03e9fbca278470056d2ec85b8527e8a6514a554285b38c3",
-          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__Windows-Desktop__2026-12-20__00-42-30Z/RLLM-Desktop-x64.exe"
+          "sha256": "4f9d4f21abc15c3c121e5c40229a4df702817ca09391160e269873ed23673767",
+          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__2026-12-31__08-53-53Z/RLLM-Desktop-x64.exe"
         },
         "RLLM-Setup-x64.exe": {
-          "sha256": "39a85b9a48976755ca9283a1ee7934a7605dd28c7707fe5106b9e4832c1cb964",
-          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__Windows-Desktop__2026-12-20__00-42-30Z/RLLM-Setup-x64.exe"
+          "sha256": "2f6147cbdc976ce5483cdc3935b38da2560062d6f9a987920aa4fd3cc5651670",
+          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__2026-12-31__08-53-53Z/RLLM-Setup-x64.exe"
         },
         "RLLM-Setup.exe": {
           "sha256": "c12bd78fc4bce6d16d30f09379440e3f218e484c969e19dfd6ea4e4791bed7e2",
           "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__Windows-Desktop__2026-12-20__00-42-30Z/RLLM-Setup.exe"
         },
         "RLLM-Windows-x64.zip": {
-          "sha256": "5daf5709432fc9246c11d8fec7c1148cc22e0d1c991a3fbb166b4e28d5d03803",
-          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__Windows-Desktop__2026-12-20__00-42-30Z/RLLM-Windows-x64.zip"
+          "sha256": "d63b147b46ddf683977bf450cb1e04c259c84b8d235622dda4f6ddcb838ccce0",
+          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__2026-12-31__08-53-53Z/RLLM-Windows-x64.zip"
         },
         "RLLM.cer": {
           "sha256": "66c610a9a602f967713835a529aadfeaa2e2dda6156fd87f209b7663cb2a7b84",
-          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__Windows-Desktop__2026-12-20__00-42-30Z/RLLM.cer"
+          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__2026-12-31__08-53-53Z/RLLM.cer"
         }
       }
     },
     "linux_desktop": {
-      "tag": "RLLM__Linux-Desktop__2026-12-20__00-42-30Z",
+      "tag": "RLLM__2026-12-31__08-53-53Z",
       "assets": {
         "RLLM-Desktop-linux-aarch64": {
           "sha256": "b8778570fa992fe6acb79d9d56d6b2e48718f446665fbad396b725ba7b4988b7",
           "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__Linux-Desktop__2026-12-20__00-42-30Z/RLLM-Desktop-linux-aarch64"
         },
         "RLLM-Desktop-linux-x86_64": {
-          "sha256": "497c53bdaf511ba976872910040687770f193114f9bfdf37ff437e1bc5e0bd09",
-          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__Linux-Desktop__2026-12-20__00-42-30Z/RLLM-Desktop-linux-x86_64"
+          "sha256": "b16d3dc113f05b342828374623c7b6bc30a30623343e2f096dd24a66a1a9f6b1",
+          "url": "https://github.com/sdfowler1977/RLLM/releases/download/RLLM__2026-12-31__08-53-53Z/RLLM-Desktop-linux-x86_64"
         },
         "RLLM-Launcher-linux-aarch64": {
           "sha256": "c69c8a35daed4ada09bfdec1f2eae85b0cc6526ab64f1c0cdbc3f0a33b84c07c",
