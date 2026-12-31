@@ -836,7 +836,7 @@ fn ui(st: &Json) -> Json {
                 number(get(st, "policy"), "workers")
             )),
         ),
-        ("messages", {let mut messages=array(&current,"messages");let partial=text(st,"stream_text");if !partial.is_empty(){messages.push(obj(vec![("role",s("assistant")),("content",s(&partial)),("model",s(&text(st,"request_model"))),("streaming",Bool(true))]));}for message in &mut messages {if get(message,"attachments")!=&Null{let metadata=array(message,"attachments").iter().filter_map(|value|crate::attachments::metadata(value).ok()).collect();put(message,"attachments",Arr(metadata));}let model=text(message,"model");let source=text(message,"web_result_label");let search_status=web_operation::search_status_message(message);let page_status=web_operation::page_status_message(message);let operation_result=operation_result_message(message);let speaker=if !source.is_empty(){"RLLM · Web".to_string()}else if operation_result{"RLLM · Tool status".to_string()}else if text(message,"role")=="user" {"You".to_string()}else{format!("{}{}",if model.is_empty(){"Assistant"}else{&model},if boolean(message,"interrupted"){" · Interrupted"}else if boolean(message,"streaming"){" · Responding"}else{""})};put(message,"speaker",s(&speaker));if search_status{put(message,"content",s("A search source could not return results. Tap for details."));}else if page_status{put(message,"content",s("A page could not be opened. Tap for details."));}else if !source.is_empty(){put(message,"content",s(&format!("{source} received. Tap to view details.")));}else if operation_result{put(message,"content",s("Tool result · Details"));}else if let Some(tool)=operation_request_name(message){put(message,"content",s(&format!("{} · Details",tool.replace('_'," "))));}else if text(message,"role")=="assistant" {if boolean(message,"tool_format_error")||unsupported_tool_markup(&text(message,"content")){put(message,"content",s(&tool_format::display(message)));}else{let content=tool_format::preview(message);put(message,"content",s(&content));}}}Arr(messages)}),
+        ("messages", {let mut messages=array(&current,"messages");let partial=text(st,"stream_text");if !partial.is_empty(){messages.push(obj(vec![("role",s("assistant")),("content",s(&partial)),("model",s(&text(st,"request_model"))),("streaming",Bool(true))]));}for message in &mut messages {if get(message,"attachments")!=&Null{let metadata=array(message,"attachments").iter().filter_map(|value|crate::attachments::metadata(value).ok()).collect();put(message,"attachments",Arr(metadata));}let model=text(message,"model");let source=text(message,"web_result_label");let search_status=web_operation::search_status_message(message);let page_status=web_operation::page_status_message(message);let operation_result=operation_result_message(message);let speaker=if !source.is_empty(){"RLLM · Web".to_string()}else if operation_result{"RLLM · Tool status".to_string()}else if text(message,"role")=="user" {"You".to_string()}else{format!("{}{}",if model.is_empty(){"Assistant"}else{&model},if boolean(message,"interrupted"){" · Interrupted"}else if boolean(message,"streaming"){" · Responding"}else{""})};put(message,"speaker",s(&speaker));if search_status{put(message,"content",s("A search source could not return results. Tap for details."));}else if page_status{put(message,"content",s("A page could not be opened. Tap for details."));}else if !source.is_empty(){put(message,"content",s(&format!("{source} received. Tap to view details.")));}else if operation_result{if text(message,"content").trim().is_empty(){put(message,"content",s("Tool result · Details"));}}else if let Some(tool)=operation_request_name(message){if text(message,"content").trim().is_empty(){put(message,"content",s(&format!("{} · Details",tool.replace('_'," "))));}}else if text(message,"role")=="assistant" {if boolean(message,"tool_format_error")||unsupported_tool_markup(&text(message,"content")){put(message,"content",s(&tool_format::display(message)));}else{let content=tool_format::preview(message);put(message,"content",s(&content));}}}Arr(messages)}),
         ("telemetry", get(st, "telemetry").clone()),
         ("local_rate",throughput::ui(st)),
         ("palette", interaction::palette(st)),
@@ -6174,6 +6174,23 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         let turn_tool_call=first_proposal.is_some();
                         let native_proposal = first_proposal.clone();
                         let reply=if let Some(proposal)=first_proposal {
+                            if text(get(&st,"task_run"),"phase")=="compact" {
+                                append(&mut st, "assistant", &reply)?;
+                                put(&mut st, "stream_text", Null);
+                                if !boolean(&st, "compact_text_retry") {
+                                    put(&mut st, "compact_text_retry", Bool(true));
+                                    put(&mut st, "agent_running", Bool(true));
+                                    let owner = st.clone();
+                                    effect = operation_failure_followup(&mut st, &owner, "compact", "Compaction needs a text summary, not a tool proposal. Return only the conversation summary as ordinary text. Do not call a tool.", "rejected_before_start")?;
+                                    return Ok(());
+                                }
+                                let summary = reply.trim();
+                                if summary.is_empty() {
+                                    return Err("Compaction returned a tool proposal instead of a text summary; no tool was executed".into());
+                                }
+                                effect = harness::model_reply(&mut st, summary)?.unwrap_or(Null);
+                                return Ok(());
+                            }
                             if !tool_format::proposal_phase(&st){return Err("A structured tool proposal cannot replace this task phase's required text result; no tool was executed".into());}
                             if !phone_call_recovered && !web_recovered && !reply.trim().is_empty() {
                                 append(&mut st, "assistant", &reply)?;
@@ -6236,7 +6253,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 "rejected_before_start")?;
                             return Ok(());
                         }
-                        if !valid_tool_reply && (tool_format::proposal_phase(&st) || boolean(&st, "agent_running") || boolean(&st, "web_answer_only") || !array(&st, "delegation_stack").is_empty()) && (tool_format::incomplete_tool_attempt(&reply) || tool_format::user_punt_reply(&reply)) {
+                        if !valid_tool_reply && (tool_format::incomplete_tool_attempt(&reply) || ((tool_format::proposal_phase(&st) || boolean(&st, "agent_running") || boolean(&st, "web_answer_only") || !array(&st, "delegation_stack").is_empty()) && tool_format::user_punt_reply(&reply))) {
                             append(&mut st, "assistant", &reply)?;
                             harness::finish_attempt(&mut st, inputs, "error");
                             let owner = st.clone();
@@ -8333,7 +8350,7 @@ fn validate_tool(v: &Json) -> Result<()> {
     if name=="capture" {capture_file::validate(get(v,"args"))?;}
     if name=="compare" {
         let other=get(v,"args").get("other")?.text()?;
-        if other.starts_with('/')||other.split('/').any(|v|v=="..")||other.contains('\\')||other.contains('\0')||other.len()>1024{return Err("Invalid comparison path".into());}
+        let other_norm=if cfg!(windows){other.replace('\\',"/")}else{other.to_string()};if other.contains('\0')||other_norm.split('/').any(|v|v=="..")||(other_norm.starts_with('/')&&!(cfg!(windows)&&crate::host_fs::windows_folder_path(other)))||(other.contains('\\')&&!cfg!(windows)){return Err("Invalid comparison path".into());}
     }
     let p = get(v, "args").get("path")?.text()?;
     let phone = name.starts_with("phone_");
@@ -8346,12 +8363,17 @@ fn validate_tool(v: &Json) -> Result<()> {
             }
             phone_tool_path(&name, destination)?;
         }
-    } else if p.starts_with('/')
-        || p.split('/').any(|part| part == "..")
-        || p.contains('\\')
-        || p.contains('\0')
-    {
-        return Err("Invalid relative tool path".into());
+    } else {
+        let normalized = if cfg!(windows) { p.replace('\\', "/") } else { p.to_string() };
+        let windows_absolute = cfg!(windows) && crate::host_fs::windows_folder_path(p);
+        if p.contains('\0')
+            || p.chars().any(char::is_control)
+            || normalized.split('/').any(|part| part == "..")
+            || (normalized.starts_with('/') && !windows_absolute)
+            || (p.contains('\\') && !cfg!(windows))
+        {
+            return Err("Invalid relative tool path".into());
+        }
     }
     let args = get(v, "args");
     if name == "write" && args.get("edits").is_ok() {
@@ -8415,10 +8437,32 @@ fn edited_content(args: &Json) -> Result<String> {
 }
 
 fn path(root: &Path, name: &str) -> Result<PathBuf> {
-    if name.len() > 1024 || name.contains('\0') || name.contains('\\') {
+    if name.contains('\0') {
         return Err("Invalid workspace path".into());
     }
-    let rel = Path::new(name);
+    let normalized = if cfg!(windows) { name.replace('\\', "/") } else { name.to_string() };
+    let windows_absolute = cfg!(windows) && crate::host_fs::windows_folder_path(name);
+    let relative = if Path::new(&normalized).is_absolute() || windows_absolute {
+        let abs_text = if windows_absolute { name.replace('\\', "/") } else { normalized.clone() };
+        let root_text = root.to_string_lossy().replace('\\', "/");
+        let root_cmp = root_text.trim_start_matches("//?/").trim_end_matches('/').to_string();
+        let abs_cmp = abs_text.trim_start_matches("//?/").to_string();
+        let (root_cmp, abs_cmp_key) = if cfg!(windows) {
+            (root_cmp.to_ascii_lowercase(), abs_cmp.to_ascii_lowercase())
+        } else {
+            (root_cmp, abs_cmp.clone())
+        };
+        if abs_cmp_key == root_cmp {
+            ".".to_string()
+        } else if abs_cmp_key.starts_with(&(root_cmp.clone() + "/")) {
+            abs_cmp[root_cmp.len() + 1..].to_string()
+        } else {
+            return Err("Path must stay inside the workspace".into());
+        }
+    } else {
+        normalized
+    };
+    let rel = Path::new(&relative);
     if rel.is_absolute()
         || rel.components().any(|c| {
             !matches!(

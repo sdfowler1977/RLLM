@@ -816,10 +816,13 @@ fn write_all_until(stream: &mut dyn Write, mut bytes: &[u8], deadline: std::time
         if std::time::Instant::now() >= deadline {
             return Err(UPLOAD_STALL.into());
         }
+        let started = std::time::Instant::now();
         match stream.write(bytes) {
             Ok(0) => return Err("peer closed early".into()),
             Ok(count) => bytes = &bytes[count..],
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
+                pause_if_poll_returned_early(started, deadline);
+            }
             Err(_) if std::time::Instant::now() >= deadline || CANCEL.load(std::sync::atomic::Ordering::Relaxed) => {
                 if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(CANCELLED.into());
@@ -1371,6 +1374,18 @@ fn operation_stopped(started: std::time::Instant) -> Option<&'static str> {
 }
 
 /// Wait for the next read. The caller owns the current deadline.
+fn pause_if_poll_returned_early(started: std::time::Instant, deadline: std::time::Instant) {
+    // A socket timeout that returns at once must not become a busy poll.
+    if started.elapsed() >= std::time::Duration::from_millis(20) {
+        return;
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let pause = remaining.min(std::time::Duration::from_millis(20));
+    if !pause.is_zero() {
+        std::thread::sleep(pause);
+    }
+}
+
 fn wait_until(stream: &mut dyn Read, chunk: &mut [u8], deadline: std::time::Instant) -> Result<usize> {
     loop {
         if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1379,9 +1394,12 @@ fn wait_until(stream: &mut dyn Read, chunk: &mut [u8], deadline: std::time::Inst
         if std::time::Instant::now() >= deadline {
             return Err(RESPONSE_SILENCE.into());
         }
+        let started = std::time::Instant::now();
         match stream.read(chunk) {
             Ok(read) => return Ok(read),
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
+                pause_if_poll_returned_early(started, deadline);
+            }
             Err(error) => return Err(format!("peer closed before finishing: {error}")),
         }
     }
@@ -3596,12 +3614,32 @@ fn callback_inputs(effect: &Json, state: &Json) -> Json {
 
 /// Desktop events already have typed inputs and use the same application entry
 /// point as transport callers, without encoding history on every progress tick.
+fn conversation_workspace_root(state: &Json, root: &str) -> String {
+    let host = root.replace('/', "\\");
+    let system = host.to_ascii_lowercase();
+    let system_dir = system.ends_with("\\windows\\system32") || system.ends_with("\\windows\\syswow64") || system.contains("\\windows\\system32\\");
+    if !system_dir {
+        return root.to_string();
+    }
+    for key in ["approval_root", "phone_uri"] {
+        let candidate = text(state, key);
+        if candidate.is_empty() { continue; }
+        let lower = candidate.to_ascii_lowercase();
+        if lower.ends_with("\\windows\\system32") || lower.ends_with("\\windows\\syswow64") { continue; }
+        if std::path::Path::new(&candidate).is_dir() {
+            return candidate;
+        }
+    }
+    root.to_string()
+}
+
 fn core_event(state: &Json, root: &str, action: &str, inputs: &Json) -> Result<Json> {
+    let root = conversation_workspace_root(state, root);
     application::event(&obj(vec![
         ("state", state.clone()),
         ("action", s(action)),
         ("inputs", inputs.clone()),
-        ("root", s(root)),
+        ("root", s(&root)),
     ]))
 }
 
@@ -4007,6 +4045,8 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
 }
 
 fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&mut dyn FnMut(&Json))->Result<Json>{
+    let workspace_root = conversation_workspace_root(state, root);
+    let root = workspace_root.as_str();
     let mut action = action.to_string();
     let mut inputs = inputs;
     // stdio and other hosts without a native picker can name the file the
