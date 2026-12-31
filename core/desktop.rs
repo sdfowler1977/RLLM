@@ -23,6 +23,7 @@ const TICKETS: &[&str] = &[
     "child_ticket",
     "session",
     "ticket",
+    "web_ticket",
     "capture_token",
     "stream_ticket",
     "tool_ticket",

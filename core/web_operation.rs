@@ -78,7 +78,7 @@ pub(super) fn bind(st:&mut Json,e:&mut Json,p:&Json)->Result<()>{
  put(e,"web_ticket",s(&ticket));*st=next;Ok(())
 }
 pub(super) fn expected(st:&Json,i:&Json)->bool{
- let e=get(st,"web_expected");page_program::valid_web_binding(e)&&current_owner(st,e)&&boolean(st,"busy")&&!text(e,"ticket").is_empty()&&text(e,"ticket")==text(i,"web_ticket")&&text(e,"chat")==text(st,"active")&&get(e,"identity")!=&Null&&get(e,"identity")==&identity(st)&&(text(e,"tool")!="web_search"||get(e,"search_owner_binding")==&search::binding(st))&&(text(e,"tool")!="web_read"||get(e,"read_owner_binding")==&search::binding(st))&&(get(e,"search_chain")==&Null||get(get(e,"search_chain"),"binding")==&search::binding(st))
+ let e=get(st,"web_expected");page_program::valid_web_binding(e)&&current_owner(st,e)&&boolean(st,"busy")&&!text(e,"ticket").is_empty()&&text(e,"ticket")==if text(i,"web_ticket").is_empty(){text(i,"ticket")}else{text(i,"web_ticket")}&&text(e,"chat")==text(st,"active")&&get(e,"identity")!=&Null&&get(e,"identity")==&identity(st)&&(text(e,"tool")!="web_search"||get(e,"search_owner_binding")==&search::binding(st))&&(text(e,"tool")!="web_read"||get(e,"read_owner_binding")==&search::binding(st))&&(get(e,"search_chain")==&Null||get(get(e,"search_chain"),"binding")==&search::binding(st))
 }
 /// Never overwrites existing messages to make room for a diagnostic.
 pub(super) fn record(st:&mut Json,context:&Json,status:&str,reason:&str)->bool{
