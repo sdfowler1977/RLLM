@@ -1847,6 +1847,24 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     compact_tool_context(&mut messages);
     context_memory::project_offloads(&mut messages);
     context_memory::retrieve_into_prompt(st, &mut messages);
+    if harness::can_request_operations(st)
+        && (get(st, "task_run") == &Null || text(get(st, "task_run"), "phase") == "delegate")
+        && !boolean(st, "consult_plain")
+    {
+        if let Some(system) = messages.iter_mut().find(|message| text(message, "role") == "system") {
+            let mut prompt = text(system, "content");
+            prompt.push_str("\nKeep working until the task is genuinely complete. Never end a turn with only a progress note announcing the next step (for example \"Now let me...\" or \"Next I'll...\") or an empty/unexecuted tool block; issue the next tool call directly and wait for its result.");
+            if permissions::yolo(st) {
+                prompt.push_str("\nYOLO mode is active: never stop to ask a clarifying question you can reasonably decide yourself. Pick a sensible default, state it in one line, and continue executing the task to completion. Stop to ask the user only when you truly cannot proceed without user-only information (such as credentials, passwords, API keys, secrets, 2FA codes, account logins, or an external target/personal choice with no safe default).");
+            }
+            let resume_ctx = text(&chat(st), "resume_task_context");
+            if !resume_ctx.is_empty() && get(st, "task_run") == &Null {
+                prompt.push_str("\n");
+                prompt.push_str(&resume_ctx);
+            }
+            put(system, "content", s(&prompt));
+        }
+    }
     let planner_agent=if get(st,"task_run")==&Null{harness::active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};
     if text(&planner_agent,"tools").split(',').map(str::trim).any(|tool|tool=="delegate") {
         if let Some(system)=messages.iter_mut().find(|message|text(message,"role")=="system") {
@@ -3987,10 +4005,247 @@ pub(super) fn task_final_text(raw: &str) -> String {
     if text.is_empty() && task_marked_complete(raw) { "Task complete.".to_owned() } else { text.to_owned() }
 }
 
-fn narration_nudges(st: &Json) -> usize {
-    array(&chat(st), "messages").iter().filter(|message| {
-        text(message, "role") == "user" && text(message, "content") == TASK_NARRATION_FEEDBACK
-    }).count()
+const YOLO_CLARIFY_FEEDBACK: &str = "YOLO mode is active. Do not stop to ask a clarifying question you can reasonably decide yourself. Pick a sensible default, state it in one line, and immediately call the next tool to continue and finish the task.";
+const NO_PROGRESS_STOP_NOTICE: &str = "Stopped: the model repeated the same non-progress reply with no tool execution.";
+
+fn can_continue_task(st: &Json) -> bool {
+    if !harness::can_request_operations(st) || get(st, "pending") != &Null || boolean(st, "consult_plain") {
+        return false;
+    }
+    let run = get(st, "task_run");
+    run == &Null || text(run, "phase") == "delegate"
+}
+
+fn normalized_reply_signature(reply: &str) -> String {
+    let visible = task_visible_reply(reply);
+    let source = if visible.trim().is_empty() { reply } else { visible };
+    source
+        .split_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Real no-progress detector (never a max-turn cap): returns true only when
+/// the model repeats the same normalized non-progress reply 3 times in a row
+/// with zero tool progress (steps unchanged).
+fn record_no_progress(st: &mut Json, kind: &str, reply: &str) -> bool {
+    let sig = format!("{kind}:{}", normalized_reply_signature(reply));
+    let steps = number(st, "steps");
+    let prev = get(st, "continuation_guard").clone();
+    let same = text(&prev, "signature") == sig && number(&prev, "steps") == steps;
+    let repeats = if same { number(&prev, "repeats") + 1 } else { 1 };
+    put(
+        st,
+        "continuation_guard",
+        obj(vec![
+            ("signature", s(&sig)),
+            ("steps", Num(steps.to_string())),
+            ("repeats", Num(repeats.to_string())),
+        ]),
+    );
+    repeats >= 3
+}
+
+fn clear_continuation_guard(st: &mut Json) {
+    put(st, "continuation_guard", Null);
+}
+
+fn clear_pending_question(st: &mut Json) {
+    let mut current = chat(st);
+    let changed = get(&current, "pending_user_question") != &Null
+        || !text(&current, "resume_task_context").is_empty();
+    if changed {
+        put(&mut current, "pending_user_question", Null);
+        put(&mut current, "resume_task_context", Null);
+        replace_chat(st, current);
+    }
+}
+
+fn original_user_task_text(st: &Json) -> String {
+    let current = chat(st);
+    let existing = text(get(&current, "pending_user_question"), "original_task");
+    if !existing.is_empty() {
+        return existing;
+    }
+    let active_resume = text(&current, "active_original_task");
+    if !active_resume.is_empty() {
+        return active_resume;
+    }
+    for msg in array(&current, "messages").into_iter().rev() {
+        if text(&msg, "role") != "user" {
+            continue;
+        }
+        let content = text(&msg, "content");
+        let trimmed = content.trim();
+        if trimmed.is_empty()
+            || trimmed == TASK_NARRATION_FEEDBACK
+            || trimmed == YOLO_CLARIFY_FEEDBACK
+            || trimmed.starts_with("Tool result data:")
+        {
+            continue;
+        }
+        return trimmed.to_owned();
+    }
+    String::new()
+}
+
+/// True when a reply truly requires information only the user can provide.
+pub(super) fn needs_user_only_input(reply: &str) -> bool {
+    let lower = task_visible_reply(reply).to_lowercase().replace('\u{2019}', "'");
+    let user_only_markers = [
+        "password",
+        "passphrase",
+        "api key",
+        "api_key",
+        "secret key",
+        "access token",
+        "bearer token",
+        "credentials",
+        "2fa",
+        "two-factor",
+        "two factor",
+        "otp",
+        "verification code",
+        "one-time code",
+        "sign in",
+        "log in",
+        "login",
+        "account email",
+        "your email",
+        "your phone number",
+        "credit card",
+        "billing",
+        "payment method",
+        "private key",
+        "ssh key",
+        "license key",
+        "product key",
+        "which account",
+        "your username",
+        "your token",
+        "your secret",
+        "cannot proceed without your",
+        "only you can provide",
+        "which recipient",
+        "who should i send",
+        "confirm before deleting",
+        "confirm before purchasing",
+    ];
+    user_only_markers.iter().any(|m| lower.contains(m))
+}
+
+/// True when the reply ends by asking the user a question instead of delivering
+/// a completed result (excluding polite sign-off offers after a finished answer).
+pub(super) fn asks_clarifying_question(reply: &str) -> bool {
+    if task_marked_complete(reply) {
+        return false;
+    }
+    let visible = task_visible_reply(reply).trim();
+    if visible.is_empty() {
+        return false;
+    }
+    let tail_lines: Vec<&str> = visible
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(4)
+        .collect();
+    let tail = tail_lines.into_iter().rev().collect::<Vec<_>>().join(" ");
+    let lower = tail.to_lowercase().replace('\u{2019}', "'");
+    let courtesy = [
+        "anything else i can help",
+        "anything else you'd like",
+        "anything else you would like",
+        "anything else?",
+        "let me know if you need anything else",
+        "let me know if you'd like any changes",
+        "let me know if you would like any changes",
+        "let me know if you have any questions",
+        "feel free to ask",
+        "is there anything else",
+        "can i help with anything else",
+    ];
+    if courtesy.iter().any(|c| lower.contains(c)) {
+        return false;
+    }
+    if lower.contains('?') {
+        return true;
+    }
+    let clarifier_phrases = [
+        "would you like me to",
+        "do you want me to",
+        "should i ",
+        "which approach",
+        "which option",
+        "which one",
+        "which format",
+        "which version",
+        "which directory",
+        "which file",
+        "do you prefer",
+        "before i proceed",
+        "before proceeding",
+        "could you clarify",
+        "can you clarify",
+        "please clarify",
+        "please confirm",
+        "please provide",
+        "what should i ",
+        "how would you like",
+        "let me know which",
+        "waiting for your",
+    ];
+    clarifier_phrases.iter().any(|p| lower.contains(p))
+}
+
+fn continue_stalled_reply(
+    st: &mut Json,
+    reply: &str,
+    kind: &str,
+    feedback: &str,
+    notice: &str,
+) -> Result<Option<Json>> {
+    put(st, "stream_text", Null);
+    if get(st, "task_run") != &Null {
+        let mut run = get(st, "task_run").clone();
+        let mut trail = array(&run, "tool_trail");
+        let mut message = obj(vec![("role", s("assistant")), ("content", s(reply))]);
+        hosted_decorate(st, &mut message);
+        trail.push(message);
+        put(&mut run, "tool_trail", Arr(trail));
+        put(st, "task_run", run);
+    } else {
+        append(st, "assistant", reply)?;
+    }
+    if record_no_progress(st, kind, reply) {
+        put(st, "agent_running", Bool(false));
+        put(st, "agent_pending", Bool(false));
+        put(st, "busy", Bool(false));
+        put(st, "model_expected", Null);
+        put(st, "hosted_request", Null);
+        put(st, DESKTOP_TASK_UNFINISHED, s(NO_PROGRESS_STOP_NOTICE));
+        put(st, "notice", s(NO_PROGRESS_STOP_NOTICE));
+        return Ok(None);
+    }
+    let index = if get(st, "task_run") != &Null && get(get(st, "task_run"), "connection") != &Null {
+        number(get(st, "task_run"), "connection")
+    } else {
+        number(st, "request_index")
+    };
+    put(st, "agent_running", Bool(true));
+    if get(st, "task_run") != &Null {
+        if let Some(effect) = harness::task_tool_result_at(st, feedback, Some(index))? {
+            put(st, "notice", s(notice));
+            return Ok(Some(effect));
+        }
+        return Ok(None);
+    }
+    append(st, "user", feedback)?;
+    let effect = request_operation_feedback(st, index)?;
+    put(st, "notice", s(notice));
+    Ok(Some(effect))
 }
 
 fn text_prefix(text: &str, max: usize) -> &str {
@@ -4070,10 +4325,20 @@ pub(super) fn task_narration(reply: &str) -> bool {
         })
         .unwrap_or(prose).trim();
     let sentence = sentence.trim_start_matches(['*', '-', '>']).trim_start();
-    let sentence = ["now, ", "now ", "next, ", "next ", "then ", "first, ", "first ", "so "]
+    let sentence = ["now, ", "now ", "next, ", "next ", "then ", "first, ", "first ", "so ", "next step: ", "next step - ", "next step "]
         .iter().find_map(|prefix| sentence.strip_prefix(prefix)).unwrap_or(sentence);
-    let Some(action) = ["let me ", "let's ", "i'll ", "i will ", "i'm going to ", "i am going to ", "i need to ",
-        "i'm ", "i am "].iter().find_map(|prefix| sentence.strip_prefix(prefix)) else { return false; };
+    let Some(action) = [
+        "let me ", "let's ", "i'll ", "i will ", "i'm going to ", "i am going to ", "i need to ",
+        "i'm ", "i am ", "going to ", "moving on to ", "proceeding to ", "continuing to ",
+        "switching to ", "starting to ", "time to ", "we will ", "we'll ",
+    ].iter().find_map(|prefix| sentence.strip_prefix(prefix)) else {
+        let first_word = sentence.split_whitespace().next().unwrap_or("")
+            .trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+        if !line.ends_with('?') && narration_verb(first_word) && first_word.ends_with("ing") {
+            return true;
+        }
+        return false;
+    };
     if line.ends_with('?')
         || [" if you ", " if needed", " on request", " anything else", " any other questions"]
             .iter().any(|phrase| action.contains(phrase))
@@ -4094,6 +4359,7 @@ pub(super) fn task_narration(reply: &str) -> bool {
 }
 
 fn stage_model_proposal(st: &mut Json, mut proposed: Json, raw: &str) -> Result<Json> {
+    clear_continuation_guard(st);
     if text(&proposed, "tool") == "delegate" { delegation::unreviewed(&mut proposed); }
     if let Some(reason) = proposed.get("task_text_error").ok().and_then(|value| value.text().ok()) {
         return proposal_failure(st, &proposed, reason, raw);
@@ -5257,10 +5523,25 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 put(&mut next,"dialog",Null);
                 let images=array(&chat(&next),"draft_attachments");
                 let has_images=!images.is_empty();
+                clear_continuation_guard(&mut next);
+                let pending_q = get(&chat(&next), "pending_user_question").clone();
                 append(&mut next, "user", &draft)?;
                 let mut current=chat(&next);let mut messages=array(&current,"messages");
                 if let Some(message)=messages.last_mut(){put(message,"attachments",Arr(images));}
                 put(&mut current,"messages",Arr(messages));put(&mut current,"draft_attachments",Arr(vec![]));
+                if pending_q != Null && !text(&pending_q, "original_task").is_empty() {
+                    let orig = text(&pending_q, "original_task");
+                    let asked = text(&pending_q, "question");
+                    put(&mut current, "pending_user_question", Null);
+                    put(&mut current, "active_original_task", s(&orig));
+                    put(&mut current, "resume_task_context", s(&format!(
+                        "The user just answered your clarifying question ({asked}). Incorporate their answer and automatically resume and complete the original task without asking the user to restate it or type continue. Original task:\n{orig}"
+                    )));
+                } else {
+                    put(&mut current, "pending_user_question", Null);
+                    put(&mut current, "resume_task_context", Null);
+                    put(&mut current, "active_original_task", s(draft.trim()));
+                }
                 if text(&current,"title").is_empty(){put(&mut current,"title",s("Image conversation"));}
                 replace_chat(&mut next,current);
                 harness_rules::capture_user(&mut next,false)?;
@@ -5358,6 +5639,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             "hosted_details" => {put(&mut st,"dialog",s("hosted_details"));},
             "hosted_continue" => {effect=hosted_continue(&mut st)?;},
             "cancel" => {
+                clear_continuation_guard(&mut st);
+                clear_pending_question(&mut st);
                 release_model_route_seat(&mut st);
                 delegation::interrupt_parallel(&mut st);
                 crate::verifier::abandon(&mut st);
@@ -6332,8 +6615,18 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 append(&mut st, "assistant", &reply)?;
                             }
                             harness::finish_attempt(&mut st, inputs, "error");
-                            let owner = st.clone();
                             put(&mut st, "stream_text", Null);
+                            if record_no_progress(&mut st, "incomplete_tool", &reply) {
+                                put(&mut st, "agent_running", Bool(false));
+                                put(&mut st, "agent_pending", Bool(false));
+                                put(&mut st, "busy", Bool(false));
+                                put(&mut st, "model_expected", Null);
+                                put(&mut st, "hosted_request", Null);
+                                put(&mut st, DESKTOP_TASK_UNFINISHED, s(NO_PROGRESS_STOP_NOTICE));
+                                put(&mut st, "notice", s(NO_PROGRESS_STOP_NOTICE));
+                                return Ok(());
+                            }
+                            let owner = st.clone();
                             let reason = if tool_format::user_punt_reply(&reply) {
                                 "Do not ask the user for an address, URL, instructions, or which tool to install. Call resolve to find the host, port, path, endpoint, or credential_ref, and keep going until the goal is verified."
                             } else {
@@ -6457,27 +6750,34 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             put(&mut st, "notice", s("Continuing the phone task."));
                             return Ok(());
                         }
-                        if desktop_task_feedback(&st) && !child_callback
-                            && prose_reply && !task_marked_complete(&reply) && task_narration(&reply)
-                        {
-                            put(&mut st, "stream_text", Null);
-                            append(&mut st, "assistant", &reply)?;
-                            if narration_nudges(&st) >= NARRATION_NUDGES {
-                                put(&mut st, "agent_running", Bool(false));
-                                put(&mut st, "agent_pending", Bool(false));
-                                put(&mut st, "busy", Bool(false));
-                                put(&mut st, "model_expected", Null);
-                                put(&mut st, "hosted_request", Null);
-                                let notice = format!("Task unfinished after {NARRATION_NUDGES} progress updates with no tool call. A text reply ends the task only when it is the final report. End that report with a line that is exactly TASK_COMPLETE, or call the next tool. The last reply still described more work.");
-                                put(&mut st, DESKTOP_TASK_UNFINISHED, s(&notice));
-                                put(&mut st, "notice", s(&notice));
+                        if can_continue_task(&st) && prose_reply && !task_marked_complete(&reply) {
+                            if task_narration(&reply) {
+                                if let Some(next_effect) = continue_stalled_reply(
+                                    &mut st,
+                                    &reply,
+                                    "narration",
+                                    TASK_NARRATION_FEEDBACK,
+                                    "Continuing the task from the model's progress update",
+                                )? {
+                                    effect = next_effect;
+                                }
                                 return Ok(());
                             }
-                            append(&mut st, "user", TASK_NARRATION_FEEDBACK)?;
-                            let index = number(&st, "request_index");
-                            effect = request_operation_feedback(&mut st, index)?;
-                            put(&mut st, "notice", s("Continuing the task from the model's progress update"));
-                            return Ok(());
+                            if permissions::yolo(&st)
+                                && asks_clarifying_question(&reply)
+                                && !needs_user_only_input(&reply)
+                            {
+                                if let Some(next_effect) = continue_stalled_reply(
+                                    &mut st,
+                                    &reply,
+                                    "yolo_clarify",
+                                    YOLO_CLARIFY_FEEDBACK,
+                                    "YOLO mode: picking a sensible default and continuing the task",
+                                )? {
+                                    effect = next_effect;
+                                }
+                                return Ok(());
+                            }
                         }
                         if get(&st,"task_run")==&Null{inquiry::answer(&mut st,&reply);}
                         if let Some(next)=harness::model_reply(&mut st,&reply)? {
@@ -6524,6 +6824,31 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 let index = number(&st, "request_index");
                                 effect = model_effect_at(&mut st, index)?;
                                 return Ok(());
+                            }
+                            clear_continuation_guard(&mut st);
+                            if prose_reply && asks_clarifying_question(&reply) {
+                                let orig_task = original_user_task_text(&st);
+                                if !orig_task.is_empty() {
+                                    let mut current = chat(&st);
+                                    put(
+                                        &mut current,
+                                        "pending_user_question",
+                                        obj(vec![
+                                            ("original_task", s(&orig_task)),
+                                            ("question", s(task_visible_reply(&reply).trim())),
+                                        ]),
+                                    );
+                                    put(&mut current, "resume_task_context", Null);
+                                    replace_chat(&mut st, current);
+                                    put(&mut st, "notice", s("Waiting for your answer; the task will resume automatically once you reply."));
+                                }
+                            } else {
+                                clear_pending_question(&mut st);
+                                let mut current = chat(&st);
+                                if !text(&current, "active_original_task").is_empty() {
+                                    put(&mut current, "active_original_task", Null);
+                                    replace_chat(&mut st, current);
+                                }
                             }
                             put(&mut st,"agent_running",Bool(false));put(&mut st,"agent_pending",Bool(false));
                             put(&mut st,"busy",Bool(false));put(&mut st,"model_expected",Null);put(&mut st,"aicore_expected_handle",Null);put(&mut st,"aicore_expected_target",Null);
@@ -11363,4 +11688,234 @@ mod harness_fixes_tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    fn openai_reply(text: &str) -> Json {
+        obj(vec![("choices", Arr(vec![obj(vec![("message", obj(vec![("role", s("assistant")), ("content", s(text))]))])]))])
+    }
+
+    #[test]
+    fn finish_task_continues_past_narration_and_empty_fences_without_max_turn_cap() {
+        let dir = temp_ws("finish-task-no-cap");
+        let st_init = desktop_chat_state(&dir, "json", "yolo", "list,read,write");
+        let send = dispatch(st_init, &dir, "send", obj(vec![("draft", s("Create 5 files and verify"))]));
+        let mut st = get(&send, "state").clone();
+        let mut eff = get(&send, "effect").clone();
+        assert_eq!(text(&eff, "purpose"), "model");
+
+        for step in 1..=5 {
+            let stalled = if step % 2 == 1 {
+                format!("Now let me write step-{step}.txt.")
+            } else {
+                "\u{60}\u{60}\u{60}json\n[ , ]\n\u{60}\u{60}\u{60}".to_owned()
+            };
+            let r1 = dispatch(st, &dir, "network_result", obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", get(&eff, "model_ticket").clone()),
+                ("data", s(&http_json_response(&openai_reply(&stalled)))),
+            ]));
+            st = get(&r1, "state").clone();
+            eff = get(&r1, "effect").clone();
+            assert_eq!(text(&eff, "purpose"), "model", "stalled reply at step {step} must auto-continue, not stop");
+            assert!(boolean(&st, "busy"), "run must stay active at step {step}");
+
+            let tool_reply = format!(
+                "{{\"tool\":\"write\",\"args\":{{\"path\":\"step-{step}.txt\",\"content\":\"ok-{step}\"}}}}"
+            );
+            let r2 = dispatch(st, &dir, "network_result", obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", get(&eff, "model_ticket").clone()),
+                ("data", s(&http_json_response(&openai_reply(&tool_reply)))),
+            ]));
+            st = get(&r2, "state").clone();
+            eff = get(&r2, "effect").clone();
+            assert_eq!(text(&eff, "kind"), "tool", "tool call must execute at step {step}");
+            assert_eq!(text(&eff, "tool"), "write");
+
+            let r3 = dispatch(st, &dir, "tool_result", obj(vec![
+                ("purpose", s("local_tool")),
+                ("tool_ticket", get(&eff, "tool_ticket").clone()),
+                ("tool_binding", get(&eff, "tool_binding").clone()),
+                ("output", s("wrote file")),
+            ]));
+            st = get(&r3, "state").clone();
+            eff = get(&r3, "effect").clone();
+            assert_eq!(text(&eff, "purpose"), "model", "tool result must return to model at step {step}");
+        }
+
+        let done = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff, "model_ticket").clone()),
+            ("data", s(&http_json_response(&openai_reply("Created and verified all 5 files.\nTASK_COMPLETE")))),
+        ]));
+        st = get(&done, "state").clone();
+        assert!(!boolean(&st, "busy"), "final completed report must settle cleanly");
+        assert!(!boolean(&st, "agent_running"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_task_delegated_child_and_minimax_provider_continue_to_completion() {
+        let dir = temp_ws("finish-task-delegate-child");
+        let mut st = desktop_chat_state(&dir, "json", "yolo", "delegate,list,read,write");
+        let mut profiles = array(&st, "profiles");
+        let mut minimax = profiles[0].clone();
+        put(&mut minimax, "name", s("MiniMax Child"));
+        put(&mut minimax, "protocol", s("messages"));
+        put(&mut minimax, "model", s("MiniMax-M3.1-Flash"));
+        profiles.push(minimax);
+        put(&mut st, "profiles", Arr(profiles));
+        let mut agents = array(&st, "agents");
+        put(&mut agents[0], "subagents", Arr(vec![Num("1".into())]));
+        agents.push(obj(vec![
+            ("name", s("UI Specialist")),
+            ("model", s("1")),
+            ("models", Arr(vec![s("1")])),
+            ("tools", s("list,read,write")),
+            ("instructions", s("Finish delegated work.")),
+        ]));
+        put(&mut st, "agents", Arr(agents));
+
+        let send = dispatch(st, &dir, "send", obj(vec![("draft", s("Delegate writing child.txt"))]));
+        let mut st = get(&send, "state").clone();
+        let mut eff = get(&send, "effect").clone();
+
+        let del_call = "{\"tool\":\"delegate\",\"args\":{\"agent\":1,\"task\":\"Write child.txt\"}}";
+        let r_del = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff, "model_ticket").clone()),
+            ("data", s(&http_json_response(&openai_reply(del_call)))),
+        ]));
+        st = get(&r_del, "state").clone();
+        eff = get(&r_del, "effect").clone();
+        assert_eq!(text(&eff, "purpose"), "model");
+        assert_eq!(number(&st, "request_index"), 1, "child must run on MiniMax connection 1");
+
+        let anth_narration = obj(vec![
+            ("content", Arr(vec![obj(vec![("type", s("text")), ("text", s("Next I'll write child.txt."))])])),
+            ("stop_reason", s("end_turn")),
+        ]);
+        let r_nudge = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff, "model_ticket").clone()),
+            ("child_ticket", get(&eff, "child_ticket").clone()),
+            ("data", s(&http_json_response(&anth_narration))),
+        ]));
+        st = get(&r_nudge, "state").clone();
+        eff = get(&r_nudge, "effect").clone();
+        assert_eq!(text(&eff, "purpose"), "model", "delegated child narration must auto-continue");
+        assert_eq!(number(&st, "request_index"), 1, "delegated child must stay on connection 1 after nudge");
+        assert_ne!(get(&st, "task_run"), &Null, "delegated child task_run must still be active");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_task_no_progress_detector_stops_repeated_identical_stall() {
+        let dir = temp_ws("finish-task-no-progress");
+        let st_init = desktop_chat_state(&dir, "json", "yolo", "list,read,write");
+        let send = dispatch(st_init, &dir, "send", obj(vec![("draft", s("Compile the mod"))]));
+        let mut st = get(&send, "state").clone();
+        let mut eff = get(&send, "effect").clone();
+
+        for attempt in 1..=3 {
+            let r = dispatch(st, &dir, "network_result", obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", get(&eff, "model_ticket").clone()),
+                ("data", s(&http_json_response(&openai_reply("Now let me compile the mod.")))),
+            ]));
+            st = get(&r, "state").clone();
+            eff = get(&r, "effect").clone();
+            if attempt < 3 {
+                assert_eq!(text(&eff, "purpose"), "model", "attempt {attempt} should continue");
+            } else {
+                assert_eq!(eff, Null, "3rd identical non-progress reply must stop cleanly");
+                assert!(!boolean(&st, "busy"));
+                assert!(!boolean(&st, "agent_running"));
+                assert!(text(&st, "notice").contains("repeated the same non-progress reply"));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_task_yolo_a_self_decidable_question_continues_with_default() {
+        let dir = temp_ws("finish-task-yolo-a");
+        let st_init = desktop_chat_state(&dir, "json", "yolo", "list,read,write");
+        let send = dispatch(st_init, &dir, "send", obj(vec![("draft", s("Create a config file for the mod"))]));
+        let mut st = get(&send, "state").clone();
+        let mut eff = get(&send, "effect").clone();
+
+        let r_q = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff, "model_ticket").clone()),
+            ("data", s(&http_json_response(&openai_reply("Should I use JSON or YAML format for the config file?")))),
+        ]));
+        st = get(&r_q, "state").clone();
+        eff = get(&r_q, "effect").clone();
+        assert_eq!(text(&eff, "purpose"), "model", "YOLO must NOT stop on a self-decidable question");
+        assert!(boolean(&st, "busy"));
+        assert_eq!(get(&chat(&st), "pending_user_question"), &Null);
+
+        let r_w = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff, "model_ticket").clone()),
+            ("data", s(&http_json_response(&openai_reply("{\"tool\":\"write\",\"args\":{\"path\":\"config.json\",\"content\":\"{}\"}}")))),
+        ]));
+        st = get(&r_w, "state").clone();
+        eff = get(&r_w, "effect").clone();
+        assert_eq!(text(&eff, "kind"), "tool");
+        assert_eq!(text(&eff, "tool"), "write");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_task_yolo_b_and_c_user_only_question_pauses_and_auto_resumes_after_answer() {
+        let dir = temp_ws("finish-task-yolo-bc");
+        let st_init = desktop_chat_state(&dir, "json", "yolo", "list,read,write");
+        let send = dispatch(st_init, &dir, "send", obj(vec![("draft", s("Save my deploy config with my API key and verify"))]));
+        let mut st = get(&send, "state").clone();
+        let eff = get(&send, "effect").clone();
+
+        let r_pause = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff, "model_ticket").clone()),
+            ("data", s(&http_json_response(&openai_reply("I cannot save the deploy config without your API key. What is your API key?")))),
+        ]));
+        st = get(&r_pause, "state").clone();
+        assert!(!boolean(&st, "busy"), "genuine user-only question must end the run cleanly");
+        assert!(!boolean(&st, "agent_running"));
+        let pending = get(&chat(&st), "pending_user_question").clone();
+        assert_ne!(pending, Null, "pending_user_question must be recorded");
+        assert_eq!(text(&pending, "original_task"), "Save my deploy config with my API key and verify");
+
+        let r_ans = dispatch(st, &dir, "send", obj(vec![("draft", s("sk-test-99999"))]));
+        st = get(&r_ans, "state").clone();
+        let eff2 = get(&r_ans, "effect").clone();
+        assert_eq!(text(&eff2, "purpose"), "model");
+        assert_eq!(get(&chat(&st), "pending_user_question"), &Null);
+        let resume_ctx = text(&chat(&st), "resume_task_context");
+        assert!(resume_ctx.contains("Save my deploy config with my API key and verify"), "resume_task_context must carry original task");
+        assert!(effect_json_body(&eff2).string().contains("Save my deploy config with my API key and verify"), "model request body must automatically include original task resume context");
+
+        let r_done = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff2, "model_ticket").clone()),
+            ("data", s(&http_json_response(&openai_reply("Saved and verified deploy config.\nTASK_COMPLETE")))),
+        ]));
+        st = get(&r_done, "state").clone();
+        assert!(!boolean(&st, "busy"));
+        assert!(text(&chat(&st), "resume_task_context").is_empty(), "resume_task_context must clear on task completion");
+
+        let mut st_cancel = st.clone();
+        let mut c = chat(&st_cancel);
+        put(&mut c, "pending_user_question", obj(vec![("original_task", s("X")), ("question", s("Y?"))]));
+        replace_chat(&mut st_cancel, c);
+        let cancelled = dispatch(st_cancel, &dir, "cancel", obj(vec![]));
+        let st_after_cancel = get(&cancelled, "state").clone();
+        assert_eq!(get(&chat(&st_after_cancel), "pending_user_question"), &Null);
+        assert_eq!(get(&st_after_cancel, "continuation_guard"), &Null);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
