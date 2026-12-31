@@ -3173,7 +3173,7 @@ pub(super) fn task_tool_result(st:&mut Json,output:&str)->Result<Option<Json>>{t
 pub(super) fn task_tool_result_at(st:&mut Json,output:&str,index:Option<usize>)->Result<Option<Json>>{
  if get(st,"task_run")==&Null||!boolean(st,"agent_running"){return Ok(None);}
  if output.len()>131072{return Err("Task tool output exceeds 128 KiB; narrow the request".into());}
- let index=match index{Some(index)=>index,None=>route(st,"subagent")?};
+ let index=match index{Some(index)=>index,None=>if get(get(st,"task_run"),"connection")!=&Null{number(get(st,"task_run"),"connection")}else{route(st,"subagent")?}};
  let mut run=get(st,"task_run").clone();let mut trail=array(&run,"tool_trail");
  let structured=if text(array(st,"profiles").get(index).unwrap_or(&Null),"protocol")=="aicore"{
   super::super::aicore_wire::unanswered(&trail).and_then(|call|super::super::aicore_wire::call_identity(&trail[call]).map(|(id,name)|obj(vec![("id",s(&id)),("name",s(&name)),("response",obj(vec![("output",s(output))]))])))

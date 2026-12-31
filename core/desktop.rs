@@ -7911,11 +7911,13 @@ fn next_line_bounded(reader: &mut impl std::io::BufRead, limit: usize) -> Result
 
 fn parse_stdio_request(line: &str) -> Result<Json> {
     // The reader has already admitted this line against the host memory budget.
-    let mut parser = Parser { b: line.as_bytes(), i: 0 };
-    let request = parser.value(0)?;
+    let cleaned = line.trim_start_matches('﻿').trim();
+    let preview: String = cleaned.chars().take(120).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let mut parser = Parser { b: cleaned.as_bytes(), i: 0 };
+    let request = parser.value(0).map_err(|error| format!("Invalid stdio JSON request ({error}): {preview}"))?;
     parser.ws();
-    if parser.i != line.len() {
-        return Err("Trailing JSON data".into());
+    if parser.i != cleaned.len() {
+        return Err(format!("Invalid stdio JSON request (Trailing JSON data): {preview}"));
     }
     Ok(request)
 }
@@ -8012,7 +8014,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>continue,
             _=>break
         };
-        if line.trim().is_empty() {
+        if line.trim_start_matches('﻿').trim().is_empty() {
             continue;
         }
         let outcome = (|| -> Result<Json> {

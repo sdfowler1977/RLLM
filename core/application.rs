@@ -9144,9 +9144,10 @@ fn proposal(st: &mut Json, root: &str) -> Result<()> {
     Ok(())
 }
 fn unsupported_tool_markup(reply:&str)->bool {
-    let reply = reply.trim_start();
-    reply.starts_with("<tool_call>") || reply.starts_with("<tool_calls>")
-        || reply.starts_with("<minimax:tool_call>") || reply.starts_with("]<]minimax[>[")
+    let trimmed = reply.trim_start();
+    let tagged = trimmed.starts_with("<tool_call>") || trimmed.starts_with("<tool_calls>")
+        || trimmed.starts_with("<minimax:tool_call>") || trimmed.starts_with("]<]minimax[>[");
+    tagged && task_text_calls(reply).is_none()
 }
 fn civil_date(days:i64)->(i64,i64,i64){
     let z = days + 719468;
