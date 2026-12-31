@@ -1370,7 +1370,7 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   ("packets","packets(path,output) reads a saved classic or section-block packet capture from a workspace file and writes one line per packet to a new root file named output. Each line names the addresses, ports, and payload bytes that are present, including an HTTP request line, a handshake server name, or a DNS question. Bytes that do not show one of those are unclassified."),
   ("inspect","inspect(path) observes a selected file or folder."),
   ("compare","compare(path,other) compares two files or two folders."),
-  ("list","list(path)."),
+  ("list","list(path, offset, limit, filter). Lists one directory. A directory with more entries than one page is not an error: the result is a JSON page with total, offset, returned, truncated, next_offset and entries. Directories are listed first and end with /. offset is the zero-based index of the first entry to return (default 0). limit is the maximum number of entries in this page; omit it to return the rest of the matching entries, and a page that would exceed the tool-result view stops earlier and sets truncated with next_offset. filter keeps entries whose name contains that text, ignoring case. Pass next_offset as the next offset until truncated is false. Every matching entry is reachable by paging."),
   ("read","read(path)."),
   ("search","search(path,query)."),
   ("write","write(path,content)."),

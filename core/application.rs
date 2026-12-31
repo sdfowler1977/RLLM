@@ -8481,6 +8481,112 @@ pub(crate) fn workspace_task_tool(v:&Json,identity:(u64,u64),cancel:std::sync::A
     if gateway_policy_current(&Null)?!=before{return Err("User rules changed during this operation; its result was not adopted".into());}
     Ok(output)
 }
+
+/// One page of a directory listing. A large directory is a successful page,
+/// never an error: `total` counts the entries that match `filter`, and
+/// `next_offset` names the following page until every matching entry has
+/// been returned. Directories sort before files, then by name.
+fn list_directory_page(
+    directory: &Path,
+    requested: &str,
+    args: &Json,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    let offset = list_integer(args, "offset")?.unwrap_or(0);
+    let limit = list_integer(args, "limit")?;
+    if limit == Some(0) {
+        return Err("list limit must be an integer of at least 1".into());
+    }
+    let filter = match args.get("filter") {
+        Err(_) | Ok(Null) => String::new(),
+        Ok(Str(value)) => value.clone(),
+        Ok(_) => return Err("list filter must be text".into()),
+    };
+    let needle = filter.to_lowercase();
+    let mut entries: Vec<(bool, String)> = Vec::new();
+    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
+        if cancelled() {
+            return Err("Listing cancelled".into());
+        }
+        let entry = entry.map_err(|error| error.to_string())?;
+        let is_dir = entry.file_type().map_err(|error| error.to_string())?.is_dir();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
+            continue;
+        }
+        let label = if is_dir { format!("{name}/") } else { name };
+        entries.push((is_dir, label));
+    }
+    entries.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    let total = entries.len();
+    let start = offset.min(total);
+    let available = total - start;
+    let requested_count = limit.unwrap_or(available);
+    let mut count = requested_count.min(available);
+    loop {
+        let page = render_list_page(
+            requested,
+            &filter,
+            total,
+            start,
+            count,
+            &entries[start..start + count],
+        );
+        if page.len() <= LIST_PAGE_BYTES || count <= 1 {
+            return Ok(page);
+        }
+        count -= 1;
+    }
+}
+
+/// Keep one page inside the tool-result view so the paging fields stay visible.
+/// A single entry larger than the view is still returned.
+const LIST_PAGE_BYTES: usize = 60 * 1024;
+
+fn list_integer(args: &Json, key: &str) -> Result<Option<usize>> {
+    match args.get(key) {
+        Err(_) | Ok(Null) => Ok(None),
+        Ok(Num(text)) | Ok(Str(text)) => text
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| format!("list {key} must be an integer")),
+        Ok(_) => Err(format!("list {key} must be an integer")),
+    }
+}
+
+fn render_list_page(
+    requested: &str,
+    filter: &str,
+    total: usize,
+    offset: usize,
+    returned: usize,
+    entries: &[(bool, String)],
+) -> String {
+    let end = offset + returned;
+    let truncated = end < total;
+    let next = if truncated {
+        Num(end.to_string())
+    } else {
+        Null
+    };
+    let mut fields = vec![
+        ("path", s(requested)),
+        ("total", Num(total.to_string())),
+        ("offset", Num(offset.to_string())),
+        ("returned", Num(returned.to_string())),
+        ("truncated", Bool(truncated)),
+        ("next_offset", next),
+        (
+            "entries",
+            Arr(entries.iter().map(|(_, name)| s(name)).collect()),
+        ),
+    ];
+    if !filter.is_empty() {
+        fields.insert(1, ("filter", s(filter)));
+    }
+    obj(fields).string()
+}
+
 fn tool_access(v:&Json,inspection_access:operation::InspectionAccess)->Result<Json>{
     let tool_name=text(v,"tool");
     let token_stale=!super::execution::scoped_token(inspection_access.cancellation_token)
@@ -8535,36 +8641,12 @@ fn tool_access(v:&Json,inspection_access:operation::InspectionAccess)->Result<Js
         "regions" => subject_reports::run_regions(&root,&p,args,&|| inspection_access.cancelled())?,
         "packets" => subject_reports::run_packets(&root,&p,args,&|| inspection_access.cancelled())?,
         "compare" => if text(args,"content")=="complete_digest"{file_evidence::compare(&root,args,&inspection_access)?}else{investigation::compare_scoped(&root,&p,&path(&root,&text(args,"other"))?,args,&inspection_access)?},
-        "list" => {
-            let started = std::time::Instant::now();
-            let mut entries = Vec::new();
-            for e in fs::read_dir(&p).map_err(|e| e.to_string())? {
-                if super::execution::cancelled() || inspection_access.cancelled() {
-                    return Err("Listing cancelled".into());
-                }
-                if started.elapsed() >= std::time::Duration::from_secs(30) {
-                    return Err("Listing stopped before completion; coverage is partial because the time budget was reached".into());
-                }
-                if entries.len() >= 501 {
-                    break;
-                }
-                let e = e.map_err(|e| e.to_string())?;
-                entries.push(format!(
-                    "{}{}",
-                    e.file_name().to_string_lossy(),
-                    if e.file_type().map_err(|e| e.to_string())?.is_dir() {
-                        "/"
-                    } else {
-                        ""
-                    }
-                ));
-            }
-            if entries.len() > 500 {
-                return Err("Directory exceeds 500 entries".into());
-            }
-            entries.sort();
-            entries.join("\n")
-        }
+        "list" => list_directory_page(
+            &p,
+            &text(args, "path"),
+            args,
+            &|| super::execution::cancelled() || inspection_access.cancelled(),
+        )?,
         "write" => {
             let edited;
             let content = if args.get("edits").is_ok() {
@@ -8926,5 +9008,166 @@ pub fn project_close(v:&Json)->Result<Json>{project_store::close(v)}
 
 pub fn project_chunks(v:&Json)->Result<Json>{project_store::chunks(v)}
 
+#[cfg(test)]
+mod list_directory_page_tests {
+    use super::*;
 
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rllm-list-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
+    fn fill(dir: &Path, files: usize, dirs: usize) {
+        for index in 0..dirs {
+            fs::create_dir(dir.join(format!("dir-{index:04}"))).unwrap();
+        }
+        for index in 0..files {
+            fs::write(dir.join(format!("file-{index:04}.txt")), b"x").unwrap();
+        }
+    }
+
+    fn page(dir: &Path, args: Json) -> Json {
+        let text = list_directory_page(dir, ".", &args, &|| false).unwrap();
+        parse(&text).unwrap()
+    }
+
+    fn names(value: &Json) -> Vec<String> {
+        match get(value, "entries") {
+            Arr(items) => items
+                .iter()
+                .map(|item| item.text().unwrap().to_string())
+                .collect(),
+            _ => panic!("entries missing"),
+        }
+    }
+
+    fn collect_all(dir: &Path, limit: usize, filter: Option<&str>) -> (usize, Vec<String>) {
+        let mut offset = 0usize;
+        let mut seen = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(pages < 100_000, "paging did not finish");
+            let mut fields = vec![
+                ("offset", Num(offset.to_string())),
+                ("limit", Num(limit.to_string())),
+            ];
+            if let Some(filter) = filter {
+                fields.push(("filter", s(filter)));
+            }
+            let value = page(dir, obj(fields));
+            let total = number(&value, "total");
+            let batch = names(&value);
+            assert_eq!(number(&value, "offset"), offset);
+            assert_eq!(number(&value, "returned"), batch.len());
+            seen.extend(batch);
+            if boolean(&value, "truncated") {
+                let next = number(&value, "next_offset");
+                assert!(next > offset, "next_offset must advance");
+                offset = next;
+            } else {
+                assert_eq!(get(&value, "next_offset"), &Null);
+                assert_eq!(seen.len(), total);
+                return (total, seen);
+            }
+        }
+    }
+
+    fn assert_unique_complete(seen: &[String], expected: usize) {
+        assert_eq!(seen.len(), expected);
+        let mut sorted = seen.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), expected, "an entry was repeated");
+    }
+
+    #[test]
+    fn empty_directory_is_a_successful_page() {
+        let dir = temp_dir("0");
+        let value = page(&dir, obj(vec![]));
+        assert_eq!(number(&value, "total"), 0);
+        assert_eq!(number(&value, "returned"), 0);
+        assert!(!boolean(&value, "truncated"));
+        assert_eq!(get(&value, "next_offset"), &Null);
+        assert!(names(&value).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directories_of_500_501_571_and_5000_page_completely() {
+        for count in [500usize, 501, 571, 5000] {
+            let dir = temp_dir(&count.to_string());
+            let dirs = count / 10;
+            fill(&dir, count - dirs, dirs);
+            let value = page(&dir, obj(vec![]));
+            assert_eq!(
+                number(&value, "total"),
+                count,
+                "default listing failed for {count}"
+            );
+            assert!(
+                !boolean(&value, "truncated") || number(&value, "returned") > 0,
+                "a large directory must return a page"
+            );
+            let (total, seen) = collect_all(&dir, 200, None);
+            assert_eq!(total, count);
+            assert_unique_complete(&seen, count);
+            let first_file = seen
+                .iter()
+                .position(|name| !name.ends_with('/'))
+                .unwrap_or(seen.len());
+            assert!(seen[..first_file].iter().all(|name| name.ends_with('/')));
+            assert!(seen[first_file..].iter().all(|name| !name.ends_with('/')));
+            assert_eq!(first_file, dirs);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn name_filter_pages_only_matching_entries() {
+        let dir = temp_dir("filter");
+        fill(&dir, 571, 0);
+        fs::write(dir.join("keep-me.txt"), b"x").unwrap();
+        let (total, seen) = collect_all(&dir, 50, Some("KEEP"));
+        assert_eq!(total, 1);
+        assert_eq!(seen, vec!["keep-me.txt".to_string()]);
+        let (total, seen) = collect_all(&dir, 80, Some("file-01"));
+        assert!(total > 0);
+        assert_unique_complete(&seen, total);
+        assert!(seen
+            .iter()
+            .all(|name| name.to_lowercase().contains("file-01")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_directory_and_cancellation_stay_errors() {
+        let dir = temp_dir("errors");
+        let missing = dir.join("absent");
+        let error = list_directory_page(&missing, "absent", &obj(vec![]), &|| false).unwrap_err();
+        assert!(
+            !error.contains("Directory exceeds 500 entries"),
+            "{error}"
+        );
+        fill(&dir, 3, 0);
+        let error = list_directory_page(&dir, ".", &obj(vec![]), &|| true).unwrap_err();
+        assert_eq!(error, "Listing cancelled");
+        let error = list_directory_page(
+            &dir,
+            ".",
+            &obj(vec![("limit", Num("0".into()))]),
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(error.contains("limit"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
