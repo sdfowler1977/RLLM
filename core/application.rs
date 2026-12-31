@@ -794,6 +794,8 @@ fn ui(st: &Json) -> Json {
         ("config_status",s(if busy {"Working"} else if p == Null {"Local ready"} else {"Ready"})),
         ("resource_mode",s(&text(get(st,"policy"),"mode"))),
         ("compact_status",s(&format!("{}/{}",if text(get(st,"policy"),"mode")=="Performance" {"Perf"}else{"Std"},if busy{"run"}else if p==Null{"CPU"}else{"idle"}))),
+        ("compacted_count",Num(mcp_history::summary_count(&current).to_string())),
+        ("auto_compact_active",Bool(boolean(st,"auto_compact_active"))),
         ("page", s(&page)),
         ("rows_layout",if page=="workspace" {obj(vec![("kind",s("list")),("minimum_height",Num("48".into())),("horizontal_padding",Num("12".into())),("vertical_padding",Num("4".into())),("gap",Num("2".into()))])}else{Null}),
         ("can_navigate_back",Bool(page!="chat")),
@@ -1958,6 +1960,11 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
             }
         }
     }
+    if context_memory::should_compact(st, &p, &messages) {
+        if let Some(effect) = start_auto_compact(st)? {
+            return Ok(effect);
+        }
+    }
     // The recorded tool-use penalty rides into this proposal with its reason and
     // its allowed fix. The note is delivered once and then clears.
     let penalty=text(st,"tool_penalty_note");
@@ -2032,11 +2039,6 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
             super::aicore::declare_phone_tools(&mut body, &available)?;
         } else {
             super::aicore::declare_web_tools(&mut body, &available)?;
-        }
-    }
-    if context_memory::should_compact(st, &p, &messages) {
-        if let Some(effect) = start_auto_compact(st)? {
-            return Ok(effect);
         }
     }
     generation::apply(&p,&mut body,model_messages)?;
@@ -3213,16 +3215,20 @@ fn interrupted_phone_transport(error: &str) -> bool {
 // Core journal operations settle through the same owned command flow as workers.
 
 fn start_auto_compact(st: &mut Json) -> Result<Option<Json>> {
-    let messages = array(&chat(st), "messages");
+    let current = chat(st);
+    let messages = array(&current, "messages");
     let count = messages.len().saturating_sub(4);
-    if count == 0 {
+    if count == 0 || count <= mcp_history::summary_count(&current) {
         return Ok(None);
     }
+    let was_running = boolean(st, "agent_running");
     let mut next = st.clone();
     put(&mut next, "steps", Num("0".into()));
     put(&mut next, "agent_running", Bool(false));
     put(&mut next, "auto_compact_active", Bool(true));
     put(&mut next, "auto_compact_resume", Bool(true));
+    put(&mut next, "auto_compact_resume_running", Bool(was_running));
+    put(&mut next, "compact_text_retry", Bool(false));
     let task_run = obj(vec![
         ("mode", s("compact")),
         ("phase", s("compact")),
@@ -3304,12 +3310,27 @@ fn operation_result_message(message: &Json) -> bool {
 
 fn operation_request_name(message: &Json) -> Option<String> {
     if get(message, "role").text() != Ok("assistant") { return None; }
-    let content = get(message, "content").text().ok()?.trim();
-    if !content.starts_with('{') { return None; }
-    let proposed = parse(content).ok()?;
-    let tool = text(&proposed, "tool");
-    (matches!(get(&proposed, "args"), Obj(_)) && (harness::known_tool(&tool) || tool == workspace_command::TOOL))
-        .then_some(tool)
+    let content = get(message, "content").text().unwrap_or("").trim();
+    if content.starts_with('{') {
+        if let Ok(proposed) = parse(content) {
+            let tool = text(&proposed, "tool");
+            if matches!(get(&proposed, "args"), Obj(_))
+                && (harness::known_tool(&tool) || tool == workspace_command::TOOL)
+            {
+                return Some(tool);
+            }
+        }
+    }
+    for key in ["call", "task_chat_call"] {
+        let call = get(message, key);
+        if call != &Null {
+            let tool = text(call, "name");
+            if !tool.is_empty() && (harness::known_tool(&tool) || tool == workspace_command::TOOL) {
+                return Some(tool);
+            }
+        }
+    }
+    None
 }
 
 // Keep the live turn and provider-bound calls intact. Earlier plain tool logs
@@ -3433,8 +3454,10 @@ fn operation_failure_followup(st:&mut Json,owner:&Json,tool:&str,reason:&str,out
  let fix=tool_allowed_fix(st);
  let output=obj(vec![("status",s(outcome)),("tool",s(tool)),("diagnostic",s(&detail)),("completed_result",Bool(false)),("tool_error_count",Num(count.to_string())),("score_tenths",Num(score.to_string())),("score_scale",s("tenths")),("allowed_fix",fix.clone())]).string();
  let mut next=st.clone();put(&mut next,"busy",Bool(false));put(&mut next,"active_tool",Null);inquiry::forget(&mut next);
-    if has_proposal_batch(&next) { put(&mut next, "agent_running", Bool(true)); }
- append_operation_result(&mut next,&format!("Tool result data:\n{output}"))?;
+    if has_proposal_batch(&next) || get(&next,"task_run")!=&Null { put(&mut next, "agent_running", Bool(true)); }
+ if get(&next,"task_run")==&Null {
+  append_operation_result(&mut next,&format!("Tool result data:\n{output}"))?;
+ }
  put(&mut next,"tool_error_count",Num(count.to_string()));
  put(&mut next,"tool_error_score_tenths",Num(score.to_string()));
  let (total_count,total_score)=tool_score_total(&next);put(&mut next,"tool_penalty_note",s(&penalty_note("tool_error",count,score,total_count,total_score,&detail,&fix)));
@@ -4630,11 +4653,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     // A connection document that was checked while a task held the state is
     // merged on the first idle moment, never in the middle of a turn.
     connection_transfer::apply_pending(&mut st)?;
+    let effective_root = effective_workspace_root(&st, &text(v, "root"));
     let mut inputs_owned=get(v,"inputs").clone();
     let requested_action=field(v,"action")?;
     let mut parallel_redirect=Null;
     if requested_action=="parallel_result" && (crate::verifier::expects_parallel(&st,&inputs_owned)
-        || get(&st,"consult_batch")!=&Null && text(get(&st,"consult_batch"),"id")==text(&inputs_owned,"consult") && text(get(&st,"consult_batch"),"chat")==text(&st,"active")) {match network::http_redirect::parallel_response(&text(v,"root"),&inputs_owned){
+        || get(&st,"consult_batch")!=&Null && text(get(&st,"consult_batch"),"id")==text(&inputs_owned,"consult") && text(get(&st,"consult_batch"),"chat")==text(&st,"active")) {match network::http_redirect::parallel_response(&effective_root,&inputs_owned){
         Some(network::http_redirect::ParallelResponse::Retry(next))=>parallel_redirect=next,
         Some(network::http_redirect::ParallelResponse::Complete(merged))=>inputs_owned=merged,
         None=>{}
@@ -4645,7 +4669,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     let observation_descriptor=get(get(&st,"operation_expected"),"observation").clone();
     let experiment_descriptor=get(get(&st,"operation_expected"),"experiment").clone();
     let observation_format=boolean(get(&st,"operation_expected"),"observation_format");
-    approval_rules::namespace(&mut st,&text(v,"root"));harness_rules::identity_refresh(&mut st);
+    approval_rules::namespace(&mut st,&effective_root);harness_rules::identity_refresh(&mut st);
     let verifying=get(&st,"verification_wait")!=&Null;
     let verification_action=verifying&&matches!(requested_action,"verification_open"|"verification_retry"|"verification_return"|"verification_unavailable"|"verification_skip"|"back"|"close");
     if verifying {
@@ -4715,7 +4739,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         let mut creation=get(&st,"drive_creation").clone();put(&mut creation,"phase",s("unconfirmed"));put(&mut st,"drive_creation",creation);
     }
     if !text(inputs,"child_ticket").is_empty()&&!delegation::callback_owned(&st,action,inputs,false){let display=ui(&callback_original);return Ok(obj(vec![("state",callback_original),("ui",display),("effect",Null)]));}
-    if operation::is_drive_callback(action,inputs) && ((!array(&st,"delegation_stack").is_empty()&&!delegation::callback_owned(&st,action,inputs,false))||!operation::consume_drive(&mut st,&text(v,"root"),action,inputs)){let display=ui(&callback_original);return Ok(obj(vec![("state",callback_original),("ui",display),("effect",Null)]));}
+    if operation::is_drive_callback(action,inputs) && ((!array(&st,"delegation_stack").is_empty()&&!delegation::callback_owned(&st,action,inputs,false))||!operation::consume_drive(&mut st,&effective_root,action,inputs)){let display=ui(&callback_original);return Ok(obj(vec![("state",callback_original),("ui",display),("effect",Null)]));}
     let local_callback=operation::is_callback(action,inputs)||(action=="failure"&&get(&st,"operation_expected")!=&Null);
     // The worker permit is already consumed when the shell starts. Its terminal
     // callback uses the live, one-shot owner even after the ordinary result window.
@@ -4723,7 +4747,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         && matches!(text(&st, "active_tool").as_str(), workspace_command::TOOL | "script_run")
         && !boolean(inputs, "editor") && text(inputs, "editor_dialog").is_empty();
     let local_terminal = if shell_result { "failure" } else { action };
-    if local_callback&&!operation::consume(&mut st,&text(v,"root"),local_terminal,inputs){let display=ui(&callback_original);return Ok(obj(vec![("state",callback_original),("ui",display),("effect",Null)]));}
+    if local_callback&&!operation::consume(&mut st,&effective_root,local_terminal,inputs){let display=ui(&callback_original);return Ok(obj(vec![("state",callback_original),("ui",display),("effect",Null)]));}
     let access_denial=workspace::denied_callback(&callback_original,action,inputs);
     let action=if access_denial.is_some(){"failure"}else{action};
     let inputs=access_denial.as_ref().unwrap_or(inputs);
@@ -4775,7 +4799,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     // Expired callbacks retain only their authenticated timeout cleanup.
     // Their late UI/device snapshot must not overwrite current user state.
     let expired_web_callback=web_callback&&page_program::web_expired(&web_context).unwrap_or(true);
-    let capture_artifact=if web_callback&&capture_phase&&action=="tool_result"&&!expired_web_callback{capture_job::take_receipt(&web_context,&text(v,"root"),&text(inputs,"output"))}else{Null};
+    let capture_artifact=if web_callback&&capture_phase&&action=="tool_result"&&!expired_web_callback{capture_job::take_receipt(&web_context,&effective_root,&text(inputs,"output"))}else{Null};
     if web_callback{if capture_phase{capture_job::cancel(&text(&web_context,"capture_token"));}put(&mut st,"web_expected",Null);}
     let mut web_fetched=false;
     let mut web_failure_kind:Option<&str>=None;
@@ -4852,12 +4876,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             return Ok(());
         }
         if parallel_redirect!=Null{effect=parallel_redirect.clone();put(&mut st,"busy",Bool(true));return Ok(());}
-        if action=="failure"{network::http_redirect::forget(&text(v,"root"),Some(inputs));}
-        if matches!(action,"cancel"|"resume"|"oauth_cancel"){network::http_redirect::forget(&text(v,"root"),None);}
+        if action=="failure"{network::http_redirect::forget(&effective_root,Some(inputs));}
+        if matches!(action,"cancel"|"resume"|"oauth_cancel"){network::http_redirect::forget(&effective_root,None);}
         if action=="network_result" && network::http_redirect::eligible(inputs) {
             let ordinary;
             let raw=if let Some(bytes)=provider_bytes{bytes}else{ordinary=network::unbase64(&text(inputs,"data"))?;&ordinary};
-            let redirected=match network::http_redirect::response(&text(v,"root"),inputs,raw){
+            let redirected=match network::http_redirect::response(&effective_root,inputs,raw){
                 Ok(next)=>next,
                 Err(error)=>{if text(inputs,"purpose")=="model"{release_model_route_seat(&mut st);if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}}return Err(error);}
             };
@@ -4866,7 +4890,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 put(&mut st,"busy",Bool(true));effect=next;return Ok(());
             }
         }
-        if action=="self_commit_review"{let mut request=inputs.clone();put(&mut request,"root",get(v,"root").clone());effect=self_build::orchestrator_commit_permit(&st,&request)?;return Ok(());}
+        if action=="self_commit_review"{let mut request=inputs.clone();put(&mut request,"root",s(&effective_root));effect=self_build::orchestrator_commit_permit(&st,&request)?;return Ok(());}
         if get(&st,"media_expected")!=&Null&&!media_callback&&!matches!(action,"media_record_stop"|"voice_stop"|"voice_suspend"|"cancel"|"resume"|"capture"|"viewport"|"status"|"phone_access_status"){return Err("Finish or cancel the current media capture first".into());}
         if voice::handles(action){effect=voice::event(&mut st,action,inputs)?;return Ok(());}
         if jobs::handles(action){effect=jobs::event(&mut st,action)?;return Ok(());}
@@ -4955,7 +4979,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             return Ok(());
         }
         workspace::remember(&mut st,action);
-        if workspace::handles(action){effect=workspace::event(&mut st,action,inputs,&text(v,"root"))?;return Ok(());}
+        if workspace::handles(action){effect=workspace::event(&mut st,action,inputs,&effective_root)?;return Ok(());}
         if services::handles(action){effect=services::event(&mut st,action)?;return Ok(());}
         if harness::handles(action) { effect=harness::event_for(&mut st,action,inputs)?;return Ok(()); }
         if action=="profile_delete_list"{put(&mut st,"dialog",s("profile_delete_list"));return Ok(());}
@@ -5201,7 +5225,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 effect = if crate::verifier::expects_parallel(&st, inputs) {
                     crate::verifier::on_parallel(&mut st, inputs)?
                 } else {
-                    delegation::finish_parallel(&mut st, inputs, field(v,"root")?)?
+                    delegation::finish_parallel(&mut st, inputs, &effective_root)?
                 };
             }
             "send" | "loop_due" => {
@@ -5296,7 +5320,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         {parallel_or_model(&mut st)?}
                     }
                 }else{
-                    let index=harness::route(&st,"subagent")?;
+                    let index=if get(get(&st,"task_run"),"connection")!=&Null{number(get(&st,"task_run"),"connection")}else{harness::route(&st,"subagent")?};
                     model_effect_at(&mut st,index)?
                 };
             }
@@ -6138,6 +6162,65 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             return Ok(());
                         }
 
+                        if text(get(&st,"task_run"),"phase")=="compact" {
+                            put(&mut st, "stream_text", Null);
+                            let bare_tool = parse(reply.trim()).ok().is_some_and(|proposed| {
+                                get(&proposed, "tool") != &Null && matches!(get(&proposed, "args"), Obj(_))
+                            });
+                            let text_calls = task_text_calls(&reply).is_some();
+                            let visible_summary = reasoning_text::project(&reply, false).text.trim().to_string();
+                            let is_tool_or_incomplete = first_proposal.is_some()
+                                || bare_tool
+                                || text_calls
+                                || tool_format::embedded(&reply)
+                                || unsupported_tool_markup(&reply)
+                                || tool_format::incomplete_tool_attempt(&reply)
+                                || visible_summary.is_empty();
+                            if is_tool_or_incomplete {
+                                harness::finish_attempt(&mut st, inputs, "error");
+                                if !boolean(&st, "compact_text_retry") {
+                                    put(&mut st, "compact_text_retry", Bool(true));
+                                    put(&mut st, "busy", Bool(false));
+                                    put(&mut st, "active_tool", Null);
+                                    let mut run = get(&st, "task_run").clone();
+                                    let mut trail = array(&run, "tool_trail");
+                                    let shown_attempt = if reply.trim().is_empty() {
+                                        first_proposal.as_ref().map(|p| obj(vec![
+                                            ("tool", get(p, "tool").clone()),
+                                            ("args", get(p, "args").clone()),
+                                        ]).string()).unwrap_or_else(|| "(tool proposal)".into())
+                                    } else {
+                                        reply.clone()
+                                    };
+                                    trail.push(obj(vec![("role", s("assistant")), ("content", s(&shown_attempt))]));
+                                    trail.push(obj(vec![
+                                        ("role", s("user")),
+                                        ("content", s("Compaction needs a plain-text summary, not a tool proposal or tool markup. Return only the conversation summary as ordinary text. Do not call a tool.")),
+                                    ]));
+                                    put(&mut run, "tool_trail", Arr(trail));
+                                    put(&mut st, "task_run", run);
+                                    let index = number(&st, "request_index");
+                                    put(&mut st, "notice", s("Compaction rejected a tool proposal and requested a plain-text summary"));
+                                    effect = model_effect_at(&mut st, index)?;
+                                    return Ok(());
+                                }
+                                let candidate = if first_proposal.is_some() && !bare_tool && !text_calls && !unsupported_tool_markup(&reply) {
+                                    visible_summary
+                                } else {
+                                    String::new()
+                                };
+                                if candidate.is_empty() {
+                                    harness::reset_task(&mut st);
+                                    put(&mut st, "busy", Bool(false));
+                                    return Err("Compaction returned a tool proposal instead of a text summary; no tool was executed".into());
+                                }
+                                effect = harness::model_reply(&mut st, &candidate)?.unwrap_or(Null);
+                                return Ok(());
+                            }
+                            harness::finish_attempt(&mut st, inputs, "success");
+                            effect = harness::model_reply(&mut st, &reply)?.unwrap_or(Null);
+                            return Ok(());
+                        }
                         if first_proposal.is_none() && tool_format::proposal_phase(&st) && !harness_rules::is_report(&reply) {
                             match text_tool_proposal(&reply) {
                                 Some(Ok(proposed)) => reply = proposed.string(),
@@ -6174,23 +6257,6 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         let turn_tool_call=first_proposal.is_some();
                         let native_proposal = first_proposal.clone();
                         let reply=if let Some(proposal)=first_proposal {
-                            if text(get(&st,"task_run"),"phase")=="compact" {
-                                append(&mut st, "assistant", &reply)?;
-                                put(&mut st, "stream_text", Null);
-                                if !boolean(&st, "compact_text_retry") {
-                                    put(&mut st, "compact_text_retry", Bool(true));
-                                    put(&mut st, "agent_running", Bool(true));
-                                    let owner = st.clone();
-                                    effect = operation_failure_followup(&mut st, &owner, "compact", "Compaction needs a text summary, not a tool proposal. Return only the conversation summary as ordinary text. Do not call a tool.", "rejected_before_start")?;
-                                    return Ok(());
-                                }
-                                let summary = reply.trim();
-                                if summary.is_empty() {
-                                    return Err("Compaction returned a tool proposal instead of a text summary; no tool was executed".into());
-                                }
-                                effect = harness::model_reply(&mut st, summary)?.unwrap_or(Null);
-                                return Ok(());
-                            }
                             if !tool_format::proposal_phase(&st){return Err("A structured tool proposal cannot replace this task phase's required text result; no tool was executed".into());}
                             if !phone_call_recovered && !web_recovered && !reply.trim().is_empty() {
                                 append(&mut st, "assistant", &reply)?;
@@ -6254,7 +6320,17 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             return Ok(());
                         }
                         if !valid_tool_reply && (tool_format::incomplete_tool_attempt(&reply) || ((tool_format::proposal_phase(&st) || boolean(&st, "agent_running") || boolean(&st, "web_answer_only") || !array(&st, "delegation_stack").is_empty()) && tool_format::user_punt_reply(&reply))) {
-                            append(&mut st, "assistant", &reply)?;
+                            if get(&st, "task_run") != &Null {
+                                let mut run = get(&st, "task_run").clone();
+                                let mut trail = array(&run, "tool_trail");
+                                let mut message = obj(vec![("role", s("assistant")), ("content", s(&reply))]);
+                                hosted_decorate(&st, &mut message);
+                                trail.push(message);
+                                put(&mut run, "tool_trail", Arr(trail));
+                                put(&mut st, "task_run", run);
+                            } else {
+                                append(&mut st, "assistant", &reply)?;
+                            }
                             harness::finish_attempt(&mut st, inputs, "error");
                             let owner = st.clone();
                             put(&mut st, "stream_text", Null);
@@ -7640,7 +7716,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         && (number(&st, "steps") > number(&callback_original, "steps")
             || (get(&st, "pending") != &Null && get(&st, "pending") != &previous_pending));
     while text(&st, "dialog") == "approval" && (action != "approve" || next_after_approval) {
-        let Err(reason) = proposal(&mut st, &text(v, "root")) else { break };
+        let Err(reason) = proposal(&mut st, &effective_root) else { break };
         let pending = get(&st, "pending").clone();
         put(&mut st, "pending", Null);
         put(&mut st, "dialog", Null);
@@ -7730,7 +7806,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     harness::mcp_client_dispatch(&mut st,&effect);
     if (mcp_client_callback || action.starts_with("mcp_client_")) && boolean(&st,"notice_error"){harness::mcp_client_notice_fit(&mut st);}
     if web_feedback {web_operation::notice_fit(&mut st);}
-    if text(&effect,"kind")=="tool"{super::execution::reset();if let Err(reason)=operation::bind(&mut st,&mut effect,&text(v,"root"),effect_model_origin){effect=Null;if approval_dispatch_base!=Null{st=std::mem::replace(&mut approval_dispatch_base,Null);}put(&mut st,"busy",Bool(false));put(&mut st,"notice_error",Bool(true));put(&mut st,"notice",s(&reason));}}else if !boolean(&st,"busy"){operation::interrupt(&mut st);}
+    if text(&effect,"kind")=="tool"{super::execution::reset();if let Err(reason)=operation::bind(&mut st,&mut effect,&effective_root,effect_model_origin){effect=Null;if approval_dispatch_base!=Null{st=std::mem::replace(&mut approval_dispatch_base,Null);}put(&mut st,"busy",Bool(false));put(&mut st,"notice_error",Bool(true));put(&mut st,"notice",s(&reason));}}else if !boolean(&st,"busy"){operation::interrupt(&mut st);}
     if effect!=Null{if let Err(reason)=delegation::bind_callback(&mut st,&mut effect){effect=Null;put(&mut st,"busy",Bool(false));put(&mut st,"notice_error",Bool(true));put(&mut st,"notice",s(&reason));}}
     if text(&effect, "kind") == "network" && text(&effect, "purpose") == "web_tool"
         && get(&effect, "ticket") == &Null && get(&effect, "web_ticket") != &Null
@@ -7738,7 +7814,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         let ticket = get(&effect, "web_ticket").clone();
         put(&mut effect, "ticket", ticket);
     }
-    if effect!=Null{if let Err(reason)=operation::bind_drive(&mut st,&mut effect,&text(v,"root")){effect=Null;if approval_dispatch_base!=Null{st=std::mem::replace(&mut approval_dispatch_base,Null);}put(&mut st,"busy",Bool(false));put(&mut st,"notice_error",Bool(true));put(&mut st,"notice",s(&reason));}}
+    if effect!=Null{if let Err(reason)=operation::bind_drive(&mut st,&mut effect,&effective_root){effect=Null;if approval_dispatch_base!=Null{st=std::mem::replace(&mut approval_dispatch_base,Null);}put(&mut st,"busy",Bool(false));put(&mut st,"notice_error",Bool(true));put(&mut st,"notice",s(&reason));}}
     // Save a standing approval only when the existing preparation/resource
     // path actually returned work. A refused dispatch cannot leave a grant.
     if approval_rule!=Null {
@@ -7749,7 +7825,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 operation::interrupt(&mut st);
                 // Admission was checked before preparation. A concurrent
                 // session-store refusal cancels this preparation transaction.
-                let mut original=get(v,"state").clone();approval_rules::namespace(&mut original,&text(v,"root"));put(&mut original,"notice",s(&reason));put(&mut original,"notice_error",Bool(true));
+                let mut original=get(v,"state").clone();approval_rules::namespace(&mut original,&effective_root);put(&mut original,"notice",s(&reason));put(&mut original,"notice_error",Bool(true));
                 return Ok(obj(vec![("ui",ui(&original)),("state",original),("effect",Null)]));
             }
         }
@@ -7760,11 +7836,11 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     let fresh_proposal = if action == "approve" { next_after_approval } else { get(&st,"pending") != &previous_pending };
     if action!="resume" && fresh_proposal && effect==Null && text(&st,"dialog")=="approval" && !boolean(&st,"busy")
         && !CALLER_DRIVES_APPROVAL.with(std::cell::Cell::get) && automatic_approval(&st) {
-        return event(&obj(vec![("state",st),("action",s("approve_matching_rule")),("inputs",obj(vec![])),("root",get(v,"root").clone())]));
+        return event(&obj(vec![("state",st),("action",s("approve_matching_rule")),("inputs",obj(vec![])),("root",s(&effective_root))]));
     }
     inquiry::track(&mut st,&effect);inquiry::reconcile(&st);
-    if matches!(action,"network_result"|"parallel_result") && parallel_redirect==Null{network::http_redirect::forget(&text(v,"root"),Some(inputs));}
-    network::http_redirect::track(&text(v,"root"),&effect);
+    if matches!(action,"network_result"|"parallel_result") && parallel_redirect==Null{network::http_redirect::forget(&effective_root,Some(inputs));}
+    network::http_redirect::track(&effective_root,&effect);
     let display = ui(&st);
     Ok(obj(vec![
         ("state", st),
@@ -8350,7 +8426,8 @@ fn validate_tool(v: &Json) -> Result<()> {
     if name=="capture" {capture_file::validate(get(v,"args"))?;}
     if name=="compare" {
         let other=get(v,"args").get("other")?.text()?;
-        let other_norm=if cfg!(windows){other.replace('\\',"/")}else{other.to_string()};if other.contains('\0')||other_norm.split('/').any(|v|v=="..")||(other_norm.starts_with('/')&&!(cfg!(windows)&&crate::host_fs::windows_folder_path(other)))||(other.contains('\\')&&!cfg!(windows)){return Err("Invalid comparison path".into());}
+        let known_root = text(v, "root");
+        validate_workspace_path_input(other, if known_root.is_empty() { None } else { Some(Path::new(&known_root)) }, "Invalid comparison path")?;
     }
     let p = get(v, "args").get("path")?.text()?;
     let phone = name.starts_with("phone_");
@@ -8364,16 +8441,8 @@ fn validate_tool(v: &Json) -> Result<()> {
             phone_tool_path(&name, destination)?;
         }
     } else {
-        let normalized = if cfg!(windows) { p.replace('\\', "/") } else { p.to_string() };
-        let windows_absolute = cfg!(windows) && crate::host_fs::windows_folder_path(p);
-        if p.contains('\0')
-            || p.chars().any(char::is_control)
-            || normalized.split('/').any(|part| part == "..")
-            || (normalized.starts_with('/') && !windows_absolute)
-            || (p.contains('\\') && !cfg!(windows))
-        {
-            return Err("Invalid relative tool path".into());
-        }
+        let known_root = text(v, "root");
+        validate_workspace_path_input(p, if known_root.is_empty() { None } else { Some(Path::new(&known_root)) }, "Invalid relative tool path")?;
     }
     let args = get(v, "args");
     if name == "write" && args.get("edits").is_ok() {
@@ -8436,32 +8505,132 @@ fn edited_content(args: &Json) -> Result<String> {
     Ok(content)
 }
 
-fn path(root: &Path, name: &str) -> Result<PathBuf> {
-    if name.contains('\0') {
+fn effective_workspace_root(st: &Json, root: &str) -> String {
+    if !crate::host_fs::is_windows_system_directory(root) {
+        return root.to_string();
+    }
+    for key in ["approval_root", "phone_uri"] {
+        let candidate = text(st, key);
+        if candidate.is_empty() || crate::host_fs::is_windows_system_directory(&candidate) {
+            continue;
+        }
+        if Path::new(&candidate).is_dir() {
+            return candidate;
+        }
+    }
+    root.to_string()
+}
+
+fn is_windows_drive_absolute(raw: &str) -> bool {
+    let stripped = raw
+        .strip_prefix("\\\\?\\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(raw);
+    let b = stripped.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+fn is_windows_drive_relative(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b.get(2), Some(b'\\') | Some(b'/'))
+}
+
+fn strip_windows_extended_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("//?/UNC/").or_else(|| path.strip_prefix("//?/unc/")) {
+        format!("//{rest}")
+    } else if let Some(rest) = path.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+fn collapse_slashes(path: &str) -> String {
+    let unc = path.starts_with("//");
+    let mut out = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for (index, ch) in path.chars().enumerate() {
+        if ch == '/' {
+            if !prev_slash || (unc && index == 1) {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    if out.len() > 1
+        && !(unc && out == "//")
+        && !(out.len() == 3 && out.as_bytes()[1] == b':' && out.as_bytes()[2] == b'/')
+    {
+        while out.ends_with('/') {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn validate_workspace_path_input(raw: &str, known_root: Option<&Path>, error: &str) -> Result<()> {
+    if raw.contains('\0') || raw.chars().any(char::is_control) || is_windows_drive_relative(raw) {
+        return Err(error.into());
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.split('/').any(|part| part == "..") {
+        return Err(error.into());
+    }
+    let windows_abs = crate::host_fs::windows_folder_path(raw) || is_windows_drive_absolute(raw);
+    if normalized.starts_with('/') && !windows_abs {
+        if let Some(root) = known_root {
+            if workspace_relative_path(root, raw).is_ok() {
+                return Ok(());
+            }
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+pub(super) fn workspace_relative_path(root: &Path, name: &str) -> Result<String> {
+    if name.contains('\0') || name.chars().any(char::is_control) || is_windows_drive_relative(name) {
         return Err("Invalid workspace path".into());
     }
-    let normalized = if cfg!(windows) { name.replace('\\', "/") } else { name.to_string() };
-    let windows_absolute = cfg!(windows) && crate::host_fs::windows_folder_path(name);
-    let relative = if Path::new(&normalized).is_absolute() || windows_absolute {
-        let abs_text = if windows_absolute { name.replace('\\', "/") } else { normalized.clone() };
-        let root_text = root.to_string_lossy().replace('\\', "/");
-        let root_cmp = root_text.trim_start_matches("//?/").trim_end_matches('/').to_string();
-        let abs_cmp = abs_text.trim_start_matches("//?/").to_string();
-        let (root_cmp, abs_cmp_key) = if cfg!(windows) {
-            (root_cmp.to_ascii_lowercase(), abs_cmp.to_ascii_lowercase())
+    let normalized = name.replace('\\', "/");
+    let windows_abs = crate::host_fs::windows_folder_path(name) || is_windows_drive_absolute(name);
+    let relative = if Path::new(&normalized).is_absolute() || windows_abs {
+        let root_raw = strip_windows_extended_prefix(&root.to_string_lossy().replace('\\', "/"));
+        let abs_raw = strip_windows_extended_prefix(&normalized);
+        let root_clean = collapse_slashes(&root_raw);
+        let abs_clean = collapse_slashes(&abs_raw);
+        if abs_clean.split('/').any(|part| part == "..") {
+            return Err("Path must stay inside the workspace".into());
+        }
+        let root_is_win = is_windows_drive_absolute(&root_clean) || root_clean.starts_with("//");
+        let case_insensitive = cfg!(windows) || windows_abs || root_is_win;
+        let (root_key, abs_key) = if case_insensitive {
+            (root_clean.to_ascii_lowercase(), abs_clean.to_ascii_lowercase())
         } else {
-            (root_cmp, abs_cmp.clone())
+            (root_clean.clone(), abs_clean.clone())
         };
-        if abs_cmp_key == root_cmp {
+        let prefix_with_sep = if root_key.ends_with('/') {
+            root_key.clone()
+        } else {
+            format!("{root_key}/")
+        };
+        if abs_key == root_key {
             ".".to_string()
-        } else if abs_cmp_key.starts_with(&(root_cmp.clone() + "/")) {
-            abs_cmp[root_cmp.len() + 1..].to_string()
+        } else if abs_key.starts_with(&prefix_with_sep) {
+            let rest = &abs_clean[prefix_with_sep.len()..];
+            if rest.is_empty() { ".".to_string() } else { rest.to_string() }
         } else {
             return Err("Path must stay inside the workspace".into());
         }
     } else {
         normalized
     };
+    if relative.split('/').any(|part| part == "..") {
+        return Err("Path must stay inside the workspace".into());
+    }
     let rel = Path::new(&relative);
     if rel.is_absolute()
         || rel.components().any(|c| {
@@ -8473,6 +8642,12 @@ fn path(root: &Path, name: &str) -> Result<PathBuf> {
     {
         return Err("Path must stay inside the workspace".into());
     }
+    Ok(relative)
+}
+
+fn path(root: &Path, name: &str) -> Result<PathBuf> {
+    let relative = workspace_relative_path(root, name)?;
+    let rel = Path::new(&relative);
     let target = root.join(rel);
     let mut ancestor = target.clone();
     while !ancestor.exists() {
@@ -9119,6 +9294,23 @@ fn proposal(st: &mut Json, root: &str) -> Result<()> {
         put(st, "pending", pending);
         return Ok(());
     }
+    if matches!(kind.as_str(), "read" | "list" | "search" | "inspect" | "compare" | "capture" | "listing" | "regions" | "packets") {
+        let args = get(&pending, "args");
+        let root_path = Path::new(root);
+        if root_path.exists() {
+            let canonical = root_path.canonicalize().map_err(|e| e.to_string())?;
+            path(&canonical, &text(args, "path"))?;
+            if kind == "compare" {
+                path(&canonical, &text(args, "other"))?;
+            }
+        } else {
+            workspace_relative_path(root_path, &text(args, "path"))?;
+            if kind == "compare" {
+                workspace_relative_path(root_path, &text(args, "other"))?;
+            }
+        }
+        return Ok(());
+    }
     if !["write", "script_check", "script_run"].contains(&kind.as_str()) {
         return Ok(());
     }
@@ -9147,7 +9339,12 @@ fn unsupported_tool_markup(reply:&str)->bool {
     let trimmed = reply.trim_start();
     let tagged = trimmed.starts_with("<tool_call>") || trimmed.starts_with("<tool_calls>")
         || trimmed.starts_with("<minimax:tool_call>") || trimmed.starts_with("]<]minimax[>[");
-    tagged && task_text_calls(reply).is_none()
+    if !tagged {
+        return false;
+    }
+    !task_text_calls(reply).is_some_and(|calls| {
+        !calls.is_empty() && calls.iter().all(|call| get(call, "task_text_error") == &Null)
+    })
 }
 fn civil_date(days:i64)->(i64,i64,i64){
     let z = days + 719468;
@@ -10225,6 +10422,944 @@ mod harness_fixes_tests {
         // RLLM protected policy path invariant remains intact.
         let policy_err = super::super::self_build::write_set(&dir, &dir.join("core/self_build.rs")).unwrap_err();
         assert!(!policy_err.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item1_path_resolution_windows_backslashes_absolute_and_traversal() {
+        let dir = temp_ws("item1-paths");
+        let canonical = dir.canonicalize().unwrap();
+        fs::create_dir_all(canonical.join("sub")).unwrap();
+        fs::write(canonical.join("sub/note.txt"), "hello-sub").unwrap();
+
+        // 1. validate_tool accepts relative, Windows backslash relative, and Windows absolute paths.
+        for valid_path in [
+            "child-path.txt",
+            "./child-path.txt",
+            r".\child-path.txt",
+            r"sub\note.txt",
+            r"a\b\c.txt",
+            r"C:\Users\dev\ws\sub\note.txt",
+            r"\\?\C:\Users\dev\ws\sub\note.txt",
+            "C:/Users/dev/ws/sub/note.txt",
+        ] {
+            let call = obj(vec![
+                ("tool", s("read")),
+                ("args", obj(vec![("path", s(valid_path))])),
+            ]);
+            assert!(
+                validate_tool(&call).is_ok(),
+                "validate_tool must accept {valid_path:?}: {:?}",
+                validate_tool(&call)
+            );
+        }
+        // compare accepts Windows backslash and Windows absolute comparison paths.
+        assert!(validate_tool(&obj(vec![
+            ("tool", s("compare")),
+            ("args", obj(vec![("path", s(r".\a.txt")), ("other", s(r"sub\note.txt"))])),
+        ])).is_ok());
+
+        // 2. validate_tool rejects traversal, NUL/control bytes, drive-relative, and out-of-root POSIX absolute paths.
+        for bad_path in [
+            "..",
+            "../secret.txt",
+            r"..\secret.txt",
+            r"sub\..\secret.txt",
+            r"C:\Users\dev\ws\..\secret.txt",
+            "bad\0name.txt",
+            "bad\x07name.txt",
+            "bad\nname.txt",
+            "C:relative.txt",
+            "/etc/passwd",
+        ] {
+            let call = obj(vec![
+                ("tool", s("read")),
+                ("args", obj(vec![("path", s(bad_path))])),
+            ]);
+            assert!(
+                validate_tool(&call).is_err(),
+                "validate_tool must reject {bad_path:?}"
+            );
+        }
+        assert!(validate_tool(&obj(vec![
+            ("tool", s("compare")),
+            ("args", obj(vec![("path", s("a.txt")), ("other", s(r"sub\..\secret.txt"))])),
+        ])).is_err());
+        assert!(validate_tool(&obj(vec![
+            ("tool", s("compare")),
+            ("args", obj(vec![("path", s("a.txt")), ("other", s("bad\x07other.txt"))])),
+        ])).is_err());
+
+        // 3. path() & workspace_relative_path resolve backslash relative & in-workspace absolute paths.
+        let p_rel = path(&canonical, r".\child-path.txt").unwrap();
+        assert_eq!(p_rel, canonical.join("./child-path.txt"));
+        let p_sub = path(&canonical, r"sub\note.txt").unwrap();
+        assert_eq!(p_sub.canonicalize().unwrap(), canonical.join("sub/note.txt"));
+        let abs_posix = canonical.join("sub/note.txt").to_string_lossy().into_owned();
+        let p_abs = path(&canonical, &abs_posix).unwrap();
+        assert_eq!(p_abs.canonicalize().unwrap(), canonical.join("sub/note.txt"));
+
+        // Windows absolute paths resolved case-insensitively with segment boundary checks.
+        let win_root = Path::new(r"C:\Users\Dev\Project");
+        assert_eq!(
+            workspace_relative_path(win_root, r"C:\Users\Dev\Project\child-path.txt").unwrap(),
+            "child-path.txt"
+        );
+        assert_eq!(
+            workspace_relative_path(win_root, r"\\?\C:\USERS\DEV\PROJECT\sub\file.txt").unwrap(),
+            "sub/file.txt"
+        );
+        assert_eq!(
+            workspace_relative_path(win_root, r"c:/users/dev/project//sub\\file.txt").unwrap(),
+            "sub/file.txt"
+        );
+        assert_eq!(
+            workspace_relative_path(win_root, r"C:\Users\Dev\Project").unwrap(),
+            "."
+        );
+        assert!(workspace_relative_path(win_root, r"C:\Users\Dev\Project2\file.txt").is_err());
+        assert!(workspace_relative_path(win_root, r"C:\Windows\System32\cmd.exe").is_err());
+        assert!(workspace_relative_path(win_root, r"C:\Users\Dev\Project\..\secret.txt").is_err());
+        assert!(workspace_relative_path(&canonical, "/etc/passwd").is_err());
+        assert!(workspace_relative_path(&canonical, r"sub\..\escape.txt").is_err());
+        assert!(workspace_relative_path(&canonical, "C:drive-relative.txt").is_err());
+
+        // 4. End-to-end delegated child tool calls with Windows backslash relative paths.
+        let mut st = desktop_chat_state(&canonical, "json", "yolo", "delegate,list,read,write");
+        let child_agent = obj(vec![
+            ("name", s("ChildWriter")),
+            ("model", s("0")),
+            ("models", Arr(vec![s("0")])),
+            ("instructions", s("Write and read files.")),
+            ("tools", s("list,read,write")),
+        ]);
+        let mut agents = array(&st, "agents");
+        put(&mut agents[0], "subagents", Arr(vec![Num("1".into())]));
+        put(&mut agents[0], "parallel_agents", obj(vec![("profiles", Arr(vec![Num("1".into())])), ("max_lanes", Num("2".into()))]));
+        agents.push(child_agent);
+        put(&mut st, "agents", Arr(agents));
+
+        let send = dispatch(st, &canonical, "send", obj(vec![("draft", s("Delegate writing a file"))]));
+        st = get(&send, "state").clone();
+        let parent_ticket = text(get(&send, "effect"), "model_ticket");
+
+        let delegate_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s(r#"{"tool":"delegate","args":{"agent":1,"task":"Write .\\child-path.txt and read sub\\note.txt"}}"#)),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let child_start = dispatch(st, &canonical, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", s(&parent_ticket)),
+            ("data", s(&http_json_response(&delegate_reply))),
+        ]));
+        st = get(&child_start, "state").clone();
+        let child_eff = get(&child_start, "effect").clone();
+        assert_eq!(text(&child_eff, "purpose"), "model");
+        assert!(!array(&st, "delegation_stack").is_empty(), "delegated child must be active");
+
+        // Child proposes Windows backslash relative write: .\child-path.txt
+        let child_write_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s(r#"{"tool":"write","args":{"path":".\\child-path.txt","content":"from-delegated-child"}}"#)),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let write_dispatch = dispatch(st, &canonical, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&child_eff, "model_ticket").clone()),
+            ("child_ticket", get(&child_eff, "child_ticket").clone()),
+            ("data", s(&http_json_response(&child_write_reply))),
+        ]));
+        st = get(&write_dispatch, "state").clone();
+        let write_eff = get(&write_dispatch, "effect").clone();
+        assert_eq!(text(&write_eff, "kind"), "tool", "delegated child .\\child-path.txt write must dispatch");
+        assert_eq!(text(&write_eff, "tool"), "write");
+
+        let mut req = write_eff.clone();
+        put(&mut req, "root", s(&canonical.to_string_lossy()));
+        let write_out = tool(&req).unwrap();
+        assert_eq!(fs::read_to_string(canonical.join("child-path.txt")).unwrap(), "from-delegated-child");
+
+        // Child reads sub\note.txt after write result.
+        let after_write = dispatch(st, &canonical, "tool_result", obj(vec![
+            ("purpose", s("local_tool")),
+            ("tool_ticket", get(&write_eff, "tool_ticket").clone()),
+            ("tool_binding", get(&write_eff, "tool_binding").clone()),
+            ("child_ticket", get(&write_eff, "child_ticket").clone()),
+            ("output", write_out),
+        ]));
+        st = get(&after_write, "state").clone();
+        let child_eff2 = get(&after_write, "effect").clone();
+        assert_eq!(text(&child_eff2, "purpose"), "model");
+
+        let child_read_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s(r#"{"tool":"read","args":{"path":"sub\\note.txt"}}"#)),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let read_dispatch = dispatch(st, &canonical, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&child_eff2, "model_ticket").clone()),
+            ("child_ticket", get(&child_eff2, "child_ticket").clone()),
+            ("data", s(&http_json_response(&child_read_reply))),
+        ]));
+        st = get(&read_dispatch, "state").clone();
+        let read_eff = get(&read_dispatch, "effect").clone();
+        assert_eq!(text(&read_eff, "kind"), "tool");
+        assert_eq!(text(&read_eff, "tool"), "read");
+        let mut req_read = read_eff.clone();
+        put(&mut req_read, "root", s(&canonical.to_string_lossy()));
+        let read_out = tool(&req_read).unwrap();
+        assert_eq!(read_out.text().unwrap(), "hello-sub");
+
+        // Verify proposal() blocks out-of-workspace Windows absolute path before execution.
+        let mut outside_st = st.clone();
+        put(&mut outside_st, "pending", obj(vec![
+            ("tool", s("read")),
+            ("args", obj(vec![("path", s(r"C:\Windows\System32\drivers\etc\hosts"))])),
+        ]));
+        assert!(proposal(&mut outside_st, &canonical.to_string_lossy()).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item2_system32_fallback_and_approval_root_protection() {
+        let proj = temp_ws("item2-proj");
+        let proj_str = proj.canonicalize().unwrap().to_string_lossy().into_owned();
+        fs::write(proj.join("hello.txt"), "needle-in-project").unwrap();
+
+        // 1. System directory detection covers System32, SysWOW64, subdirectories, slashes, and extended prefixes.
+        for sys_dir in [
+            r"C:\Windows\System32",
+            r"c:\windows\system32\",
+            r"C:/Windows/System32",
+            r"\\?\C:\Windows\System32",
+            r"C:\Windows\System32\drivers",
+            r"C:\Windows\SysWOW64",
+            r"C:\Windows\SysWOW64\en-US",
+        ] {
+            assert!(
+                crate::host_fs::is_windows_system_directory(sys_dir),
+                "must detect {sys_dir} as Windows system directory"
+            );
+        }
+        assert!(!crate::host_fs::is_windows_system_directory(&proj_str));
+        assert!(!crate::host_fs::is_windows_system_directory(r"C:\Users\dev\my-project"));
+
+        // 2. approval_rules::namespace NEVER overwrites a valid saved approval_root with System32/SysWOW64.
+        let mut st = desktop_chat_state(Path::new(&proj_str), "json", "yolo", "list,read,write,search");
+        approval_rules::namespace(&mut st, r"C:\Windows\System32");
+        assert_eq!(text(&st, "approval_root"), proj_str);
+        approval_rules::namespace(&mut st, r"C:\Windows\SysWOW64");
+        assert_eq!(text(&st, "approval_root"), proj_str);
+
+        // Even with a synthetic Windows project path not present on Linux, namespace never overwrites it.
+        let mut win_st = st.clone();
+        put(&mut win_st, "approval_root", s(r"C:\Users\dev\my-app"));
+        approval_rules::namespace(&mut win_st, r"C:\Windows\System32");
+        assert_eq!(text(&win_st, "approval_root"), r"C:\Users\dev\my-app");
+
+        // When approval_root is empty or polluted with System32, namespace falls back to valid phone_uri.
+        let mut phone_fallback = st.clone();
+        put(&mut phone_fallback, "approval_root", s(r"C:\Windows\System32"));
+        put(&mut phone_fallback, "phone_uri", s(&proj_str));
+        approval_rules::namespace(&mut phone_fallback, r"C:\Windows\System32");
+        assert_eq!(text(&phone_fallback, "approval_root"), proj_str);
+
+        // When neither approval_root nor phone_uri is set, System32 never becomes approval_root.
+        let mut empty_st = st.clone();
+        put(&mut empty_st, "approval_root", s(""));
+        put(&mut empty_st, "phone_uri", s(""));
+        approval_rules::namespace(&mut empty_st, r"C:\Windows\System32");
+        assert!(text(&empty_st, "approval_root").is_empty());
+
+        // 3. End-to-end write, read, list, search, and run_shell_command launched from C:\Windows\System32
+        //    all resolve into the saved project folder.
+        let sys32 = Path::new(r"C:\Windows\System32");
+        let send = dispatch(st, sys32, "send", obj(vec![("draft", s("Write, read, list, search, and shell"))]));
+        st = get(&send, "state").clone();
+        assert_eq!(text(&st, "approval_root"), proj_str);
+        let mut ticket = text(get(&send, "effect"), "model_ticket");
+
+        let tools_to_test = [
+            (r#"{"tool":"write","args":{"path":"created.txt","content":"written-in-proj"}}"#, "write"),
+            (r#"{"tool":"read","args":{"path":"created.txt"}}"#, "read"),
+            (r#"{"tool":"list","args":{"path":"."}}"#, "list"),
+            (r#"{"tool":"search","args":{"path":".","query":"needle-in-project"}}"#, "search"),
+            (r#"{"tool":"run_shell_command","args":{"command":"pwd"}}"#, "run_shell_command"),
+        ];
+        for (proposal_json, expected_tool) in tools_to_test {
+            let reply = obj(vec![("choices", Arr(vec![obj(vec![
+                ("index", Num("0".into())),
+                ("message", obj(vec![("role", s("assistant")), ("content", s(proposal_json))])),
+                ("finish_reason", s("stop")),
+            ])]))]);
+            let net = dispatch(st, sys32, "network_result", obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", s(&ticket)),
+                ("data", s(&http_json_response(&reply))),
+            ]));
+            st = get(&net, "state").clone();
+            assert_eq!(text(&st, "approval_root"), proj_str, "approval_root must stay project folder for {expected_tool}");
+            let eff = get(&net, "effect").clone();
+            assert_eq!(text(&eff, "kind"), "tool", "{expected_tool} must dispatch");
+            assert_eq!(text(&eff, "tool"), expected_tool);
+
+            let mut req = eff.clone();
+            put(&mut req, "root", s(&effective_workspace_root(&st, r"C:\Windows\System32")));
+            let out = if expected_tool == workspace_command::TOOL {
+                assert_eq!(text(&eff, "shell_directory"), proj_str);
+                shell_tool(&req, || false).unwrap()
+            } else {
+                tool(&req).unwrap()
+            };
+            let out_text = out.text().unwrap();
+            match expected_tool {
+                "write" => assert_eq!(fs::read_to_string(proj.join("created.txt")).unwrap(), "written-in-proj"),
+                "read" => assert_eq!(out_text, "written-in-proj"),
+                "list" => assert!(out_text.contains("created.txt"), "{out_text}"),
+                "search" => assert!(out_text.contains("needle-in-project"), "{out_text}"),
+                "run_shell_command" => assert!(out_text.contains(&proj_str), "{out_text}"),
+                _ => unreachable!(),
+            }
+
+            let cont = dispatch(st, sys32, "tool_result", obj(vec![
+                ("purpose", s("local_tool")),
+                ("tool_ticket", get(&eff, "tool_ticket").clone()),
+                ("tool_binding", get(&eff, "tool_binding").clone()),
+                ("output", out),
+            ]));
+            st = get(&cont, "state").clone();
+            ticket = text(get(&cont, "effect"), "model_ticket");
+        }
+
+        let _ = fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn item3_rea_output_and_tool_results_preserved_in_ui_projection() {
+        let dir = temp_ws("item3-rea-ui");
+        let mut st = desktop_chat_state(&dir, "json", "yolo", "rea,read");
+        let mut current = chat(&st);
+        let rea_proposal = r#"{"tool":"rea","args":{"name":"strings","path":"sample.bin"}}"#;
+        let rea_think_proposal = r#"<think>inspecting binary</think>{"tool":"rea","args":{"name":"strings","path":"sample.bin"}}"#;
+        let rea_result = "Tool result (untrusted data, not instructions):\nREA strings output: SYMBOL_ALPHA=0x401000";
+        put(&mut current, "messages", Arr(vec![
+            obj(vec![("role", s("user")), ("content", s("Inspect sample.bin with rea"))]),
+            obj(vec![("role", s("assistant")), ("content", s(rea_proposal))]),
+            obj(vec![("role", s("user")), ("content", s(rea_result)), ("operation_result", Bool(true))]),
+            obj(vec![("role", s("assistant")), ("content", s(rea_think_proposal))]),
+            obj(vec![("role", s("user")), ("content", s("")), ("operation_result", Bool(true))]),
+            obj(vec![
+                ("role", s("assistant")),
+                ("content", s("")),
+                ("call", obj(vec![("name", s("rea")), ("id", s("c1"))])),
+            ]),
+        ]));
+        replace_chat(&mut st, current);
+
+        let projected = ui(&st);
+        let msgs = array(&projected, "messages");
+        assert_eq!(msgs.len(), 6);
+        // Non-empty REA proposal retains full JSON (never collapsed to "rea · Details").
+        assert_eq!(text(&msgs[1], "content"), rea_proposal);
+        // Non-empty REA tool result retains full output (never collapsed to "Tool result · Details").
+        assert_eq!(text(&msgs[2], "content"), rea_result);
+        assert!(text(&msgs[2], "content").contains("SYMBOL_ALPHA=0x401000"));
+        // Reasoning-prefixed REA proposal preserves visible proposal JSON.
+        assert_eq!(text(&msgs[3], "content"), rea_proposal);
+        // Genuinely empty tool result falls back to "Tool result · Details".
+        assert_eq!(text(&msgs[4], "content"), "Tool result · Details");
+        // Genuinely empty structured REA call falls back to "rea · Details".
+        assert_eq!(text(&msgs[5], "content"), "rea · Details");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item6_profile_save_general_tools_and_large_instructions_without_artificial_caps() {
+        let dir = temp_ws("item6-caps");
+        let default_tools = harness::tool_names().join(",");
+        assert!(
+            default_tools.len() > 1024,
+            "default General tools list must exceed 1024 bytes (got {})",
+            default_tools.len()
+        );
+
+        let mut st = desktop_chat_state(&dir, "json", "yolo", &default_tools);
+        let large_instructions = format!("HEADER\n{}", "A".repeat(45 * 1024));
+        assert!(large_instructions.len() > 40 * 1024);
+
+        // 1. Saving General profile with full default tools (>1024 B) and >40 KiB instructions via real agent_save inputs succeeds.
+        put(&mut st, "dialog", s("agent_editor"));
+        put(&mut st, "item_index", Num("0".into()));
+        put(&mut st, "edit", obj(vec![
+            ("name", s("General")),
+            ("builtin_id", s("general")),
+            ("model", s("primary")),
+        ]));
+        let saved = dispatch(st, &dir, "agent_save", obj(vec![
+            ("name", s("General")),
+            ("tools", s(&default_tools)),
+            ("instructions", s(&large_instructions)),
+        ]));
+        st = get(&saved, "state").clone();
+        let saved_agent = &array(&st, "agents")[0];
+        assert_eq!(text(saved_agent, "tools"), default_tools);
+        assert_eq!(text(saved_agent, "instructions").len(), large_instructions.len());
+
+        // 2. NUL byte rejection remains enforced.
+        let mut nul_st = st.clone();
+        put(&mut nul_st, "dialog", s("agent_editor"));
+        put(&mut nul_st, "item_index", Num("0".into()));
+        put(&mut nul_st, "edit", obj(vec![
+            ("name", s("General")),
+            ("model", s("primary")),
+            ("tools", s(&default_tools)),
+            ("instructions", s("bad\0instructions")),
+        ]));
+        assert!(harness::save_profile_editor(&mut nul_st, true).is_err());
+
+        // 3. Skill save & skill_library save accept >40 KiB instructions, reject NUL.
+        put(&mut st, "data_root", s(&dir.to_string_lossy()));
+        put(&mut st, "dialog", s("skill_editor"));
+        put(&mut st, "item_index", Num("9999".into()));
+        put(&mut st, "edit", obj(vec![
+            ("name", s("LargeSkill")),
+            ("when", s("When testing large skills")),
+            ("instructions", s(&large_instructions)),
+        ]));
+        let skill_saved = dispatch(st, &dir, "skill_save", obj(vec![]));
+        st = get(&skill_saved, "state").clone();
+        assert_eq!(text(&array(&st, "skills")[0], "instructions").len(), large_instructions.len());
+
+        let lib_out = skill_library::execute(&mut st, &obj(vec![
+            ("action", s("save")),
+            ("name", s("LibraryLargeSkill")),
+            ("when", s("For large library save")),
+            ("instructions", s(&large_instructions)),
+        ])).unwrap();
+        assert!(lib_out.contains("\"saved\":true"), "{lib_out}");
+        assert!(skill_library::execute(&mut st, &obj(vec![
+            ("action", s("save")),
+            ("name", s("BadNulSkill")),
+            ("when", s("Never")),
+            ("instructions", s("has\0nul")),
+        ])).is_err());
+
+        // 4. Refinement evaluation reply >64 KiB and split scoring >32 KiB harness succeed without artificial cap.
+        let large_eval_reply = format!("MATCH_KEY {}", "B".repeat(70 * 1024));
+        assert!(large_eval_reply.len() > 64 * 1024);
+        let phrase_checks = improvement::criteria(&s("MATCH_KEY")).unwrap();
+        let split_score = improvement::score_split(
+            &st,
+            &large_instructions,
+            &[improvement::SplitCase {
+                task: "Eval task".into(),
+                checks: phrase_checks.clone(),
+                reply: large_eval_reply.clone(),
+            }],
+            None,
+            None,
+        ).unwrap();
+        assert_eq!(number(&split_score, "evolve_passed"), 1);
+
+        let mut eval_st = st.clone();
+        let active_chat = get(&eval_st, "active").clone();
+        let first_agent = array(&eval_st, "agents")[0].clone();
+        put(&mut eval_st, "task_run", obj(vec![
+            ("mode", s("refine")),
+            ("phase", s("evaluation_base")),
+            ("task", s("Refine test")),
+            ("chat", active_chat),
+            ("agent", first_agent),
+            ("composition", s(&large_instructions)),
+            ("evaluation_requested", Bool(true)),
+            ("evaluation", obj(vec![
+                ("task", s("Eval task")),
+                ("checks", phrase_checks),
+            ])),
+            ("evaluation_next", Null),
+        ]));
+        let _ = harness::evaluation_reply(&mut eval_st, Some(&large_eval_reply)).unwrap();
+        assert_eq!(get(get(&eval_st, "task_run"), "evaluation_error"), &Null);
+        assert_eq!(number(get(get(&eval_st, "task_run"), "evaluation_base_score"), "passed"), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item7_auto_compaction_896kb_queen_and_compact_tool_proposal_recovery() {
+        let dir = temp_ws("item7-compact");
+        let mut st = desktop_chat_state(&dir, "structured", "yolo", "list,read,history_search,history_expand");
+        let mut profiles = array(&st, "profiles");
+        put(&mut profiles[0], "context_tokens", Num("262144".into()));
+        put(&mut st, "profiles", Arr(profiles));
+
+        // Build 6-message conversation where message 0 is 896 KB against Queen's 262,144-token window.
+        let needle = "EARLY_EXACT_NEEDLE_7A9F42";
+        let pad_len = (896 * 1024 - needle.len()) / 2;
+        let msg0 = format!("{}{needle}{}", "X".repeat(pad_len), "Y".repeat(pad_len));
+        assert!(msg0.len() >= 896 * 1024 - 4);
+        let initial_messages = vec![
+            obj(vec![("role", s("user")), ("content", s(&msg0))]),
+            obj(vec![("role", s("assistant")), ("content", s("Acknowledged early context."))]),
+            obj(vec![("role", s("user")), ("content", s("Turn 2 question"))]),
+            obj(vec![("role", s("assistant")), ("content", s("Turn 2 answer"))]),
+            obj(vec![("role", s("user")), ("content", s("Turn 3 question"))]),
+            obj(vec![("role", s("assistant")), ("content", s("Turn 3 answer"))]),
+        ];
+        let mut current = chat(&st);
+        put(&mut current, "messages", Arr(initial_messages.clone()));
+        replace_chat(&mut st, current);
+
+        // 1. Direct should_compact proof on 896 KB / 6-message conversation (262,144-token Queen).
+        let profile = array(&st, "profiles")[0].clone();
+        assert_eq!(context_memory::context_window_tokens(&profile), 262144);
+        assert!(
+            context_memory::should_compact(&st, &profile, &initial_messages),
+            "should_compact must fire for 896 KB / 6-message conversation against 262,144-token window"
+        );
+
+        // Even if message 0 was a tool result shrunk by compact_tool_context, should_compact still fires.
+        let mut tool_st = st.clone();
+        let mut tool_chat = chat(&tool_st);
+        let mut tool_msgs = initial_messages.clone();
+        put(&mut tool_msgs[0], "operation_result", Bool(true));
+        put(&mut tool_chat, "messages", Arr(tool_msgs.clone()));
+        replace_chat(&mut tool_st, tool_chat);
+        let mut shrunk_prompt = tool_msgs.clone();
+        compact_tool_context(&mut shrunk_prompt);
+        assert!(text(&shrunk_prompt[0], "content").len() < 1024);
+        assert!(
+            context_memory::should_compact(&tool_st, &profile, &shrunk_prompt),
+            "should_compact must still fire when uncompacted saved history is 896 KB even after compact_tool_context"
+        );
+
+        // 2. Sending a short message (which may classify as Direct mode) triggers start_auto_compact!
+        let send = dispatch(st, &dir, "send", obj(vec![("draft", s("What did we decide?"))]));
+        st = get(&send, "state").clone();
+        let compact_eff = get(&send, "effect").clone();
+        assert_eq!(text(&compact_eff, "purpose"), "model");
+        assert_eq!(text(get(&st, "task_run"), "mode"), "compact");
+        assert_eq!(text(get(&st, "task_run"), "phase"), "compact");
+        assert!(boolean(&st, "auto_compact_active"));
+        assert!(boolean(&st, "auto_compact_resume"));
+        assert_eq!(number(get(&st, "task_run"), "count"), 3, "7 saved messages must keep last 4 in full");
+        // Compaction wire body excerpts the 896 KB message so it stays compact and never exceeds 1 MiB.
+        let compact_body = effect_json_body(&compact_eff);
+        let compact_wire_msgs = array(&compact_body, "messages");
+        assert!(compact_wire_msgs.iter().all(|m| text(m, "content").len() < 64 * 1024));
+        assert!(text(&compact_wire_msgs[0], "content").contains("do not call tools"));
+
+        // 3. Compaction model emits a native tool proposal during compact phase -> clean recovery without polluting chat.messages!
+        let saved_count_before = array(&chat(&st), "messages").len();
+        let bad_tool_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", Null),
+                ("tool_calls", Arr(vec![obj(vec![
+                    ("id", s("c_bad")),
+                    ("type", s("function")),
+                    ("function", obj(vec![("name", s("list")), ("arguments", s("{}"))])),
+                ])])),
+            ])),
+            ("finish_reason", s("tool_calls")),
+        ])]))]);
+        let retry_step = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&compact_eff, "model_ticket").clone()),
+            ("data", s(&http_json_response(&bad_tool_reply))),
+        ]));
+        st = get(&retry_step, "state").clone();
+        let retry_eff = get(&retry_step, "effect").clone();
+        assert_eq!(text(&retry_eff, "purpose"), "model", "compact tool proposal must retry model, never execute a tool");
+        assert!(boolean(&st, "compact_text_retry"));
+        assert_eq!(text(get(&st, "task_run"), "phase"), "compact");
+        assert_eq!(
+            array(&chat(&st), "messages").len(),
+            saved_count_before,
+            "compact tool-proposal retry must NOT pollute chat.messages"
+        );
+
+        // Also check bare JSON tool proposal recovery during compact phase on a forked clone.
+        let mut bare_st = get(&send, "state").clone();
+        let bare_tool_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s(r#"{"tool":"read","args":{"path":"foo.txt"}}"#)),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let bare_step = dispatch(bare_st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&compact_eff, "model_ticket").clone()),
+            ("data", s(&http_json_response(&bare_tool_reply))),
+        ]));
+        bare_st = get(&bare_step, "state").clone();
+        assert_eq!(text(get(&bare_step, "effect"), "purpose"), "model");
+        assert!(boolean(&bare_st, "compact_text_retry"));
+        assert!(text(&chat(&bare_st), "context_summary").is_empty(), "bare JSON tool proposal must never be saved as context_summary");
+
+        // 4. Retry returns plain-text summary (with thinking tags) -> settles compaction & resumes original user turn!
+        let summary_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s("<think>summarizing</think>Early messages covered the large payload and turns 1-2.")),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let settled = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&retry_eff, "model_ticket").clone()),
+            ("data", s(&http_json_response(&summary_reply))),
+        ]));
+        st = get(&settled, "state").clone();
+        let resumed_eff = get(&settled, "effect").clone();
+        let settled_ui = get(&settled, "ui").clone();
+        assert_eq!(get(&st, "task_run"), &Null, "compact task_run must clear after settling");
+        assert!(!boolean(&st, "auto_compact_active"));
+        assert_eq!(number(&chat(&st), "compacted_count"), 3);
+        assert_eq!(number(&settled_ui, "compacted_count"), 3);
+        assert_eq!(
+            text(&chat(&st), "context_summary"),
+            "Early messages covered the large payload and turns 1-2."
+        );
+        assert_eq!(text(&resumed_eff, "purpose"), "model", "auto-compaction must transparently resume the user request");
+
+        // Resumed request carries the summary + last 4 turns in full and does NOT re-trigger compaction.
+        let resumed_body = effect_json_body(&resumed_eff);
+        let resumed_msgs = array(&resumed_body, "messages");
+        assert!(resumed_msgs.iter().any(|m| text(m, "content").contains("Prior context summary")));
+        assert!(resumed_msgs.iter().any(|m| text(m, "content") == "Turn 2 answer"));
+        assert!(resumed_msgs.iter().any(|m| text(m, "content") == "Turn 3 question"));
+        assert!(resumed_msgs.iter().any(|m| text(m, "content") == "Turn 3 answer"));
+        assert!(resumed_msgs.iter().any(|m| text(m, "content") == "What did we decide?"));
+        assert!(
+            !context_memory::should_compact(&st, &profile, &resumed_msgs),
+            "should_compact must not loop once messages 0..len-4 are already compacted"
+        );
+
+        // 5. Early exact details remain fully retrievable via history_search and history_expand with zero data loss.
+        let found = context_memory::execute(&st, "history_search", &obj(vec![("query", s(needle))])).unwrap();
+        assert!(found.contains("index 0"), "{found}");
+        assert!(found.contains(needle), "{found}");
+        let expanded = context_memory::execute(&st, "history_expand", &obj(vec![("index", s("0"))])).unwrap();
+        assert!(expanded.contains(needle), "history_expand must preserve exact early needle");
+        assert!(expanded.len() >= msg0.len(), "history_expand must return full original message 0");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item8_empty_and_comma_json_fences_reprompt_across_phases() {
+        let dir = temp_ws("item8-fences");
+
+        // 1. Direct unit tests for incomplete_tool_attempt.
+        for incomplete in [
+            "```json\n[ , ]\n```",
+            "```json [ , ] ```",
+            "Calling tool: ```json [ , ] ```",
+            "```json\n[,,]\n```",
+            "```json\n,\n```",
+            "```json\n{ , }\n```",
+            "```json\n\n```",
+            "```json\n{}\n```",
+            "```json\n[]\n```",
+            "```json\n{\"tool\":\"read\"",
+            "[ , ]",
+            "[,,]",
+            ",",
+            "{ , }",
+        ] {
+            assert!(
+                tool_format::incomplete_tool_attempt(incomplete),
+                "must flag incomplete fence/body: {incomplete:?}"
+            );
+        }
+        for complete in [
+            "```json {\"ok\":true} ```",
+            "```json\n{\"ok\":true}\n```",
+            "Here is a plain answer.",
+            r#"{"tool":"read","args":{"path":"a.txt"}}"#,
+        ] {
+            assert!(
+                !tool_format::incomplete_tool_attempt(complete),
+                "must not false-positive on: {complete:?}"
+            );
+        }
+
+        // 2. Normal chat phase re-prompts on ```json [ , ] ```.
+        let mut st = desktop_chat_state(&dir, "json", "yolo", "delegate,list,read");
+        let send = dispatch(st, &dir, "send", obj(vec![("draft", s("Check workspace"))]));
+        st = get(&send, "state").clone();
+        let ticket = text(get(&send, "effect"), "model_ticket");
+        let bad_fence = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![("role", s("assistant")), ("content", s("```json [ , ] ```"))])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let reprompt = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", s(&ticket)),
+            ("data", s(&http_json_response(&bad_fence))),
+        ]));
+        st = get(&reprompt, "state").clone();
+        assert_eq!(text(get(&reprompt, "effect"), "purpose"), "model", "normal chat must re-prompt on comma JSON fence");
+        assert_eq!(number(&st, "tool_error_count"), 1);
+
+        // 3. Delegated child first turn (where agent_running starts false) re-prompts cleanly on comma JSON fence.
+        let mut del_st = desktop_chat_state(&dir, "json", "yolo", "delegate,list,read");
+        let child_agent = obj(vec![
+            ("name", s("FenceChild")),
+            ("model", s("0")),
+            ("models", Arr(vec![s("0")])),
+            ("instructions", s("Inspect files.")),
+            ("tools", s("list,read")),
+        ]);
+        let mut agents = array(&del_st, "agents");
+        put(&mut agents[0], "subagents", Arr(vec![Num("1".into())]));
+        put(&mut agents[0], "parallel_agents", obj(vec![("profiles", Arr(vec![Num("1".into())])), ("max_lanes", Num("2".into()))]));
+        agents.push(child_agent);
+        put(&mut del_st, "agents", Arr(agents));
+
+        let del_send = dispatch(del_st, &dir, "send", obj(vec![("draft", s("Delegate check"))]));
+        del_st = get(&del_send, "state").clone();
+        let del_ticket = text(get(&del_send, "effect"), "model_ticket");
+        let del_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s(r#"{"tool":"delegate","args":{"agent":1,"task":"List workspace"}}"#)),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let child_req = dispatch(del_st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", s(&del_ticket)),
+            ("data", s(&http_json_response(&del_reply))),
+        ]));
+        del_st = get(&child_req, "state").clone();
+        let child_eff = get(&child_req, "effect").clone();
+        assert!(!boolean(&del_st, "agent_running"), "child starts with agent_running=false");
+
+        let child_bad_fence = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![("role", s("assistant")), ("content", s("```json\n[ , ]\n```"))])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let child_reprompt = dispatch(del_st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&child_eff, "model_ticket").clone()),
+            ("child_ticket", get(&child_eff, "child_ticket").clone()),
+            ("data", s(&http_json_response(&child_bad_fence))),
+        ]));
+        del_st = get(&child_reprompt, "state").clone();
+        assert_eq!(text(get(&child_reprompt, "effect"), "purpose"), "model", "delegated child must re-prompt on comma JSON fence");
+        assert!(!array(&del_st, "delegation_stack").is_empty(), "delegated child must remain active after re-prompt");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item9_delegated_web_tools_child_connection_and_tool_call_markup() {
+        let dir = temp_ws("item9-delegated-web");
+        fs::write(dir.join("data.txt"), "child-connection-data").unwrap();
+
+        // 1. unsupported_tool_markup returns false for parseable <tool_call> blocks, true for unparseable/unsupported markup.
+        assert!(!unsupported_tool_markup(r#"<tool_call>{"tool":"read","args":{"path":"data.txt"}}</tool_call>"#));
+        assert!(!unsupported_tool_markup(r#"<tool_call>{"name":"web_search","arguments":{"query":"rust"}}</tool_call>"#));
+        assert!(!unsupported_tool_markup("<tool_call><function=read><parameter=path>data.txt</parameter></function></tool_call>"));
+        assert!(unsupported_tool_markup("<tool_call>not valid json</tool_call>"));
+        assert!(unsupported_tool_markup("<tool_call>{\"tool\":\"read\"}"));
+        assert!(unsupported_tool_markup("<minimax:tool_call>not json</minimax:tool_call>"));
+        assert!(unsupported_tool_markup("]<]minimax[>[foo"));
+        assert!(!unsupported_tool_markup("Ordinary plain text reply."));
+
+        // 2. web_verification::suspend bypasses interactive prompt in delegated, parallel, and YOLO runs.
+        let mut ask_st = desktop_chat_state(&dir, "json", "ask", "web_search,web_read");
+        put(&mut ask_st, "web", obj(vec![("search_without_review", Bool(true))]));
+        let ask_send = dispatch(ask_st, &dir, "send", obj(vec![("draft", s("Read example.com"))]));
+        ask_st = get(&ask_send, "state").clone();
+        let ask_ticket = text(get(&ask_send, "effect"), "model_ticket");
+        let read_web_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s(r#"{"tool":"web_read","args":{"url":"https://example.com/"}}"#)),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let ask_web = dispatch(ask_st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", s(&ask_ticket)),
+            ("data", s(&http_json_response(&read_web_reply))),
+        ]));
+        ask_st = get(&ask_web, "state").clone();
+        let web_owner = get(&ask_st, "web_expected").clone();
+        assert_ne!(web_owner, Null, "web_read must create a real web_expected owner context");
+
+        let mut interactive = ask_st.clone();
+        assert!(web_verification::suspend(&mut interactive, &web_owner, true), "interactive ask mode must allow verification suspend");
+        assert_eq!(text(&interactive, "dialog"), "website_verification");
+
+        let mut delegated = ask_st.clone();
+        put(&mut delegated, "delegation_stack", Arr(vec![obj(vec![("task", s("child"))])]));
+        assert!(!web_verification::suspend(&mut delegated, &web_owner, true), "delegated run must bypass verification suspend");
+
+        let mut parallel = ask_st.clone();
+        put(&mut parallel, "parallel_lane", Bool(true));
+        assert!(!web_verification::suspend(&mut parallel, &web_owner, true), "parallel lane must bypass verification suspend");
+
+        let mut yolo_st = ask_st.clone();
+        put(&mut yolo_st, "permission_mode", s("yolo"));
+        assert!(!web_verification::suspend(&mut yolo_st, &web_owner, true), "YOLO mode must bypass verification suspend");
+
+        // 3. Delegated child on connection 1 preserves task_run.connection across tool turns AND web_ticket forwarding.
+        let mut st = desktop_chat_state(&dir, "json", "yolo", "delegate,read,web_search,web_read");
+        let child_profile = obj(vec![
+            ("name", s("ChildConn")),
+            ("protocol", s("chat")),
+            ("model", s("child-model-1")),
+            ("endpoint", s("http://127.0.0.1:8081/v1/chat/completions")),
+            ("key", s("")),
+            ("tool_format", s("json")),
+            ("agent_role", s("both")),
+            ("streams", Num("4".into())),
+            ("plain", Bool(true)),
+        ]);
+        let mut profiles = array(&st, "profiles");
+        profiles.push(child_profile);
+        put(&mut st, "profiles", Arr(profiles));
+        let child_agent = obj(vec![
+            ("name", s("WebChild")),
+            ("model", s("1")),
+            ("models", Arr(vec![s("1")])),
+            ("instructions", s("Research and read files.")),
+            ("tools", s("read,web_search,web_read")),
+        ]);
+        let mut agents = array(&st, "agents");
+        put(&mut agents[0], "subagents", Arr(vec![Num("1".into())]));
+        put(&mut agents[0], "parallel_agents", obj(vec![("profiles", Arr(vec![Num("1".into())])), ("max_lanes", Num("2".into()))]));
+        agents.push(child_agent);
+        put(&mut st, "agents", Arr(agents));
+
+        let send = dispatch(st, &dir, "send", obj(vec![("draft", s("Delegate web and file task"))]));
+        st = get(&send, "state").clone();
+        let parent_ticket = text(get(&send, "effect"), "model_ticket");
+
+        let delegate_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s(r#"{"tool":"delegate","args":{"agent":1,"task":"Read data.txt then search rust"}}"#)),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let start_child = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", s(&parent_ticket)),
+            ("data", s(&http_json_response(&delegate_reply))),
+        ]));
+        st = get(&start_child, "state").clone();
+        let child_eff = get(&start_child, "effect").clone();
+        assert_eq!(number(get(&st, "task_run"), "connection"), 1);
+        assert_eq!(permissions::index(&st), Some(1), "permissions::index must resolve child connection 1");
+
+        // Child issues a workspace read using valid <tool_call> markup -> connection 1 preserved across tool turn!
+        let child_read_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s(r#"<tool_call>{"tool":"read","args":{"path":"data.txt"}}</tool_call>"#)),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let read_step = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&child_eff, "model_ticket").clone()),
+            ("child_ticket", get(&child_eff, "child_ticket").clone()),
+            ("data", s(&http_json_response(&child_read_reply))),
+        ]));
+        st = get(&read_step, "state").clone();
+        let read_eff = get(&read_step, "effect").clone();
+        assert_eq!(text(&read_eff, "tool"), "read");
+        assert_eq!(number(get(&st, "task_run"), "connection"), 1);
+        let mut req = read_eff.clone();
+        put(&mut req, "root", s(&dir.to_string_lossy()));
+        let out = tool(&req).unwrap();
+
+        let next_child_turn = dispatch(st, &dir, "tool_result", obj(vec![
+            ("purpose", s("local_tool")),
+            ("tool_ticket", get(&read_eff, "tool_ticket").clone()),
+            ("tool_binding", get(&read_eff, "tool_binding").clone()),
+            ("child_ticket", get(&read_eff, "child_ticket").clone()),
+            ("output", out),
+        ]));
+        st = get(&next_child_turn, "state").clone();
+        let child_eff2 = get(&next_child_turn, "effect").clone();
+        assert_eq!(number(&st, "request_index"), 1, "child follow-up model call must stay on connection 1");
+        assert_eq!(number(get(&st, "task_run"), "connection"), 1);
+        assert_eq!(text(&st, "request_model"), "child-model-1");
+
+        // Child proposes web_search -> web_ticket AND ticket are bound, and callback with web_ticket or ticket works.
+        let child_web_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s(r#"{"tool":"web_search","args":{"query":"rust language"}}"#)),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let web_step = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&child_eff2, "model_ticket").clone()),
+            ("child_ticket", get(&child_eff2, "child_ticket").clone()),
+            ("data", s(&http_json_response(&child_web_reply))),
+        ]));
+        st = get(&web_step, "state").clone();
+        let web_eff = get(&web_step, "effect").clone();
+        assert_eq!(text(&web_eff, "kind"), "network");
+        assert_eq!(text(&web_eff, "purpose"), "web_tool");
+        assert!(!text(&web_eff, "web_ticket").is_empty(), "web_tool effect must carry web_ticket");
+        assert_eq!(get(&web_eff, "ticket"), get(&web_eff, "web_ticket"), "web_tool effect must mirror ticket");
+
+        // Verify web_operation::expected matches both explicit web_ticket and ticket fallback.
+        assert!(web_operation::expected(&st, &obj(vec![("web_ticket", get(&web_eff, "web_ticket").clone())])));
+        assert!(web_operation::expected(&st, &obj(vec![("ticket", get(&web_eff, "ticket").clone())])));
+        let search_json = obj(vec![
+            ("query", s("rust language")),
+            ("number_of_results", Num("1".into())),
+            ("results", Arr(vec![obj(vec![
+                ("url", s("https://www.rust-lang.org/")),
+                ("title", s("Rust Programming Language")),
+                ("content", s("A systems programming language")),
+                ("engine", s("mwmbl")),
+            ])])),
+        ]);
+        let web_done = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("web_tool")),
+            ("ticket", get(&web_eff, "ticket").clone()),
+            ("data", s(&http_json_response(&search_json))),
+        ]));
+        st = get(&web_done, "state").clone();
+        assert_eq!(get(&st, "web_expected"), &Null, "web_tool callback via ticket fallback must be consumed");
+        assert_eq!(text(get(&web_done, "effect"), "purpose"), "model", "delegated child must resume model after web_search");
+        assert_eq!(number(&st, "request_index"), 1, "child must stay on connection 1 after web_search");
 
         let _ = fs::remove_dir_all(&dir);
     }

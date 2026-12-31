@@ -85,14 +85,70 @@ fn scan_visible(reply:&str,preview:bool,mut stop:impl FnMut(usize)->bool)->(Vec<
     }
     (ranges,single)
 }
+fn looks_tool_fence_lang(lang: &str) -> bool {
+    lang.is_empty() || lang.starts_with("json") || lang == "tool" || lang == "tool_call" || lang == "javascript" || lang == "js"
+}
+
+fn empty_or_comma_json_body(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" || trimmed == "null" {
+        return true;
+    }
+    trimmed.chars().all(|c| matches!(c, ',' | '[' | ']' | '{' | '}' | ' ' | '\t' | '\r' | '\n'))
+}
+
+fn inline_fence_slice(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        let marker = bytes[i];
+        if matches!(marker, b'`' | b'~') {
+            let mut n = 0usize;
+            while i + n < bytes.len() && bytes[i + n] == marker {
+                n += 1;
+            }
+            if n >= 3 {
+                let after = i + n;
+                let rest = &line[after..];
+                let needle: String = std::iter::repeat(marker as char).take(n).collect();
+                if let Some(rel_end) = rest.rfind(&needle) {
+                    let tail = &rest[rel_end + n..];
+                    if tail.trim().is_empty() || tail.chars().all(|c| c.is_whitespace() || c == marker as char) {
+                        let inner = rest[..rel_end].trim();
+                        if let Some((first, body)) = inner.split_once(char::is_whitespace) {
+                            if first.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                                return Some((first, body.trim()));
+                            }
+                        }
+                        return Some(("", inner));
+                    }
+                }
+            }
+            i += n;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// True when the reply looks like it meant to propose a tool but the body is
 /// missing: an empty or whitespace-only fenced JSON block, an unclosed fence,
-/// or prose that announces a call followed by an empty fence.
+/// a comma-only JSON fence, or prose that announces a call followed by an empty fence.
 pub(crate) fn incomplete_tool_attempt(reply:&str)->bool{
     let raw=reply;
     let lower=raw.to_ascii_lowercase();
     let mut fence_open=false;
     for line in raw.lines(){
+        if !fence_open {
+            if let Some((lang, body)) = inline_fence_slice(line) {
+                let lang_lower = lang.to_ascii_lowercase();
+                if looks_tool_fence_lang(&lang_lower) && empty_or_comma_json_body(body) {
+                    return true;
+                }
+                continue;
+            }
+        }
         let trimmed=line.trim_start();
         let ticks=trimmed.chars().take_while(|c| *c=='\u{60}' || *c=='~').count();
         let marker=trimmed.chars().next().unwrap_or('\0');
@@ -111,6 +167,11 @@ pub(crate) fn incomplete_tool_attempt(reply:&str)->bool{
             if matches!(marker, b'\x60'|b'~') && n>=3 {
                 let lang_start=p+n;
                 let mut lang_end=lang_start; while lang_end<bytes.len() && bytes[lang_end]!=b'\n' { lang_end+=1; }
+                let full_line = raw.get(i..lang_end).unwrap_or("");
+                if inline_fence_slice(full_line).is_some() {
+                    i = lang_end.saturating_add(1);
+                    continue;
+                }
                 let lang=raw.get(lang_start..lang_end).unwrap_or("").trim().to_ascii_lowercase();
                 let body_start=if lang_end<bytes.len(){lang_end+1}else{lang_end};
                 let mut q=body_start; let mut closed=None;
@@ -128,18 +189,8 @@ pub(crate) fn incomplete_tool_attempt(reply:&str)->bool{
                 }
                 if let Some(close)=closed {
                     let body=raw.get(body_start..close).unwrap_or("").trim();
-                    let looks_tool = lang.is_empty() || lang.starts_with("json") || lang=="tool" || lang=="tool_call" || lang=="javascript" || lang=="js";
-                    if looks_tool && (body.is_empty() || body=="{}" || body=="[]" || body=="null") {
+                    if looks_tool_fence_lang(&lang) && empty_or_comma_json_body(body) {
                         return true;
-                    }
-                    // A closed JSON fence whose body is only an empty or comma-only
-                    // array (for example "[,,]") is an unfinished tool proposal,
-                    // not a finished answer.
-                    if looks_tool && body.starts_with('[') {
-                        let inner = body.trim_start_matches('[').trim_end_matches(']').trim();
-                        if inner.is_empty() || inner.chars().all(|c| c == ',' || c.is_whitespace()) {
-                            return true;
-                        }
                     }
                     i=q.saturating_add(1); continue;
                 }
@@ -148,8 +199,16 @@ pub(crate) fn incomplete_tool_attempt(reply:&str)->bool{
         i+=1;
     }
     let trimmed=raw.trim();
-    if !trimmed.is_empty() && trimmed.chars().all(|c| c == ',' || c.is_whitespace()) {
-        return true;
+    if !trimmed.is_empty() {
+        if trimmed.chars().all(|c| c == ',' || c.is_whitespace()) {
+            return true;
+        }
+        if ((trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed != "[]")
+            || (trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.contains(',')))
+            && empty_or_comma_json_body(trimmed)
+        {
+            return true;
+        }
     }
     if trimmed.starts_with('{') && trimmed.contains("tool_calls") {
         if let Ok(value)=parse(trimmed) {
@@ -215,11 +274,7 @@ pub(super) fn preview(message:&Json)->String{
             return if streaming{"Preparing a tool request…"}else{"Tool request interrupted. Tap for details."}.into();
         }
     }
-    let visible=assistant_display(&raw,streaming);
-    if visible.trim_start().starts_with('{')&&parse(visible.trim()).is_ok_and(|value|envelope(&value)){
-        return "Tool request. Tap for details.".into();
-    }
-    visible
+    assistant_display(&raw,streaming)
 }
 pub(super) fn request_context(st:&mut Json,profile:&Json,agent:&Json){
     put(st,"format_request_profile",profile.clone());put(st,"format_request_agent",agent.clone());

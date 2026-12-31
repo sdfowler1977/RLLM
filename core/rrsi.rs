@@ -2276,8 +2276,8 @@ pub(crate) fn commit_candidate(root: &GitRoot, slot: usize, body: &str, base: &s
     if !commit_hex(base) {
         return Err("worktree base is not a commit".into());
     }
-    if body.contains('\0') || body.len() > 32768 {
-        return Err("candidate harness exceeds 32 KiB".into());
+    if body.contains('\0') {
+        return Err("candidate harness contains NUL".into());
     }
     let path = slot_path(&root.workspace, slot);
     remove_slot(root, &path)?;
@@ -2401,9 +2401,6 @@ fn read_harness(path: &Path) -> Result<Vec<u8>> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err("candidate target is not a regular file".into());
     }
-    if meta.len() > 32768 {
-        return Err("candidate harness exceeds 32 KiB".into());
-    }
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(NOFOLLOW | CLOEXEC)
@@ -2411,9 +2408,6 @@ fn read_harness(path: &Path) -> Result<Vec<u8>> {
         .map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-    if bytes.len() > 32768 {
-        return Err("candidate harness exceeds 32 KiB".into());
-    }
     Ok(bytes)
 }
 
@@ -2476,8 +2470,8 @@ pub(crate) fn source_digest(workspace: &Path) -> Result<String> {
 /// Write `body` onto the caller worktree after a fast-forward.
 /// A digest mismatch leaves the file byte-identical.
 pub(crate) fn apply_accepted(root: &GitRoot, body: &str, recorded: &str) -> Result<()> {
-    if body.contains('\0') || body.len() > 32768 {
-        return Err("candidate harness exceeds 32 KiB".into());
+    if body.contains('\0') {
+        return Err("candidate harness contains NUL".into());
     }
     if path_has_slot(&root.workspace) {
         return Err("candidate target is outside the workspace".into());

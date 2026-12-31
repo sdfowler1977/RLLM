@@ -12,7 +12,11 @@ pub(super) fn chat_label(st: &Json) -> &'static str { mode_label(&effective(st).
 // The connection whose limits apply is the one this conversation would run on, so a
 // child task is bounded by the child connection rather than the chat connection.
 fn role(st:&Json)->&'static str{if get(st,"task_run")!=&Null{"subagent"}else{"primary"}}
-fn index(st:&Json)->Option<usize>{harness::route(st,role(st)).ok()}
+pub(super) fn index(st:&Json)->Option<usize>{
+ let run=get(st,"task_run");
+ if run!=&Null && get(run,"connection")!=&Null {return Some(number(run,"connection"));}
+ harness::route(st,role(st)).ok()
+}
 fn limits(st:&Json)->Json{match index(st){Some(i)=>get(get(st,"permissions"),&i.to_string()).clone(),None=>Null}}
 fn connection(st:&Json)->String{
  match index(st){Some(i)=>match array(st,"profiles").into_iter().nth(i){Some(p)=>interaction::connection_label(&p),None=>"this connection".into()},None=>"this connection".into()}

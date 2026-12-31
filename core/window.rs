@@ -1571,13 +1571,19 @@ fn launch(action: String) {
     });
 }
 
-fn chosen_work_tree(state: &Json) -> Option<String> {
+pub(super) fn chosen_work_tree(state: &Json) -> Option<String> {
     let approved = text(state, "approval_root");
-    if super::host_fs::windows_folder_path(&approved) && std::path::Path::new(&approved).is_dir() {
+    if super::host_fs::windows_folder_path(&approved)
+        && !super::host_fs::is_windows_system_directory(&approved)
+        && std::path::Path::new(&approved).is_dir()
+    {
         return Some(approved);
     }
     let chosen = text(state, "phone_uri");
-    if super::host_fs::windows_folder_path(&chosen) && std::path::Path::new(&chosen).is_dir() {
+    if super::host_fs::windows_folder_path(&chosen)
+        && !super::host_fs::is_windows_system_directory(&chosen)
+        && std::path::Path::new(&chosen).is_dir()
+    {
         return Some(chosen);
     }
     None
@@ -2481,7 +2487,9 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
             if let Ok(result) = receive.try_recv() {
                 let (state, ui, vault) = result?;
                 let title = wide(&caption_for(&ui));
-                let mut app = session(frame, state, ui, vault, root.clone());
+                let initial_root = chosen_work_tree(&state)
+                    .unwrap_or_else(|| super::conversation_workspace_root(&state, &root));
+                let mut app = session(frame, state, ui, vault, initial_root);
                 if let Ok(dir) = std::env::var("RLLM_PILL_PROOF") {
                     if !dir.is_empty() {
                         let saved = capture_pill_proof(&mut app, &dir);

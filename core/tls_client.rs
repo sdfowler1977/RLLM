@@ -1126,6 +1126,7 @@ fn read_exact(stream: &mut TcpStream, buf: &mut [u8], deadline: Option<Instant>,
                 if allow_poll_timeout && at == 0 {
                     return Err("TLS read poll timed out".into());
                 }
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) => return Err(format!("TLS read: {error}")),
         }

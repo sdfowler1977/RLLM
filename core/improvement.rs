@@ -1109,8 +1109,8 @@ pub(super) fn score_split(
     held_out: Option<&[SplitCase]>,
     ood: Option<&[SplitCase]>,
 ) -> Result<Json> {
-    if harness.is_empty() || harness.contains('\0') || harness.len() > 32768 {
-        return Err("harness must be non-empty text within 32 KiB".into());
+    if harness.is_empty() || harness.contains('\0') {
+        return Err("harness must be non-empty text without NUL".into());
     }
     let evolve_score = leg_score(st, evolve)?;
     let mut out = obj(vec![
@@ -1237,8 +1237,8 @@ fn ood_model_reply(st: &Json, harness: &str, task: &str) -> Result<String> {
     let choices = array(&value, "choices");
     let message = choices.first().ok_or("OOD response has no choice")?;
     let content = text(get(message, "message"), "content");
-    if content.trim().is_empty() || content.len() > 65536 {
-        return Err("OOD response text is empty or too large".into());
+    if content.trim().is_empty() {
+        return Err("OOD response text is empty".into());
     }
     Ok(content)
 }

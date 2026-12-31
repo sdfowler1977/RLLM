@@ -1675,13 +1675,19 @@ impl IntoOption for String {
     }
 }
 
-fn chosen_work_tree(state: &Json) -> Option<String> {
+pub(super) fn chosen_work_tree(state: &Json) -> Option<String> {
     let approved = text(state, "approval_root");
-    if !approved.is_empty() && std::path::Path::new(&approved).is_dir() {
+    if !approved.is_empty()
+        && !super::host_fs::is_windows_system_directory(&approved)
+        && std::path::Path::new(&approved).is_dir()
+    {
         return Some(approved);
     }
     let chosen = text(state, "phone_uri");
-    if !chosen.is_empty() && std::path::Path::new(&chosen).is_dir() {
+    if !chosen.is_empty()
+        && !super::host_fs::is_windows_system_directory(&chosen)
+        && std::path::Path::new(&chosen).is_dir()
+    {
         return Some(chosen);
     }
     None
@@ -2115,6 +2121,7 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err("The desktop session could not be loaded".into()),
         }
     };
+    let root = chosen_work_tree(&state).unwrap_or_else(|| super::conversation_workspace_root(&state, &root));
     let (width, height) = surface.size();
     let mut app = App {
         state,

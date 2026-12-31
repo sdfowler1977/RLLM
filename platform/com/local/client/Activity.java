@@ -1183,19 +1183,22 @@ public final class Activity extends android.app.Activity {
         android.graphics.BitmapFactory.Options options=new android.graphics.BitmapFactory.Options();options.inSampleSize=sample;options.inPreferredConfig=android.graphics.Bitmap.Config.RGB_565;
         android.graphics.Bitmap bitmap=android.graphics.BitmapFactory.decodeByteArray(source,0,source.length,options);
         if(bitmap==null)throw new IOException("Android could not decode this image type");
+        byte[] last=null;
         try{
             for(int scale=0;scale<5;scale++){
                 for(int quality:new int[]{88,82,76,70,64}){
                     ByteArrayOutputStream output=new ByteArrayOutputStream();
                     if(!bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG,quality,output))throw new IOException("Selected image could not be encoded as JPEG");
-                    if(output.size()<=2*1024*1024)return output.toByteArray();
+                    last=output.toByteArray();
+                    if(last.length<=2*1024*1024)return last;
                 }
                 int width=Math.max(1,(int)(bitmap.getWidth()*.78f)),height=Math.max(1,(int)(bitmap.getHeight()*.78f));
                 android.graphics.Bitmap smaller=android.graphics.Bitmap.createScaledBitmap(bitmap,width,height,true);
                 if(smaller!=bitmap)bitmap.recycle();bitmap=smaller;
             }
         }finally{bitmap.recycle();}
-        throw new IOException("The selected image could not be reduced below 2 MiB");
+        if(last!=null)return last;
+        throw new IOException("Selected image could not be encoded as JPEG");
     }
 
     private String attachmentContent(byte[] bytes,String name,String mime,String workspace) throws Exception {

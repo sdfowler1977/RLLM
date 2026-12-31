@@ -8,7 +8,37 @@ static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 fn sessions()->&'static Mutex<Vec<Json>>{SESSION.get_or_init(||Mutex::new(vec![]))}
 fn root(st:&Json)->String{text(st,"approval_root")}
 pub(super) fn namespace(st:&mut Json,directory:&str){
+ if crate::host_fs::is_windows_system_directory(directory) {
+  let existing=root(st);
+  if !existing.is_empty() && !crate::host_fs::is_windows_system_directory(&existing) {
+   return;
+  }
+  let fallback=text(st,"phone_uri");
+  if !fallback.is_empty() && !crate::host_fs::is_windows_system_directory(&fallback) {
+   if let Some(canonical)=Path::new(&fallback).canonicalize().ok().filter(|p|p.is_dir()).and_then(|p|p.to_str().map(str::to_owned)) {
+    if !crate::host_fs::is_windows_system_directory(&canonical) {
+     let identity=fs::metadata(&canonical).ok().map(|m|{use crate::host_fs::MetadataExt;format!("{}:{}",m.dev(),m.ino())}).unwrap_or_default();
+     put(st,"approval_root_identity",s(&identity));
+     put(st,"approval_root",s(&canonical));
+     return;
+    }
+   }
+  }
+  if crate::host_fs::is_windows_system_directory(&existing) {
+   put(st,"approval_root",s(""));
+   put(st,"approval_root_identity",s(""));
+  }
+  return;
+ }
  let canonical=Path::new(directory).canonicalize().ok().filter(|p|p.is_dir()).and_then(|p|p.to_str().map(str::to_owned)).unwrap_or_default();
+ if crate::host_fs::is_windows_system_directory(&canonical) {
+  let existing=root(st);
+  if existing.is_empty() || crate::host_fs::is_windows_system_directory(&existing) {
+   put(st,"approval_root",s(""));
+   put(st,"approval_root_identity",s(""));
+  }
+  return;
+ }
  let identity=fs::metadata(&canonical).ok().map(|m|{use crate::host_fs::MetadataExt;format!("{}:{}",m.dev(),m.ino())}).unwrap_or_default();put(st,"approval_root_identity",s(&identity));
  put(st,"approval_root",s(&canonical));
 }

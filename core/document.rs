@@ -1,6 +1,5 @@
 use super::*;
 
-const LIMIT: usize = 1024 * 1024;
 fn value<'a>(v: &'a Json, key: &str) -> Result<&'a str> { v.get(key)?.text() }
 fn set(v: &mut Json, key: &str, value: Json) { if let Obj(fields)=v {fields.insert(key.into(),value);} }
 fn text(bytes: &[u8]) -> Result<&str> {

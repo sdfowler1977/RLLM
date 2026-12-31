@@ -1612,6 +1612,20 @@ pub fn windows_folder_path(path: &str) -> bool {
     structural && !folder_text_aliases(&path)
 }
 
+/// True when `path` names Windows's System32 or SysWOW64 directory (or a path inside it).
+pub fn is_windows_system_directory(path: &str) -> bool {
+    let normalized = path.trim().replace('/', "\\");
+    let stripped = normalized
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&normalized)
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    stripped.ends_with(r"\windows\system32")
+        || stripped.ends_with(r"\windows\syswow64")
+        || stripped.contains(r"\windows\system32\")
+        || stripped.contains(r"\windows\syswow64\")
+}
+
 pub fn folder_permission(windows: bool, path: &str, android_granted: bool) -> Result<(), &'static str> {
     if windows {
         return if windows_folder_path(path) { Ok(()) } else { Err("Choose a folder") };

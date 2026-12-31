@@ -59,7 +59,10 @@ pub(super) fn validate(args: &Json) -> Result<()> {
 
 pub(super) fn directory(root: &Path, args: &Json) -> Result<PathBuf> {
     let root = root.canonicalize().map_err(|error| format!("Task root unavailable: {error}"))?;
-    let target = root.join(arguments(args)?.directory).canonicalize()
+    let raw = arguments(args)?.directory;
+    let relative = crate::application::workspace_relative_path(&root, raw)
+        .map_err(|_| "Working directory must be an existing directory inside the task root".to_string())?;
+    let target = root.join(relative).canonicalize()
         .map_err(|error| format!("Working directory unavailable: {error}"))?;
     if !target.starts_with(&root) || !target.is_dir() {
         return Err("Working directory must be an existing directory inside the task root".into());
