@@ -3,6 +3,31 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ < 28
+/* bionic only exports getentropy() from API 28, but this library is linked for
+   API 26 so the app keeps running on Android 8.0 and 8.1. REA asks libc for
+   entropy through getentropy(); supply the same contract here on top of the
+   getrandom() system call, which every Android kernel RLLM supports has. */
+#include <errno.h>
+#include <sys/random.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int getentropy(void *buffer, size_t length) {
+    if (length > 256) { errno = EIO; return -1; }
+    unsigned char *out = (unsigned char *)buffer;
+    size_t filled = 0;
+    while (filled < length) {
+        long got = syscall(__NR_getrandom, out + filled, length - filled, 0);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        filled += (size_t)got;
+    }
+    return 0;
+}
+#endif
+
 extern char *client_process(const unsigned char *, size_t);
 extern void client_free(char *);
 extern char *client_ondevice_capability(void);

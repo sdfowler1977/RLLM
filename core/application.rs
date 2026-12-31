@@ -9475,3 +9475,66 @@ mod passive_waf_integration_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod reasoning_progress_tests {
+    use super::*;
+
+    fn feed(protocol: &str, chunks: &[&str]) -> Vec<(bool, String)> {
+        let id = super::super::stream::operation(&obj(vec![("op", s("stream_open")), ("protocol", s(protocol))])).unwrap();
+        let mut out = Vec::new();
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_string();
+        for chunk in std::iter::once(head.as_str()).chain(chunks.iter().copied()) {
+            let part = super::super::stream::operation(&obj(vec![("op", s("stream_feed")), ("id", id.clone()), ("data", s(&network::b64(chunk.as_bytes())))])).unwrap();
+            out.push((boolean(&part, "active"), text(&part, "delta")));
+        }
+        let _ = super::super::stream::operation(&obj(vec![("op", s("stream_close")), ("id", id)]));
+        out.remove(0);
+        out
+    }
+
+    #[test]
+    fn chat_reasoning_deltas_are_progress_without_visible_text() {
+        let out = feed("chat", &[
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Let\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" me think\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" more\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\" deeper\"}]}}]}\n\n",
+        ]);
+        for (active, delta) in &out { assert!(active, "reasoning delta must count as progress: {out:?}"); assert!(delta.is_empty(), "reasoning must stay out of the visible reply"); }
+    }
+
+    #[test]
+    fn chat_keepalives_and_empty_reasoning_are_not_progress() {
+        let out = feed("chat", &[
+            ": keepalive\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":null,\"content\":\"\"}}]}\n\n",
+        ]);
+        for (active, _) in &out { assert!(!active, "keepalives and empty reasoning must not count as progress: {out:?}"); }
+        let out = feed("chat", &["data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n"]);
+        assert!(out[0].0 && out[0].1 == "Hi", "{out:?}");
+    }
+
+    #[test]
+    fn messages_thinking_and_content_thought_parts_are_progress() {
+        let out = feed("messages", &[
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"x\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n",
+        ]);
+        assert!(out[2].0, "thinking_delta must count as progress: {out:?}");
+        assert!(out[2].1.is_empty());
+        let out = feed("content", &[
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hmm\",\"thought\":true}]}}]}\n\n",
+        ]);
+        assert!(out[0].0, "thought part must count as progress: {out:?}");
+        assert!(out[0].1.is_empty());
+    }
+
+    #[test]
+    fn local_reasoning_records_are_progress() {
+        let out = feed("local", &["{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"hmm\"},\"done\":false}\n"]);
+        assert!(out[0].0, "{out:?}");
+    }
+}

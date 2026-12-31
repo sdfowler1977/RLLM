@@ -158,6 +158,7 @@ impl Transfer {
                     if !fragment.is_empty() { self.progressed(); }
                 }
                 else if is_text && ["thinking_delta","signature_delta"].contains(&kind) {return Err("Non-text delta does not belong to a text block".into());}
+                else if kind=="thinking_delta" && delta.get("thinking").ok().and_then(|t|t.text().ok()).is_some_and(|t|!t.is_empty()) { self.progressed(); }
                 // Other typed deltas are not promoted to generated text or tools.
             },
             "content_block_stop" => {
@@ -244,6 +245,7 @@ impl Transfer {
                 self.content_parts=self.content_parts.checked_add(parts.len()).ok_or("Content part count overflow")?;
                 if self.content_parts>4096 {return Err("Content reply exceeds 4096 parts".into());}
                 for part in parts {
+                    if part.get("thought")==Ok(&Bool(true)) && part.get("text").ok().and_then(|t|t.text().ok()).is_some_and(|t|!t.is_empty()) { self.progressed(); }
                     if let Some(text)=content_part(part)? {self.append(text)?;}
                     if part.get("functionCall").is_ok() {
                         self.flush_content_text()?;
@@ -429,6 +431,12 @@ impl Transfer {
                 if let Ok(thought) = delta.get("reasoning_content") {
                     if thought != &Null { self.append_thought(thought.text()?)?; }
                 }
+            } else {
+                // Reasoning models (for example Strata/Queen) stream their thinking as
+                // reasoning_content or reasoning before any answer text. That is model
+                // output: it counts as progress so the host's no-output timer restarts,
+                // while the reasoning itself stays out of the visible reply.
+                if chat_reasoning_progress(delta) { self.progressed(); }
             }
             if let Ok(content) = delta.get("content") {if content != &Null {self.append(content.text()?)?;}}
             if delta.get("function_call").is_ok_and(|call| call != &Null){return Err(super::provider_calls::rejected("Legacy streamed function_call is not a supported proposal".into()));}
@@ -493,6 +501,8 @@ impl Transfer {
                 self.native_calls.push(call.clone());
                 self.progressed();
             }}}
+            // Local thinking models stream reasoning on the message before content.
+            if !self.aicore && chat_reasoning_progress(message) { self.progressed(); }
         }
         match record.get("done") {
             Ok(Bool(true)) => self.terminal = Some(record),
@@ -1360,6 +1370,20 @@ fn excise(text: &str, ranges: &[(usize, usize)]) -> String {
     }
     out.push_str(&text[cursor..]);
     out
+}
+
+/// Whether a chat-completions delta carries non-empty reasoning. Strings count
+/// when non-empty; reasoning_details arrays count when any entry carries text.
+fn chat_reasoning_progress(delta: &Json) -> bool {
+    fn nonempty(value: &Json) -> bool {
+        match value {
+            Str(text) => !text.is_empty(),
+            Arr(items) => items.iter().any(nonempty),
+            Obj(_) => ["text", "summary", "data"].iter().any(|key| value.get(*key).ok().is_some_and(nonempty)),
+            _ => false,
+        }
+    }
+    ["reasoning_content", "reasoning", "reasoning_details"].iter().any(|key| delta.get(*key).ok().is_some_and(nonempty))
 }
 
 fn content_part(part:&Json)->Result<Option<&str>> {
