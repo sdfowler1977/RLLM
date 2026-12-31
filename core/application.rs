@@ -3749,9 +3749,44 @@ fn phone_capture_action(action: &str) -> bool {
 }
 
 
+fn fenced_delegate_calls(reply: &str) -> Option<Vec<Json>> {
+    let mut calls = Vec::new();
+    let mut rest = reply;
+    while let Some(start) = rest.find("```") {
+        let after = &rest[start + 3..];
+        let Some(end) = after.find("```") else { break };
+        let mut body = after[..end].trim();
+        if let Some(stripped) = body.strip_prefix("json") {
+            body = stripped.trim();
+        }
+        if let Ok(value) = parse(body) {
+            let items = match value {
+                Arr(values) => values,
+                other => vec![other],
+            };
+            let delegate_items: Vec<Json> = items.into_iter().filter(|item| {
+                get(item, "agent") != &Null && get(item, "task") != &Null && get(item, "tool") == &Null
+            }).collect();
+            if !delegate_items.is_empty() {
+                let args = if delegate_items.len() == 1 {
+                    delegate_items.into_iter().next().unwrap()
+                } else {
+                    obj(vec![("tasks", Arr(delegate_items))])
+                };
+                calls.push(task_text_call("delegate", Ok(args)));
+            }
+        }
+        rest = &after[end + 3..];
+    }
+    if calls.is_empty() { None } else { Some(calls) }
+}
+
 fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
     if let Some(tagged) = function_tag_proposals(reply) {
         return Some(tagged.into_iter().map(|(name, args)| task_text_call(name, Ok(Obj(args)))).collect());
+    }
+    if let Some(delegated) = fenced_delegate_calls(reply) {
+        return Some(delegated);
     }
     match parse(reply.trim()) {
         Ok(Arr(values)) if values.iter().any(|value| get(value, "tool") != &Null || get(value, "arguments") != &Null) => {
@@ -5869,9 +5904,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     "model" => {
                         let protocol = text(&st, "request_protocol");
                         let mut document = None;
-                        let desktop_text = !child_callback
-                            && (!cfg!(target_os = "android") || boolean(&chat(&st), "desktop_agent_task"))
-                            && get(&st, "task_run") == &Null && tool_format::proposal_phase(&st);
+                        let desktop_text = (!cfg!(target_os = "android") || boolean(&chat(&st), "desktop_agent_task") || child_callback)
+                            && tool_format::proposal_phase(&st);
                         let mut original_text = if desktop_text { text(inputs, "desktop_task_text") } else { String::new() };
                         let received=if boolean(&st,"request_hosted_search") {
                             if get(get(&st,"hosted_request"),"owner")!=&hosted_owner(&st){return Err("Hosted response owner changed; nothing was applied".into());}
@@ -6161,7 +6195,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 "rejected_before_start")?;
                             return Ok(());
                         }
-                        if !valid_tool_reply && tool_format::proposal_phase(&st) && (tool_format::incomplete_tool_attempt(&reply) || tool_format::user_punt_reply(&reply)) {
+                        if !valid_tool_reply && (tool_format::proposal_phase(&st) || boolean(&st, "agent_running") || boolean(&st, "web_answer_only") || !array(&st, "delegation_stack").is_empty()) && (tool_format::incomplete_tool_attempt(&reply) || tool_format::user_punt_reply(&reply)) {
                             append(&mut st, "assistant", &reply)?;
                             harness::finish_attempt(&mut st, inputs, "error");
                             let owner = st.clone();

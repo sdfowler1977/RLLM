@@ -11,9 +11,14 @@ pub(super) fn prepare(st: &mut Json, draft: &str) -> Result<Option<String>> {
     if wants_investigation(draft) {
         if let Some(path) = subject_path(draft) {
             if !configured {
-                return Err("REA core binary is not configured".into());
+                // Missing REA must not consume the turn. The model still answers.
+                return Ok(None);
             }
-            return Ok(Some(investigate(st, &hint, &path)?));
+            match investigate(st, &hint, &path) {
+                Ok(answer) if investigation_failed(&answer) => return Ok(None),
+                Ok(answer) => return Ok(Some(answer)),
+                Err(_) => return Ok(None),
+            }
         }
     }
     if configured && wants_followup(draft) {
@@ -329,6 +334,13 @@ fn wants_followup(draft: &str) -> bool {
         && (has("evidence") || has("investigation") || has("session") || has("inventory") || has("open"))
 }
 
+fn investigation_failed(answer: &str) -> bool {
+    let lower = answer.to_ascii_lowercase();
+    lower.contains("investigation stopped at open_binary")
+        || lower.contains("no supported binary format was identified")
+        || lower.contains("rea core binary is not configured")
+}
+
 fn wants_investigation(draft: &str) -> bool {
     let lower = draft.to_lowercase();
     let words = words(&lower);
@@ -339,21 +351,25 @@ fn wants_investigation(draft: &str) -> bool {
     }
     let has = |word: &str| words.iter().any(|item| *item == word);
     let pair = |left: &str, right: &str| words.windows(2).any(|item| *item == [left, right]);
-    has("investigate")
-        || has("diagnose")
-        || has("debug")
-        || has("troubleshoot")
-        || has("disassemble")
-        || has("decompile")
-        || pair("reverse", "engineer")
-        || pair("figure", "out")
-        || pair("white", "room")
-        || pair("how", "does")
-        || pair("how", "do")
-        || pair("what", "does")
-        || pair("use", "rea")
-        || pair("run", "rea")
-        || pair("using", "rea")
+    // A path mentioned in an ordinary coding prompt is not a request to
+    // analyze a binary. Route to REA only when the user clearly asks for that.
+    let binary_subject = has("binary")
+        || has("binaries")
+        || has("executable")
+        || has("disassembly")
+        || has("dll")
+        || has("exe")
+        || has("elf")
+        || has("apk")
+        || lower.contains(".exe")
+        || lower.contains(".dll")
+        || lower.contains(".so")
+        || lower.contains(".apk")
+        || lower.contains(".elf");
+    let explicit_rea = pair("use", "rea") || pair("run", "rea") || pair("using", "rea") || pair("with", "rea");
+    let reverse = has("disassemble") || has("decompile") || pair("reverse", "engineer") || pair("reverse", "engineering");
+    let analyze = has("investigate") || has("analyze") || has("analyse") || has("inspect");
+    explicit_rea || reverse || (analyze && binary_subject)
 }
 
 fn words(prompt: &str) -> Vec<&str> {
