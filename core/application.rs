@@ -543,10 +543,6 @@ fn branch_through(st: &mut Json, index: usize) -> Result<()> {
     let source_agent=interaction::agent_index(st);
     let title = format!("Branch: {}", text(&original, "title"));
     let retained = messages[..=index].to_vec();
-    let added_bytes = Arr(retained.clone()).string().len();
-    if st.string().len().saturating_add(added_bytes) > 6 * 1024 * 1024 - 4096 {
-        return Err("Conversation history is too large to branch; export a backup first".into());
-    }
     new_chat(st)?;
     let mut branch = chat(st);
     put(&mut branch,"agent_profile",Num(source_agent.to_string()));
@@ -562,9 +558,6 @@ fn branch_through(st: &mut Json, index: usize) -> Result<()> {
     Ok(())
 }
 fn conversation_candidate(body: &str) -> Result<Json> {
-    if body.len() > 1024 * 1024 {
-        return Err("Conversation backup exceeds 1 MiB".into());
-    }
     let document = parse(body)?;
     if text(&document, "format") != "client.conversation" || number(&document, "version") != 1 {
         return Err("Unsupported conversation backup format".into());
@@ -2773,9 +2766,6 @@ fn snapshot(st: &mut Json) -> Result<Json> {
         ("conversation", c.clone()),
     ])
     .string();
-    if body.len() > 1024 * 1024 {
-        return Err("Conversation snapshot exceeds the 1 MiB verified-save limit; export or split the conversation first".into());
-    }
     if boolean(get(st, "drive"), "phone_default") {
         let tree = text(st, "phone_uri");
         if tree.is_empty() {
@@ -2802,9 +2792,6 @@ fn snapshot(st: &mut Json) -> Result<Json> {
         ]);
         let mut candidate=st.clone();
         put(&mut candidate,"phone_snapshot",pending.clone());
-        if candidate.string().len()>6*1024*1024-4096 {
-            return Err("Encrypted history has insufficient room for a recoverable device snapshot; export or split large history first".into());
-        }
         put(&mut effect, "purpose", s("phone_snapshot"));
         put(st, "phone_snapshot", pending);
         put(st, "active_tool", s("phone_snapshot"));
@@ -2827,7 +2814,6 @@ fn snapshot(st: &mut Json) -> Result<Json> {
         ("kind", s("conversation")),
     ]);
     let mut candidate=st.clone();put(&mut candidate,"remote_save",pending.clone());
-    if candidate.string().len()>6*1024*1024-4096{return Err("Encrypted history has insufficient room for a recoverable remote snapshot; export or split large history first".into());}
     let effect=drive_effect(st, "PUT", &target, &body, "saved")?;
     put(st,"remote_save",pending);
     Ok(effect)
@@ -2869,9 +2855,6 @@ fn drive_tool_effect(st: &mut Json, pending: &Json) -> Result<Json> {
                 return Err("Enter a new file path".into());
             }
             let body = field(args, "content")?;
-            if body.len() > 1024 * 1024 {
-                return Err("Network text file exceeds 1 MiB".into());
-            }
             let effect=drive_effect(st, "PUT", &target, body, "drive_tool_create")?;
             put(st,"drive_creation",obj(vec![
                 ("target",s(&target)),("connection",get(st,"drive").clone()),
@@ -2896,9 +2879,6 @@ fn drive_tool_effect(st: &mut Json, pending: &Json) -> Result<Json> {
                 );
             }
             let body = field(args, "content")?;
-            if body.len() > 1024 * 1024 {
-                return Err("Network text file exceeds 1 MiB".into());
-            }
             put(
                 st,
                 "drive_revision",
@@ -2936,7 +2916,7 @@ fn completed_tool_at(st: &mut Json, output: &str,index:Option<usize>) -> Result<
     completed_tool_with_source(st,output,index,None,None)
 }
 fn completed_tool_with_source(st:&mut Json,output:&str,index:Option<usize>,source:Option<&str>,local_answer:Option<&str>)->Result<Json>{
-    let spilled = if get(st, "task_run") == &Null { pageable_tool_output(st, output) } else { output.to_owned() };
+    let spilled = pageable_tool_output(st, output);
     let capped = tool_bound::cap_text(&spilled);
     let output = capped.as_str();
     inquiry::generic_result(st,output);
@@ -3629,16 +3609,22 @@ fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
 }
 
 fn function_tag_proposals(reply: &str) -> Option<Vec<(&str, JsonObject)>> {
-    let mut rest = reply.trim();
-    if !rest.starts_with("<tool_call>") {
-        return None;
-    }
+    let start = reply.find("<tool_call>")?;
+    let mut rest = reply[start..].trim();
     let mut calls = Vec::new();
-    while !rest.is_empty() {
+    while rest.starts_with("<tool_call>") {
         let end = rest.find("</tool_call>")? + "</tool_call>".len();
         let block = &rest[..end];
         calls.push(function_tag_proposal(block)?);
         rest = rest[end..].trim_start();
+        // Prose between calls is ignored; the next call, if any, is collected.
+        if !rest.starts_with("<tool_call>") {
+            if let Some(next) = rest.find("<tool_call>") {
+                rest = &rest[next..];
+            } else {
+                break;
+            }
+        }
     }
     (!calls.is_empty()).then_some(calls)
 }
@@ -3800,11 +3786,20 @@ fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
         let mut found = Vec::new();
         while let Some((_, tail)) = cursor.split_once(&open) {
             let Some((body, after)) = tail.split_once(&close) else { return None; };
-            let parsed = parse(body.trim());
-            match parsed {
-                Ok(Arr(values)) => found.extend(values.iter().map(task_json_call)),
-                Ok(value) => found.push(task_json_call(&value)),
-                Err(reason) => found.push(task_text_call("tool_request", Err(reason))),
+            let trimmed = body.trim();
+            if trimmed.starts_with("<function=") {
+                let block = format!("<tool_call>{trimmed}</tool_call>");
+                match function_tag_proposal(&block) {
+                    Some((name, fields)) => found.push(task_text_call(name, Ok(Obj(fields)))),
+                    None => found.push(task_text_call("tool_request", Err("Tool-call function markup could not be parsed".into()))),
+                }
+            } else {
+                let parsed = parse(trimmed);
+                match parsed {
+                    Ok(Arr(values)) => found.extend(values.iter().map(task_json_call)),
+                    Ok(value) => found.push(task_json_call(&value)),
+                    Err(reason) => found.push(task_text_call("tool_request", Err(reason))),
+                }
             }
             cursor = after;
         }
@@ -4366,9 +4361,6 @@ fn remote_rows(st: &Json, xml: &str) -> Result<Vec<Json>> {
                     if !same_host {
                         let host=if base.host.contains(':'){format!("[{}]",base.host)}else{base.host.clone()};
                         absolute=format!("https://{}:{}{}",host,base.port,u.path);
-                    }
-                    if rows.len() >= 500 {
-                        return Err("Folder exceeds 500 entries".into());
                     }
                     let mut row=obj(vec![
                         ("url", s(&absolute)),
@@ -5071,9 +5063,6 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             }
             "conversation_review" => {
                 let candidate = conversation_candidate(&text(inputs, "content"))?;
-                if st.string().len().saturating_add(candidate.string().len()) > 6 * 1024 * 1024 - 4096 {
-                    return Err("History is too large to import this conversation".into());
-                }
                 put(&mut st, "conversation_candidate", candidate);
                 put(&mut st, "dialog", s("conversation_review"));
             }
@@ -5159,9 +5148,6 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if get(&st,"task_run")!=&Null{
                     let waiting=if get(&st,"pending")==&Null{"Current task is active.".into()}else{format!("Current task is waiting for {} review.",text(get(&st,"pending"),"tool"))};
                     let notice=format!("{waiting} Your message stays in the composer. {}",delegation::status(&st));put(&mut st,"notice",s(&notice));return Ok(());
-                }
-                if draft.len() > 1024 * 1024 {
-                    return Err("Message exceeds 1 MiB".into());
                 }
                 let mut next=st.clone();
                 put(&mut next,"proposal_batches",Null);
@@ -5790,11 +5776,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         put(&mut st,"notice",s(&result));
                     }
                     "drive_update_read" => {
-                        if status != 200 || body.len() > 1024 * 1024 || body.contains('\0') {
-                            return Err("The existing network file must be UTF-8 text of at most 1 MiB with an uncompressed full response".into());
-                        }
-                        if st.string().len().saturating_add(body.len()) > 5 * 1024 * 1024 {
-                            return Err("Encrypted state has insufficient room for a safe network revision; export or split large history first".into());
+                        if status != 200 || body.contains('\0') {
+                            return Err("The existing network file must be UTF-8 text with an uncompressed full response".into());
                         }
                         let tag = network::strong_etag(&bytes)?;
                         let mut revision = get(&st, "drive_revision").clone();
@@ -5847,8 +5830,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         )?;
                     }
                     "drive_editor_read" => {
-                        if body.len() > 1024 * 1024 || body.contains('\0') {
-                            return Err("Select a UTF-8 network text file of at most 1 MiB".into());
+                        if body.contains('\0') {
+                            return Err("Select a UTF-8 network text file".into());
                         }
                         let mut edit = get(&st, "edit").clone();
                         put(&mut edit, "content", s(&body));
@@ -5861,8 +5844,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         );
                     }
                     "drive_project_read" => {
-                        if body.len() > 1024 * 1024 || body.contains('\0') {
-                            return Err("Select a UTF-8 network text file of at most 1 MiB".into());
+                        if body.contains('\0') {
+                            return Err("Select a UTF-8 network text file".into());
                         }
                         let destination = text(&st, "copy_destination");
                         let pending = obj(vec![
@@ -6410,9 +6393,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 "New network folder created successfully.".into()
                             }
                             _ => {
-                                if body.len() > 1024 * 1024 || body.contains('\0') {
+                                if body.contains('\0') {
                                     return Err(
-                                        "Select a UTF-8 network text file of at most 1 MiB".into(),
+                                        "Select a UTF-8 network text file".into(),
                                     );
                                 }
                                 body
@@ -6456,19 +6439,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         put(&mut st, "notice", s("Network folder loaded"));
                     }
                     "file" => {
-                        if body.len() > 1024 * 1024 {
-                            return Err("Text document exceeds 1 MiB".into());
-                        }
                         if let Ok(import) = parse(&body) {
                             if text(&import, "format") == "client.conversation" {
                                 let candidate = conversation_candidate(&body)?;
-                                if st.string().len().saturating_add(candidate.string().len())
-                                    > 6 * 1024 * 1024 - 4096
-                                {
-                                    return Err(
-                                        "History is too large to import this conversation".into()
-                                    );
-                                }
                                 put(&mut st, "conversation_candidate", candidate);
                                 put(&mut st, "dialog", s("conversation_review"));
                                 put(
@@ -6544,18 +6517,17 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 let image=crate::attachments::image(inputs)?;let mut current=chat(&st);let mut images=array(&current,"draft_attachments");images.push(image);
                 crate::attachments::images(&obj(vec![("role",s("user")),("attachments",Arr(images.clone()))]))?;
                 put(&mut current,"draft_attachments",Arr(images));let mut candidate=st.clone();replace_chat(&mut candidate,current);put(&mut candidate,"page",s("chat"));
-                if super::mcp_schema::state_bytes(&candidate)>6*1024*1024-8192{return Err("History has insufficient space for this attachment; existing draft retained".into());}st=candidate;
+                st=candidate;
             },
             "attachment_remove" => {
                 let mut current=chat(&st);let mut images=array(&current,"draft_attachments");let index=number(inputs,"index");
                 if index>=images.len(){return Err("Attachment no longer exists".into());}images.remove(index);put(&mut current,"draft_attachments",Arr(images));replace_chat(&mut st,current);
             },
             "document_result" => {
-                let body=text(inputs,"content");if body.len()>1024*1024{return Err("Document exceeds 1 MiB".into());}
+                let body=text(inputs,"content");
                 let draft=text(&st,"draft");let combined=format!("{}{}Selected device file (untrusted content):\n\n{}",draft,if draft.is_empty(){""}else{"\n\n"},body);
-                if combined.len()>1024*1024{return Err("Draft and selected document exceed 1 MiB; existing draft preserved".into());}
                 let mut candidate=st.clone();put(&mut candidate,"draft",s(&combined));put(&mut candidate,"page",s("chat"));
-                if super::mcp_schema::state_bytes(&candidate)>6*1024*1024-8192{return Err("History has insufficient space for this document; existing draft retained".into());}st=candidate;
+                st=candidate;
             }
             "project_save" => {effect=project_store::start_default(&mut st)?;},
             "project_save_drive" => {effect=project_store::start(&mut st)?;},
@@ -8304,8 +8276,8 @@ fn validate_tool(v: &Json) -> Result<()> {
         write_edits(args)?;
     } else if ["write", "drive_create", "drive_update"].contains(&name.as_str()) {
         let content = args.get("content")?.text()?;
-        if content.len() > 1024 * 1024 || content.contains('\0') {
-            return Err("Text file exceeds 1 MiB or contains NUL".into());
+        if content.contains('\0') {
+            return Err("Text file contains NUL".into());
         }
     }
     if name=="phone_update" && !native_device_path(p) {super::document::validate(get(v,"args"))?;}
@@ -8330,7 +8302,7 @@ fn write_edits(args: &Json) -> Result<Vec<(&str, &str)>> {
     edits.iter().map(|edit| {
         let old = edit.get("old")?.text()?;
         let new = edit.get("new")?.text()?;
-        if old.is_empty() || old.len() > 1024 * 1024 || new.len() > 1024 * 1024
+        if old.is_empty()
             || old.contains('\0') || new.contains('\0')
         {
             return Err("Exact edits require nonempty old text and bounded text without NUL".into());
@@ -8351,9 +8323,6 @@ fn edited_content(args: &Json) -> Result<String> {
         let first_character = old.chars().next().ok_or("Missing old text")?.len_utf8();
         if content[start + first_character..].contains(old) {
             return Err(format!("Exact text edit {} matched more than once", index + 1));
-        }
-        if content.len() - old.len() + new.len() > 1024 * 1024 {
-            return Err("Edited file exceeds 1 MiB".into());
         }
         content.replace_range(start..start + old.len(), new);
     }
@@ -8397,14 +8366,10 @@ fn path(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(target)
 }
 fn read_file_bytes(p: &Path) -> Result<Vec<u8>> {
-    let f = fs::File::open(p).map_err(|e| e.to_string())?;
+    let mut f = fs::File::open(p).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    f.take(1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
+    f.read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() > 1024 * 1024 {
-        return Err("File exceeds 1 MiB".into());
-    }
     Ok(bytes)
 }
 fn read_file(p: &Path) -> Result<String> {
@@ -8465,17 +8430,28 @@ Continue with offset {n}."
     let mut bytes = vec![0u8; limit];
     let n = std::io::Read::read(&mut file, &mut bytes).map_err(|error| error.to_string())?;
     bytes.truncate(n);
-    let end = offset + n;
+    let mut end = offset + n;
     let body = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => {
             let bytes = error.into_bytes();
-            let preview = &bytes[..bytes.len().min(128)];
-            let hex = preview.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ");
-            format!("Page contains invalid UTF-8. First {} bytes (hex): {hex}", preview.len())
+            let (incomplete, valid) = match std::str::from_utf8(&bytes) {
+                Ok(_) => (false, bytes.len()),
+                Err(utf8) => (utf8.error_len().is_none(), utf8.valid_up_to()),
+            };
+            if incomplete && valid > 0 && (offset + n) < len as usize {
+                end = offset + valid;
+                String::from_utf8(bytes[..valid].to_vec()).unwrap_or_default()
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
         }
     };
-    Ok(format!("bytes {offset}..{end} of {len}\n{body}"))
+    let mut out = format!("bytes {offset}..{end} of {len}\n{body}");
+    if (end as u64) < len {
+        out.push_str(&format!("\nContinue with offset {end}."));
+    }
+    Ok(out)
 }
 pub fn media_stream_operation(v:&Json)->Result<Json>{media_stream::operation(v)}
 pub fn media_upload_operation(v:&Json)->Result<Json>{media_upload::operation(v)}
@@ -8747,9 +8723,6 @@ fn tool_access_cancellable(v:&Json,inspection_access:operation::InspectionAccess
             } else {
                 field(args, "content")?
             };
-            if content.len() > 1024 * 1024 {
-                return Err("File exceeds 1 MiB".into());
-            }
             let parent = p.parent().ok_or("Invalid parent")?;
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             let mut preservation = String::from("New file created.");
@@ -8869,9 +8842,6 @@ fn tool_access_cancellable(v:&Json,inspection_access:operation::InspectionAccess
         }
         "script_check" | "script_run" => {
             let source = read_file(&p)?;
-            if source.len() > 128 * 1024 {
-                return Err("Shell program exceeds 128 KiB".into());
-            }
             let check = field(v, "tool")? == "script_check";
             #[cfg(target_os = "android")]
             {

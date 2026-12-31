@@ -61,7 +61,7 @@ pub fn image(input:&Json)->Result<Json>{
     let mime=field(input,"mime")?;if !["image/png","image/jpeg"].contains(&mime){return Err("Only PNG and JPEG image attachments are supported".into());}
     let declared=match input.get("bytes")?{Num(v)=>v.parse::<usize>().map_err(|_|"Invalid attachment byte count")?,_=>return Err("Attachment byte count must be an integer".into())};
     let data=field(input,"data")?;
-    if declared==0||declared>MAX_IMAGE_BYTES||data.len()>((MAX_IMAGE_BYTES+2)/3)*4{return Err("Image exceeds 2 MiB; choose a smaller image".into());}
+    if declared==0{return Err("Image attachment is empty".into());}
     let raw=network::unbase64(data)?;
     if raw.len()!=declared||network::b64(&raw)!=data{return Err("Image size or canonical base64 does not match".into());}
     let (w,h)=if mime=="image/png"{png(&raw)?}else{jpeg(&raw)?};
@@ -71,14 +71,14 @@ pub fn images(message:&Json)->Result<Vec<Json>>{
     let list=match message.get("attachments"){Ok(v)=>v.array()?,Err(_)=>return Ok(Vec::new())};
     if list.len()>MAX_IMAGES{return Err("At most four images may be attached".into());}
     if !list.is_empty()&&field(message,"role")?!="user"{return Err("Images may only be attached to user messages".into());}
-    let mut total=0;let mut out=Vec::new();for value in list{let valid=image(value)?;total+=field_number(&valid,"bytes")?;if total>MAX_TOTAL_BYTES{return Err("Attached images exceed 2 MiB total".into());}out.push(valid);}Ok(out)
+    let mut total=0;let mut out=Vec::new();for value in list{let valid=image(value)?;total+=field_number(&valid,"bytes")?;out.push(valid);}Ok(out)
 }
 fn field_number(v:&Json,key:&str)->Result<usize>{match v.get(key)?{Num(n)=>n.parse::<usize>().map_err(|_|"Invalid attachment size".into()),_=>Err("Invalid attachment size".into())}}
 /// Base64 transport bytes, not tokenizer counts or image-token estimates.
 pub fn encoded_bytes(messages:&[Json])->Result<usize>{
     let mut bytes=0usize;let mut decoded=0usize;let mut count=0;
     for message in messages{for value in images(message)?{count+=1;decoded+=field_number(&value,"bytes")?;bytes=bytes.checked_add(field(&value,"data")?.len()).ok_or("Attachment size overflow")?;}}
-    if count>MAX_IMAGES||decoded>MAX_TOTAL_BYTES{return Err("Conversation images exceed four images or 2 MiB; start a new chat or remove images".into());}Ok(bytes)
+    if count>MAX_IMAGES{return Err("Conversation images exceed four images; start a new chat or remove images".into());}Ok(bytes)
 }
 /// Safe UI metadata: never includes the encoded payload.
 pub fn metadata(value:&Json)->Result<Json>{let mut value=image(value)?;if let Obj(fields)=&mut value{fields.remove("data");}Ok(value)}

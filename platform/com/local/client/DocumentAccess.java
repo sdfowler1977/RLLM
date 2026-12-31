@@ -3542,7 +3542,6 @@ final class DocumentAccess {
                 int total=0,n;
                 while((n=in.read(buf))>=0){
                     total+=n;
-                    if(total>1024*1024)throw new IOException("Provider file exceeds 1 MiB");
                     out.write(buf,0,n);
                 }
                 return out.toByteArray();
@@ -3550,7 +3549,7 @@ final class DocumentAccess {
         }
 
         static void writeNew(ContentResolver resolver,Uri uri,String path,byte[] bytes,CancellationSignal signal,Check check)throws Exception {
-            if(bytes==null||bytes.length>1024*1024)throw new IOException("Provider file exceeds 1 MiB");
+            if(bytes==null)throw new IOException("Provider file bytes are missing");
             int slash=path.lastIndexOf('/');
             if(slash==path.length()-1)throw new IOException("Enter a file path inside the provider folder");
             String parentPath=slash<0?"":path.substring(0,slash);
@@ -3564,7 +3563,7 @@ final class DocumentAccess {
 
         /** Replaces an existing provider file, or creates one when the name is absent. Returns the name when this call created it. */
         static String write(ContentResolver resolver,Uri uri,String path,byte[] bytes,CancellationSignal signal,Check check)throws Exception {
-            if(bytes==null||bytes.length>1024*1024)throw new IOException("Provider file exceeds 1 MiB");
+            if(bytes==null)throw new IOException("Provider file bytes are missing");
             int slash=path.lastIndexOf('/');
             if(slash==path.length()-1)throw new IOException("Enter a file path inside the provider folder");
             String parentPath=slash<0?"":path.substring(0,slash);

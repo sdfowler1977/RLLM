@@ -312,16 +312,13 @@ pub fn android_preview(v: &super::Json) -> Result<super::Json> {
     }
     let path = Path::new(super::field(v, "root")?).join(name);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > FILE_LIMIT as u64 {
+    if !meta.is_file() {
         return Err("Invalid staged attachment file".into());
     }
     let mut data = Vec::new();
     std::fs::File::open(path)
-        .and_then(|f| f.take(FILE_LIMIT as u64 + 1).read_to_end(&mut data))
+        .and_then(|f| f.read_to_end(&mut data))
         .map_err(|e| e.to_string())?;
-    if data.len() > FILE_LIMIT {
-        return Err("Attachment exceeds 32 MiB".into());
-    }
     Ok(super::s(&preview(
         super::field(v, "name")?,
         name,

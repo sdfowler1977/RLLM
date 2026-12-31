@@ -727,9 +727,6 @@ fn scan_response_head(bytes: &[u8]) -> Result<(ResponseHead, usize)> {
     Ok((ResponseHead { code, length, chunked, coding }, end + 4))
 }
 fn decoded_bytes_with_interim(bytes: &[u8], interim_count: u8, allowed_error: u16, coded:bool, provider_stream: bool) -> Result<(u16, Vec<u8>)> {
-    if !provider_stream && bytes.len() > 8 * 1024 * 1024 {
-        return Err("Response exceeds 8 MiB".into());
-    }
     let (head, body_at) = scan_response_head(bytes)?;
     let code = head.code;
     let chunked = head.chunked;
@@ -1792,7 +1789,6 @@ fn windows_operate(method: &str, path: &str, directory: bool, headers: &[(String
                     let info = match entry.metadata() { Ok(info) => info, Err(_) => continue };
                     if reparse_point(&info) || info.file_type().is_symlink() { continue; }
                     rows.push((name, info.is_dir()));
-                    if rows.len() > 500 { return Err(share_reply(507, "Insufficient Storage", "Folder exceeds 500 entries", "CAP")); }
                 }
                 rows.sort_by(|a, b| a.0.cmp(&b.0));
                 Ok(WinKind::Listing { rows, is_dir: true })
@@ -1804,7 +1800,6 @@ fn windows_operate(method: &str, path: &str, directory: bool, headers: &[(String
             let meta = meta.map_err(|_| share_reply(404, "Not Found", "Network path was not found", "404"))?;
             if reparse_point(&meta) { return Err(share_reply(403, "Forbidden", "Network path is a link or reparse point", "LINK")); }
             if meta.is_dir() || directory { return Err(share_reply(405, "Method Not Allowed", "Network folder is not a file", "DIR")); }
-            if meta.len() > 4 * 1024 * 1024 { return Err(share_reply(413, "Payload Too Large", "Network file exceeds 4 MiB", "SIZE")); }
             let bytes = std::fs::read(path).map_err(|_| share_reply(403, "Forbidden", "Network file could not be read", "READ"))?;
             Ok(WinKind::File(bytes))
         }
@@ -2086,9 +2081,6 @@ fn smb_operate(conn: &mut SmbConn, method: &str, path: &str, directory: bool, he
                     if opened.attributes & 0x400 != 0 {
                         return share_reply(403, "Forbidden", "Network path is a link or reparse point", "LINK");
                     }
-                    if opened.eof > 4 * 1024 * 1024 {
-                        return share_reply(413, "Payload Too Large", "Network file exceeds 4 MiB", "SIZE");
-                    }
                     match smb_read_file(conn, opened.id, opened.eof) {
                         Ok(bytes) => ShareReply { status: 200, reason: "OK", ctype: "text/plain; charset=utf-8", etag: etag_of(&bytes), body: bytes, note: note.into() },
                         Err(reply) => reply,
@@ -2125,9 +2117,6 @@ fn smb_operate(conn: &mut SmbConn, method: &str, path: &str, directory: bool, he
                         conn.file_id = Some(opened.id);
                         if opened.attributes & 0x400 != 0 {
                             return share_reply(403, "Forbidden", "Network path is a link or reparse point", "LINK");
-                        }
-                        if opened.eof > 4 * 1024 * 1024 {
-                            return share_reply(413, "Payload Too Large", "Network file exceeds 4 MiB", "SIZE");
                         }
                         let current = match smb_read_file(conn, opened.id, opened.eof) {
                             Ok(bytes) => bytes,
@@ -2686,7 +2675,7 @@ fn smb_open(conn: &mut SmbConn, path: &str, access: u32, attributes: u32, dispos
 fn smb_query(conn: &mut SmbConn, file_id: [u8; 16]) -> std::result::Result<Vec<(String, bool)>, ShareReply> {
     let mut rows = Vec::new();
     let mut restart = true;
-    for _ in 0..64 {
+    loop {
         let name = utf16_bytes("*");
         let mut body = vec![0u8; 32 + name.len()];
         body[0..2].copy_from_slice(&33u16.to_le_bytes());
@@ -2709,18 +2698,13 @@ fn smb_query(conn: &mut SmbConn, file_id: [u8; 16]) -> std::result::Result<Vec<(
         };
         if matches!(status, 0 | 0x80000005 | 0x80000006) && !buffer.is_empty() {
             let mut cursor = 0usize;
-            let mut guard = 0;
-            while cursor + 64 <= buffer.len() && guard < 10000 {
-                guard += 1;
+            while cursor + 64 <= buffer.len() {
                 let next = u32::from_le_bytes(buffer[cursor..cursor + 4].try_into().unwrap()) as usize;
                 let attributes = u32::from_le_bytes(buffer[cursor + 56..cursor + 60].try_into().unwrap());
                 let name_len = u32::from_le_bytes(buffer[cursor + 60..cursor + 64].try_into().unwrap()) as usize;
                 if cursor + 64 + name_len <= buffer.len() && name_len % 2 == 0 {
                     let text = utf16_decode(&buffer[cursor + 64..cursor + 64 + name_len]);
                     if text != "." && text != ".." && attributes & 0x400 == 0 && !text.contains('\u{FFFD}') && listable_name(&text) {
-                        if rows.len() >= 500 {
-                            return Err(share_reply(507, "Insufficient Storage", "Folder exceeds 500 entries", "CAP"));
-                        }
                         rows.push((text, attributes & 0x10 != 0));
                     }
                 }
@@ -2729,6 +2713,7 @@ fn smb_query(conn: &mut SmbConn, file_id: [u8; 16]) -> std::result::Result<Vec<(
             }
         }
         if status == 0x80000006 || status == 0xC000000F { break; }
+        if buffer.is_empty() { break; }
         if status != 0 && status != 0x80000005 {
             return Err(smb_status_reply(status, "propfind"));
         }
@@ -2759,9 +2744,6 @@ fn smb_read_file(conn: &mut SmbConn, file_id: [u8; 16], eof: u64) -> std::result
         if chunk.is_empty() { break; }
         out.extend_from_slice(chunk);
         offset += chunk.len() as u64;
-        if out.len() > 4 * 1024 * 1024 {
-            return Err(share_reply(413, "Payload Too Large", "Network file exceeds 4 MiB", "SIZE"));
-        }
     }
     Ok(out)
 }

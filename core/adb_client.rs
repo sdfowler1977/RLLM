@@ -971,8 +971,6 @@ impl Session {
             };
             let name_len = name_len as usize;
             if name_len > MAX_NAME
-                || entries.len() >= MAX_DIR_ENTRIES
-                || name_bytes.saturating_add(name_len) > MAX_FILE
             {
                 self.drop_sync();
                 return Err("the file service listing is too large".into());

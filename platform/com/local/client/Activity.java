@@ -381,7 +381,7 @@ public final class Activity extends android.app.Activity {
     private long pendingSnapshotSerial;
     private boolean snapshotWriteScheduled,snapshotCommitActive;
     private void save(JSONObject next) throws Exception {
-        byte[] plain=next.toString().getBytes(StandardCharsets.UTF_8);if(plain.length>6*1024*1024)throw new IOException("Encrypted history reached its 6 MiB limit. The previous saved state remains intact.");
+        byte[] plain=next.toString().getBytes(StandardCharsets.UTF_8);
         synchronized(saveOrder){
             long serial=++saveSerial;
             pendingSnapshot=plain;
@@ -542,17 +542,14 @@ public final class Activity extends android.app.Activity {
         if(content==data)throw new IOException("Send exactly one of content or data");
         if(content){
             String text=args.getString("content");
-            if(text.length()>1024*1024||text.indexOf('\0')>=0)throw new IOException("Device text file must be UTF-8 and at most 1 MiB");
+            if(text.indexOf('\0')>=0)throw new IOException("Device text file must be UTF-8 without NUL bytes");
             byte[] bytes=text.getBytes(StandardCharsets.UTF_8);
-            if(bytes.length>1024*1024)throw new IOException("Device text file must be UTF-8 and at most 1 MiB");
             return bytes;
         }
         String encoded=args.getString("data");
-        if(encoded.length()>2*1024*1024)throw new IOException("Device file exceeds 1 MiB");
         byte[] bytes;
         try{bytes=Base64.decode(encoded,Base64.DEFAULT);}
         catch(IllegalArgumentException problem){throw new IOException("Device data is not base64 text");}
-        if(bytes.length>1024*1024)throw new IOException("Device file exceeds 1 MiB");
         return bytes;
     }
 
@@ -567,7 +564,7 @@ public final class Activity extends android.app.Activity {
     private byte[] deviceTextBytes(File file,DocumentAccess.Check check)throws IOException{
         check.run();
         try(InputStream input=DocumentAccess.regularInput(file)){
-            byte[] bytes=read(input,1024*1024);
+            byte[] bytes=read(input,Integer.MAX_VALUE);
             check.run();return bytes;
         }
     }
@@ -682,7 +679,6 @@ public final class Activity extends android.app.Activity {
             CharSequence fromText=source.getText(),toText=destination.getText(),typed=content.getText();
             if(fromText.length()>DocumentAccess.MAX_PATH_CHARS||toText.length()>DocumentAccess.MAX_PATH_CHARS){result.setText("Device path exceeds 4096 characters");return;}
             if(DocumentAccess.pathParts(fromText)>DocumentAccess.MAX_PATH_PARTS||DocumentAccess.pathParts(toText)>DocumentAccess.MAX_PATH_PARTS){result.setText("Device path exceeds 256 components");return;}
-            if((operation==2||operation==3)&&typed.length()>1024*1024){result.setText("Device text file must be UTF-8 and at most 1 MiB");return;}
             String from=fromText.toString(),to=toText.toString(),text=(operation==2||operation==3)?typed.toString():"";
             boolean privileged=rootMode.isChecked();
             Runnable start=()->{
@@ -1134,8 +1130,7 @@ public final class Activity extends android.app.Activity {
             String result;
             try{
                 Uri uri=browser.entryUri(item);selectedDocumentAccess(uri);
-                byte[] bytes;try(InputStream input=getContentResolver().openInputStream(uri)){if(input==null)throw new IOException("Selected text file could not be opened");bytes=read(input,1024*1024+1);}
-                if(bytes.length>1024*1024)throw new IOException("Text file exceeds 1 MiB");
+                byte[] bytes;try(InputStream input=getContentResolver().openInputStream(uri)){if(input==null)throw new IOException("Selected text file could not be opened");bytes=read(input,Integer.MAX_VALUE);}
                 result=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
                 if(result.indexOf('\0')>=0)throw new IOException("Choose a UTF-8 text document without NUL bytes");
             }catch(Exception problem){result="Unable to read device text: "+safe(problem);}
@@ -1182,7 +1177,7 @@ public final class Activity extends android.app.Activity {
         android.graphics.BitmapFactory.decodeByteArray(source,0,source.length,bounds);
         long pixels=(long)bounds.outWidth*bounds.outHeight;
         if(bounds.outWidth<=0||bounds.outHeight<=0)throw new IOException("The selected image could not be decoded by Android");
-        if((png||jpeg)&&source.length<=2*1024*1024&&bounds.outWidth<=16384&&bounds.outHeight<=16384&&pixels<=32_000_000L)return source;
+        if(png||jpeg)return source;
         int sample=1;
         while(bounds.outWidth/sample>4096||bounds.outHeight/sample>4096||(long)(bounds.outWidth/sample)*(bounds.outHeight/sample)>12_000_000L)sample*=2;
         android.graphics.BitmapFactory.Options options=new android.graphics.BitmapFactory.Options();options.inSampleSize=sample;options.inPreferredConfig=android.graphics.Bitmap.Config.RGB_565;
@@ -1288,9 +1283,8 @@ public final class Activity extends android.app.Activity {
     }
 
     private static byte[] deviceWriteBytes(String content)throws IOException {
-        if(content.length()>1024*1024||content.indexOf('\0')>=0)throw new IOException("Device text file must be UTF-8 and at most 1 MiB");
+        if(content.indexOf('\0')>=0)throw new IOException("Device text file must be UTF-8 without NUL bytes");
         byte[] bytes=content.getBytes(StandardCharsets.UTF_8);
-        if(bytes.length>1024*1024)throw new IOException("Device text file must be UTF-8 and at most 1 MiB");
         return bytes;
     }
 
@@ -2406,7 +2400,7 @@ public final class Activity extends android.app.Activity {
         if(kind.equals("cloud_document")){String ticket=e.getString("ticket");if(!cloudTicket.isEmpty()){dispatch("cloud_failure",cloudResponse(ticket,new JSONObject().put("error","Close the existing document picker before opening another")));return;}cloudTicket=ticket;try{Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);JSONObject selected=state.optJSONObject("cloud_document");if(selected!=null&&!selected.optString("uri").isEmpty())intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI,Uri.parse(selected.optString("uri")));startActivityForResult(intent,49);}catch(Exception problem){cloudTicket="";dispatch("cloud_failure",cloudResponse(ticket,new JSONObject().put("error",safe(problem))));}return;}
         if(kind.equals("cloud_release")){String ticket=e.getString("ticket");try{if(activeStorageProvider.equals("cloud"))for(android.os.CancellationSignal signal:documentSignals)signal.cancel();JSONArray released=DocumentAccess.release(getContentResolver(),e.optJSONArray("uris"),state.optString("phone_uri"));dispatch("cloud_release_result",cloudResponse(ticket,new JSONObject().put("released",released)));}catch(Exception problem){dispatch("cloud_failure",cloudResponse(ticket,new JSONObject().put("error",safe(problem))));}return;}
         if(kind.equals("cloud_open")){Uri uri=Uri.parse(e.getString("uri"));selectedDocumentAccess(uri);startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(uri,e.optString("mime","application/octet-stream")).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));return;}
-        if(kind.equals("cloud_read")){final Uri uri=Uri.parse(e.getString("uri"));final String ticket=e.getString("ticket");final int token=generation;activeStorageProvider="cloud";workers.execute(()->{try{selectedDocumentAccess(uri);byte[] bytes=pickedDocumentBytes(uri,1024*1024,token);selectedDocumentAccess(uri);String content=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();if(content.indexOf('\0')>=0)throw new IOException("Choose Read text for a UTF-8 document");runOnUiThread(()->{if(!closed)try{dispatch("cloud_text_result",cloudResponse(ticket,new JSONObject().put("content",content)));}catch(JSONException ignored){}});}catch(Exception problem){runOnUiThread(()->{if(!closed)try{dispatch("cloud_failure",cloudResponse(ticket,new JSONObject().put("error",safe(problem))));}catch(JSONException ignored){}});}});return;}
+        if(kind.equals("cloud_read")){final Uri uri=Uri.parse(e.getString("uri"));final String ticket=e.getString("ticket");final int token=generation;activeStorageProvider="cloud";workers.execute(()->{try{selectedDocumentAccess(uri);byte[] bytes=pickedDocumentBytes(uri,Integer.MAX_VALUE,token);selectedDocumentAccess(uri);String content=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();if(content.indexOf('\0')>=0)throw new IOException("Choose Read text for a UTF-8 document");runOnUiThread(()->{if(!closed)try{dispatch("cloud_text_result",cloudResponse(ticket,new JSONObject().put("content",content)));}catch(JSONException ignored){}});}catch(Exception problem){runOnUiThread(()->{if(!closed)try{dispatch("cloud_failure",cloudResponse(ticket,new JSONObject().put("error",safe(problem))));}catch(JSONException ignored){}});}});return;}
         activeStorageProvider=storageProvider(e);if(!sourceAllowed(activeStorageProvider))throw new IOException("Source access is off in Setup");if(e.optString("tree").startsWith("content://")){Uri tree=Uri.parse(e.optString("tree"));documentSourceAccess(tree);if(providerDocument(tree))activeStorageProvider="cloud";}
 
         JSONArray cleanup=e.optJSONArray("mcp_cleanup");e.remove("mcp_cleanup");e.remove("mcp_abort_cleanup");if(cleanup!=null)queueMcpCleanup(cleanup,android.os.SystemClock.elapsedRealtime()+2000);
@@ -2448,11 +2442,11 @@ public final class Activity extends android.app.Activity {
             if(pendingDeviceProviderDocument!=null){
                 Uri uri=pendingDeviceProviderDocument;int flags=pendingDeviceProviderFlags;boolean acquired=pendingDeviceProviderGrant;
                 pendingDeviceProviderDocument=null;pendingDeviceProviderFlags=0;pendingDeviceProviderGrant=false;
-                readPickedAttachment(uri,documentTicket,documentGeneration,32*1024*1024,acquired);return;
+                readPickedAttachment(uri,documentTicket,documentGeneration,Integer.MAX_VALUE,acquired);return;
             }
             DeviceBrowser browser=deviceBrowser;
             if(browser!=null&&browser.selectedItem!=null){
-                try{readPickedAttachment(browser.entryUri(browser.selectedItem),documentTicket,documentGeneration,32*1024*1024,false);}
+                try{readPickedAttachment(browser.entryUri(browser.selectedItem),documentTicket,documentGeneration,Integer.MAX_VALUE,false);}
                 catch(Exception problem){failPickedAttachment(documentTicket,documentGeneration,problem);}
                 return;
             }
@@ -2485,7 +2479,7 @@ public final class Activity extends android.app.Activity {
                     }
                     raw.connect(address,Math.min(15000,networkActive(token,transportDeadline)));raw.setSoTimeout(networkActive(token,transportDeadline));Socket connection=raw;
                     if(command.optBoolean("tls")){SSLSocket tls=(SSLSocket)((SSLSocketFactory)SSLSocketFactory.getDefault()).createSocket(raw,command.optString("tls_host",host),port,true);SSLParameters params=tls.getSSLParameters();params.setEndpointIdentificationAlgorithm("HTTPS");if(command.has("tls_host"))params.setServerNames(Collections.singletonList(new SNIHostName(command.getString("tls_host"))));tls.setSSLParameters(params);tls.setSoTimeout(networkActive(token,transportDeadline));tls.startHandshake();networkActive(token,transportDeadline);connection=tls;}
-                    try(Socket managed=connection){networkActive(token,transportDeadline);sending[0]=true;byte[] requestBytes=command.has("wire_base64")?Base64.decode(command.getString("wire_base64"),Base64.NO_WRAP):command.getString("wire").getBytes(StandardCharsets.UTF_8);managed.getOutputStream().write(requestBytes);metrics[3]=requestBytes.length;if(!command.optString("media_upload").isEmpty())metrics[3]+=Wire.upload(managed.getOutputStream(),command,()->networkActive(token,transportDeadline));managed.getOutputStream().flush();InputStream measured=measuredInput(managed.getInputStream(),started,metrics);streaming[0]=command.optBoolean("stream");if(!command.optString("media_download").isEmpty()){result.put("media_receipt",Wire.download(measured,command.getString("purpose"),command.getString("media_download"),()->networkActive(token,transportDeadline)));}else{byte[] bytes=command.optBoolean("stream")?readStream(measured,token,command.optInt("limit",1024*1024),command.optString("stream_protocol","local"),started,transportDeadline,metrics,command.optString("model_ticket"),command.optJSONObject("mcp_control"),result):Wire.read(measured,Math.min(6*1024*1024,command.optInt("limit",1024*1024)),"activity:"+token,command.optString("wire").startsWith("HEAD "),()->networkActive(token,transportDeadline));if(command.optString("purpose").equals("project_file")){JSONObject extracted=(JSONObject)Core.call(new JSONObject().put("op","network_binary").put("data",Base64.encodeToString(bytes,Base64.NO_WRAP)));byte[] archive=Base64.decode(extracted.getString("archive"),Base64.NO_WRAP);JSONObject preview=(JSONObject)Core.call(new JSONObject().put("op","archive_preview").put("archive",extracted.getString("archive")));runOnUiThread(()->{if(token!=generation||closed)return;pendingImport=archive;try{dispatch("archive_review",new JSONObject().put("names",preview.getJSONArray("names")).put("bytes",preview.getInt("bytes")));}catch(JSONException error){pendingImport=null;fatal(safe(error));}});return;}networkActive(token,transportDeadline);result.put("data",Base64.encodeToString(bytes,Base64.NO_WRAP));}for(String probeKey:new String[]{"connection_index","model_list_default"})if(command.has(probeKey))result.put(probeKey,command.get(probeKey));result.put("purpose",command.getString("purpose"));result.put("model_ticket",command.optString("model_ticket"));result.put("web_ticket",command.optString("web_ticket"));result.put("child_ticket",command.optString("child_ticket"));result.put("drive_ticket",command.optString("drive_ticket"));addMeasurements(result,started,metrics);}
+                    try(Socket managed=connection){networkActive(token,transportDeadline);sending[0]=true;byte[] requestBytes=command.has("wire_base64")?Base64.decode(command.getString("wire_base64"),Base64.NO_WRAP):command.getString("wire").getBytes(StandardCharsets.UTF_8);managed.getOutputStream().write(requestBytes);metrics[3]=requestBytes.length;if(!command.optString("media_upload").isEmpty())metrics[3]+=Wire.upload(managed.getOutputStream(),command,()->networkActive(token,transportDeadline));managed.getOutputStream().flush();InputStream measured=measuredInput(managed.getInputStream(),started,metrics);streaming[0]=command.optBoolean("stream");if(!command.optString("media_download").isEmpty()){result.put("media_receipt",Wire.download(measured,command.getString("purpose"),command.getString("media_download"),()->networkActive(token,transportDeadline)));}else{byte[] bytes=command.optBoolean("stream")?readStream(measured,token,command.optInt("limit",1024*1024),command.optString("stream_protocol","local"),started,transportDeadline,metrics,command.optString("model_ticket"),command.optJSONObject("mcp_control"),result):Wire.read(measured,storageResponse(command)?Integer.MAX_VALUE:Math.min(6*1024*1024,command.optInt("limit",1024*1024)),"activity:"+token,command.optString("wire").startsWith("HEAD "),()->networkActive(token,transportDeadline));if(command.optString("purpose").equals("project_file")){JSONObject extracted=(JSONObject)Core.call(new JSONObject().put("op","network_binary").put("data",Base64.encodeToString(bytes,Base64.NO_WRAP)));byte[] archive=Base64.decode(extracted.getString("archive"),Base64.NO_WRAP);JSONObject preview=(JSONObject)Core.call(new JSONObject().put("op","archive_preview").put("archive",extracted.getString("archive")));runOnUiThread(()->{if(token!=generation||closed)return;pendingImport=archive;try{dispatch("archive_review",new JSONObject().put("names",preview.getJSONArray("names")).put("bytes",preview.getInt("bytes")));}catch(JSONException error){pendingImport=null;fatal(safe(error));}});return;}networkActive(token,transportDeadline);result.put("data",Base64.encodeToString(bytes,Base64.NO_WRAP));}for(String probeKey:new String[]{"connection_index","model_list_default"})if(command.has(probeKey))result.put(probeKey,command.get(probeKey));result.put("purpose",command.getString("purpose"));result.put("model_ticket",command.optString("model_ticket"));result.put("web_ticket",command.optString("web_ticket"));result.put("child_ticket",command.optString("child_ticket"));result.put("drive_ticket",command.optString("drive_ticket"));addMeasurements(result,started,metrics);}
                 }finally{if(timeout!=null)timeout.cancel(false);try{raw.close();}catch(IOException ignored){}if(model)TurnService.untrack(token,raw);else activeConnections.remove(raw);if(!streaming[0]&&command.optJSONObject("mcp_control")!=null&&(token!=generation||command.getJSONObject("mcp_control").optBoolean("resumable")))try{JSONObject context=command.getJSONObject("mcp_control");JSONArray openingCleanup=(JSONArray)Core.call(new JSONObject().put("op",context.has("resume_token")||context.has("admission_token")?"stream_open_cleanup":"mcp_cleanup_plan").put("context",context));if(!closed)queueMcpCleanup(openingCleanup,Math.min(started+120000,android.os.SystemClock.elapsedRealtime()+2000));}catch(Exception ignored){}}callback="network_result";
             }else if(operation.equals("archive")){JSONObject request=new JSONObject().put("op","project_archive").put("root",root());JSONObject packageData=(JSONObject)Core.call(request);byte[] archive=Base64.decode(packageData.getString("archive"),Base64.NO_WRAP);
                 if(token!=generation||closed)return;stageExport(command,archive,packageData);return;
@@ -3182,11 +3176,11 @@ public final class Activity extends android.app.Activity {
         if(!"content".equals(uri.getScheme())||uri.getAuthority()==null){if(request==41){String failedTicket=documentTicket;documentTicket="";try{dispatch("document_failure",new JSONObject().put("document_ticket",failedTicket).put("error","Choose a document on the device storage; this URI is unsupported"));}catch(JSONException ignored){}}else Toast.makeText(this,"Choose a document on the device storage; this URI is unsupported",Toast.LENGTH_LONG).show();return;}
         if(request==47){try{getContentResolver().takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);dispatch("wallpaper_result",new JSONObject().put("uri",uri.toString()));}catch(Exception e){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}return;}
         if(request==43){try{if(DocumentAccess.provider(uri)&&DocumentsContract.isTreeUri(uri)){DocumentAccess.ProviderShare.acceptProviderTree(getContentResolver(),uri,data.getFlags());}else{DocumentAccess.requireLocalTree(uri);getContentResolver().takePersistableUriPermission(uri,data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION));}dispatch("folder_result",new JSONObject().put("uri",uri.toString()));}catch(Exception e){Toast.makeText(this,safe(e),Toast.LENGTH_LONG).show();}return;}
-        if(request==41){readPickedAttachment(uri,documentTicket,documentGeneration,32*1024*1024,false);return;}
+        if(request==41){readPickedAttachment(uri,documentTicket,documentGeneration,Integer.MAX_VALUE,false);return;}
         if(request!=45&&request!=46)return;
         final int token=generation;
         workers.execute(()->{try{
-            byte[] bytes=pickedDocumentBytes(uri,request==45?5*1024*1024:1024*1024,token);
+            byte[] bytes=pickedDocumentBytes(uri,Integer.MAX_VALUE,token);
             if(request==46){
                 String content=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
                 deliverPickedDocument(token,()->{try{dispatch("conversation_review",new JSONObject().put("content",content));}catch(JSONException e){fatal(safe(e));}});
@@ -3230,7 +3224,7 @@ public final class Activity extends android.app.Activity {
     private byte[] phoneBytes(Uri file,int token,android.os.CancellationSignal signal)throws Exception {
         documentActive(token,signal);android.os.ParcelFileDescriptor descriptor=getContentResolver().openFileDescriptor(file,"r",signal);
         if(descriptor==null)throw new IOException("Device document unavailable");documentFiles.add(descriptor);
-        try(InputStream input=new android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor)){byte[] bytes=read(input,1024*1024);documentActive(token,signal);return bytes;}finally{documentFiles.remove(descriptor);}
+        try(InputStream input=new android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor)){byte[] bytes=read(input,Integer.MAX_VALUE);documentActive(token,signal);return bytes;}finally{documentFiles.remove(descriptor);}
     }
     private String[] phoneIdentity(Uri tree,String path,int token,android.os.CancellationSignal signal)throws Exception {
         DocumentAccess.boundPath(path);
@@ -3288,7 +3282,7 @@ public final class Activity extends android.app.Activity {
                         if(lock==null)throw new IOException("Device file is locked by another writer; target unchanged");
                         FileDescriptor fd=descriptor.getFileDescriptor();android.system.Os.lseek(fd,0,android.system.OsConstants.SEEK_SET);
                         ByteArrayOutputStream before=new ByteArrayOutputStream();byte[] buffer=new byte[8192];int count;
-                        while((count=android.system.Os.read(fd,buffer,0,buffer.length))>0){documentActive(token,signal);if(before.size()+count>1024*1024)throw new IOException("Device original exceeds 1 MiB");before.write(buffer,0,count);}
+                        while((count=android.system.Os.read(fd,buffer,0,buffer.length))>0){documentActive(token,signal);before.write(buffer,0,count);}
                         Core.call(new JSONObject().put("op","phone_revision_check").put("record",e).put("document_id",identity[0]).put("data",Base64.encodeToString(before.toByteArray(),Base64.NO_WRAP)));
                         documentActive(token,signal);android.system.Os.lseek(fd,0,android.system.OsConstants.SEEK_SET);android.system.Os.ftruncate(fd,0);
                         byte[] replacement=e.getString("content").getBytes(StandardCharsets.UTF_8);int offset=0;
@@ -3326,7 +3320,6 @@ public final class Activity extends android.app.Activity {
                 if(lock==null)throw new IOException("Device file is locked by another writer");
                 android.system.Os.lseek(fd,0,android.system.OsConstants.SEEK_SET);
                 long size=android.system.Os.fstat(fd).st_size;
-                if(size>1024*1024)throw new IOException("Device original exceeds 1 MiB");
                 byte[] before=new byte[(int)size];
                 int filled=0;
                 while(filled<before.length){
@@ -3382,7 +3375,7 @@ public final class Activity extends android.app.Activity {
             documentActive(token,signal);Uri file;
             if(write){
                 if(match!=null)throw new IOException("Project document already exists; it was not replaced. Retry will verify existing bytes");
-                byte[] bytes=chunked?null:Base64.decode(e.getString("archive"),Base64.NO_WRAP);if(bytes!=null&&bytes.length>5*1024*1024)throw new IOException("Project archive exceeds 5 MiB");
+                byte[] bytes=chunked?null:Base64.decode(e.getString("archive"),Base64.NO_WRAP);
                 file=DocumentsContract.createDocument(getContentResolver(),DocumentsContract.buildDocumentUriUsingTree(tree,rootId),mime,name);
                 if(file==null||!tree.getAuthority().equals(file.getAuthority())||ids.contains(DocumentsContract.getDocumentId(file)))throw new IOException("Provider did not return a new document; no bytes were written");
                 createdName=name;
@@ -3396,7 +3389,7 @@ public final class Activity extends android.app.Activity {
             documentActive(token,signal);android.os.ParcelFileDescriptor descriptor=getContentResolver().openFileDescriptor(file,"r",signal);if(descriptor==null)throw new IOException("Project readback unavailable");documentFiles.add(descriptor);opened.set(descriptor);documentActive(token,signal);byte[] actual;
             try(InputStream in=new android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor)){
                 if(chunked){if(stream!=null)stream.close();stream=documentJobs.submit(()->openTransfer(e)).get();byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1){documentActive(token,signal);byte[] expected=chunkExpected(stream,n);Core.call(chunkInput("compare",e.getLong("snapshot_handle")).put("data",Base64.encodeToString(Arrays.copyOf(buffer,n),Base64.NO_WRAP)).put("expected",Base64.encodeToString(expected,Base64.NO_WRAP)));}if(stream.read()!=-1)throw new IOException("Destination readback ended early");documentActive(token,signal);return (JSONObject)Core.call(chunkInput("finish",e.getLong("snapshot_handle")).put("found",true));}
-                actual=read(in,5*1024*1024);documentActive(token,signal);
+                actual=read(in,Integer.MAX_VALUE);documentActive(token,signal);
             }finally{opened.compareAndSet(descriptor,null);documentFiles.remove(descriptor);}
             return new JSONObject().put("found",true).put("data",Base64.encodeToString(actual,Base64.NO_WRAP));
         }catch(Exception error){if(expired.get())error=new IOException("Device project transfer timed out; pending snapshot retained",error);if(createdName!=null)throw new IOException("New project document "+createdName+" may remain incomplete or unverified; existing files were not replaced. "+safe(error),error);throw error;}
@@ -3411,7 +3404,7 @@ public final class Activity extends android.app.Activity {
             if(chunked)DocumentAccess.create(file,stream,check);
             else{
                 byte[] bytes=Base64.decode(e.getString("archive"),Base64.NO_WRAP);
-                if(bytes.length>5*1024*1024)throw new IOException("Project archive exceeds 5 MiB");
+                
                 DocumentAccess.create(file,new ByteArrayInputStream(bytes),check);
             }
         }else if(!DocumentAccess.exists(file)){
@@ -3420,7 +3413,7 @@ public final class Activity extends android.app.Activity {
         }
         try(InputStream in=DocumentAccess.regularInput(file)){
             if(!chunked){
-                byte[] actual=read(in,5*1024*1024);check.run();
+                byte[] actual=read(in,Integer.MAX_VALUE);check.run();
                 return new JSONObject().put("found",true).put("data",Base64.encodeToString(actual,Base64.NO_WRAP));
             }
             try(InputStream expected=documentJobs.submit(()->openTransfer(e)).get()){
@@ -3494,7 +3487,7 @@ public final class Activity extends android.app.Activity {
             if(tool.equals("phone_search"))return documents.search(documents.resolve(path),path,args.optString("query"),args.optString("mode")).toString(2);
             if(tool.equals("phone_read")){
                 try(InputStream in=documents.input(documents.resolve(path))){
-                    byte[] bytes=read(in,1024*1024);
+                    byte[] bytes=read(in,Integer.MAX_VALUE);
                     return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
                 }
             }
@@ -3510,7 +3503,7 @@ public final class Activity extends android.app.Activity {
                 createdName=name;
                 documents.writeFresh(id,new ByteArrayInputStream(bytes));
                 try(InputStream in=documents.input(id)){
-                    byte[] actual=read(in,1024*1024);
+                    byte[] actual=read(in,Integer.MAX_VALUE);
                     if(!Arrays.equals(bytes,actual))throw new IOException("Device file readback differs from the requested contents");
                 }
                 return "Created and verified device file "+name+" ("+bytes.length+" bytes).";
@@ -3528,7 +3521,7 @@ public final class Activity extends android.app.Activity {
                 String placed=documents.child(parent,name);
                 if(placed!=null)id=placed;
                 try(InputStream in=documents.input(id)){
-                    byte[] actual=read(in,1024*1024);
+                    byte[] actual=read(in,Integer.MAX_VALUE);
                     if(!Arrays.equals(bytes,actual))throw new IOException("Device file readback differs from the requested contents");
                 }
                 return "Wrote and verified device file "+name+" ("+bytes.length+" bytes).";
@@ -3629,5 +3622,10 @@ public final class Activity extends android.app.Activity {
             }
             if(!pinning)kept=y;
         }
+    }
+
+    private static boolean storageResponse(JSONObject command) {
+        String purpose = command.optString("purpose");
+        return purpose.startsWith("drive_") || purpose.equals("listing") || purpose.equals("file") || purpose.equals("saved") || purpose.equals("saved_probe") || purpose.equals("saved_verify");
     }
 }

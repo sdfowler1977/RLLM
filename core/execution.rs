@@ -127,7 +127,26 @@ fn drain(input: &mut impl Read, out: &mut Capture) -> Result<bool> {
 }
 
 fn idle_stop(program: &str) -> String {
-    format!("{program} produced no output for two minutes and was stopped. The command was still running.")
+    idle_stop_output(program, b"", b"")
+}
+
+fn idle_stop_output(program: &str, stdout: &[u8], stderr: &[u8]) -> String {
+    let mut message = format!("{program} produced no output for two minutes and was stopped. The command was still running.");
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    if stdout.is_empty() && stderr.is_empty() {
+        message.push_str(" stdout: (empty) stderr: (empty)");
+    } else {
+        if !stdout.is_empty() {
+            message.push_str(" stdout: ");
+            message.push_str(&stdout);
+        }
+        if !stderr.is_empty() {
+            message.push_str(" stderr: ");
+            message.push_str(&stderr);
+        }
+    }
+    message
 }
 
 #[cfg(unix)]
@@ -188,7 +207,7 @@ pub fn run(v: &Json) -> Result<Json> {
         if last_output.elapsed() >= PROCESS_IDLE {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(idle_stop("script"));
+            return Err(idle_stop_output("script", &out.bytes, &err.bytes));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -268,7 +287,7 @@ fn spawn_unix_bounded(
             let _ = child.kill();
             let _ = child.wait();
             drop(group);
-            return Err(idle_stop(program));
+            return Err(idle_stop_output(program, &out.bytes, &err.bytes));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -419,7 +438,9 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
             let _ = out_thread.join();
             let _ = err_thread.join();
             unsafe { CloseHandle(job); }
-            return Err(idle_stop(program));
+            let stdout = out.lock().map(|held| held.bytes.clone()).unwrap_or_default();
+            let stderr = err.lock().map(|held| held.bytes.clone()).unwrap_or_default();
+            return Err(idle_stop_output(program, &stdout, &stderr));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -709,6 +730,20 @@ fn run_desktop_candidates(
         #[cfg(windows)]
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         crate::application::shell_env::strip_child(&mut command);
+        #[cfg(windows)]
+        {
+            let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            let system32 = Path::new(&system).join("System32");
+            let powershell = system32.join("WindowsPowerShell").join("v1.0");
+            let mut path_value = system32.into_os_string();
+            path_value.push(";");
+            path_value.push(powershell.into_os_string());
+            if let Some(existing) = std::env::var_os("PATH") {
+                path_value.push(";");
+                path_value.push(existing);
+            }
+            command.env("PATH", path_value);
+        }
         for (k, v) in extra_env {
             command.env(k, v);
         }
@@ -823,9 +858,8 @@ pub(crate) fn run_desktop_script(
             };
             #[cfg(windows)]
             let candidates = vec![
-                ("pwsh.exe", args.clone(), env.clone()),
-                ("powershell.exe", args.clone(), env.clone()),
-                (win_ps.as_str(), args, env),
+                (win_ps.as_str(), args.clone(), env.clone()),
+                ("pwsh.exe", args, env),
             ];
             #[cfg(not(windows))]
             let candidates = vec![("pwsh", args, env)];

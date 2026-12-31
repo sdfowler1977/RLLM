@@ -1334,7 +1334,15 @@ fn collect_until(stream: &mut dyn Read, limit: usize, deadline: std::time::Insta
 
 const RESPONSE_HARD_CAP: usize = 6 * 1024 * 1024;
 
+fn storage_response(effect: &Json) -> bool {
+    let purpose = text(effect, "purpose");
+    purpose.starts_with("drive_") || matches!(purpose.as_str(), "listing" | "file" | "saved" | "saved_probe" | "saved_verify" | "drive_tool_list" | "drive_tool_read")
+}
+
 fn response_budget(effect: &Json) -> usize {
+    if storage_response(effect) {
+        return usize::MAX;
+    }
     match number(effect, "limit") {
         value if value > 0 => (value as usize).min(RESPONSE_HARD_CAP),
         _ => 1024 * 1024,
@@ -4239,7 +4247,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                 action = next.into();
                 inputs = callback;
             }
-            "conversation_document" if picker() => match choose_file("Import conversation backup", Files::Backup).and_then(|chosen| chosen.map(|path| read_text(&path, 1024 * 1024)).transpose()) {
+            "conversation_document" if picker() => match choose_file("Import conversation backup", Files::Backup).and_then(|chosen| chosen.map(|path| read_text(&path, u64::MAX)).transpose()) {
                 Ok(Some(content)) => {
                     action = "conversation_review".into();
                     inputs = obj(vec![("content", s(&content))]);
@@ -4268,7 +4276,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
             "document_zip" if picker() => {
                 clear_import();
                 match choose_zip() {
-                    Ok(Some(path)) => match read_limited(&path, PROJECT_FILE_LIMIT) {
+                    Ok(Some(path)) => match read_limited(&path, u64::MAX) {
                         Ok(bytes) => match archive::preview(&obj(vec![("archive", s(&network::b64(&bytes)))])) {
                             Ok(previewed) => {
                                 keep_import(bytes);
@@ -5322,9 +5330,6 @@ fn read_bound_directory(dir: &std::fs::File, logical: &Path) -> Result<Box<dyn I
     let buffer = unsafe { std::slice::from_raw_parts_mut(aligned.as_mut_ptr().cast::<u8>(), aligned.len() * 8) };
     let mut restart = 1u8;
     loop {
-        if entries.len() > DIRECTORY_WALK_BUDGET {
-            return Err("directory listing exceeds the directory budget".into());
-        }
         let mut io = IoStatus { status: 0, information: 0 };
         let status = unsafe {
             NtQueryDirectoryFile(dir.as_raw_handle(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut io, buffer.as_mut_ptr(), buffer.len() as u32, 1, 0, std::ptr::null_mut(), restart)
@@ -5582,8 +5587,8 @@ fn list_native(base: &Path, path: &Path, args: &Json) -> Result<String> {
     let started = std::time::Instant::now();
     let mut entries = confined_entries(base, path)?;
     for _ in 0..offset {
-        if let Some(reason) = operation_stopped(started) {
-            return Err(reason.into());
+        if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CANCELLED.into());
         }
         match entries.next() {
             Some(entry) => { entry?; }
@@ -5919,8 +5924,8 @@ fn file_contains(base: &Path, path: &Path, query: &[u8], prefix: &[usize]) -> Re
     let mut matched = 0;
     let started = std::time::Instant::now();
     loop {
-        if let Some(reason) = operation_stopped(started) {
-            return Err(reason.into());
+        if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CANCELLED.into());
         }
         let count = file_result(path, file.read(&mut buffer))?;
         if count == 0 { return Ok(false); }
@@ -5971,23 +5976,8 @@ fn search_native(base: &Path, root: &Path, args: &Json) -> Result<String> {
     let mut skipped = 0;
     let mut next = Null;
     loop {
-        if directories.len() > DIRECTORY_WALK_BUDGET {
-            return Ok(obj(vec![
-                ("matches", Arr(std::mem::take(&mut results))),
-                ("next_offset", next.clone()),
-                ("coverage", s("partial")),
-                ("reason", s("the directory walk reached its entry budget")),
-                ("error_count", file_quantity(error_count)),
-                ("errors", Arr(errors)),
-            ]).string());
-        }
-        if let Some(reason) = operation_stopped(started) {
-            return Ok(obj(vec![
-                ("matches", Arr(std::mem::take(&mut results))),
-                ("next_offset", next.clone()),
-                ("coverage", s("partial")),
-                ("reason", s(reason)),
-            ]).string());
+        if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CANCELLED.into());
         }
         let stepped = {
             let Some(directory) = directories.last_mut() else { break };
@@ -6243,12 +6233,11 @@ fn read_project_file(tree: &str, name: &str) -> Result<Option<Vec<u8>>> {
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => return Err("Refusing to follow a symlink out of the selected folder".into()),
         Ok(meta) if !meta.is_file() => return Err("Select a project file, not a folder".into()),
-        Ok(meta) if meta.len() > PROJECT_FILE_LIMIT => return Err("Project file exceeds 5 MiB".into()),
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("The project file could not be opened: {error}")),
     }
-    let file = match host_fs::open_at(&dir, name.as_bytes(), 0x20000 | nonblocking_read_flags()) {
+    let mut file = match host_fs::open_at(&dir, name.as_bytes(), 0x20000 | nonblocking_read_flags()) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("The project file could not be opened: {error}")),
@@ -6262,10 +6251,7 @@ fn read_project_file(tree: &str, name: &str) -> Result<Option<Vec<u8>>> {
     }
     confirm_inside(&dir, &file, name)?;
     let mut bytes = Vec::new();
-    file.take(PROJECT_FILE_LIMIT + 1).read_to_end(&mut bytes).map_err(|error| format!("The project file could not be read: {error}"))?;
-    if bytes.len() as u64 > PROJECT_FILE_LIMIT {
-        return Err("Project file exceeds 5 MiB".into());
-    }
+    file.read_to_end(&mut bytes).map_err(|error| format!("The project file could not be read: {error}"))?;
     Ok(Some(bytes))
 }
 
@@ -6448,13 +6434,7 @@ fn keep_failed_project_output(file: &mut std::fs::File, path: &Path, root: &str)
 }
 
 fn write_project_archive(tree: &str, name: &str, encoded: &str, root: &str) -> Result<Vec<u8>> {
-    if encoded.len() > 7 * 1024 * 1024 {
-        return Err("Project file exceeds 5 MiB".into());
-    }
     let bytes = network::unbase64(encoded)?;
-    if bytes.len() as u64 > PROJECT_FILE_LIMIT {
-        return Err("Project file exceeds 5 MiB".into());
-    }
     single_project_name(name)?;
     let (base, dir) = project_directory(tree)?;
     let path = base.join(name);
@@ -7419,10 +7399,7 @@ fn attachment(root: &str, ticket: &Json) -> (&'static str, Json) {
         Ok(_) => return failed("Select a file, not a folder".into()),
         Err(error) => return failed(format!("The file could not be opened: {error}")),
     };
-    if size > file_attachment::FILE_LIMIT as u64 {
-        return failed("The selected file exceeds 32 MiB".into());
-    }
-    let bytes = match read_path_limited(Path::new(&path), file_attachment::FILE_LIMIT as u64) {
+    let bytes = match std::fs::read(&path).map_err(|error| format!("The file could not be read: {error}")) {
         Ok(bytes) => bytes,
         Err(error) => return failed(error),
     };

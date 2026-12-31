@@ -160,6 +160,25 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
                     Err(error) => message.push_str(&format!(" Captured output could not be saved ({error}).")),
                 }
             }
+            let stdout = out.text();
+            let stderr = err.text();
+            if !stdout.is_empty() {
+                message.push_str("
+stdout:
+");
+                message.push_str(&stdout);
+            }
+            if !stderr.is_empty() {
+                message.push_str("
+stderr:
+");
+                message.push_str(&stderr);
+            }
+            if stdout.is_empty() && stderr.is_empty() {
+                message.push_str("
+stdout: (empty)
+stderr: (empty)");
+            }
             return Err(message);
         }
         Ok(crate::application::tool_bound::cap_text(&shell_result(root, reason, status.code(), &out, &err)?))
@@ -419,9 +438,20 @@ mod platform {
         if length == 0 || length >= path.len() {
             return Err("System shell directory unavailable".into());
         }
-        let mut command = Command::new(PathBuf::from(std::ffi::OsString::from_wide(&path[..length])).join("cmd.exe"));
+        let system32 = PathBuf::from(std::ffi::OsString::from_wide(&path[..length]));
+        let mut command = Command::new(system32.join("cmd.exe"));
         // Pass the command exactly once through the shell's quote parser.
-        command.args(["/d", "/s", "/c"]).raw_arg(format!("\"{line}\""));
+                command.args(["/d", "/s", "/c"]).raw_arg(format!("\"{line}\""));
+        // Bare cmd/powershell inside the line must not resolve to an MSYS copy earlier on PATH.
+        let powershell = system32.join("WindowsPowerShell").join("v1.0");
+        let mut path_value = system32.as_os_str().to_os_string();
+        path_value.push(";");
+        path_value.push(powershell.as_os_str());
+        if let Some(existing) = std::env::var_os("PATH") {
+            path_value.push(";");
+            path_value.push(existing);
+        }
+        command.env("PATH", path_value);
         Ok(command)
     }
 
