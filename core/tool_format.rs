@@ -147,6 +147,21 @@ pub(crate) fn incomplete_tool_attempt(reply:&str)->bool{
         }
         i+=1;
     }
+    let trimmed=raw.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c == ',' || c.is_whitespace()) {
+        return true;
+    }
+    if trimmed.starts_with('{') && trimmed.contains("tool_calls") {
+        if let Ok(value)=parse(trimmed) {
+            if let Arr(items)=get(&value,"tool_calls") {
+                if items.is_empty() || items.iter().all(|item| item==&Null) {
+                    return true;
+                }
+            }
+        } else if trimmed.contains("[,") || trimmed.contains(",,") {
+            return true;
+        }
+    }
     let announces = ["calling ","call it","i'll use","i will use","using the ","with the tool","tool needs","checking that tool","invoke ","running "];
     if announces.iter().any(|p| lower.contains(p)) && scan(raw,false).0.is_empty() && parse(raw.trim()).is_err() {
         if raw.contains("\u{60}\u{60}\u{60}") { return true; }

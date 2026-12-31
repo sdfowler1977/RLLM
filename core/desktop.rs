@@ -4009,6 +4009,9 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
 fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&mut dyn FnMut(&Json))->Result<Json>{
     let mut action = action.to_string();
     let mut inputs = inputs;
+    // stdio and other hosts without a native picker can name the file the
+    // Attach action should read. The picker path is unchanged when a window is showing.
+    let attach_path = if action == "phone_file" { text(&inputs, "path") } else { String::new() };
     if matches!(action.as_str(),"settings"|"config"){
         if inputs==Null{inputs=obj(vec![]);}
         if let Obj(fields)=&mut inputs{fields.insert("release_update_status".into(),s(&desktop_update::status()));}
@@ -4244,6 +4247,11 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
             }
             "document" if picker() => {
                 let (next, callback) = attachment(root, get(&effect, "document_ticket"));
+                action = next.into();
+                inputs = callback;
+            }
+            "document" if !attach_path.is_empty() => {
+                let (next, callback) = attachment_from_path(root, get(&effect, "document_ticket"), &attach_path);
                 action = next.into();
                 inputs = callback;
             }
@@ -7394,6 +7402,11 @@ fn attachment(root: &str, ticket: &Json) -> (&'static str, Json) {
         Ok(None) => return ("document_cancel", obj(vec![("document_ticket", ticket.clone())])),
         Err(error) => return failed(error),
     };
+    attachment_from_path(root, ticket, &path)
+}
+
+fn attachment_from_path(root: &str, ticket: &Json, path: &str) -> (&'static str, Json) {
+    let failed = |error: String| ("document_failure", obj(vec![("document_ticket", ticket.clone()), ("error", s(&error))]));
     let size = match std::fs::metadata(&path) {
         Ok(found) if found.is_file() => found.len(),
         Ok(_) => return failed("Select a file, not a folder".into()),

@@ -78,14 +78,7 @@ impl Capture {
     fn push(&mut self, chunk: &[u8]) -> bool {
         if chunk.is_empty() { return false; }
         self.total = self.total.saturating_add(chunk.len() as u64);
-        if self.bytes.len() >= CAPTURE_BYTES {
-            self.stopped = true;
-            return true;
-        }
-        let room = CAPTURE_BYTES - self.bytes.len();
-        let take = chunk.len().min(room);
-        self.bytes.extend_from_slice(&chunk[..take]);
-        if take < chunk.len() { self.stopped = true; }
+        self.bytes.extend_from_slice(chunk);
         true
     }
 

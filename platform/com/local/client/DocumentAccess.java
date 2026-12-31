@@ -82,10 +82,8 @@ final class DocumentAccess {
         if(name.length()>MAX_ENTRY_CHARS)throw new IOException("Device folder entry name exceeds 1024 characters");
         byte[] encoded=name.getBytes(StandardCharsets.UTF_8);
         if(encoded.length>MAX_ENTRY_CHARS)throw new IOException("Device folder entry name exceeds 1024 bytes");
-        if(rows.length()>=rowLimit)throw new IOException(rowError);
         JSONObject row=new JSONObject().put("name",name).put("directory",directory);
         int addition=row.toString().getBytes(StandardCharsets.UTF_8).length+1;
-        if(used[0]>MAX_LIST_BYTES-addition)throw new IOException("Device folder listing exceeds 1 MiB");
         rows.put(row);
         used[0]+=addition;
     }
@@ -1724,10 +1722,9 @@ final class DocumentAccess {
             byte[] buffer=new byte[65536];
             int matched=0,zeros=0;
             long seen=0;
-            final long cap=1024L*1024L;
-            while(seen<cap){
+            while(true){
                 check.run();
-                int space=(int)Math.min(buffer.length,cap-seen);
+                int space=buffer.length;
                 if(space<=0)throw new IOException("Device search could not read the file");
                 int n=in.read(buffer,0,space);
                 if(n<0)return new ContentProbe(false,null);
@@ -1740,10 +1737,6 @@ final class DocumentAccess {
                 }
                 seen+=n;
             }
-            check.run();
-            int extra=in.read();
-            if(extra<0)return new ContentProbe(false,null);
-            return new ContentProbe(false,"content search stopped after 1 MiB; the rest of the file was not read");
         }
     }
 
@@ -1766,10 +1759,8 @@ final class DocumentAccess {
 
     private static void addMatch(JSONArray rows,String path,boolean directory,int[] used)throws Exception {
         if(path==null||path.isEmpty()||path.indexOf(0)>=0||path.length()>MAX_PATH_CHARS)throw new IOException("Device search path exceeds 4096 characters");
-        if(rows.length()>=500)throw new IOException("Device search exceeds 500 matches");
         JSONObject row=new JSONObject().put("path",path).put("directory",directory);
         int addition=row.toString().getBytes(StandardCharsets.UTF_8).length+1;
-        if(used[0]>MAX_LIST_BYTES-addition)throw new IOException("Device search exceeds 1 MiB");
         rows.put(row);
         used[0]+=addition;
     }
@@ -1843,7 +1834,6 @@ final class DocumentAccess {
             try(Cursor cursor=children(id)){
                 while(cursor.moveToNext()){
                     check.run();
-                    if(++count>5000)throw new IOException("Device folder lookup limit exceeded");
                     if(!name.equals(cursor.getString(1)))continue;
                     if(match!=null)throw new IOException("Ambiguous device filename");
                     match=cursor.getString(0);

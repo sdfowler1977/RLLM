@@ -3,14 +3,25 @@ use super::*;
 fn index_arg(a:&Json,key:&str)->Result<Option<usize>>{match get(a,key){Null=>Ok(None),Num(v)|Str(v)=>v.parse::<usize>().ok().filter(|i|*i<64).map(Some).ok_or_else(||format!("{key} must be an exact nonnegative catalog index below64")),_=>Err(format!("{key} must be a catalog index"))}}
 fn prerequisites(task:&Json)->Result<Vec<usize>>{let value=get(task,"depends_on");if value==&Null{return Ok(vec![]);}let values=value.array().map_err(|_|"depends_on must be a list of earlier sibling indexes".to_string())?;if values.len()>7{return Err("A parallel task may name at most seven prerequisite siblings".into());}let mut out=vec![];for value in values{let raw=match value{Num(n)|Str(n)=>n.parse::<usize>().ok().filter(|index|*index<8).ok_or("Prerequisite sibling indexes must be integers from 0 to 7")?,_=>return Err("Prerequisite sibling indexes must be integers from 0 to 7".into())};if out.contains(&raw){return Err("A prerequisite sibling may be listed only once".into());}out.push(raw);}Ok(out)}
 pub(super) fn batch(p:&Json)->bool{matches!(get(get(p,"args"),"tasks"),Arr(v)if !v.is_empty())}
+pub(super) fn unwrap_args(p:&Json)->Json{
+ let nested=get(get(p,"args"),"args");
+ if matches!(get(p,"args"),Obj(fields) if fields.len()==1 && matches!(nested, Obj(_))) {
+  let mut out=p.clone();
+  put(&mut out,"args",nested.clone());
+  out
+ } else { p.clone() }
+}
 pub(super) fn validate(p:&Json)->Result<()>{
+ let nested=get(get(p,"args"),"args");
+ let unwrapped;
+ let p=if matches!(get(p,"args"),Obj(fields) if fields.len()==1 && matches!(nested, Obj(_))) { unwrapped=obj(vec![("tool",get(p,"tool").clone()),("args",nested.clone())]); &unwrapped } else { p };
  let a=get(p,"args");let Obj(fields)=a else{return Err("Delegate arguments must be an object".into());};if get(a,"temporary")==&Bool(true){if fields.keys().any(|k|!["task","temporary"].contains(&k.as_str())){return Err("A temporary subagent takes only a task. It runs on the current LLM and is not saved for any other LLM.".into());}let task=get(a,"task").text()?;if task.trim().is_empty()||task.len()>32768{return Err("Delegated task must contain 1–32768 bytes".into());}return Ok(());}if get(a,"temporary")!=&Null{return Err("temporary must be true or omitted".into());}if fields.keys().any(|k|!["task","agent","role","specialty","model","connection","tasks","expected_interface","depends_on"].contains(&k.as_str())){return Err("Delegate accepts task and an exact agent, model or connection selector, or a declared role/specialty; unknown fields are not ignored".into());}
  if get(a,"tasks")!=&Null{if fields.len()!=1{return Err("A parallel task list stands alone. Do not mix it with task, agent, model or connection.".into());}let tasks=get(a,"tasks").array().map_err(|_| "tasks must be a list".to_string())?;if tasks.is_empty()||tasks.len()>8{return Err("Delegate 1 to 8 tasks at once".into());}for (index,task) in tasks.iter().enumerate(){if get(task,"tasks")!=&Null{return Err("Nested task lists are not accepted".into());}validate(&obj(vec![("tool",s("delegate")),("args",task.clone()),("parallel_item",Bool(true))]))?;if prerequisites(task)?.iter().any(|dependency|*dependency>=index||*dependency>=tasks.len()){return Err("depends_on must name earlier sibling task indexes in this parallel request".into());}}return Ok(());}
  let task=get(a,"task").text()?;if task.trim().is_empty()||task.len()>32768{return Err("Delegated task must contain1–32768 bytes".into());}
  if get(a,"expected_interface")!=&Null{let expected=get(a,"expected_interface").text()?;if expected.trim().is_empty()||expected.len()>8192{return Err("expected_interface must contain 1-8192 bytes".into());}}let agent=index_arg(a,"agent")?;let connection=index_arg(a,"connection")?;
  if get(a,"model")!=&Null{let model=get(a,"model").text()?;if model.is_empty()||model.len()>512{return Err("Model selector must be the exact nonempty configured model ID or connection name, at most512bytes; prefer agent:index from the catalog".into());}}
  if get(a,"depends_on")!=&Null{prerequisites(a)?;if !boolean(p,"parallel_item"){return Err("depends_on is valid only on a task inside a parallel tasks list".into());}}
-  let selectors=usize::from(agent.is_some())+usize::from(connection.is_some())+usize::from(get(a,"model")!=&Null);if selectors>1{return Err("Choose one delegate selector: agent, model or connection".into());}
+  let selectors=usize::from(agent.is_some())+usize::from(connection.is_some())+usize::from(get(a,"model")!=&Null);if selectors>1 && !(agent.is_some() && connection.is_some() && get(a,"model")==&Null){return Err("Choose one delegate selector: agent, model or connection. An agent index may be combined with a connection.".into());}
  if get(a,"role")!=&Null{let role=get(a,"role").text()?;harness_rules::normalize_role_binding(&role,"").map_err(|_|"Role must be Any, Orchestrator, Builder, Auditor, Researcher, or a configured Role:Sub value".to_string())?;}
  if get(a,"specialty")!=&Null&&!matches!(get(a,"specialty"),Str(v)if v.len()<=128){return Err("Specialty must be a configured label of at most128bytes".into());}
  if agent.is_some()&&(get(a,"role")!=&Null||get(a,"specialty")!=&Null){return Err("An exact agent index already selects its configured role/specialty; do not override them".into());}Ok(())
@@ -47,7 +58,12 @@ fn prospective(st:&Json,p:&Json,agent:Json)->Result<(Json,usize)>{
  let mut stack=array(st,"delegation_stack");
  if !delegation_allowed(st){return Err("Delegation is not available in direct answer mode".into());}
  if delegation_cycle(st,&agent,&text(get(p,"args"),"task")){return Err(format!("{DELEGATION_CYCLE}. Do not delegate it again; replan with a different child, a different task, or do the work directly with another approach"));}
- let fallback=harness::agent_role_connection(st,&agent,"subagent").ok_or("This agent profile has no LLM that allows sub-agent work")?;
+ let mut fallback=harness::agent_role_connection(st,&agent,"subagent").ok_or("This agent profile has no LLM that allows sub-agent work")?;
+ if let Some(requested)=index_arg(get(p,"args"),"connection")? {
+  let Some(requested_profile)=array(st,"profiles").get(requested).cloned() else { return Err("Requested connection does not exist".into()); };
+  if !super::provider::allows(&requested_profile,"subagent") { return Err(format!("{} is set to primary agent only and cannot take delegated work",interaction::connection_label(&requested_profile))); }
+  fallback=requested;
+ }
  let Some(child)=array(st,"profiles").get(fallback).cloned() else{return Err("Subagent connection not found".into());};
  if !super::provider::allows(&child,"subagent"){return Err(format!("{} is set to primary agent only and cannot take delegated work",interaction::connection_label(&child)));}
  stack.push(obj(vec![("parent_suspended",Bool(true)),("run",get(st,"task_run").clone()),("connection",get(st,"request_index").clone()),("inquiry_id",get(p,"delegate_question").clone()),("harness_role",s(&harness_rules::execution_role(st)))]));
