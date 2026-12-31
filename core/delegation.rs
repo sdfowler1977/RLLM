@@ -39,7 +39,7 @@ pub(super) fn target(st:&Json,p:&Json)->Result<Json>{
   if exact{let prospective_result=prospective(st,p,agent.clone());if let Err(error)=&prospective_result{if error.starts_with(DELEGATION_CYCLE){return Err(error.clone());}}let Ok((_,index))=prospective_result else{continue};let Some(profile)=array(st,"profiles").get(index).cloned()else{continue};if connection.is_some_and(|c|c!=index)||(!model.is_empty()&&model!=text(&profile,"model")&&model!=text(&profile,"name")){continue;}}
   if !exact{if let Err(error)=prospective(st,p,agent.clone()){if error.starts_with(DELEGATION_CYCLE){return Err(error);}continue;}}candidates.push(agent.clone());if !exact{break;}
  }
- if exact&&candidates.len()>1{return Err("Multiple permitted child profiles match that model/connection; choose the exact agent index from the catalog".into());}
+ if exact&&candidates.len()>1&&!(connection.is_some()&&model.is_empty()){return Err("Multiple permitted child profiles match that model/connection; choose the exact agent index from the catalog".into());}
  candidates.into_iter().next().ok_or("No permitted child profile matches. Configured model connections and callable child profiles are distinct; use the exact current catalog. No child was started".into())
 }
 const DELEGATION_CYCLE: &str = "Delegation cycle: the same child and task are already active on this delegation chain";

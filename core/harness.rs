@@ -1601,7 +1601,30 @@ pub(super) fn request_messages(st:&Json,mut messages:Vec<Json>)->Result<Vec<Json
   prompt.push_str(&historical_experience(run));
  }
  let mut messages=vec![obj(vec![("role",s("system")),("content",s(&system))]),obj(vec![("role",s("user")),("content",s(&prompt))])];
- if phase=="compact"{for mut original in array(&chat(st),"messages").into_iter().take(number(run,"count")){mcp_history::project(&mut original);let images=crate::attachments::images(&original)?;let mut item=obj(vec![("role",s("user")),("content",s(&format!("Original {} message:\n{}",text(&original,"role"),text(&original,"content"))))]);if !images.is_empty(){put(&mut item,"attachments",Arr(images));}messages.push(item);}}
+ if phase=="compact"{
+  let originals=array(&chat(st),"messages");
+  let count=number(run,"count");
+  let profile=array(st,"profiles").get(number(st,"request_index")).cloned().unwrap_or(Null);
+  let window=super::context_memory::context_window_tokens(&profile);
+  let budget=window.saturating_mul(2);
+  let total:usize=originals.iter().take(count).map(|m|text(m,"content").len()).sum();
+  let shrink=total>budget;
+  for (index,mut original) in originals.into_iter().enumerate().take(count){
+   mcp_history::project(&mut original);
+   let images=crate::attachments::images(&original)?;
+   let body=text(&original,"content");
+   let shown=if shrink && body.len()>2400 {
+    let head=body.chars().take(1200).collect::<String>();
+    let tail=body.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>();
+    format!("Original {} message history index {index}, {} bytes. The compaction request keeps the start and end so this request fits the model context window. The full saved message stays in conversation history and can be recovered with history_search or history_expand.\n{head}\n[middle omitted from the compaction request only]\n{tail}", text(&original,"role"), body.len())
+   } else {
+    format!("Original {} message history index {index}:\n{body}", text(&original,"role"))
+   };
+   let mut item=obj(vec![("role",s("user")),("content",s(&shown))]);
+   if !images.is_empty(){put(&mut item,"attachments",Arr(images));}
+   messages.push(item);
+  }
+ }
  else if !array(run,"attachments").is_empty(){put(&mut messages[1],"attachments",Arr(array(run,"attachments")));}
  messages.extend(array(run,"tool_trail"));crate::attachments::encoded_bytes(&messages)?;Ok(messages)
 }
