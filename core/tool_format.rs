@@ -132,6 +132,15 @@ pub(crate) fn incomplete_tool_attempt(reply:&str)->bool{
                     if looks_tool && (body.is_empty() || body=="{}" || body=="[]" || body=="null") {
                         return true;
                     }
+                    // A closed JSON fence whose body is only an empty or comma-only
+                    // array (for example "[,,]") is an unfinished tool proposal,
+                    // not a finished answer.
+                    if looks_tool && body.starts_with('[') {
+                        let inner = body.trim_start_matches('[').trim_end_matches(']').trim();
+                        if inner.is_empty() || inner.chars().all(|c| c == ',' || c.is_whitespace()) {
+                            return true;
+                        }
+                    }
                     i=q.saturating_add(1); continue;
                 }
             }

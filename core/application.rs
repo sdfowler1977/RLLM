@@ -8435,7 +8435,21 @@ fn read_workspace_page(p: &Path, args: &Json) -> Result<String> {
     let offset = read_integer(args, "offset")?.unwrap_or(0);
     let limit = read_integer(args, "limit")?;
     if offset == 0 && limit.is_none() && args.get("offset").ok().is_none() {
-        return read_file_for_display(p);
+        let len = fs::metadata(p).map_err(|error| error.to_string())?.len();
+        if len <= 1024 * 1024 {
+            return read_file_for_display(p);
+        }
+        // Larger files stay readable: return the first page and say how to continue.
+        let mut file = fs::File::open(p).map_err(|error| error.to_string())?;
+        let mut bytes = vec![0u8; TOOL_RESULT_VIEW];
+        let n = std::io::Read::read(&mut file, &mut bytes).map_err(|error| error.to_string())?;
+        bytes.truncate(n);
+        let body = String::from_utf8_lossy(&bytes);
+        return Ok(format!(
+            "bytes 0..{n} of {len}
+{body}
+Continue with offset {n}."
+        ));
     }
     let limit = match limit {
         None => TOOL_RESULT_VIEW,
@@ -8769,19 +8783,12 @@ fn tool_access_cancellable(v:&Json,inspection_access:operation::InspectionAccess
             if query.is_empty() {
                 return Err("Enter search text".into());
             }
-            let started = std::time::Instant::now();
-            let budget = std::time::Duration::from_secs(30);
             let mut queue = vec![p];
             let mut files = Vec::new();
             let mut examined = 0usize;
-            let mut bounded = false;
             while let Some(path) = queue.pop() {
                 if super::execution::cancelled() || inspection_access.cancelled() {
                     return Err("Search cancelled".into());
-                }
-                if started.elapsed() >= budget || examined >= 500 {
-                    bounded = true;
-                    break;
                 }
                 examined += 1;
                 let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
@@ -8795,24 +8802,12 @@ fn tool_access_cancellable(v:&Json,inspection_access:operation::InspectionAccess
                         if super::execution::cancelled() || inspection_access.cancelled() {
                             return Err("Search cancelled".into());
                         }
-                        if started.elapsed() >= budget {
-                            bounded = true;
-                            break;
-                        }
                         listed += 1;
-                        if listed > 500 {
-                            bounded = true;
-                            break;
-                        }
                         children.push(entry.map_err(|e| e.to_string())?.path());
                     }
                     children.sort();
                     for child in children.into_iter().rev() {
-                        if queue.len().saturating_add(examined) < 500 {
-                            queue.push(child);
-                        } else {
-                            bounded = true;
-                        }
+                        queue.push(child);
                     }
                 } else if metadata.is_file() {
                     files.push(path);
@@ -8836,29 +8831,25 @@ fn tool_access_cancellable(v:&Json,inspection_access:operation::InspectionAccess
                     jobs.push(scope.spawn(move || {
                         let mut matches = Vec::new();
                         for p in chunk {
-                            if super::execution::cancelled() || started.elapsed() >= budget {
+                            if super::execution::cancelled() {
                                 break;
                             }
-                            if let Ok(content) = read_file(p) {
-                                let mut stop=false;
-                                for (i, line) in content.lines().enumerate() {
-                                    if super::execution::cancelled() || started.elapsed() >= budget {
-                                        stop=true;
-                                        break;
-                                    }
-                                    if line.contains(query) {
-                                        matches.push(format!(
-                                            "{}:{}: {}",
-                                            p.strip_prefix(root).unwrap_or(p).display(),
-                                            i + 1,
-                                            line.chars().take(200).collect::<String>()
-                                        ));
-                                        if matches.len() >= 100 {
-                                            return matches;
+                            if let Ok(bytes) = fs::read(p) {
+                                if let Ok(content) = String::from_utf8(bytes) {
+                                    for (i, line) in content.lines().enumerate() {
+                                        if super::execution::cancelled() {
+                                            break;
+                                        }
+                                        if line.contains(query) {
+                                            matches.push(format!(
+                                                "{}:{}: {}",
+                                                p.strip_prefix(root).unwrap_or(p).display(),
+                                                i + 1,
+                                                line
+                                            ));
                                         }
                                     }
                                 }
-                                if stop { break; }
                             }
                         }
                         matches
@@ -8873,13 +8864,8 @@ fn tool_access_cancellable(v:&Json,inspection_access:operation::InspectionAccess
             if super::execution::cancelled() || inspection_access.cancelled() {
                 return Err("Search cancelled".into());
             }
-            if started.elapsed() >= budget {
-                bounded = true;
-            }
             matches.sort();
-            matches.truncate(100);
-            let coverage = if bounded { " Coverage is partial because the walk reached its entry or time budget." } else { "" };
-            format!("{}\nExamined {examined} entries and {} candidate files with up to {workers} workers. Binary, oversized or unreadable files are skipped; at most 100 matches are shown.{coverage}",matches.join("\n"),files.len())
+            format!("{}\nExamined {examined} entries and {} candidate files with up to {workers} workers. Binary or unreadable files are skipped.",matches.join("\n"),files.len())
         }
         "script_check" | "script_run" => {
             let source = read_file(&p)?;
