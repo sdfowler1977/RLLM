@@ -170,8 +170,12 @@ set "ndk_bin=%CLIENT_NDK%\toolchains\llvm\prebuilt\windows-x86_64\bin"
 for %%i in ("aarch64-linux-android arm64-v8a aarch64-unknown-linux-musl" "x86_64-linux-android x86_64 x86_64-unknown-linux-musl") do (
   for /f "tokens=1,2,3" %%a in (%%i) do (
     if not defined REA_CORE (
-      echo Set REA_CORE to the REA core service.rs. The Android package links the real REA core.
-      goto :refused
+      if exist "%project_dir%\rea_core\service.rs" (
+        set "REA_CORE=%project_dir%\rea_core\service.rs"
+      ) else (
+        echo Set REA_CORE to the REA core service.rs. The Android package links the real REA core.
+        goto :refused
+      )
     )
     if not exist "!REA_CORE!" (
       echo REA_CORE does not name an existing file.
