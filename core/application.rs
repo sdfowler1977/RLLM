@@ -1504,6 +1504,8 @@ Additional user instructions:
     Ok(true)
 }
 
+pub(crate) fn is_paused(st: &Json) -> bool { interrupt_steer::paused(st) }
+
 pub(crate) fn take_queued_steers_for_followup(st: &mut Json) -> Result<Option<String>> {
     let mut current = chat(st);
     let queued = array(&current, "queued_steers");
@@ -5866,6 +5868,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     if verifying {
         if requested_action=="cancel" {web_verification::clear(&mut st);}
         else if requested_action=="resume" {
+            clear_queued_steers(&mut st);
             put(&mut st,"verification_launched",Bool(false));
             put(&mut st,"dialog",s("website_verification"));
             let display=ui(&st);return Ok(obj(vec![("state",st),("ui",display),("effect",Null)]));
@@ -9043,72 +9046,6 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     if !boolean(&st,"busy")&&matches!(text(get(&st,"drive_creation"),"phase").as_str(),"writing"|"verifying") {
         let mut creation=get(&st,"drive_creation").clone();put(&mut creation,"phase",s("unconfirmed"));put(&mut st,"drive_creation",creation);
     }
-    if event_succeeded
-        && !boolean(&st, "busy")
-        && !boolean(&st, "notice_error")
-        && effect == Null
-        && get(&st, "task_run") == &Null
-        && get(&st, "pending") == &Null
-        && !interrupt_steer::paused(&st)
-        && matches!(
-            action,
-            "network_result"
-                | "tool_result"
-                | "parallel_result"
-                | "phone_revision_result"
-                | "approve"
-                | "reject"
-        )
-    {
-        if let Ok(Some(next_msg)) = take_queued_steers_for_followup(&mut st) {
-            let saved_draft = text(&st, "draft");
-            let mut follow_inputs = obj(vec![("draft", s(&next_msg))]);
-            if let Ok(tz) = inputs.get("timezone").and_then(Json::text) {
-                put(&mut follow_inputs, "timezone", s(tz));
-            }
-            if let Ok(now) = inputs.get("now_unix").and_then(Json::text) {
-                put(&mut follow_inputs, "now_unix", s(now));
-            }
-            let follow_req = obj(vec![
-                ("state", st.clone()),
-                ("action", s("send")),
-                ("root", get(v, "root").clone()),
-                ("inputs", follow_inputs),
-            ]);
-            match event(&follow_req) {
-                Ok(mut next_out) => {
-                    let mut next_st = get(&next_out, "state").clone();
-                    if boolean(&next_st, "notice_error") && !boolean(&next_st, "busy") {
-                        let mut combined = next_msg;
-                        if !saved_draft.trim().is_empty() {
-                            combined.push('\n');
-                            combined.push_str(saved_draft.trim());
-                        }
-                        put(&mut next_st, "draft", s(&combined));
-                        put(&mut next_out, "state", next_st.clone());
-                        put(&mut next_out, "ui", ui(&next_st));
-                    } else if !saved_draft.is_empty() {
-                        put(&mut next_st, "draft", s(&saved_draft));
-                        let mut next_ui = get(&next_out, "ui").clone();
-                        put(&mut next_ui, "draft", s(&saved_draft));
-                        put(&mut next_out, "state", next_st);
-                        put(&mut next_out, "ui", next_ui);
-                    }
-                    return Ok(next_out);
-                }
-                Err(err) => {
-                    let mut combined = next_msg;
-                    if !saved_draft.trim().is_empty() {
-                        combined.push('\n');
-                        combined.push_str(saved_draft.trim());
-                    }
-                    put(&mut st, "draft", s(&combined));
-                    put(&mut st, "notice_error", Bool(true));
-                    put(&mut st, "notice", s(&err));
-                }
-            }
-        }
-    }
     let policy =
         super::resources::policy(get(&st, "device"), get(&st, "resources"), st.string().len());
     if text(&effect,"kind")=="network"&&!text(&effect,"media_download").is_empty(){if number(&policy,"budget_bytes")<16*1024*1024||st.string().len()>5*1024*1024{services::interrupt(&mut st);effect=Null;put(&mut st,"busy",Bool(false));put(&mut st,"notice",s("Current memory cannot admit this transfer; existing files and text remain available"));}}else if text(&effect, "kind") == "network" {
@@ -9201,6 +9138,91 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     inquiry::track(&mut st,&effect);inquiry::reconcile(&st);
     if matches!(action,"network_result"|"parallel_result") && parallel_redirect==Null{network::http_redirect::forget(&effective_root,Some(inputs));}
     network::http_redirect::track(&effective_root,&effect);
+    if !boolean(&st, "busy")
+        && boolean(&st, "notice_error")
+        && get(&st, "task_run") == &Null
+        && get(&st, "pending") == &Null
+    {
+        if let Ok(Some(unsent)) = take_queued_steers_for_followup(&mut st) {
+            let existing = text(&st, "draft");
+            let mut combined = unsent;
+            if !existing.trim().is_empty() {
+                combined.push('\n');
+                combined.push_str(existing.trim());
+            }
+            put(&mut st, "draft", s(&combined));
+        }
+    }
+    let turn_completion_action = !background_callback
+        && !mcp_client_callback
+        && ((action == "network_result"
+            && matches!(text(inputs, "purpose").as_str(), "model" | "web_tool" | "voice_answer"))
+            || matches!(
+                action,
+                "tool_result"
+                    | "parallel_result"
+                    | "phone_revision_result"
+                    | "approve"
+                    | "reject"
+            ));
+    if event_succeeded
+        && turn_completion_action
+        && !boolean(&st, "busy")
+        && !boolean(&st, "notice_error")
+        && effect == Null
+        && get(&st, "task_run") == &Null
+        && get(&st, "pending") == &Null
+        && !interrupt_steer::paused(&st)
+    {
+        if let Ok(Some(next_msg)) = take_queued_steers_for_followup(&mut st) {
+            let saved_draft = text(&st, "draft");
+            let mut follow_inputs = obj(vec![("draft", s(&next_msg))]);
+            if let Ok(tz) = inputs.get("timezone").and_then(Json::text) {
+                put(&mut follow_inputs, "timezone", s(tz));
+            }
+            if let Ok(now) = inputs.get("now_unix").and_then(Json::text) {
+                put(&mut follow_inputs, "now_unix", s(now));
+            }
+            let follow_req = obj(vec![
+                ("state", st.clone()),
+                ("action", s("send")),
+                ("root", get(v, "root").clone()),
+                ("inputs", follow_inputs),
+            ]);
+            match event_inner(&follow_req) {
+                Ok(mut next_out) => {
+                    let mut next_st = get(&next_out, "state").clone();
+                    if boolean(&next_st, "notice_error") && !boolean(&next_st, "busy") {
+                        let mut combined = next_msg;
+                        if !saved_draft.trim().is_empty() {
+                            combined.push('\n');
+                            combined.push_str(saved_draft.trim());
+                        }
+                        put(&mut next_st, "draft", s(&combined));
+                        put(&mut next_out, "state", next_st.clone());
+                        put(&mut next_out, "ui", ui(&next_st));
+                    } else if !saved_draft.is_empty() {
+                        put(&mut next_st, "draft", s(&saved_draft));
+                        let mut next_ui = get(&next_out, "ui").clone();
+                        put(&mut next_ui, "draft", s(&saved_draft));
+                        put(&mut next_out, "state", next_st);
+                        put(&mut next_out, "ui", next_ui);
+                    }
+                    return Ok(next_out);
+                }
+                Err(err) => {
+                    let mut combined = next_msg;
+                    if !saved_draft.trim().is_empty() {
+                        combined.push('\n');
+                        combined.push_str(saved_draft.trim());
+                    }
+                    put(&mut st, "draft", s(&combined));
+                    put(&mut st, "notice_error", Bool(true));
+                    put(&mut st, "notice", s(&err));
+                }
+            }
+        }
+    }
     let display = ui(&st);
     Ok(obj(vec![
         ("state", st),

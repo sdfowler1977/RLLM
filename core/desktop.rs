@@ -4210,7 +4210,14 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
     }else{
         advance_inner(state,root,action,inputs,shown)
     };
-    while result.is_ok() && !boolean(state, "notice_error") && !boolean(state, "busy") && get(state, "task_run") == &Null && get(state, "pending") == &Null {
+    while action != "cancel"
+        && result.is_ok()
+        && !boolean(state, "notice_error")
+        && !boolean(state, "busy")
+        && get(state, "task_run") == &Null
+        && get(state, "pending") == &Null
+        && !application::is_paused(state)
+    {
         let saved_draft = text(state, "draft");
         let active_id = text(state, "active");
         for steer in take_local_steers(&active_id) {
@@ -4222,7 +4229,15 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
             break;
         };
         result = advance_inner(state, root, "send", obj(vec![("draft", s(&msg))]), shown);
-        if !saved_draft.is_empty() {
+        if result.is_ok() && boolean(state, "notice_error") && !boolean(state, "busy") {
+            let mut combined = msg;
+            if !saved_draft.trim().is_empty() {
+                combined.push('\n');
+                combined.push_str(saved_draft.trim());
+            }
+            put(state, "draft", s(&combined));
+            if let Ok(ui) = &mut result { *ui = application::ui(state); }
+        } else if !saved_draft.is_empty() {
             put(state, "draft", s(&saved_draft));
             if let Ok(ui) = &mut result { put(ui, "draft", s(&saved_draft)); }
         }
@@ -4248,9 +4263,6 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
             }
         }
     }
-    if result.is_err() {
-        restore_inflight_local_steers();
-    }
     if get(state,"task_host")!=&Null{
         while result.is_ok(){
             task_host::session::collect(state);
@@ -4265,6 +4277,9 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
             }
         }
         if let Ok(ui)=&result{task_host::session::publish(state,ui);}
+    }
+    if result.is_err() {
+        restore_inflight_local_steers();
     }
     result
 }
@@ -9438,6 +9453,7 @@ fn round12_steer_failure_resume_and_commit_permit_callback() {
     ])).expect("failure event");
     assert_eq!(get(&failed, "effect"), &Null, "failure must not auto-launch queued steer");
     assert!(boolean(get(&failed, "state"), "notice_error"), "failure must keep notice_error=true");
+    assert_eq!(text(get(&failed, "state"), "draft"), "steer after fail", "failure must restore queued steer to draft");
 
     let resumed = application::event(&obj(vec![
         ("state", q_st),

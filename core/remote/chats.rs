@@ -25,7 +25,7 @@ fn clip_str(value: &str, max: usize) -> String {
 fn chat_options(st: &Json) -> Vec<(String, String)> {
     array(st, "chats")
         .into_iter()
-        
+
         .map(|c| {
             let id = text(&c, "id");
             let title = text(&c, "title");
@@ -44,7 +44,7 @@ fn trash_options(st: &Json) -> Vec<(String, String)> {
     array(st, "trash")
         .into_iter()
         .rev()
-        
+
         .map(|c| {
             let id = text(&c, "id");
             let title = text(&c, "title");
@@ -849,7 +849,7 @@ fn project(st: &Json) -> Json {
     let all_chats = array(st, "chats");
     let chats_list: Vec<Json> = all_chats
         .iter()
-        
+
         .map(|c| {
             let id = text(c, "id");
             let updated = text(c, "updated");
@@ -868,7 +868,7 @@ fn project(st: &Json) -> Json {
     let trash_list: Vec<Json> = all_trash
         .iter()
         .rev()
-        
+
         .map(|c| {
             obj(vec![
                 ("id", s(&text(c, "id"))),
@@ -906,7 +906,7 @@ fn project(st: &Json) -> Json {
     let inquiries: Vec<Json> = all_inquiries
         .iter()
         .rev()
-        
+
         .map(|item| project_inquiry(item, &active_inquiry))
         .collect();
     let notice = text(st, "notice");
