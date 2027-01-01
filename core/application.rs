@@ -3652,16 +3652,17 @@ fn task_xml_attribute(tag: &str, key: &str) -> Option<String> {
 /// Parameter bodies in tool-call markup usually start on the line after the
 /// opening tag, so the newline right after the opening tag is markup layout. Everything else, including indentation, trailing
 /// spaces and further newlines, is content and stays byte-exact.
-fn markup_parameter_body<'a>(key: &str, raw: &'a str) -> &'a str {
+fn markup_parameter_body<'a>(tool: &str, key: &str, raw: &'a str) -> &'a str {
     if !matches!(key, "content" | "command") {
         return raw.trim();
     }
     // A closing tag on its own line cannot be told apart from a final newline
     // in the content, so only the layout newline after the opening tag is removed.
     let body = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n')).unwrap_or(raw);
-    if key == "command" {
-        // A command is one shell line or block; the layout newline before its
-        // closing tag is not part of it. Interior newlines stay.
+    if key == "command" || (key == "content" && tool != "write") {
+        // A command is one shell line or block, and content on tools other than
+        // write is a mode word such as complete_digest. The layout newline before
+        // the closing tag is not part of either. Interior newlines stay.
         return body.strip_suffix("\r\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body);
     }
     body
@@ -3672,7 +3673,12 @@ fn task_xml_value(key: &str, raw: &str) -> Json {
         return s(cdata);
     }
     let decoded = xml_unescape(raw).unwrap_or_else(|_| raw.to_owned());
-    if matches!(key, "command" | "working_directory" | "path" | "content" | "tool" | "arguments_json") {
+    if matches!(key, "command" | "content") {
+        // Command and file content are literal text. Parsing them as JSON would
+        // strip surrounding quotes, decode escapes, and drop edge whitespace.
+        return s(&decoded);
+    }
+    if matches!(key, "working_directory" | "path" | "tool" | "arguments_json") {
         return match parse(decoded.trim()) {
             Ok(value @ Str(_)) => value,
             _ => s(&decoded),
@@ -3711,7 +3717,7 @@ fn task_mixed_args(key: &str, raw: &str) -> Option<Json> {
     Some(args)
 }
 
-fn task_xml_args(body: &str) -> Result<Json> {
+fn task_xml_args(tool: &str, body: &str) -> Result<Json> {
     let mut rest = body.trim();
     if let Some((inner, close)) = rest.strip_prefix("<args>").map(|v| (v, "</args>"))
         .or_else(|| rest.strip_prefix("<arguments>").map(|v| (v, "</arguments>")))
@@ -3745,7 +3751,7 @@ fn task_xml_args(body: &str) -> Result<Json> {
             let end = after.find('<').unwrap_or(after.len());
             (after[..end].trim_end().trim_end_matches(','), &after[end..])
         };
-        let raw = markup_parameter_body(&key, raw);
+        let raw = markup_parameter_body(tool, &key, raw);
         if fields.insert(key.clone(), task_xml_value(&key, raw)).is_some() {
             return Err("Duplicate tool argument".into());
         }
@@ -3813,7 +3819,7 @@ fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
         if raw.contains("<parameter=") || raw.contains("</function>") || raw.contains("</tool_call>") || fields.contains_key(key) {
             return None;
         }
-        let raw = markup_parameter_body(key, raw);
+        let raw = markup_parameter_body(name, key, raw);
         let value = if name == "web_search" && key == "query" {
             s(&xml_unescape(raw).unwrap_or_else(|_| raw.to_owned()))
         } else if matches!(key, "code" | "host" | "data_dir" | "session") {
@@ -4083,6 +4089,22 @@ fn fenced_tool_calls(reply: &str) -> Option<Vec<Json>> {
     if calls.is_empty() { None } else { Some(calls) }
 }
 
+fn fence_line_between(text: &str, from: usize, to: usize) -> bool {
+    let slice = &text[from..to];
+    let mut offset = 0usize;
+    for line in slice.split_inclusive('\n') {
+        let line_start = from + offset;
+        offset += line.len();
+        if line_start == from || text.as_bytes().get(line_start - 1) == Some(&b'\n') {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Length of the tool-call markup region starting at `at`, if a tool-call tag
 /// starts there. Inside the region every byte is argument data: a PowerShell
 /// backtick, a quote or a newline is content, not Markdown.
@@ -4098,10 +4120,17 @@ fn tool_markup_region(reply: &str, at: usize) -> Option<usize> {
     let rest = &reply[at..];
     for (open, close) in OPENERS {
         if rest.starts_with(open) {
-            return Some(match rest[open.len()..].find(close) {
-                Some(end) => open.len() + end + close.len(),
-                None => rest.len(),
-            });
+            // Only a closed region is argument data. An unclosed opener is prose
+            // or a truncated call, and copying the rest of the reply verbatim would
+            // stop fence and inline-code stripping for everything after it.
+            let end = rest[open.len()..].find(close)?;
+            let region_end = open.len() + end + close.len();
+            // A closing tag that only appears after a fence line belongs to a
+            // quoted example, not to this opener.
+            if fence_line_between(rest, open.len(), open.len() + end) {
+                return None;
+            }
+            return Some(region_end);
         }
     }
     None
@@ -4127,12 +4156,18 @@ pub(super) fn strip_fences_and_inline_code(reply:&str)->String {
                 let rest = trimmed.trim_start_matches(ch);
                 if in_fence {
                     in_fence = false;
+                    in_tick = false;
+                    // Text after a closing fence on the same line, such as
+                    // ```<tool_call>..., is ordinary reply text. Resume the
+                    // normal scan there so tool markup keeps its backticks.
                     if !rest.is_empty() {
-                        let mut tick = false;
-                        for c in rest.chars() {
-                            if c == '`' { tick = !tick; continue; }
-                            if !tick { out.push(c); }
-                        }
+                        let line = &reply[i..line_end];
+                        let marker_at = i + line.len() - line.trim_start().len();
+                        let run = line.trim_start().chars().take_while(|c| *c == ch).count();
+                        let after_marker = marker_at + run;
+                        i = after_marker;
+                        at_line_start = false;
+                        continue;
                     }
                 } else if !rest.contains(marker) {
                     in_fence = true;
@@ -4718,7 +4753,7 @@ pub(super) fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
         };
         let name = task_xml_attribute(tag, "name").unwrap_or_default();
         let body = body.trim_end().trim_end_matches("</minimax:tool_call>").trim_end_matches("</tool_call>").trim();
-        calls.push(task_text_call(&name, task_xml_args(body)));
+        calls.push(task_text_call(&name, task_xml_args(&name, body)));
     }
     if !calls.is_empty() { return Some(calls); }
     for tag in ["minimax:tool_call", "tool_call", "tool_calls"] {
@@ -5209,10 +5244,15 @@ pub(super) fn maybe_continue_prose_reply(st: &mut Json, reply: &str) -> Result<O
     // work is finished, and a finished report ends with TASK_COMPLETE. A prose
     // reply without that line, after this task has already run tools, is an
     // early stop: continue instead of going Ready.
-    if !task_marked_complete(reply)
-        && number(st, "tool_progress_seq") > 0
+    // Only a desktop agent task is told to end a finished report with
+    // TASK_COMPLETE, so only that contract can treat other prose as an early
+    // stop. The tool must have run during this user turn, not in an earlier one.
+    let desktop_task = boolean(&chat(st), "desktop_agent_task") && get(st, "task_run") == &Null;
+    if desktop_task
+        && !task_marked_complete(reply)
+        && number(st, "tool_progress_seq") > number(st, "turn_tool_progress_base")
         && !needs_user_only_input(reply)
-        && (!asks_clarifying_question(reply) || permissions::yolo(st))
+        && !asks_clarifying_question(reply)
     {
         let next = continue_stalled_reply(
             st,
@@ -6274,6 +6314,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         if let Some(raw)=action.strip_prefix("profile_delete_review:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}put(&mut st,"profile_delete_index",Num(i.to_string()));put(&mut st,"dialog",s("profile_delete_review"));return Ok(());}
         if let Some(raw)=action.strip_prefix("profile_delete:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if text(&st,"dialog")!="profile_delete_review"||number(&st,"profile_delete_index")!=i{return Err("Confirm deletion from the connection list first".into());}if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}remove_profile(&mut st,i)?;return Ok(());}
         if (!queuing_steer && matches!(action,"new"|"send"|"loop_due"|"retry"|"regenerate"|"resume"|"branch_accept"|"conversation_accept")) || action.starts_with("history:") {put(&mut st,"harness_failed_connections",Null);clear_continuation_guard(&mut st);}
+        if (!queuing_steer && matches!(action,"new"|"send"|"loop_due"|"regenerate"|"branch_accept"|"conversation_accept")) || action.starts_with("history:") {let progress=number(&st,"tool_progress_seq");put(&mut st,"turn_tool_progress_base",Num(progress.to_string()));}
         match action {
             "continue_operation_feedback" => {
                 if !CALLER_DRIVES_APPROVAL.with(std::cell::Cell::get) {
@@ -7704,6 +7745,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                     effect = next_effect;
                                     return Ok(());
                                 }
+                                if !boolean(&st, "agent_running") && text(&st, "notice") == NO_PROGRESS_STOP_NOTICE {
+                                    return Ok(());
+                                }
                                 if child_callback {
                                     effect = delegation::settle(&mut st, "Child request result: failed. Reason: Embedded tool call stall limit reached.", "failed")?.unwrap_or(Null);
                                     return Ok(());
@@ -7723,7 +7767,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         }
                         put(&mut st,"format_pending",Null);put(&mut st,"format_retry_request",Bool(false));
                         if !valid_tool_reply && unsupported_tool_markup(&reply){
-                            if tool_format::proposal_phase(&st) && can_continue_task(&st) {
+                            if tool_format::proposal_phase(&st) && can_continue_task(&st) && (permissions::yolo(&st) || child_callback || desktop_task_feedback(&st) || boolean(&chat(&st), "desktop_agent_task")) {
                                 harness::finish_attempt(&mut st, inputs, "error");
                                 if let Some(next_effect) = continue_stalled_reply(
                                     &mut st,
@@ -7733,6 +7777,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                     "Repairing unparseable tool-call markup",
                                 )? {
                                     effect = next_effect;
+                                    return Ok(());
+                                }
+                                // Ok(None) means the no-progress guard already
+                                // stopped the task. Do not append the reply again
+                                // or start another model turn.
+                                if !boolean(&st, "agent_running") && text(&st, "notice") == NO_PROGRESS_STOP_NOTICE {
                                     return Ok(());
                                 }
                                 if child_callback {
@@ -10810,6 +10860,25 @@ fn proposal(st: &mut Json, root: &str) -> Result<()> {
     put(st, "pending", pending);
     Ok(())
 }
+/// A reply that is only leftover tool-call closing tags, such as
+/// `</parameter>` then `</invoke>`, is unparsed markup. The same tags inside
+/// ordinary prose or an XML explanation are not.
+fn orphan_tool_markup_fragment(trimmed: &str) -> bool {
+    let mut rest = trimmed.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    let mut saw = false;
+    while !rest.is_empty() {
+        let Some(after) = rest.strip_prefix("</parameter>").or_else(|| rest.strip_prefix("</invoke>")).or_else(|| rest.strip_prefix("</function>")) else {
+            return false;
+        };
+        saw = true;
+        rest = after.trim();
+    }
+    saw
+}
+
 pub(super) fn unsupported_tool_markup(reply:&str)->bool {
     let visible = task_visible_reply(reply);
     if task_marked_complete(&visible) {
@@ -10820,7 +10889,8 @@ pub(super) fn unsupported_tool_markup(reply:&str)->bool {
     let tagged = trimmed.contains("<tool_call>") || trimmed.contains("<tool_calls>")
         || trimmed.contains("<minimax:tool_call>")
         || trimmed.contains("<invoke ") || trimmed.contains("<invoke>") || trimmed.contains("<function=") || trimmed.contains("]<]minimax[>[" )
-        || trimmed.contains("</parameter>") || trimmed.contains("</invoke>") || trimmed.contains("</function>") || trimmed.contains("<parameter=");
+        || trimmed.contains("<parameter=")
+        || orphan_tool_markup_fragment(trimmed);
     if !tagged {
         return false;
     }
@@ -12891,7 +12961,7 @@ mod harness_fixes_tests {
         ]));
         let shell_eff = get(&shell_step, "effect").clone();
         assert_eq!(text(&shell_eff, "tool"), "run_shell_command", "shell call must execute: {shell_eff:?}");
-        assert_eq!(text(get(&shell_eff, "args"), "command").trim(), command, "shell command must arrive byte-exact");
+        assert_eq!(text(get(&shell_eff, "args"), "command"), command, "shell command must arrive byte-exact");
         let mut req = shell_eff.clone();
         put(&mut req, "root", s(&dir.to_string_lossy()));
         shell_tool(&req, || false).expect("shell executes");
@@ -12903,7 +12973,8 @@ mod harness_fixes_tests {
     #[test]
     fn lol190_prose_stop_after_tool_continues_until_task_complete() {
         let dir = temp_ws("lol190-early-stop");
-        let st_init = desktop_chat_state(&dir, "json", "yolo", "list,read,write");
+        let mut st_init = desktop_chat_state(&dir, "json", "yolo", "list,read,write");
+        mark_agent_task(&mut st_init);
         let send = dispatch(st_init, &dir, "send", obj(vec![("draft", s("Write story.ps1 and test it"))]));
         let st = get(&send, "state").clone();
         let eff = get(&send, "effect").clone();
@@ -12935,6 +13006,43 @@ mod harness_fixes_tests {
         assert_eq!(text(get(&stopped, "effect"), "purpose"), "model", "prose stop after a tool must continue the task");
         assert!(boolean(&st, "busy"), "agent must stay busy after an early prose stop");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lol190_fence_adjacent_and_unclosed_markup_keep_backticks_and_examples_separate() {
+        let same_line = "```\nexample\n```<tool_call><function=run_shell_command><parameter=command>echo \"a`nb\"</parameter></function></tool_call>";
+        let cleaned = strip_fences_and_inline_code(same_line);
+        assert!(cleaned.contains("a`nb"), "backtick after a closing fence on the same line must survive: {cleaned:?}");
+        let calls = task_text_calls(same_line).expect("tool call after closing fence parses");
+        assert_eq!(text(get(&calls[0], "args"), "command"), "echo \"a`nb\"");
+
+        let prose = "The log showed <function=foo> and `{\"tool\":\"run_shell_command\",\"args\":{\"command\":\"echo BAD\"}}`";
+        let cleaned = strip_fences_and_inline_code(prose);
+        assert!(!cleaned.contains("echo BAD"), "inline example after an unclosed opener must stay stripped: {cleaned:?}");
+        assert!(task_text_calls(prose).is_none(), "quoted inline example must not execute");
+
+        let fenced = "See <function=foo>\n```xml\n<tool_call><function=write><parameter=path>x</parameter><parameter=content>y</parameter></function></tool_call>\n```\nTASK_COMPLETE";
+        assert!(task_text_calls(fenced).is_none(), "fenced example after an unclosed opener must not execute");
+    }
+
+    #[test]
+    fn lol190_inspect_content_mode_ignores_layout_newline() {
+        let reply = "<tool_call><function=inspect><parameter=path>a.txt</parameter><parameter=content>\ncomplete_digest\n</parameter></function></tool_call>";
+        let calls = task_text_calls(reply).expect("inspect call parses");
+        assert_eq!(text(get(&calls[0], "args"), "content"), "complete_digest");
+    }
+
+    #[test]
+    fn lol190_quoted_xml_content_and_entities_stay_literal() {
+        let reply = "<tool_call><function=write><parameter=path>q.txt</parameter><parameter=content>\"quoted\" &amp; $x</parameter></function></tool_call>";
+        let calls = task_text_calls(reply).expect("write parses");
+        assert_eq!(text(get(&calls[0], "args"), "content"), "\"quoted\" & $x", "surrounding quotes stay; XML entities decode");
+    }
+
+    #[test]
+    fn lol190_orphan_closing_tags_are_markup_but_xml_prose_is_not() {
+        assert!(unsupported_tool_markup("</parameter>\n</invoke>"));
+        assert!(!unsupported_tool_markup("The XML element </parameter> closes a parameter in that schema."));
     }
 
     #[test]
