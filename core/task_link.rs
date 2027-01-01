@@ -717,13 +717,20 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             let mut host = get(st, "task_host").clone();
             let mut devices = array(&host, "devices");
             let scope_raw = text(inputs, "link_device_scope");
-            let scope = super::remote_api::Scope::parse(scope_raw.trim());
-            let areas: Vec<Json> = text(inputs, "link_device_areas")
-                .split(',')
-                .map(|a| a.trim())
-                .filter(|a| !a.is_empty() && super::remote_api::areas().iter().any(|ar| ar.id == *a))
-                .map(s)
-                .collect();
+            let scope = if scope_raw.trim().is_empty() {
+                return Err("Access scope must be read, approve, operate, configure, or admin".into());
+            } else if ["read", "approve", "operate", "configure", "admin"].contains(&scope_raw.trim()) {
+                super::remote_api::Scope::parse(scope_raw.trim())
+            } else {
+                return Err("Access scope must be read, approve, operate, configure, or admin".into());
+            };
+            let mut areas = Vec::new();
+            for area in text(inputs, "link_device_areas").split(',').map(|a| a.trim()).filter(|a| !a.is_empty()) {
+                if !super::remote_api::areas().iter().any(|ar| ar.id == area) {
+                    return Err(format!("Unknown remote area {area}"));
+                }
+                areas.push(s(area));
+            }
             let mut found = false;
             for d in &mut devices {
                 if text(d, "id") == id {

@@ -4167,6 +4167,201 @@ fn function_call_text_proposals(reply: &str) -> Option<Vec<Json>> {
     if calls.is_empty() { None } else { Some(calls) }
 }
 
+
+fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
+    if !(reply.contains("<function=args>")
+        || reply.contains("<function=arguments>")
+        || reply.contains("<function={")
+        || reply.contains("<parameter=tool_calls>")
+        || reply.trim_start().starts_with("<function="))
+    {
+        return None;
+    }
+    let mut calls = Vec::new();
+    let mut saw = false;
+    let mut rest = reply;
+    let mut blocks: Vec<&str> = Vec::new();
+    if rest.contains("<tool_call>") {
+        while let Some(start) = rest.find("<tool_call>") {
+            let tail = &rest[start..];
+            let end = tail.find("</tool_call>").map(|i| i + "</tool_call>".len()).unwrap_or(tail.len());
+            blocks.push(&tail[..end]);
+            if end >= tail.len() { break; }
+            rest = &tail[end..];
+        }
+    } else {
+        blocks.push(reply.trim());
+    }
+    for block in blocks {
+        match parse_queen_markup_block(block) {
+            Some(Ok(mut parsed)) => {
+                saw = true;
+                calls.append(&mut parsed);
+            }
+            Some(Err(reason)) => {
+                saw = true;
+                calls.push(task_text_call("tool_request", Err(reason)));
+            }
+            None => {
+                if let Some((name, fields)) = function_tag_proposal(block) {
+                    saw = true;
+                    calls.push(task_text_call(name, Ok(Obj(fields))));
+                } else if block.contains("<function=") {
+                    saw = true;
+                    calls.push(task_text_call("tool_request", Err("Tool-call markup was incomplete or malformed".into())));
+                }
+            }
+        }
+    }
+    if !saw { None } else { Some(calls) }
+}
+
+fn parse_queen_markup_block(block: &str) -> Option<Result<Vec<Json>>> {
+    let body = block.trim();
+    let body = body.strip_prefix("<tool_call>").unwrap_or(body).trim();
+    let body = body.strip_suffix("</tool_call>").unwrap_or(body).trim();
+    if body.starts_with("<function=computer_") {
+        let after = &body["<function=".len()..];
+        return Some(parse_computer_tool_calls(after));
+    }
+    if let Some(after) = body.strip_prefix("<function={") {
+        let json = format!("{{{after}");
+        return Some(parse_function_json_payload(&json));
+    }
+    let alias = if body.starts_with("<function=args>") {
+        Some("<function=args>")
+    } else if body.starts_with("<function=arguments>") {
+        Some("<function=arguments>")
+    } else {
+        None
+    };
+    if let Some(prefix) = alias {
+        let after = &body[prefix.len()..];
+        return Some(parse_aliased_function_payload(after));
+    }
+    if body.starts_with("<function=") {
+        let after = body["<function=".len()..].trim_start();
+        if after.starts_with('<') || after.starts_with('/') || !after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(Err("Tool-call markup was incomplete or malformed".into()));
+        }
+    }
+    None
+}
+
+fn parse_computer_tool_calls(after: &str) -> Result<Vec<Json>> {
+    let Some((_, tail)) = after.split_once('>') else {
+        return Err("Tool-call markup was incomplete or malformed".into());
+    };
+    let Some(start) = tail.find("<parameter=tool_calls>") else {
+        return Err("Wrapped tool_calls parameter is missing".into());
+    };
+    let payload = &tail[start + "<parameter=tool_calls>".len()..];
+    let payload = payload.split("</parameter>").next().unwrap_or(payload).trim();
+    let Ok(Arr(items)) = parse(payload) else {
+        return Err("Wrapped tool_calls parameter is not a JSON array".into());
+    };
+    if items.is_empty() {
+        return Err("Wrapped tool_calls parameter is empty".into());
+    }
+    let mut calls = Vec::new();
+    for item in items {
+        let name = get(&item, "name").text().or_else(|_| get(&item, "tool").text()).unwrap_or("");
+        if name.is_empty() {
+            return Err("Wrapped tool call is missing its tool name".into());
+        }
+        let args = match item.get("arguments").or_else(|_| item.get("args")) {
+            Ok(value) => value.clone(),
+            Err(_) => return Err("Wrapped tool call is missing its arguments".into()),
+        };
+        if !matches!(args, Obj(_)) {
+            return Err("Wrapped tool call arguments are not an object".into());
+        }
+        calls.push(task_text_call(name, Ok(args)));
+    }
+    Ok(calls)
+}
+
+fn parse_function_json_payload(raw: &str) -> Result<Vec<Json>> {
+    let json = raw.trim();
+    let json = json.split("</parameter>").next().unwrap_or(json);
+    let json = json.split("</function>").next().unwrap_or(json).trim();
+    let Ok(value) = parse(json) else {
+        return Err("Tool-call JSON inside function markup could not be parsed".into());
+    };
+    queen_json_to_calls(&value)
+}
+
+fn parse_aliased_function_payload(after: &str) -> Result<Vec<Json>> {
+    let json_start = after.find('{').ok_or_else(|| "Aliased function markup has no JSON arguments".to_string())?;
+    let slice = &after[json_start..];
+    let json = extract_json_object(slice).ok_or_else(|| "Aliased function markup JSON is incomplete".to_string())?;
+    let Ok(value) = parse(json) else {
+        return Err("Aliased function markup JSON could not be parsed".into());
+    };
+    let tool = parameter_text(after, "tool");
+    if get(&value, "tool") != &Null || get(&value, "name") != &Null {
+        return queen_json_to_calls(&value);
+    }
+    let Some(tool) = tool.filter(|name| !name.is_empty()) else {
+        return Err("Aliased function markup is missing the tool name".into());
+    };
+    if !matches!(value, Obj(_)) {
+        return Err("Aliased function arguments are not an object".into());
+    }
+    Ok(vec![task_text_call(&tool, Ok(value))])
+}
+
+fn queen_json_to_calls(value: &Json) -> Result<Vec<Json>> {
+    let name = get(value, "tool").text().or_else(|_| get(value, "name").text()).unwrap_or("");
+    if name.is_empty() {
+        return Err("Tool-call JSON is missing the tool name".into());
+    }
+    let args = match value.get("args").or_else(|_| value.get("arguments")) {
+        Ok(Str(json)) => parse(json).map_err(|error| error.to_string())?,
+        Ok(args) => args.clone(),
+        Err(_) => return Err("Tool-call JSON is missing its arguments".into()),
+    };
+    if !matches!(args, Obj(_)) {
+        return Err("Tool-call arguments are not an object".into());
+    }
+    Ok(vec![task_text_call(name, Ok(args))])
+}
+
+fn parameter_text(body: &str, key: &str) -> Option<String> {
+    let open = format!("<parameter={key}>");
+    let start = body.find(&open)? + open.len();
+    let rest = &body[start..];
+    let end = rest.find("</parameter>")?;
+    Some(rest[..end].trim().to_string())
+}
+
+fn extract_json_object(slice: &str) -> Option<&str> {
+    let bytes = slice.as_bytes();
+    if bytes.first() != Some(&b'{') { return None; }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc { esc = false; }
+            else if *b == b'\\' { esc = true; }
+            else if *b == b'"' { in_str = false; }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 { return Some(&slice[..=i]); }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+
 pub(super) fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
     let completed = task_marked_complete(reply);
     if !completed {
@@ -4176,6 +4371,9 @@ pub(super) fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
     }
     let scan = strip_fences_and_inline_code(reply);
     let scan_ref = scan.as_str();
+    if let Some(recovered) = recovered_queen_markup_calls(scan_ref) {
+        return Some(recovered);
+    }
     if let Some(tagged) = function_tag_proposals(scan_ref) {
         return Some(tagged.into_iter().map(|(name, args)| task_text_call(name, Ok(Obj(args)))).collect());
     }
@@ -12819,7 +13017,79 @@ mod harness_fixes_tests {
     }
 
     #[test]
-    fn function_tag_wrapped_args_and_tool_unwraps() {
+    #[test]
+    fn ethan_queen_xml_markup_shapes_parse_or_fail_closed() {
+        let args_closed = r#"<tool_call>
+<function=args>
+{"path": "C:\\Users\\Ethan\\Downloads\\gta5-black-knight-greatsword\\src\\lib.rs"}
+</args>
+<parameter=tool>
+read
+</parameter>
+</function>
+</tool_call>"#;
+        let calls = task_text_calls(args_closed).expect("function=args closed by </args> must parse");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(text(&calls[0], "tool"), "read");
+        assert_eq!(text(get(&calls[0], "args"), "path"), "C:\\Users\\Ethan\\Downloads\\gta5-black-knight-greatsword\\src\\lib.rs");
+        assert_eq!(get(&calls[0], "task_text_error"), &Null);
+        let args_mismatch = r#"<tool_call>
+<function=args>
+{"filter":"natives","path":"gta5-black-knight-greatsword/vendor/sdk"}
+</parameter>
+<parameter=tool>
+list
+</parameter>
+</function>
+</tool_call>"#;
+        let calls = task_text_calls(args_mismatch).expect("function=args closed by </parameter> must parse");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(text(&calls[0], "tool"), "list");
+        assert_eq!(text(get(&calls[0], "args"), "path"), "gta5-black-knight-greatsword/vendor/sdk");
+        assert_eq!(text(get(&calls[0], "args"), "filter"), "natives");
+        assert_eq!(get(&calls[0], "task_text_error"), &Null);
+        let arguments_json = r#"<tool_call>
+<function=arguments>
+{"args":{"path":"gta5-black-knight-greatsword/src","query":"slam_impact"},"tool":"search"}
+</parameter>
+</function>
+</tool_call>"#;
+        let calls = task_text_calls(arguments_json).expect("function=arguments JSON must parse");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(text(&calls[0], "tool"), "search");
+        assert_eq!(text(get(&calls[0], "args"), "query"), "slam_impact");
+        assert_eq!(get(&calls[0], "task_text_error"), &Null);
+        let inline_json = r#"<tool_call>
+<function={"args":{"path":"gta5-black-knight-greatsword/src/shv.rs"},"tool":"read"}
+</parameter>
+</function>
+</tool_call>"#;
+        let calls = task_text_calls(inline_json).expect("function={json} must parse");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(text(&calls[0], "tool"), "read");
+        assert_eq!(text(get(&calls[0], "args"), "path"), "gta5-black-knight-greatsword/src/shv.rs");
+        assert_eq!(get(&calls[0], "task_text_error"), &Null);
+        let computer = r#"<tool_call>
+<function=computer_25>
+<parameter=tool_calls>
+[{"name": "search", "arguments": {"path": "gta5-black-knight-greatsword/src", "query": "hit_sparks"}}, {"name": "search", "arguments": {"path": "gta5-black-knight-greatsword/src", "query": "cleave_radius"}}, {"name": "search", "arguments": {"path": "gta5-black-knight-greatsword/src", "query": "knockback_force"}}, {"name": "search", "arguments": {"path": "gta5-black-knight-greatsword/src", "query": "add_shake"}}]
+</parameter>
+</function>
+</tool_call>"#;
+        let calls = task_text_calls(computer).expect("computer_25 tool_calls wrapper must parse");
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|call| text(call, "tool") == "search" && get(call, "task_text_error") == &Null));
+        assert_eq!(text(get(&calls[0], "args"), "query"), "hit_sparks");
+        assert_eq!(text(get(&calls[3], "args"), "query"), "add_shake");
+        let truncated = r#"<function=
+</parameter>
+<parameter=tool":"search"}"#;
+        let calls = task_text_calls(truncated).expect("truncated function markup must fail closed");
+        assert!(calls.iter().all(|call| get(call, "task_text_error") != &Null));
+        assert!(unsupported_tool_markup(truncated));
+    }
+
+        fn function_tag_wrapped_args_and_tool_unwraps() {
         let reply = r#"<tool_call>
 <function=read>
 <parameter=args>

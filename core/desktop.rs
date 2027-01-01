@@ -785,6 +785,8 @@ struct WriteDeadline {
 enum ExchangeDeadline {
     Upload(Instant),
     Reading(Instant),
+    /// A provider response may stay silent while the model is still thinking.
+    ReadingOpen,
     Expired,
 }
 
@@ -793,6 +795,13 @@ impl WriteDeadline {
         let mut phase = self.phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(*phase, ExchangeDeadline::Upload(_)) {
             *phase = ExchangeDeadline::Reading(silence_deadline());
+        }
+    }
+
+    fn begin_provider_response(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(*phase, ExchangeDeadline::Expired) {
+            *phase = ExchangeDeadline::ReadingOpen;
         }
     }
 
@@ -843,6 +852,7 @@ fn arm_write_deadline(stream: &TcpStream, deadline: std::time::Instant) -> Write
                 let mut phase = worker_phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let expired = match *phase {
                     ExchangeDeadline::Upload(until) | ExchangeDeadline::Reading(until) => Instant::now() >= until,
+                    ExchangeDeadline::ReadingOpen => false,
                     ExchangeDeadline::Expired => true,
                 };
                 if expired || transport_cancelled() {
@@ -895,7 +905,7 @@ fn write_all_until(stream: &mut dyn Write, mut bytes: &[u8], deadline: std::time
             Ok(0) => return Err("peer closed early".into()),
             Ok(count) => bytes = &bytes[count..],
             Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
-                pause_if_poll_returned_early(started, deadline);
+                pause_if_poll_returned_early(started, Some(deadline));
             }
             Err(_) if std::time::Instant::now() >= deadline || CANCEL.load(std::sync::atomic::Ordering::Relaxed) => {
                 if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1239,7 +1249,7 @@ fn converse<S: Read + Write>(
     let mut reader = ResponseReader { stream, received_bytes: 0, deadline: (provider || streaming).then_some(&guard) };
     let outcome = if provider {
         // Wake even a read inside TLS, where the HTTP polling loop cannot run.
-        guard.begin_response();
+        guard.begin_provider_response();
         let response = read_provider_response(&mut reader, effect, heard);
         guard.disarm();
         if response.is_err() && guard.expired() { Err(ExchangeFailure::transient(RESPONSE_SILENCE)) } else { response }
@@ -1267,7 +1277,7 @@ fn silence_deadline() -> Instant {
 fn read_provider_response(
     stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(ExchangeProgress<'_>),
 ) -> std::result::Result<Vec<u8>, ExchangeFailure> {
-    let mut deadline = silence_deadline();
+    let mut deadline = None;
     let streaming = boolean(effect, "stream");
     let limit = response_budget(effect);
     let mut response = Vec::new();
@@ -1317,7 +1327,6 @@ fn read_provider_response(
         if read == 0 {
             return Err(ExchangeFailure::transient("Connection ended before the provider sent a complete response header"));
         }
-        deadline = silence_deadline();
         if !streaming && read > limit.saturating_sub(response.len()) {
             return Err(ExchangeFailure::permanent(network::MODEL_RESPONSE_ALLOWANCE));
         }
@@ -1325,7 +1334,7 @@ fn read_provider_response(
     };
     if streaming && retry_failure.is_none() {
         let mut stream = std::io::Cursor::new(response).chain(stream);
-        return read_stream(&mut stream, effect, heard, deadline).map_err(ExchangeFailure::response);
+        return read_stream(&mut stream, effect, heard, deadline.unwrap_or_else(silence_deadline)).map_err(ExchangeFailure::response);
     }
 
     let mut framing = network::ResponseFrame::default();
@@ -1338,7 +1347,6 @@ fn read_provider_response(
             framing.finish().map_err(ExchangeFailure::response)?;
             break;
         }
-        deadline = silence_deadline();
         if read > limit.saturating_sub(response.len()) {
             return Err(ExchangeFailure::permanent(network::MODEL_RESPONSE_ALLOWANCE));
         }
@@ -1414,13 +1422,13 @@ fn collect_until(stream: &mut dyn Read, limit: usize, deadline: std::time::Insta
         let room = limit - response.len();
         if room == 0 {
             let mut extra = [0u8; 1];
-            match wait_until(stream, &mut extra, deadline)? {
+            match wait_until(stream, &mut extra, Some(deadline))? {
                 0 => break,
                 _ => return Err("Response exceeds the current memory budget".into()),
             }
         }
         let take = room.min(chunk.len());
-        match wait_until(stream, &mut chunk[..take], deadline)? {
+        match wait_until(stream, &mut chunk[..take], Some(deadline))? {
             0 => break,
             read => response.extend_from_slice(&chunk[..read]),
         }
@@ -1476,21 +1484,21 @@ fn early_poll_pause(elapsed: Duration, remaining: Duration) -> Duration {
 }
 
 /// Wait for the next read. The caller owns the current deadline.
-fn pause_if_poll_returned_early(started: std::time::Instant, deadline: std::time::Instant) {
+fn pause_if_poll_returned_early(started: std::time::Instant, deadline: Option<std::time::Instant>) {
     // A socket timeout that returns at once must not become a busy poll.
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let remaining = deadline.map(|until| until.saturating_duration_since(std::time::Instant::now())).unwrap_or(EARLY_POLL_BACKOFF);
     let pause = early_poll_pause(started.elapsed(), remaining);
     if !pause.is_zero() {
         std::thread::sleep(pause);
     }
 }
 
-fn wait_until(stream: &mut dyn Read, chunk: &mut [u8], deadline: std::time::Instant) -> Result<usize> {
+fn wait_until(stream: &mut dyn Read, chunk: &mut [u8], deadline: Option<std::time::Instant>) -> Result<usize> {
     loop {
         if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
             return Err(RESPONSE_SILENCE.into());
         }
         let started = std::time::Instant::now();
@@ -1540,7 +1548,7 @@ fn read_stream(stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(Excha
         let mut chunk = [0u8; 8192];
         let mut ended = false;
         loop {
-            let read = wait_until(stream, &mut chunk, deadline)?;
+            let read = wait_until(stream, &mut chunk, if provider { None } else { Some(deadline) })?;
             if read == 0 {
                 ended = true;
                 break;
@@ -1570,7 +1578,7 @@ fn read_stream(stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(Excha
             let mut complete = boolean(&part, "complete");
             if let Arr(items) = get(&part, "controls") {
                 if !items.is_empty() {
-                    complete = acknowledge_controls(items, &id, deadline)?;
+                    complete = acknowledge_controls(items, &id, if provider { silence_deadline() } else { deadline })?;
                 }
             }
             if said.len() != published && previous.elapsed().as_millis() >= 120 {
@@ -1674,7 +1682,7 @@ fn control_roundtrip<S: Read + Write>(stream: &mut S, command: &Json, stream_id:
         if accepted.len() > 16384 {
             return Err("MCP control acknowledgment exceeds 16 KiB".into());
         }
-        let read = wait_until(stream, &mut buf, deadline)?;
+        let read = wait_until(stream, &mut buf, Some(deadline))?;
         if read == 0 {
             eof = true;
             break;
@@ -9128,6 +9136,24 @@ mod desktop_harness_tests {
     }
 
     #[test]
+    #[test]
+    fn provider_stream_survives_silence_until_cancelled() {
+        set_cancel_flag(false);
+        let mut reader = ImmediateWouldBlock { calls: AtomicUsize::new(0) };
+        let mut buf = [0u8; 64];
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            set_cancel_flag(true);
+        });
+        let err = wait_until(&mut reader, &mut buf, None).unwrap_err();
+        handle.join().unwrap();
+        set_cancel_flag(false);
+        assert_eq!(err, CANCELLED);
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert!(reader.calls.load(Ordering::Relaxed) > 0);
+    }
+
     fn item5_poll_backoff_no_busy_spin_and_provider_retry_bounds() {
         // 1. early_poll_pause bounds.
         assert_eq!(early_poll_pause(Duration::from_millis(0), Duration::from_millis(500)), Duration::from_millis(20));
@@ -9140,7 +9166,7 @@ mod desktop_harness_tests {
         let mut reader = ImmediateWouldBlock { calls: AtomicUsize::new(0) };
         let mut buf = [0u8; 64];
         let deadline = Instant::now() + Duration::from_millis(90);
-        let err = wait_until(&mut reader, &mut buf, deadline).unwrap_err();
+        let err = wait_until(&mut reader, &mut buf, Some(deadline)).unwrap_err();
         assert_eq!(err, RESPONSE_SILENCE);
         let read_calls = reader.calls.load(Ordering::Relaxed);
         assert!(

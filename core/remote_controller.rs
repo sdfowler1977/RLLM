@@ -486,7 +486,19 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
             if res != Null {
                 if boolean(&res, "ok") {
                     let notice = text(&res, "notice");
-                    put(&mut rc, "note", s(if notice.is_empty() { "Done." } else { &notice }));
+                    let permit = text(&res, "commit_permit");
+                    if !permit.is_empty() {
+                        put(&mut rc, "commit_permit", s(&permit));
+                        let expires = text(&res, "expires_in_seconds");
+                        let shown = if expires.is_empty() {
+                            format!("Commit permit: {permit}")
+                        } else {
+                            format!("Commit permit: {permit} (expires in {expires} seconds)")
+                        };
+                        put(&mut rc, "note", s(&shown));
+                    } else {
+                        put(&mut rc, "note", s(if notice.is_empty() { "Done." } else { &notice }));
+                    }
                     put(&mut rc, "error", Bool(boolean(&res, "error")));
                 } else {
                     put(&mut rc, "note", s(&text(&res, "error")));
@@ -516,7 +528,19 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
             if res != Null {
                 if boolean(&res, "ok") {
                     let notice = text(&res, "notice");
-                    put(&mut rc, "note", s(if notice.is_empty() { "Done." } else { &notice }));
+                    let permit = text(&res, "commit_permit");
+                    if !permit.is_empty() {
+                        put(&mut rc, "commit_permit", s(&permit));
+                        let expires = text(&res, "expires_in_seconds");
+                        let shown = if expires.is_empty() {
+                            format!("Commit permit: {permit}")
+                        } else {
+                            format!("Commit permit: {permit} (expires in {expires} seconds)")
+                        };
+                        put(&mut rc, "note", s(&shown));
+                    } else {
+                        put(&mut rc, "note", s(if notice.is_empty() { "Done." } else { &notice }));
+                    }
                     put(&mut rc, "error", Bool(boolean(&res, "error")));
                 } else {
                     put(&mut rc, "note", s(&text(&res, "error")));
@@ -1425,7 +1449,7 @@ pub(crate) fn ui(st: &Json, mut local: Json) -> Json {
     };
     let mut active_modal = active_modal;
     let form_values = get(view, "form_values").clone();
-    let overlay_ok = matches!(screen.as_str(), "area" | "form");
+    let overlay_ok = screen == "form";
     if overlay_ok {
     if let Obj(fields) = &form_values {
         if let Arr(modal_fields) = get(&active_modal, "fields") {
