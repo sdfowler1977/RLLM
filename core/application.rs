@@ -3703,7 +3703,51 @@ fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
         fields.insert(key.to_string(), value);
         rest = remaining.trim();
     }
+    let fields = unwrap_function_tag_fields(name, fields)?;
     Some((name, fields))
+}
+
+fn unwrap_function_tag_fields(name: &str, fields: JsonObject) -> Option<JsonObject> {
+    // Tools whose native parameter schemas legitimately accept top-level "args" or "arguments".
+    if matches!(name, "workspace" | "mcp" | "authoring" | "device_tool" | "rea") {
+        return Some(fields);
+    }
+    let wrappers: Vec<(&str, &Json)> = ["args", "arguments", "arguments_json"]
+        .into_iter()
+        .filter_map(|key| fields.get(key).map(|value| (key, value)))
+        .collect();
+    if wrappers.is_empty() {
+        return Some(fields);
+    }
+    if wrappers.len() > 1 {
+        return None;
+    }
+    let (wrapper, value) = wrappers[0];
+    let mut merged = match value {
+        Obj(_) => value.clone(),
+        Str(json) => parse(json).ok()?,
+        _ => return None,
+    };
+    if !matches!(merged, Obj(_)) {
+        return None;
+    }
+    for key in fields.keys().filter(|key| key.as_str() != wrapper) {
+        let field = fields.get(key)?;
+        if matches!(key.as_str(), "tool" | "tool_name") || key == "name" && field.text() == Ok(name) {
+            if field.text() != Ok(name) {
+                return None;
+            }
+        } else {
+            if merged.get(key).is_ok_and(|previous| previous != field) {
+                return None;
+            }
+            put(&mut merged, key, field.clone());
+        }
+    }
+    match merged {
+        Obj(unwrapped) => Some(unwrapped),
+        _ => None,
+    }
 }
 
 fn function_tag_proposals(reply: &str) -> Option<Vec<(&str, JsonObject)>> {
@@ -3765,34 +3809,15 @@ fn phone_tagged_call(st: &Json, reply: &str, interrupted: bool) -> Option<Json> 
     while !remaining.is_empty() {
         let end = remaining.find("</tool_call>")? + "</tool_call>".len();
         let block = &remaining[..end];
-        let (name, fields) = function_tag_proposal(block).or_else(|| phone_json_tag_proposal(block))?;
-        remaining = remaining[end..].trim_start();
-        let args = if name == "workspace" {
-            Obj(fields)
-        } else if let Some((wrapper, value)) = ["args", "arguments_json"].into_iter()
-            .find_map(|key| fields.get(key).map(|value| (key, value)))
-        {
-            let mut merged = match value {
-                Obj(_) => value.clone(),
-                Str(json) => parse(json).ok()?,
-                _ => return None,
-            };
-            if !matches!(merged, Obj(_)) { return None; }
-            for key in fields.keys().filter(|key| key.as_str() != wrapper) {
-                let field = fields.get(key)?;
-                if matches!(key.as_str(), "tool" | "tool_name") || key == "name" && field.text() == Ok(name) {
-                    if field.text() != Ok(name) { return None; }
-                } else {
-                    // Some providers place fields such as session alongside
-                    // the encoded arguments. An inconsistent pair is ambiguous.
-                    if merged.get(key).is_ok_and(|previous| previous != field) { return None; }
-                    put(&mut merged, key, field.clone());
-                }
+        let (name, fields) = match function_tag_proposal(block) {
+            Some(pair) => pair,
+            None => {
+                let (name, raw) = phone_json_tag_proposal(block)?;
+                (name, unwrap_function_tag_fields(name, raw)?)
             }
-            merged
-        } else {
-            Obj(fields)
         };
+        remaining = remaining[end..].trim_start();
+        let args = Obj(fields);
         let proposal = super::provider_calls::canonical(name, &args).ok()?;
         let name = field(&proposal, "tool").ok()?;
         let args = get(&proposal, "args");
@@ -12756,6 +12781,85 @@ mod harness_fixes_tests {
         assert_eq!(text(get(&parsed_live[0], "args"), "command"), "echo LIVE_OK");
         assert!(unsupported_tool_markup("<function=run_shell_command><parameter=command>echo x"));
         assert!(!unsupported_tool_markup("Done. Mentioned `<function=foo>` in prose. TASK_COMPLETE"));
+    }
+
+    #[test]
+    fn function_tag_wrapped_args_and_tool_unwraps() {
+        let reply = r#"<tool_call>
+<function=read>
+<parameter=args>
+{"path": "gta5-black-knight-greatsword/Cargo.toml"}
+</parameter>
+<parameter=tool>
+read
+</parameter>
+</function>
+</tool_call><tool_call>
+<function=read>
+<parameter=args>
+{"path": "gta5-black-knight-greatsword/src/lib.rs"}
+</parameter>
+<parameter=tool>
+read
+</parameter>
+</function>
+</tool_call>"#;
+        let calls = task_text_calls(reply).expect("wrapped function-tag calls must parse");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(text(&calls[0], "tool"), "read");
+        assert_eq!(text(get(&calls[0], "args"), "path"), "gta5-black-knight-greatsword/Cargo.toml");
+        assert_eq!(get(get(&calls[0], "args"), "args"), &Null);
+        assert_eq!(get(get(&calls[0], "args"), "tool"), &Null);
+        assert_eq!(text(&calls[1], "tool"), "read");
+        assert_eq!(text(get(&calls[1], "args"), "path"), "gta5-black-knight-greatsword/src/lib.rs");
+
+        // Mismatched tool parameter must be rejected rather than silently misrouted.
+        let mismatched = r#"<tool_call><function=read><parameter=args>{"path":"a.rs"}</parameter><parameter=tool>write</parameter></function></tool_call>"#;
+        assert!(function_tag_proposal(mismatched).is_none());
+
+        // <parameter=arguments> with <parameter=tool_name> and non-conflicting sibling field.
+        let arg_alias = r#"<tool_call><function=read><parameter=arguments>{"path":"b.rs"}</parameter><parameter=tool_name>read</parameter><parameter=offset>10</parameter></function></tool_call>"#;
+        let (n1, f1) = function_tag_proposal(arg_alias).expect("arguments + tool_name must unwrap");
+        assert_eq!(n1, "read");
+        assert_eq!(f1.get("path").and_then(|v| v.text().ok()), Some("b.rs"));
+        assert_eq!(f1.get("offset"), Some(&Num("10".into())));
+        assert!(!f1.contains_key("tool_name"));
+
+        // <parameter=arguments_json> carries a JSON-encoded string that unwraps.
+        let arg_json = r#"<tool_call><function=read><parameter=arguments_json>{"path":"c.rs"}</parameter></function></tool_call>"#;
+        let (n2, f2) = function_tag_proposal(arg_json).expect("arguments_json string must unwrap");
+        assert_eq!(n2, "read");
+        assert_eq!(f2.get("path").and_then(|v| v.text().ok()), Some("c.rs"));
+
+        // Conflicting sibling field and multiple simultaneous wrappers must be rejected.
+        let conflict = r#"<tool_call><function=read><parameter=args>{"path":"a.rs"}</parameter><parameter=path>b.rs</parameter></function></tool_call>"#;
+        assert!(function_tag_proposal(conflict).is_none());
+        let double_wrap = r#"<tool_call><function=read><parameter=args>{"path":"a.rs"}</parameter><parameter=arguments>{"path":"b.rs"}</parameter></function></tool_call>"#;
+        assert!(function_tag_proposal(double_wrap).is_none());
+
+        // Tools with native top-level args/arguments schemas keep them intact.
+        for (tool, key, extra) in [
+            // workspace is tested separately below with its real arguments_json schema.
+            ("mcp", "arguments", "<parameter=name>foo</parameter>"),
+            ("authoring", "arguments", "<parameter=action>call</parameter><parameter=name>bar</parameter>"),
+            ("device_tool", "args", "<parameter=action>invoke</parameter><parameter=tool_id>t1</parameter>"),
+            ("rea", "arguments", "<parameter=action>call</parameter><parameter=name>inspect_pe_imports</parameter>"),
+        ] {
+            let xml = format!(r#"<tool_call><function={tool}>{extra}<parameter={key}>{{"x":1}}</parameter></function></tool_call>"#);
+            let (nm, flds) = function_tag_proposal(&xml).unwrap_or_else(|| panic!("{tool} must remain valid"));
+            assert_eq!(nm, tool);
+            assert!(matches!(flds.get(key), Some(Obj(_))), "{tool} must preserve {key}");
+        }
+        // workspace uses native tool + arguments_json (string) schema.
+        let ws = r#"<tool_call><function=workspace><parameter=tool>read</parameter><parameter=arguments_json>{"path":"a.rs"}</parameter></function></tool_call>"#;
+        let (ws_name, ws_fields) = function_tag_proposal(ws).expect("workspace must remain valid");
+        assert_eq!(ws_name, "workspace");
+        assert_eq!(ws_fields.get("tool").and_then(|v| v.text().ok()), Some("read"));
+        assert!(matches!(ws_fields.get("arguments_json"), Some(Str(_))));
+        let ws_calls = task_text_calls(ws).expect("workspace call must parse via task_text_calls");
+        assert_eq!(ws_calls.len(), 1);
+        assert_eq!(text(&ws_calls[0], "tool"), "read");
+        assert_eq!(text(get(&ws_calls[0], "args"), "path"), "a.rs");
     }
 
     #[test]
