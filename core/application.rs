@@ -3929,8 +3929,17 @@ pub(super) fn strip_fences_and_inline_code(reply:&str)->String {
             let ch = trimmed.chars().next().unwrap();
             let marker = if ch == '`' { "```" } else { "~~~" };
             let rest = trimmed.trim_start_matches(ch);
-            if !(!in_fence && rest.contains(marker)) {
-                in_fence = !in_fence;
+            if in_fence {
+                in_fence = false;
+                if !rest.is_empty() {
+                    let mut in_tick = false;
+                    for c in rest.chars() {
+                        if c == '`' { in_tick = !in_tick; continue; }
+                        if !in_tick { out.push(c); }
+                    }
+                }
+            } else if !rest.contains(marker) {
+                in_fence = true;
             }
             out.push('\n');
             continue;
@@ -10100,7 +10109,7 @@ pub(super) fn unsupported_tool_markup(reply:&str)->bool {
     let trimmed = cleaned.trim();
     let tagged = trimmed.contains("<tool_call>") || trimmed.contains("<tool_calls>")
         || trimmed.contains("<minimax:tool_call>")
-        || trimmed.contains("<invoke ") || trimmed.contains("<invoke>") || trimmed.contains("]<]minimax[>[");
+        || trimmed.contains("<invoke ") || trimmed.contains("<invoke>") || trimmed.contains("<function=") || trimmed.contains("]<]minimax[>[");
     if !tagged {
         return false;
     }
@@ -12634,6 +12643,11 @@ mod harness_fixes_tests {
         assert!(!harness_rules::readonly("run_shell_command", &obj(vec![("command", s("git grep -O sh foo"))])));
         assert!(!harness_rules::readonly("run_shell_command", &obj(vec![("command", s("git branch --set-upstream-to=origin/main"))])));
         assert!(!harness_rules::readonly("run_shell_command", &obj(vec![("command", s("echo \"$\\\n(id)\""))])));
+        let live_fence_plus_tag = "Resuming. Diagnosing err=126.\n\n```json\n[]\n```<tool_call>\n<function=run_shell_command>\n<parameter=command>\necho LIVE_OK\n</parameter>\n<parameter=timeout_seconds>\n240\n</parameter>\n</function>\n</tool_call>";
+        let parsed_live = task_text_calls(live_fence_plus_tag).expect("closing fence immediately followed by <tool_call> must parse");
+        assert_eq!(parsed_live.len(), 1);
+        assert_eq!(text(&parsed_live[0], "tool"), "run_shell_command");
+        assert_eq!(text(get(&parsed_live[0], "args"), "command"), "echo LIVE_OK");
         assert!(!harness_rules::readonly("rea", &obj(vec![("action", s("offload_configure"))])));
         assert!(harness_rules::readonly("run_shell_command", &obj(vec![("command", s("objdump -p ScriptHookV.dll"))])));
         assert!(harness_rules::readonly("run_shell_command", &obj(vec![("command", s("git status && ls -la"))])));
