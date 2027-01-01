@@ -9,7 +9,7 @@ const CHUNK:usize=65536;
 const METHOD:&str="SHA-256 of every byte read from the complete held regular file";
 fn u64_value(v:&Json)->Result<u64>{match v{Num(s)=>s.parse().map_err(|_|"Invalid complete-file byte count".into()),_=>Err("Complete-file byte count must be an integer".into())}}
 fn hex(v:&[u8])->String{v.iter().map(|b|format!("{b:02x}")).collect()}
-pub(super) fn normalize(value:&str)->Result<Vec<u8>>{let normalized=value.replace('\\',"/");let mut p=PathBuf::new();for c in Path::new(&normalized).components(){match c{std::path::Component::Normal(n)=>p.push(n),std::path::Component::CurDir=>{},_=>return Err("Selected file must stay within the workspace".into())}}let raw=p.as_os_str().as_encoded_bytes().to_vec();reconstruction::raw(&hex(&raw))?;Ok(raw)}
+pub(super) fn normalize(value:&str)->Result<Vec<u8>>{let normalized=value.replace('\\',"/");let mut parts:Vec<String>=Vec::new();for c in Path::new(&normalized).components(){match c{std::path::Component::Normal(n)=>{let seg=n.to_str().ok_or("Selected file path must be valid UTF-8")?;if seg.is_empty()||seg.contains('/')||seg.contains('\\'){return Err("Selected file must stay within the workspace".into());}parts.push(seg.to_string());},std::path::Component::CurDir=>{},_=>return Err("Selected file must stay within the workspace".into())}}if parts.is_empty(){return Err("Selected file must stay within the workspace".into());}let raw=parts.join("/").into_bytes();reconstruction::raw(&hex(&raw))?;Ok(raw)}
 struct Guard<'a>{access:&'a operation::InspectionAccess,policy:String,tool:String,args:Json}
 impl<'a> Guard<'a>{
  fn new(tool:&str,args:&Json,access:&'a operation::InspectionAccess)->Result<Self>{let p=harness_rules::gateway_current(&Null)?;harness_rules::gateway_check(&p,tool,args)?;Ok(Self{access,policy:harness_rules::digest(&p),tool:tool.into(),args:args.clone()})}
@@ -23,7 +23,7 @@ impl Held{
   let m=r.metadata().map_err(|e|e.to_string())?;
   if access.root_identity.is_some_and(|(d,i)|d!=m.dev()||i!=m.ino()){return Err("Selected workspace identity changed".into());}
   let root_identity=s(&format!("{}:{}",m.dev(),m.ino()));
-  let components:Vec<Vec<u8>>=path.split(|b|*b==b'/').map(|p|p.to_vec()).collect();
+  let components:Vec<Vec<u8>>=path.split(|b|*b==b'/'||*b==b'\\').filter(|p|!p.is_empty()).map(|p|p.to_vec()).collect();
   if components.is_empty()||components.len()>512{return Err("Selected file path exceeds the 1024-byte workspace path allowance".into());}
   // Keep root and selected file open. Intermediate identities are re-walked
   // from the held root; path depth cannot exhaust one descriptor per segment.

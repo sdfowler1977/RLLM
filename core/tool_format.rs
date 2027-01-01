@@ -198,6 +198,15 @@ pub(crate) fn incomplete_tool_attempt(reply:&str)->bool{
         }
         i+=1;
     }
+    for line in raw.lines() {
+        let lt = line.trim();
+        if ((lt.starts_with('[') && lt.ends_with(']') && lt != "[]")
+            || (lt.starts_with('{') && lt.ends_with('}') && lt.contains(',')))
+            && empty_or_comma_json_body(lt)
+        {
+            return true;
+        }
+    }
     let trimmed=raw.trim();
     if !trimmed.is_empty() {
         if trimmed.chars().all(|c| c == ',' || c.is_whitespace()) {

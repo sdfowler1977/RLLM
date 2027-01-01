@@ -123,11 +123,84 @@ fn has_flag(args: &[std::ffi::OsString], flag: &str) -> bool {
 }
 
 fn option_path(args: &[std::ffi::OsString], flag: &str) -> Result<Option<PathBuf>> {
-    let Some(index) = args.iter().position(|value| value == flag) else {
-        return Ok(None);
-    };
-    let value = args.get(index + 1).ok_or_else(|| format!("{flag} needs a value"))?;
-    Ok(Some(PathBuf::from(value)))
+    let prefix = format!("{flag}=");
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == flag {
+            let value = args.get(i + 1).ok_or_else(|| format!("{flag} needs a value"))?;
+            if value.is_empty() || (value.to_string_lossy().starts_with('-') && value.len() > 1) {
+                return Err(format!("{flag} needs a value"));
+            }
+            return Ok(Some(PathBuf::from(value)));
+        }
+        if let Some(text) = arg.to_str() {
+            if let Some(rest) = text.strip_prefix(&prefix) {
+                if rest.is_empty() {
+                    return Err(format!("{flag} needs a value"));
+                }
+                return Ok(Some(PathBuf::from(rest)));
+            }
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn validate_cli_args(args: &[std::ffi::OsString]) -> Result<()> {
+    const BOOL_FLAGS: &[&str] = &[
+        "--mcp", "--stdio", "--check", "--linked", "--jsonl",
+        "--tls-self-check", "--self-continue", "--scene-report",
+        "--help", "-h",
+    ];
+    const VALUE_FLAGS: &[&str] = &[
+        "--state", "--state-dir", "--key", "--root", "--write-icon",
+    ];
+    let mut i = 0usize;
+    let mut saw_state = false;
+    let mut saw_state_dir = false;
+    while i < args.len() {
+        let raw = args[i].to_string_lossy();
+        if BOOL_FLAGS.contains(&raw.as_ref()) {
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&raw.as_ref()) {
+            if raw == "--state" { if saw_state { return Err("--state specified more than once".into()); } saw_state = true; }
+            if raw == "--state-dir" { if saw_state_dir { return Err("--state-dir specified more than once".into()); } saw_state_dir = true; }
+            let Some(next) = args.get(i + 1) else {
+                return Err(format!("{raw} needs a value"));
+            };
+            let next_str = next.to_string_lossy();
+            if next.is_empty() || (next_str.starts_with('-') && next_str.len() > 1) {
+                return Err(format!("{raw} needs a value"));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(utf8) = args[i].to_str() {
+            if let Some((flag, value)) = utf8.split_once('=') {
+                if VALUE_FLAGS.contains(&flag) {
+                    if value.is_empty() {
+                        return Err(format!("{flag} needs a value"));
+                    }
+                    if flag == "--state" { if saw_state { return Err("--state specified more than once".into()); } saw_state = true; }
+                    if flag == "--state-dir" { if saw_state_dir { return Err("--state-dir specified more than once".into()); } saw_state_dir = true; }
+                    i += 1;
+                    continue;
+                }
+            }
+        } else if let Some((flag, _)) = raw.split_once('=') {
+            if VALUE_FLAGS.contains(&flag) {
+                return Err(format!("{flag}=<path> requires UTF-8; pass {flag} <path> as separate arguments"));
+            }
+        }
+        return Err(format!("Unknown CLI option or unexpected argument: {raw}. Use --help for valid options."));
+    }
+    if saw_state && saw_state_dir {
+        return Err("Cannot specify both --state and --state-dir".into());
+    }
+    Ok(())
 }
 
 fn path_text(path: &Path) -> String {
@@ -7830,6 +7903,12 @@ fn main() {
     {
         attach_parent_console();
     }
+    if let Err(error) = validate_cli_args(&args) {
+        #[cfg(windows)]
+        attach_parent_console();
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     if has_flag(&args, "--help") || has_flag(&args, "-h") {
         #[cfg(windows)]
         attach_parent_console();
@@ -7843,7 +7922,8 @@ Options:
   --stdio          Drive the runtime one JSON action per line on standard input
   --check          Run the self-test against a scratch vault
   --linked         Wait for shared tasks (requires link_start)
-  --state <path>   Saved state file (default: state.bin in the data directory)
+  --state <path>    Saved state file (default: state.bin in the data directory)
+  --state-dir <dir> State directory containing state.bin and key
   --key <path>     State key file (default: key in the data directory)
   --root <path>    Workspace root (default: the current directory)
   --help, -h       Show this help and exit
@@ -7970,7 +8050,15 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         Some(path) => path_text(&path),
         None => std::env::current_dir().map(|value| path_text(&value)).unwrap_or_else(|_| ".".into()),
     };
-    let directory = data_directory();
+    let state_dir = option_path(args, "--state-dir")?;
+    let directory = match &state_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .map_err(|error| format!("State directory {}: {error}", dir.display()))?;
+            dir.clone()
+        }
+        None => data_directory(),
+    };
     let state_path = option_path(args, "--state")?.unwrap_or_else(|| directory.join("state.bin"));
     let key_path = option_path(args, "--key")?.unwrap_or_else(|| directory.join("key"));
     #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
