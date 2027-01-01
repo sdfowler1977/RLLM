@@ -55,27 +55,7 @@ fn sanitize_service_json(value: &Json) -> Json {
         Obj(fields) => {
             let mut out = JsonObject::new();
             for (k, v) in fields.0.iter() {
-                if k == "key" {
-                    let s_val = v.text().unwrap_or("");
-                    if s_val == "<unchanged>" || s_val.is_empty() {
-                        out.insert(k.clone(), s(s_val));
-                    } else {
-                        out.insert(k.clone(), s("<unchanged>"));
-                    }
-                } else if k == "headers" {
-                    if let Obj(headers) = v {
-                        let mut h_out = JsonObject::new();
-                        for (hk, _) in headers.0.iter() {
-                            h_out.insert(hk.clone(), s("<unchanged>"));
-                        }
-                        out.insert(k.clone(), Obj(h_out));
-                    }
-                } else if is_secret_key(k) {
-                    let set = !matches!(v, Null) && !matches!(v, Str(t) if t.is_empty());
-                    out.insert(format!("{k}_set"), Bool(set));
-                } else {
-                    out.insert(k.clone(), sanitize_service_json(v));
-                }
+                out.insert(k.clone(), sanitize_service_json(v));
             }
             Obj(out)
         }
@@ -2125,7 +2105,7 @@ fn screen_service_connections(sc: &Screen) -> Json {
         view("Edit service connections JSON", "services", "svc_edit", ""),
         form_button("Review service request", "services.service_request", &[]),
     ];
-    for h in hosts.iter().take(16) {
+    for h in hosts.iter() {
         let id = text(h, "id");
         actions.push(view(
             &format!("Host: {id} ({})", on_off(boolean(h, "enabled"))),
@@ -2134,7 +2114,7 @@ fn screen_service_connections(sc: &Screen) -> Json {
             &id,
         ));
     }
-    for r in routes.iter().take(32) {
+    for r in routes.iter() {
         let id = text(r, "id");
         let cap = text(r, "capability");
         actions.push(view(
@@ -2294,7 +2274,7 @@ fn screen_mcp_connections(sc: &Screen) -> Json {
         form_button("Add MCP connection", "services.mcp_add", &[]),
         view("Edit active connection", "services", "mcp_edit", ""),
     ];
-    for entry in saved.iter().take(64) {
+    for entry in saved.iter() {
         let idx = number(entry, "index").to_string();
         let label = text(entry, "label");
         actions.push(call(
@@ -2313,7 +2293,7 @@ fn screen_mcp_tools(sc: &Screen) -> Json {
         call("Discover / refresh tools", "services.mcp_discover", &[]),
         form_button("Call exact tool by name", "services.mcp_call", &[]),
     ];
-    for t in tools.iter().take(64) {
+    for t in tools.iter() {
         let idx = number(t, "index").to_string();
         let name = text(t, "name");
         rows.push(view(&name, "services", "mcp_tool", &idx));
@@ -2413,7 +2393,7 @@ fn screen_mcp_media(sc: &Screen) -> Json {
         ));
     }
     if boolean(imgs, "open") {
-        for item in array(imgs, "items").iter().take(16) {
+        for item in array(imgs, "items").iter() {
             let idx = number(item, "index");
             let idx_str = idx.to_string();
             actions.push(call(
@@ -2426,7 +2406,7 @@ fn screen_mcp_media(sc: &Screen) -> Json {
     if !text(imgs, "raw").is_empty() {
         actions.push(view("View raw MCP result", "services", "mcp_image_raw", ""));
     }
-    for entry in history.iter().take(20) {
+    for entry in history.iter() {
         let idx = number(entry, "index");
         let idx_str = idx.to_string();
         let state = if boolean(entry, "excluded") {
@@ -2607,7 +2587,7 @@ fn screen_local_monitor(sc: &Screen) -> Json {
         form_button("Filter by model", "services.monitor_filter", &[]),
         call("Show all models", "services.monitor_filter", &[("id", "")]),
     ];
-    for r in array(lm, "requests").iter().take(20) {
+    for r in array(lm, "requests").iter() {
         let id = text(r, "id");
         let model = text(r, "model");
         let m = if model.is_empty() { "Model unrecorded" } else { &model };
@@ -2697,13 +2677,13 @@ fn screen_traffic(sc: &Screen) -> Json {
         "services.traffic_map_delete_host",
         &[],
     )];
-    for h in array(tm, "hosts").iter().take(16) {
+    for h in array(tm, "hosts").iter() {
         let host = h.text().unwrap_or("");
         if !host.is_empty() {
             actions.push(view(&format!("Host: {host}"), "services", "traffic_host", host));
         }
     }
-    for ex in array(tm, "exchanges").iter().take(24) {
+    for ex in array(tm, "exchanges").iter() {
         let id = text(ex, "id");
         let waf = get(ex, "waf");
         let badge = if *waf != Null {
@@ -2742,7 +2722,7 @@ fn screen_traffic_host(sc: &Screen, host: &str) -> Json {
         "services.traffic_map_delete_host",
         &[("host", host)],
     )];
-    for ex in matching.iter().take(24) {
+    for ex in matching.iter() {
         let id = text(ex, "id");
         actions.push(view(
             &format!("{} {} {}", text(ex, "method"), number(ex, "status"), text(ex, "path")),

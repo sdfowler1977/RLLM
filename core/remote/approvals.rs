@@ -156,7 +156,7 @@ fn collect_rules(st: &Json) -> Vec<Json> {
             ("lifetime", s(lifetime)),
             ("tool", s("")),
             ("label", s(&label)),
-            ("scope_kind", s("exact")),
+            ("scope_kind", s(&approval_rules::records(st).into_iter().find(|r| text(r, "id") == id).map(|r| text(get(&r, "scope"), "kind")).filter(|kind| !kind.is_empty()).unwrap_or_else(|| "exact".into()))),
             ("scope_description", s(&label)),
         ]));
     }

@@ -997,6 +997,12 @@ fn run_call(
     shown: &mut dyn FnMut(&Json),
 ) -> Result<Json> {
     let mut last = Null;
+    struct RemoteGuard;
+    impl Drop for RemoteGuard {
+        fn drop(&mut self) { link::REMOTE_COMMAND.with(|flag| flag.set(false)); }
+    }
+    link::REMOTE_COMMAND.with(|flag| flag.set(true));
+    let _remote_guard = RemoteGuard;
     let outcome = api::invoke(state, call.peer.scope, &call.id, &call.params, &mut |st, action, inputs| {
         let ui = advance_inner(st, root, action, inputs, shown)?;
         last = ui.clone();
@@ -1006,10 +1012,15 @@ fn run_call(
         Ok(done) => {
             let mut r = done;
             let permit = get(state, "remote_commit_permit").clone();
-            if permit != Null && call.id == "harness.self_commit_review" && call.peer.scope == api::Scope::Admin {
+            if permit != Null && call.id == "harness.self_commit_review" && call.peer.scope == api::Scope::Admin && !boolean(&r, "error") {
                 put(&mut r, "commit_permit", get(&permit, "commit_permit").clone());
                 put(&mut r, "expires_in_seconds", get(&permit, "expires_in_seconds").clone());
                 put(state, "remote_commit_permit", Null);
+            }
+            let delivery = get(state, "remote_pairing_delivery").clone();
+            if delivery != Null {
+                put(&mut r, "pairing", delivery);
+                put(state, "remote_pairing_delivery", Null);
             }
             put(&mut r, "ok", Bool(true));
             let summary = if boolean(&r, "error") { format!("error: {}", text(&r, "notice")) } else { "ok".to_string() };

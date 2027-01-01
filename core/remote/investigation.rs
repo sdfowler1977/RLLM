@@ -3,7 +3,7 @@
 use super::*;
 
 const MAX_LIST: usize = 500;
-const MAX_FIELD_BYTES: usize = 64 * 1024;
+const MAX_FIELD_BYTES: usize = 128 * 1024;
 const PAGE_SIZE: usize = 12;
 
 fn scalar(v: &Json, key: &str) -> String {
@@ -953,6 +953,11 @@ fn graph_screen(sc: &Screen, id: &str) -> Json {
                 &label,
                 "investigation.graph_browse",
                 &[("id", id), ("snapshot", &side), ("mode", "node"), ("node_index", &nid)],
+            ));
+            rows.push(call(
+                &format!("Children of [{nid}]"),
+                "investigation.graph_browse",
+                &[("id", id), ("snapshot", &side), ("mode", "children"), ("node_index", &nid)],
             ));
             rows.push(form_button(
                 &format!("Form claim on [{nid}]"),

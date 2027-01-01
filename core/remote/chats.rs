@@ -26,7 +26,7 @@ fn clip_str(value: &str, max: usize) -> String {
 fn chat_options(st: &Json) -> Vec<(String, String)> {
     array(st, "chats")
         .into_iter()
-        .take(MAX_ITEMS)
+        
         .map(|c| {
             let id = text(&c, "id");
             let title = text(&c, "title");
@@ -45,7 +45,7 @@ fn trash_options(st: &Json) -> Vec<(String, String)> {
     array(st, "trash")
         .into_iter()
         .rev()
-        .take(MAX_ITEMS)
+        
         .map(|c| {
             let id = text(&c, "id");
             let title = text(&c, "title");
@@ -832,6 +832,11 @@ fn project_inquiry(item: &Json, active_id: &str) -> Json {
         ("checks_count", Num(array(item, "checks").len().to_string())),
         ("assessments_count", Num(array(item, "assessments").len().to_string())),
         ("answer_recorded", Bool(*get(item, "answer") != Null)),
+        ("notes", redact(get(item, "notes"))),
+        ("evidence", redact(get(item, "evidence"))),
+        ("checks", redact(get(item, "checks"))),
+        ("assessments", redact(get(item, "assessments"))),
+        ("answer", redact(get(item, "answer"))),
     ]);
     if truncated {
         put(&mut out, "truncated", Bool(true));
@@ -845,7 +850,7 @@ fn project(st: &Json) -> Json {
     let all_chats = array(st, "chats");
     let chats_list: Vec<Json> = all_chats
         .iter()
-        .take(MAX_ITEMS)
+        
         .map(|c| {
             let id = text(c, "id");
             let updated = text(c, "updated");
@@ -864,7 +869,7 @@ fn project(st: &Json) -> Json {
     let trash_list: Vec<Json> = all_trash
         .iter()
         .rev()
-        .take(MAX_ITEMS)
+        
         .map(|c| {
             obj(vec![
                 ("id", s(&text(c, "id"))),
@@ -902,7 +907,7 @@ fn project(st: &Json) -> Json {
     let inquiries: Vec<Json> = all_inquiries
         .iter()
         .rev()
-        .take(MAX_ITEMS)
+        
         .map(|item| project_inquiry(item, &active_inquiry))
         .collect();
     let notice = text(st, "notice");

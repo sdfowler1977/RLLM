@@ -4517,6 +4517,38 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
             }
             "export_picker" => {
                 let ticket = get(&effect, "ticket").clone();
+                if application::task_link::REMOTE_COMMAND.with(|flag| flag.get()) {
+                    let staged = (|| -> Result<PathBuf> {
+                        let (name, bytes) = export_load(&text(&effect, "ticket"))?;
+                        let root = text(state, "approval_root");
+                        if root.is_empty() {
+                            return Err("No workspace is available to stage the remote export".into());
+                        }
+                        let dir = Path::new(&root).join("remote-exports");
+                        std::fs::create_dir_all(&dir).map_err(|error| format!("Could not stage remote export: {error}"))?;
+                        let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+                        let path = dir.join(if safe.is_empty() { "export.bin".to_string() } else { safe });
+                        std::fs::write(&path, &bytes).map_err(|error| format!("Could not write remote export: {error}"))?;
+                        Ok(path)
+                    })();
+                    match staged {
+                        Ok(path) => {
+                            let mut pending = get(state, "export_pending").clone();
+                            if matches!(pending, Obj(_)) {
+                                put(&mut pending, "path", s(&path.to_string_lossy()));
+                                put(state, "export_pending", pending);
+                            }
+                            put(state, "notice", s(&format!("Export staged for remote download at {}", path.display())));
+                            action = "resume".into();
+                            inputs = obj(vec![]);
+                        }
+                        Err(error) => {
+                            action = "export_failed".into();
+                            inputs = obj(vec![("ticket", ticket), ("error", s(&error))]);
+                        }
+                    }
+                    continue;
+                }
                 let written = (|| -> Result<()> {
                     let (name, bytes) = export_load(&text(&effect, "ticket"))?;
                     let path = save_file("Save export", &name)?.ok_or_else(|| "Destination selection cancelled".to_string())?;

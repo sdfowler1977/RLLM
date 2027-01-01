@@ -487,7 +487,7 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                 if boolean(&res, "ok") {
                     let notice = text(&res, "notice");
                     let permit = text(&res, "commit_permit");
-                    if !permit.is_empty() {
+                    if !permit.is_empty() && !boolean(&res, "error") {
                         put(&mut rc, "commit_permit", s(&permit));
                         let expires = match get(&res, "expires_in_seconds") { Num(n) => n.clone(), other => other.text().unwrap_or("").to_string() };
                         let shown = if expires.is_empty() {
@@ -499,13 +499,22 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                     } else {
                         put(&mut rc, "note", s(if notice.is_empty() { "Done." } else { &notice }));
                     }
+                    let pairing = get(&res, "pairing");
+                    if pairing != &Null {
+                        let key = text(pairing, "key");
+                        if !key.is_empty() {
+                            let note = text(&rc, "note");
+                            put(&mut rc, "note", s(&format!("{note}
+Pairing key: {key}")));
+                        }
+                    }
                     put(&mut rc, "error", Bool(boolean(&res, "error")));
                 } else {
                     put(&mut rc, "note", s(&text(&res, "error")));
                     put(&mut rc, "error", Bool(true));
                 }
                 // Close form after a successful invoke.
-                if text(&rc, "screen") == "form" && !boolean(&rc, "error") {
+                if matches!(text(&rc, "screen").as_str(), "form" | "area") && !boolean(&rc, "error") {
                     let area = text(get(&rc, "view"), "area");
                     put(&mut rc, "screen", s(if area.is_empty() { "chat" } else { "area" }));
                     let mut view = get(&rc, "view").clone();
@@ -534,7 +543,7 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                 if boolean(&res, "ok") {
                     let notice = text(&res, "notice");
                     let permit = text(&res, "commit_permit");
-                    if !permit.is_empty() {
+                    if !permit.is_empty() && !boolean(&res, "error") {
                         put(&mut rc, "commit_permit", s(&permit));
                         let expires = match get(&res, "expires_in_seconds") { Num(n) => n.clone(), other => other.text().unwrap_or("").to_string() };
                         let shown = if expires.is_empty() {
@@ -546,12 +555,21 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                     } else {
                         put(&mut rc, "note", s(if notice.is_empty() { "Done." } else { &notice }));
                     }
+                    let pairing = get(&res, "pairing");
+                    if pairing != &Null {
+                        let key = text(pairing, "key");
+                        if !key.is_empty() {
+                            let note = text(&rc, "note");
+                            put(&mut rc, "note", s(&format!("{note}
+Pairing key: {key}")));
+                        }
+                    }
                     put(&mut rc, "error", Bool(boolean(&res, "error")));
                 } else {
                     put(&mut rc, "note", s(&text(&res, "error")));
                     put(&mut rc, "error", Bool(true));
                 }
-                if text(&rc, "screen") == "form" && !boolean(&rc, "error") {
+                if matches!(text(&rc, "screen").as_str(), "form" | "area") && !boolean(&rc, "error") {
                     let area = text(get(&rc, "view"), "area");
                     put(&mut rc, "screen", s(if area.is_empty() { "chat" } else { "area" }));
                     let mut view = get(&rc, "view").clone();
@@ -1333,6 +1351,15 @@ pub(crate) fn ui(st: &Json, mut local: Json) -> Json {
     put(&mut local, "busy", Bool(boolean(st, "busy") || boolean(&rc, "running") || boolean(&rc, "queued")));
 
     let note = text(&rc, "note");
+    let permit = text(&rc, "commit_permit");
+    let note = if permit.is_empty() || note.contains(&permit) {
+        note
+    } else if note.is_empty() {
+        format!("Commit permit: {permit}")
+    } else {
+        format!("{note}
+Commit permit: {permit}")
+    };
     if !note.is_empty() {
         put(&mut local, "status", s(&note));
         put(&mut local, "visible_status", s(&note));

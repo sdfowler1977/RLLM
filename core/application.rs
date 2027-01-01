@@ -4189,8 +4189,15 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
             if end >= tail.len() { break; }
             rest = &tail[end..];
         }
-    } else if let Some(start) = reply.find("<function=") {
-        blocks.push(reply[start..].trim());
+    } else if reply.contains("<function=") {
+        let mut cursor = reply;
+        while let Some(start) = cursor.find("<function=") {
+            let tail = &cursor[start..];
+            let next = tail[("<function=".len())..].find("<function=").map(|i| i + "<function=".len()).unwrap_or(tail.len());
+            blocks.push(tail[..next].trim());
+            if next >= tail.len() { break; }
+            cursor = &tail[next..];
+        }
     } else {
         blocks.push(reply.trim());
     }
@@ -4205,7 +4212,12 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
                 calls.push(task_text_call("tool_request", Err(reason)));
             }
             None => {
-                if let Some((name, fields)) = function_tag_proposal(block) {
+                let wrapped = if block.trim_start().starts_with("<tool_call>") {
+                    block.to_string()
+                } else {
+                    format!("<tool_call>{}</tool_call>", block.trim())
+                };
+                if let Some((name, fields)) = function_tag_proposal(&wrapped) {
                     saw = true;
                     calls.push(task_text_call(name, Ok(Obj(fields))));
                 } else if block.contains("<function=") {
@@ -4300,7 +4312,7 @@ fn parse_aliased_function_payload(after: &str) -> Result<Vec<Json>> {
     let Ok(value) = parse(json) else {
         return Err("Aliased function markup JSON could not be parsed".into());
     };
-    let tool = parameter_text(after, "tool");
+    let tool = parameter_text(&slice[json.len()..], "tool");
     if tool.as_deref().unwrap_or("").is_empty() && (get(&value, "tool") != &Null || get(&value, "name") != &Null) {
         return queen_json_to_calls(&value);
     }
@@ -7060,7 +7072,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         let phone_call_recovered = phone_proposal.is_some();
                         let interrupted = received.interrupted && !phone_call_recovered;
                         let proposal = proposal.or(phone_proposal);
-                        let queen_markup = recovered_queen_markup_calls(visible.text).is_some();
+                        let queen_markup = recovered_queen_markup_calls(&strip_fences_and_inline_code(visible.text)).is_some();
                         let recovered = if (desktop_text || (queen_markup && tool_format::proposal_phase(&st))) && !web_recovered && !received.interrupted && !visible.pending && !harness_rules::is_report(raw)
                             && (proposal.is_none() || boolean(&st, "request_native_task_tools"))
                         {

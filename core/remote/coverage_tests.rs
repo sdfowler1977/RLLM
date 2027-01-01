@@ -123,7 +123,10 @@ fn scan(region: &str, actions: &mut BTreeSet<String>, prefixes: &mut BTreeSet<St
                 }
                                 for s in arm_starts {
                     if s >= body.len() { continue; }
-                    let arm = body[s..].trim_start();
+                    let mut arm = body[s..].trim_start();
+                    while arm.starts_with("//") {
+                        arm = arm.split_once('\n').map(|(_, rest)| rest).unwrap_or("").trim_start();
+                    }
                     if arm.starts_with('"') {
                         let pat_end = arm.find("=>").unwrap_or(0);
                         for l in literals_top(&arm[..pat_end]) { actions.insert(l); }

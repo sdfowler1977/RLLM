@@ -124,6 +124,23 @@ fn plan_device_add(_st: &Json, params: &Json) -> Result<Vec<Step>> {
     )])
 }
 
+fn plan_device_edit(_st: &Json, params: &Json) -> Result<Vec<Step>> {
+    let id = param_text(params, "id");
+    Ok(vec![
+        bare(&format!("link_device_edit:{id}")),
+        step(
+            "link_device_save",
+            inputs_from(
+                params,
+                &[
+                    ("scope", "link_device_scope"),
+                    ("areas", "link_device_areas"),
+                ],
+            ),
+        ),
+    ])
+}
+
 fn plan_device_revoke(_st: &Json, params: &Json) -> Result<Vec<Step>> {
     let id = param_text(params, "id");
     Ok(vec![bare(&format!("link_device_revoke:{id}"))])
@@ -311,6 +328,18 @@ static COMMANDS: &[Command] = &[
         ],
         plan: plan_device_add,
         covers: &["link_device_add"],
+    },
+    Command {
+        id: "devices.edit_device",
+        title: "Edit paired device scope",
+        scope: Scope::Admin,
+        params: &[
+            Param { key: "id", label: "Paired device", kind: Kind::Choice(paired_device_options), required: true },
+            Param { key: "scope", label: "Access scope", kind: Kind::Text, required: true },
+            Param { key: "areas", label: "Allowed areas", kind: Kind::Text, required: false },
+        ],
+        plan: plan_device_edit,
+        covers: &["link_device_edit:*", "link_device_save"],
     },
     Command {
         id: "devices.revoke_device",
@@ -680,6 +709,7 @@ fn screen(sc: &Screen) -> Json {
             ];
             let mut actions = Vec::new();
             if !id.is_empty() {
+                actions.push(form_button("Edit device scope", "devices.edit_device", &[("id", &id)]));
                 actions.push(call("Revoke device", "devices.revoke_device", &[("id", &id)]));
             }
             card(if name.is_empty() { "Paired device" } else { &name }, &details, actions)
@@ -703,6 +733,8 @@ fn screen(sc: &Screen) -> Json {
             if !rec.is_empty() {
                 actions.push(call("Connect / refresh", "devices.peer_select", &[("peer_index", &rec)]));
                 actions.push(form_button("Send message", "devices.peer_send", &[]));
+                actions.push(form_button("Control linked desktop", "devices.peer_command", &[]));
+                actions.push(form_button("Read desktop conversation", "devices.peer_read_chat", &[]));
                 actions.push(form_button("Desktop voice settings", "devices.peer_voice_settings", &[]));
                 actions.push(call("Open remote session", "devices.remote_open", &[]));
                 actions.push(call("Forget desktop", "devices.peer_forget", &[("peer_index", &rec)]));

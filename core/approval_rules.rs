@@ -103,7 +103,7 @@ pub(super) fn approval(st:&Json)->Json{
  modal("Review proposed operation",vec![field_ui("preview","Operation and arguments",&operation_preview(&p),"readonly"),interaction::choice("approval_scope","Session / always rule scope",&kind,&choices(&tool)),field_ui("rule_scope","Scope choices and identity",&format!("{}\n{}\nOnly this workspace and these captured identities/settings. A changed agent, credentials or storage/search configuration requires another approval. Agent tool permissions apply to model proposals; manual actions retain their current access controls.\nSession lasts until the app process closes, including pauses and activity rebuilds. Always is saved in encrypted app state.",scopes,identities(&binding(st))),"readonly")],vec![button("Approve once","approve"),button("Approve for this session","approve_session"),button("Always approve","approve_always"),button("Reject","reject")])
 }
 fn current(st:&Json)->Vec<Json>{let namespace=root(st);sessions().lock().ok().map(|r|r.iter().filter(|r|text(get(r,"binding"),"root")==namespace).cloned().collect()).unwrap_or_default()}
-fn records(st:&Json)->Vec<Json>{let mut v=array(st,"approval_rules");v.extend(current(st));v}
+pub(super) fn records(st:&Json)->Vec<Json>{let mut v=array(st,"approval_rules");v.extend(current(st));v}
 fn editing(st:&Json)->Json{let id=text(st,"approval_edit");records(st).into_iter().find(|r|text(r,"id")==id).unwrap_or(Null)}
 fn valid(r:&Json)->bool{number(r,"schema")==1&&!text(r,"id").is_empty()&&text(r,"id").len()<=128&&r.string().len()<=16384&&matches!(get(r,"binding"),Obj(_))&&matches!(get(r,"sample"),Obj(_))&&matches!(get(r,"scope"),Obj(_))&&["session","always"].contains(&text(r,"lifetime").as_str())}
 pub(super) fn candidate(st:&Json,lifetime:&str)->Result<Json>{

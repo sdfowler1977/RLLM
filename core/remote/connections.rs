@@ -1134,6 +1134,7 @@ fn screen(sc: &Screen) -> Json {
     rows.push(view("Models and routing", "connections", "routing", ""));
     rows.push(view("AICore (On-Device)", "connections", "aicore", ""));
     rows.push(call("Import connections on host", "connections.import", &[]));
+    rows.push(call("Export connections from host", "connections.export", &[]));
     if boolean(oauth, "grok_available") {
         rows.push(call("Sign in to Grok", "connections.oauth_grok", &[]));
     }

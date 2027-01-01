@@ -351,7 +351,7 @@ fn project(st: &Json) -> Json {
     let recent: Vec<Json> = rows
         .iter()
         .rev()
-        .take(MAX_RECENT_DIAGNOSTICS)
+        
         .map(|r| {
             obj(vec![
                 ("outcome", s(&text(r, "outcome"))),
@@ -482,7 +482,7 @@ fn screen(sc: &Screen) -> Json {
     if pg == "diagnostics" {
         let recent_lines = array(diag, "recent")
             .iter()
-            .take(16)
+            
             .map(|r| {
                 format!(
                     "{} · {} · {} ms · {} bytes",

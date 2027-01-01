@@ -64,7 +64,7 @@ fn artifact_index_options(st: &Json) -> Vec<(String, String)> {
     array(&chat(st), "service_artifacts")
         .iter()
         .enumerate()
-        .take(MAX_LIST)
+        
         .map(|(i, a)| {
             let name = text(a, "name");
             let kind = text(a, "kind");
@@ -729,7 +729,7 @@ fn project(st: &Json) -> Json {
     let artifacts: Vec<Json> = raw_artifacts
         .iter()
         .enumerate()
-        .take(MAX_LIST)
+        
         .map(|(i, a)| {
             let mut item = pick(a, &["name", "path", "mime", "kind", "bytes"]);
             put(&mut item, "index", Num(i.to_string()));
@@ -740,7 +740,7 @@ fn project(st: &Json) -> Json {
     let raw_files = list_local_media_files(st);
     let files: Vec<Json> = raw_files
         .iter()
-        .take(MAX_LIST)
+        
         .map(|(name, bytes)| obj(vec![("name", s(name)), ("bytes", Num(bytes.to_string()))]))
         .collect();
 
@@ -749,7 +749,7 @@ fn project(st: &Json) -> Json {
     let excluded = array(st, "apps_excluded");
     let apps: Vec<Json> = raw_apps
         .iter()
-        .take(MAX_LIST)
+        
         .map(|e| {
             let pkg = text(e, "package");
             let is_excl = excluded.iter().any(|x| x == &s(&pkg));
@@ -985,6 +985,7 @@ fn app_detail_screen(sc: &Screen, pkg: &str) -> Json {
         ));
     }
     let mut actions = vec![
+        call("Select observed app", "media.app_select", &[("id", pkg)]),
         call(
             if excluded {
                 "Include in observations"

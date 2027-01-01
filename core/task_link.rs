@@ -1,3 +1,7 @@
+thread_local! {
+    pub(crate) static REMOTE_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 use super::*;
 use std::net::Ipv4Addr;
 
@@ -624,7 +628,13 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             if action == "link_share" {
                 put(st, "link_suggestion", s(&text(inputs, "link_suggestion")));
             }
-            put(st, "dialog", s(action));
+            if action == "link_codes" && REMOTE_COMMAND.with(|flag| flag.get()) {
+                let host = get(st, "task_host").clone();
+                put(st, "dialog", Null);
+                put(st, "remote_pairing_delivery", host);
+            } else {
+                put(st, "dialog", s(action));
+            }
         }
         "link_start" if !cfg!(target_os = "android") => {
             let tail = text(inputs, "tail").trim().to_string();
@@ -703,8 +713,13 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             devices.push(device.clone());
             put(&mut host, "devices", Arr(devices));
             put(st, "task_host", host);
-            put(st, "link_device_new", device);
-            put(st, "dialog", s("link_device_code"));
+            put(st, "link_device_new", device.clone());
+            if REMOTE_COMMAND.with(|flag| flag.get()) {
+                put(st, "dialog", Null);
+                put(st, "remote_pairing_delivery", device);
+            } else {
+                put(st, "dialog", s("link_device_code"));
+            }
             return Ok(obj(vec![("kind", s("link_apply"))]));
         }
         _ if action.starts_with("link_device_edit:") && !cfg!(target_os = "android") => {
