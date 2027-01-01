@@ -4119,6 +4119,7 @@ fn stop_service(slot:&'static ServiceSlot)->String {
 
 
 static LOCAL_STEERS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+static INFLIGHT_LOCAL_STEERS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn push_local_steer(chat_id: &str, text: &str) {
     let trimmed = text.trim();
@@ -4147,20 +4148,51 @@ fn take_local_steers(chat_id: &str) -> Vec<String> {
     let Ok(mut queue) = LOCAL_STEERS.lock() else { return Vec::new() };
     let mut taken = Vec::new();
     let mut kept = Vec::new();
+    let mut inflight = Vec::new();
     for (id, msg) in queue.drain(..) {
         if id.is_empty() || id == chat_id {
+            inflight.push((id, msg.clone()));
             taken.push(msg);
         } else {
             kept.push((id, msg));
         }
     }
     *queue = kept;
+    if !inflight.is_empty() {
+        if let Ok(mut saved) = INFLIGHT_LOCAL_STEERS.lock() {
+            saved.extend(inflight);
+        }
+    }
     taken
+}
+
+pub(crate) fn commit_inflight_local_steers() {
+    if let Ok(mut saved) = INFLIGHT_LOCAL_STEERS.lock() {
+        saved.clear();
+    }
+}
+
+pub(crate) fn restore_inflight_local_steers() {
+    let restored = INFLIGHT_LOCAL_STEERS
+        .lock()
+        .map(|mut saved| std::mem::take(&mut *saved))
+        .unwrap_or_default();
+    if restored.is_empty() {
+        return;
+    }
+    if let Ok(mut queue) = LOCAL_STEERS.lock() {
+        let mut combined = restored;
+        combined.append(&mut *queue);
+        *queue = combined;
+    }
 }
 
 pub(crate) fn clear_local_steers() {
     if let Ok(mut queue) = LOCAL_STEERS.lock() {
         queue.clear();
+    }
+    if let Ok(mut saved) = INFLIGHT_LOCAL_STEERS.lock() {
+        saved.clear();
     }
 }
 
@@ -4172,12 +4204,13 @@ fn advance(state: &mut Json, root: &str, action: &str, inputs: Json) -> Result<J
 /// The same, showing every surface the core renders on the way: the turn as it
 /// is sent, and the reply as it arrives.
 fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown: &mut dyn FnMut(&Json)) -> Result<Json> {
+    commit_inflight_local_steers();
     let mut result=if action=="__linked" {
         task_host::session::run(state,root,inputs,shown)
     }else{
         advance_inner(state,root,action,inputs,shown)
     };
-    while result.is_ok() && !boolean(state, "busy") && get(state, "task_run") == &Null && get(state, "pending") == &Null {
+    while result.is_ok() && !boolean(state, "notice_error") && !boolean(state, "busy") && get(state, "task_run") == &Null && get(state, "pending") == &Null {
         let saved_draft = text(state, "draft");
         let active_id = text(state, "active");
         for steer in take_local_steers(&active_id) {
@@ -4193,6 +4226,30 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
             put(state, "draft", s(&saved_draft));
             if let Ok(ui) = &mut result { put(ui, "draft", s(&saved_draft)); }
         }
+    }
+    if result.is_ok() && boolean(state, "notice_error") && !boolean(state, "busy") {
+        let active_id = text(state, "active");
+        let mut undelivered = take_local_steers(&active_id);
+        if let Ok(Some(queued)) = application::take_queued_steers_for_followup(state) {
+            if !queued.trim().is_empty() {
+                undelivered.insert(0, queued);
+            }
+        }
+        if !undelivered.is_empty() {
+            let existing = text(state, "draft");
+            let mut combined = undelivered.join("\n");
+            if !existing.trim().is_empty() {
+                combined.push('\n');
+                combined.push_str(existing.trim());
+            }
+            put(state, "draft", s(&combined));
+            if let Ok(ui) = &mut result {
+                *ui = application::ui(state);
+            }
+        }
+    }
+    if result.is_err() {
+        restore_inflight_local_steers();
     }
     if get(state,"task_host")!=&Null{
         while result.is_ok(){
@@ -9317,4 +9374,95 @@ mod desktop_harness_tests {
         assert_eq!(text(&inputs, "ticket"), "wt-42");
         assert_eq!(text(&inputs, "child_ticket"), "ct-9");
     }
+
+#[test]
+fn round12_steer_failure_resume_and_commit_permit_callback() {
+    let dir = std::env::temp_dir().join("round12_steer_and_rc"); let _ = std::fs::create_dir_all(&dir);
+    let root = dir.to_string_lossy().to_string();
+    let out = application::event(&obj(vec![("state", Null), ("action", s("resume")), ("root", s(&root)), ("inputs", obj(vec![]))])).expect("resume");
+    let mut state = get(&out, "state").clone();
+    let mut profiles = get(&state, "profiles").array().cloned().unwrap_or_default();
+    if let Some(p0) = profiles.get_mut(0) {
+        put(p0, "protocol", s("chat"));
+        put(p0, "endpoint", s("http://127.0.0.1:9/v1/chat/completions"));
+        put(p0, "model", s("test-model"));
+        put(p0, "key", s("test-key"));
+    }
+    put(&mut state, "profiles", Arr(profiles));
+
+    // 1. remote_controller::callback() expires stale commit_permit (>120s old) and persists to st["rc"].
+    let mut rc_state = state.clone();
+    put(&mut rc_state, "rc", obj(vec![
+        ("active", Bool(true)),
+        ("pending_id", s("req-1")),
+        ("pending_op", s("snapshot")),
+        ("pending_ip", s("127.0.0.1")),
+        ("pending_key", s("")),
+        ("pending_used_session", Bool(false)),
+        ("commit_permit", s("permit-old")),
+        ("commit_permit_at", Num("1000".into())),
+        ("note", s("Connected\nCommit permit: permit-old")),
+    ]));
+    let cb_out = application::event(&obj(vec![
+        ("state", rc_state),
+        ("action", s("failure")),
+        ("root", s(&root)),
+        ("inputs", obj(vec![("purpose", s("rc:req-1")), ("error", s("timeout"))])),
+    ])).expect("rc callback failure");
+    let cb_st = get(&cb_out, "state");
+    assert_eq!(text(get(cb_st, "rc"), "commit_permit"), "", "expired commit_permit must be cleared in callback");
+    assert!(!text(get(cb_st, "rc"), "note").contains("Commit permit:"), "expired permit note must be cleared in callback");
+
+    // 2. Queued steer must NOT fire on failure, nor after resume + passive viewport event.
+    let started = application::event(&obj(vec![
+        ("state", state.clone()),
+        ("action", s("send")),
+        ("root", s(&root)),
+        ("inputs", obj(vec![("draft", s("hello"))])),
+    ])).expect("start send turn");
+    let busy_st = get(&started, "state").clone();
+    let ticket = text(get(&started, "effect"), "ticket");
+    let queued = application::event(&obj(vec![
+        ("state", busy_st),
+        ("action", s("send")),
+        ("root", s(&root)),
+        ("inputs", obj(vec![("draft", s("steer after fail"))])),
+    ])).expect("queue steer while busy");
+    let q_st = get(&queued, "state").clone();
+
+    let failed = application::event(&obj(vec![
+        ("state", q_st.clone()),
+        ("action", s("failure")),
+        ("root", s(&root)),
+        ("inputs", obj(vec![("purpose", s("model")), ("ticket", s(&ticket)), ("error", s("upstream 500"))])),
+    ])).expect("failure event");
+    assert_eq!(get(&failed, "effect"), &Null, "failure must not auto-launch queued steer");
+    assert!(boolean(get(&failed, "state"), "notice_error"), "failure must keep notice_error=true");
+
+    let resumed = application::event(&obj(vec![
+        ("state", q_st),
+        ("action", s("resume")),
+        ("root", s(&root)),
+        ("inputs", obj(vec![])),
+    ])).expect("resume event");
+    let passive = application::event(&obj(vec![
+        ("state", get(&resumed, "state").clone()),
+        ("action", s("viewport")),
+        ("root", s(&root)),
+        ("inputs", obj(vec![])),
+    ])).expect("passive viewport after resume");
+    assert_eq!(get(&passive, "effect"), &Null, "passive viewport after resume must not replay queued steer");
+
+    // 3. Multi-hop Err preserves steers taken on earlier hops via INFLIGHT_LOCAL_STEERS.
+    clear_local_steers();
+    push_local_steer("c1", "first hop steer");
+    let taken = take_local_steers("c1");
+    assert_eq!(taken, vec!["first hop steer".to_string()]);
+    assert!(pending_local_steers("c1").is_empty());
+    restore_inflight_local_steers();
+    assert_eq!(pending_local_steers("c1"), vec!["first hop steer".to_string()]);
+    commit_inflight_local_steers();
+    clear_local_steers();
+}
+
 }

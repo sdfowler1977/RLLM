@@ -305,6 +305,7 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
     let used_session = boolean(&rc, "pending_used_session");
 
     let mut rc = rc;
+    let _ = expire_commit_permit(&mut rc);
     put(&mut rc, "pending_id", Null);
     put(&mut rc, "pending_op", Null);
     put(st, "busy", Bool(false));

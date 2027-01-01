@@ -1647,7 +1647,18 @@ fn launch(app: &mut App, action: String) {
                 *slot = Some(ui.clone());
             }
         });
-        let result = outcome.and_then(|ui| vault.save(&state).map(|()| (state, ui, vault)));
+        let result = outcome.and_then(|ui| {
+            vault
+                .save(&state)
+                .map(|()| {
+                    super::commit_inflight_local_steers();
+                    (state, ui, vault)
+                })
+                .map_err(|err| {
+                    super::restore_inflight_local_steers();
+                    err
+                })
+        });
         if let Ok(mut slot) = FINISHED.lock() {
             *slot = Some(Finished { result });
         }

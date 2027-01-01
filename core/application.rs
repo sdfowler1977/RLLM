@@ -5916,7 +5916,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     if media_callback&&!media::consume(&mut st,inputs){let display=ui(&callback_original);return Ok(obj(vec![("state",callback_original),("ui",display),("effect",Null)]));}
     if matches!(action,"cancel"|"resume"){delegation::interrupt_parallel(&mut st);voice::interrupt(&mut st);media::interrupt(&mut st);if action=="resume"{oauth::prepare_resume(&mut st);}else{oauth::interrupt(&mut st);}}
     let service_callback=services::callback(action,inputs);
-    if matches!(action,"cancel"|"resume"){services::interrupt(&mut st);}
+    if matches!(action,"cancel"|"resume"){services::interrupt(&mut st); clear_queued_steers(&mut st);}
     if workspace::cloud_callback(action)&&!workspace::cloud_expected(&st,action,inputs){let display=ui(&callback_original);return Ok(obj(vec![("state",callback_original),("ui",display),("effect",Null)]));}
     if matches!(action,"cancel"|"resume"){put(&mut st,"cloud_expected",Null);}
     let creation_callback=matches!(action,"network_result"|"failure")&&matches!(text(inputs,"purpose").as_str(),"drive_tool_create"|"drive_create_verify");
@@ -8941,6 +8941,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     }else{result};
     if result.is_ok() && !web_failure_returned && !format_error_received && !matches!(action,"capture"|"viewport"|"model_progress"|"rate_tick"|"status"|"close"|"back"){put(&mut st,"notice_error",Bool(false));}
     if action=="approve"&&text(get(&st,"pending"),"tool")=="delegate"{if let Err(reason)=&result{delegation::review_changed(&mut st,reason);}}
+    let event_succeeded = result.is_ok();
     if let Err(mut e) = result {
         let policy_refusal=e.contains("Harness rule")||e.contains("harness model")||e.contains("harness policy")||e.contains("non-writing role");
         if web_feedback{e=web_operation::diagnostic(&e);}
@@ -8999,13 +9000,6 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     if !child_callback&&background_callback&&!array(&st,"delegation_stack").is_empty(){put(&mut st,"busy",Bool(operation_was_busy));}
     if !boolean(&st,"busy"){
         put(&mut st,"web_answer_binding",Null);put(&mut st,"web_answer_prepare",Null);put(&mut st,"web_answer_only",Bool(false));
-        if effect == Null && get(&st, "task_run") == &Null && get(&st, "pending") == &Null && !matches!(action, "cancel" | "resume" | "new") && !action.starts_with("history:") {
-            if let Ok(true) = drain_queued_steers(&mut st) {
-                if let Ok(next_effect) = model_effect(&mut st) {
-                    effect = next_effect;
-                }
-            }
-        }
     }
     if !boolean(&st,"busy") && (matches!(action,"new"|"resume"|"cancel")||action.starts_with("history:")){put(&mut st,"hosted_request",Null);put(&mut st,"hosted_received",Null);}
     if text(&st,"dialog")!=previous_dialog {
@@ -9048,6 +9042,72 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     if creation_interrupted {let notice=text(&st,"notice");put(&mut st,"notice",s(&format!("{notice} A network file creation was interrupted and may exist remotely; its contents are unconfirmed. No write was repeated.")));}
     if !boolean(&st,"busy")&&matches!(text(get(&st,"drive_creation"),"phase").as_str(),"writing"|"verifying") {
         let mut creation=get(&st,"drive_creation").clone();put(&mut creation,"phase",s("unconfirmed"));put(&mut st,"drive_creation",creation);
+    }
+    if event_succeeded
+        && !boolean(&st, "busy")
+        && !boolean(&st, "notice_error")
+        && effect == Null
+        && get(&st, "task_run") == &Null
+        && get(&st, "pending") == &Null
+        && !interrupt_steer::paused(&st)
+        && matches!(
+            action,
+            "network_result"
+                | "tool_result"
+                | "parallel_result"
+                | "phone_revision_result"
+                | "approve"
+                | "reject"
+        )
+    {
+        if let Ok(Some(next_msg)) = take_queued_steers_for_followup(&mut st) {
+            let saved_draft = text(&st, "draft");
+            let mut follow_inputs = obj(vec![("draft", s(&next_msg))]);
+            if let Ok(tz) = inputs.get("timezone").and_then(Json::text) {
+                put(&mut follow_inputs, "timezone", s(tz));
+            }
+            if let Ok(now) = inputs.get("now_unix").and_then(Json::text) {
+                put(&mut follow_inputs, "now_unix", s(now));
+            }
+            let follow_req = obj(vec![
+                ("state", st.clone()),
+                ("action", s("send")),
+                ("root", get(v, "root").clone()),
+                ("inputs", follow_inputs),
+            ]);
+            match event(&follow_req) {
+                Ok(mut next_out) => {
+                    let mut next_st = get(&next_out, "state").clone();
+                    if boolean(&next_st, "notice_error") && !boolean(&next_st, "busy") {
+                        let mut combined = next_msg;
+                        if !saved_draft.trim().is_empty() {
+                            combined.push('\n');
+                            combined.push_str(saved_draft.trim());
+                        }
+                        put(&mut next_st, "draft", s(&combined));
+                        put(&mut next_out, "state", next_st.clone());
+                        put(&mut next_out, "ui", ui(&next_st));
+                    } else if !saved_draft.is_empty() {
+                        put(&mut next_st, "draft", s(&saved_draft));
+                        let mut next_ui = get(&next_out, "ui").clone();
+                        put(&mut next_ui, "draft", s(&saved_draft));
+                        put(&mut next_out, "state", next_st);
+                        put(&mut next_out, "ui", next_ui);
+                    }
+                    return Ok(next_out);
+                }
+                Err(err) => {
+                    let mut combined = next_msg;
+                    if !saved_draft.trim().is_empty() {
+                        combined.push('\n');
+                        combined.push_str(saved_draft.trim());
+                    }
+                    put(&mut st, "draft", s(&combined));
+                    put(&mut st, "notice_error", Bool(true));
+                    put(&mut st, "notice", s(&err));
+                }
+            }
+        }
     }
     let policy =
         super::resources::policy(get(&st, "device"), get(&st, "resources"), st.string().len());
