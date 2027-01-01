@@ -9136,7 +9136,6 @@ mod desktop_harness_tests {
     }
 
     #[test]
-    #[test]
     fn provider_stream_survives_silence_until_cancelled() {
         set_cancel_flag(false);
         let mut reader = ImmediateWouldBlock { calls: AtomicUsize::new(0) };
@@ -9154,6 +9153,7 @@ mod desktop_harness_tests {
         assert!(reader.calls.load(Ordering::Relaxed) > 0);
     }
 
+    #[test]
     fn item5_poll_backoff_no_busy_spin_and_provider_retry_bounds() {
         // 1. early_poll_pause bounds.
         assert_eq!(early_poll_pause(Duration::from_millis(0), Duration::from_millis(500)), Duration::from_millis(20));

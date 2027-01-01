@@ -421,6 +421,10 @@ fn plan_import(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
     Ok(vec![bare("connections_import")])
 }
 
+fn plan_export(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
+    Ok(vec![bare("connections_export")])
+}
+
 // --------------------------------------------------------------- params
 
 const CREATE_PARAMS: &[Param] = &[
@@ -704,6 +708,14 @@ const COMMANDS: &[Command] = &[
         params: &[],
         plan: plan_import,
         covers: &["connections_import"],
+    },
+    Command {
+        id: "connections.export",
+        title: "Export connections from host",
+        scope: Scope::Admin,
+        params: &[],
+        plan: plan_export,
+        covers: &["connections_export"],
     },
 ];
 

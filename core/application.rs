@@ -4189,6 +4189,8 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
             if end >= tail.len() { break; }
             rest = &tail[end..];
         }
+    } else if let Some(start) = reply.find("<function=") {
+        blocks.push(reply[start..].trim());
     } else {
         blocks.push(reply.trim());
     }
@@ -4299,7 +4301,7 @@ fn parse_aliased_function_payload(after: &str) -> Result<Vec<Json>> {
         return Err("Aliased function markup JSON could not be parsed".into());
     };
     let tool = parameter_text(after, "tool");
-    if get(&value, "tool") != &Null || get(&value, "name") != &Null {
+    if tool.as_deref().unwrap_or("").is_empty() && (get(&value, "tool") != &Null || get(&value, "name") != &Null) {
         return queen_json_to_calls(&value);
     }
     let Some(tool) = tool.filter(|name| !name.is_empty()) else {
@@ -7058,7 +7060,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         let phone_call_recovered = phone_proposal.is_some();
                         let interrupted = received.interrupted && !phone_call_recovered;
                         let proposal = proposal.or(phone_proposal);
-                        let recovered = if desktop_text && !web_recovered && !received.interrupted && !visible.pending && !harness_rules::is_report(raw)
+                        let queen_markup = recovered_queen_markup_calls(visible.text).is_some();
+                        let recovered = if (desktop_text || (queen_markup && tool_format::proposal_phase(&st))) && !web_recovered && !received.interrupted && !visible.pending && !harness_rules::is_report(raw)
                             && (proposal.is_none() || boolean(&st, "request_native_task_tools"))
                         {
                             task_text_calls(visible.text)
@@ -13017,7 +13020,6 @@ mod harness_fixes_tests {
     }
 
     #[test]
-    #[test]
     fn ethan_queen_xml_markup_shapes_parse_or_fail_closed() {
         let args_closed = r#"<tool_call>
 <function=args>
@@ -13089,7 +13091,8 @@ list
         assert!(unsupported_tool_markup(truncated));
     }
 
-        fn function_tag_wrapped_args_and_tool_unwraps() {
+    #[test]
+    fn function_tag_wrapped_args_and_tool_unwraps() {
         let reply = r#"<tool_call>
 <function=read>
 <parameter=args>

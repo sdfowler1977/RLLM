@@ -1006,7 +1006,7 @@ fn run_call(
         Ok(done) => {
             let mut r = done;
             let permit = get(state, "remote_commit_permit").clone();
-            if permit != Null {
+            if permit != Null && call.id == "harness.self_commit_review" && call.peer.scope == api::Scope::Admin {
                 put(&mut r, "commit_permit", get(&permit, "commit_permit").clone());
                 put(&mut r, "expires_in_seconds", get(&permit, "expires_in_seconds").clone());
                 put(state, "remote_commit_permit", Null);

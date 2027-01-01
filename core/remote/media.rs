@@ -38,7 +38,7 @@ fn list_local_media_files(st: &Json) -> Vec<(String, u64)> {
         return vec![];
     };
     let mut rows = Vec::new();
-    for entry in entries.take(MAX_LIST + 1).flatten() {
+    for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.is_empty() || name.starts_with('.') {
             continue;
@@ -56,7 +56,6 @@ fn list_local_media_files(st: &Json) -> Vec<(String, u64)> {
 fn local_file_options(st: &Json) -> Vec<(String, String)> {
     list_local_media_files(st)
         .into_iter()
-        .take(MAX_LIST)
         .map(|(name, bytes)| (name.clone(), format!("{name} ({bytes} bytes)")))
         .collect()
 }
@@ -82,7 +81,6 @@ fn artifact_index_options(st: &Json) -> Vec<(String, String)> {
 fn app_package_options(st: &Json) -> Vec<(String, String)> {
     array(st, "apps_catalog")
         .iter()
-        .take(MAX_LIST)
         .map(|e| {
             let pkg = text(e, "package");
             let lbl = text(e, "label");

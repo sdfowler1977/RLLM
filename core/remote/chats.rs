@@ -874,7 +874,7 @@ fn project(st: &Json) -> Json {
         })
         .collect();
     let all_msgs = array(&current, "messages");
-    let msg_start = all_msgs.len().saturating_sub(MAX_ITEMS);
+    let msg_start = 0usize;
     let messages: Vec<Json> = all_msgs
         .iter()
         .enumerate()

@@ -489,7 +489,7 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                     let permit = text(&res, "commit_permit");
                     if !permit.is_empty() {
                         put(&mut rc, "commit_permit", s(&permit));
-                        let expires = text(&res, "expires_in_seconds");
+                        let expires = match get(&res, "expires_in_seconds") { Num(n) => n.clone(), other => other.text().unwrap_or("").to_string() };
                         let shown = if expires.is_empty() {
                             format!("Commit permit: {permit}")
                         } else {
@@ -508,6 +508,11 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                 if text(&rc, "screen") == "form" && !boolean(&rc, "error") {
                     let area = text(get(&rc, "view"), "area");
                     put(&mut rc, "screen", s(if area.is_empty() { "chat" } else { "area" }));
+                    let mut view = get(&rc, "view").clone();
+                    if matches!(view, Obj(_)) {
+                        put(&mut view, "form_values", Null);
+                        put(&mut rc, "view", view);
+                    }
                 }
                 put(&mut rc, "pending_result_req", Null);
             } else {
@@ -531,7 +536,7 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                     let permit = text(&res, "commit_permit");
                     if !permit.is_empty() {
                         put(&mut rc, "commit_permit", s(&permit));
-                        let expires = text(&res, "expires_in_seconds");
+                        let expires = match get(&res, "expires_in_seconds") { Num(n) => n.clone(), other => other.text().unwrap_or("").to_string() };
                         let shown = if expires.is_empty() {
                             format!("Commit permit: {permit}")
                         } else {
@@ -549,6 +554,11 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                 if text(&rc, "screen") == "form" && !boolean(&rc, "error") {
                     let area = text(get(&rc, "view"), "area");
                     put(&mut rc, "screen", s(if area.is_empty() { "chat" } else { "area" }));
+                    let mut view = get(&rc, "view").clone();
+                    if matches!(view, Obj(_)) {
+                        put(&mut view, "form_values", Null);
+                        put(&mut rc, "view", view);
+                    }
                 }
                 put(&mut rc, "pending_result_req", Null);
                 put(st, "rc", rc);
@@ -885,7 +895,11 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
         }
         "rc_back" | "back" | "close" => {
             let screen = text(&rc, "screen");
-            let view = get(&rc, "view").clone();
+            let mut view = get(&rc, "view").clone();
+            if matches!(view, Obj(_)) {
+                put(&mut view, "form_values", Null);
+                put(&mut rc, "view", view.clone());
+            }
             match screen.as_str() {
                 "form" => {
                     let area = text(&view, "area");
@@ -1143,7 +1157,8 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
             if !matches!(vals, Obj(_)) {
                 vals = obj(vec![]);
             }
-            let cur = matches!(get(&vals, key), Bool(true)) || text(&vals, key) == "true";
+            let source = if get(inputs, key) != &Null { inputs } else { &vals };
+            let cur = matches!(get(source, key), Bool(true)) || text(source, key) == "true";
             put(&mut vals, key, Bool(!cur));
             put(&mut v, "form_values", vals);
             put(&mut rc, "view", v);
@@ -1449,7 +1464,7 @@ pub(crate) fn ui(st: &Json, mut local: Json) -> Json {
     };
     let mut active_modal = active_modal;
     let form_values = get(view, "form_values").clone();
-    let overlay_ok = screen == "form";
+    let overlay_ok = matches!(screen.as_str(), "area" | "form");
     if overlay_ok {
     if let Obj(fields) = &form_values {
         if let Arr(modal_fields) = get(&active_modal, "fields") {

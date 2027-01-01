@@ -946,7 +946,7 @@ fn graph_screen(sc: &Screen, id: &str) -> Json {
     }
     for snap in &snapshots {
         let side = scalar(snap, "side");
-        for node in array(snap, "nodes").iter().take(PAGE_SIZE) {
+        for node in array(snap, "nodes").iter() {
             let nid = scalar(node, "id");
             let label = format!("S{side} [{nid}] {} · {}", text(node, "kind"), text(node, "path"));
             rows.push(call(
