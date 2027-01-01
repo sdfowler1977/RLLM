@@ -163,7 +163,7 @@ fn build_agent_inputs(params: &Json) -> Json {
         "parallel_model",
     ] {
         let v = get(params, key);
-        if *v != Null {
+        if *v != Null && !(key == "tools" && matches!(v, Str(t) if t.trim().is_empty())) {
             put(&mut o, key, v.clone());
         }
     }

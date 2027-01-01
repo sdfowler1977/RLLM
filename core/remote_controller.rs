@@ -13,7 +13,6 @@ use super::task_link as link;
 
 /// Chunk size for controller-to-host uploads (fits inside the 192 KiB sealed cap).
 const UPLOAD_CHUNK: usize = 64 * 1024;
-const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 
 fn now_seconds() -> i64 {
     std::time::SystemTime::now()
@@ -158,6 +157,9 @@ fn send_rc(st: &mut Json, op: &str, extra: Vec<(&str, Json)>, use_session: bool)
     put(&mut effect, "timeout_ms", Num("12000".into()));
     put(&mut rc, "pending_id", s(&req_id));
     put(&mut rc, "pending_op", s(op));
+    if op == "invoke" {
+        put(&mut rc, "last_invoke_req", s(&req_id));
+    }
     put(&mut rc, "pending_ip", s(&ip.to_string()));
     put(&mut rc, "pending_key", s(&network::b64(&seal_key)));
     put(&mut rc, "pending_used_session", Bool(use_session && get(&payload, "session_id") != &Null));
@@ -430,6 +432,11 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
             }
             let new_rev = text(&info, "snapshot_rev");
             put(&mut rc, "snapshot_rev", s(&new_rev));
+            let info_cat = text(&info, "catalog_rev");
+            if !info_cat.is_empty() && info_cat != text(&rc, "catalog_rev") {
+                put(st, "rc", rc);
+                return Ok(Some(begin_catalog(st)?));
+            }
             let needs_you = boolean(area_data(&rc, "approvals"), "needs_approval")
                 || get(area_data(&rc, "approvals"), "pending") != &Null;
             let prev_needs = boolean(&rc, "prev_needs_you");
@@ -486,9 +493,34 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                     let area = text(get(&rc, "view"), "area");
                     put(&mut rc, "screen", s(if area.is_empty() { "chat" } else { "area" }));
                 }
+                put(&mut rc, "pending_result_req", Null);
             } else {
+                let req_id = text(&rc, "last_invoke_req");
                 put(&mut rc, "note", s("Command sent to host…"));
                 put(&mut rc, "error", Bool(false));
+                if !req_id.is_empty() {
+                    put(&mut rc, "pending_result_req", s(&req_id));
+                    put(st, "rc", rc);
+                    return Ok(Some(send_rc(st, "result", vec![("request", s(&req_id))], true)?));
+                }
+            }
+            put(st, "rc", rc);
+            return Ok(Some(begin_snapshot(st, false)?));
+        }
+        "result" => {
+            let res = get(&info, "result").clone();
+            if res != Null {
+                if boolean(&res, "ok") {
+                    let notice = text(&res, "notice");
+                    put(&mut rc, "note", s(if notice.is_empty() { "Done." } else { &notice }));
+                    put(&mut rc, "error", Bool(boolean(&res, "error")));
+                } else {
+                    put(&mut rc, "note", s(&text(&res, "error")));
+                    put(&mut rc, "error", Bool(true));
+                }
+                put(&mut rc, "pending_result_req", Null);
+                put(st, "rc", rc);
+                return Ok(Some(begin_snapshot(st, false)?));
             }
             put(st, "rc", rc);
             return Ok(Some(begin_snapshot(st, false)?));
@@ -603,6 +635,18 @@ pub(crate) fn intercept(st: &mut Json, action: &str, inputs: &Json) -> Option<Re
     if action == "rc_qr_result" {
         return Some(handle_qr_result(st, inputs));
     }
+    if action == "rc_pair_link" {
+        return Some(handle_pair_link(st, inputs));
+    }
+    if action == "rc_pair_confirm" {
+        return Some(confirm_pair_link(st));
+    }
+    if action == "rc_pair_cancel" {
+        let mut rc = rc_state(st);
+        put(&mut rc, "pending_pair", Null);
+        put(st, "rc", rc);
+        return Some(Ok(Null));
+    }
     if !active(st) {
         return None;
     }
@@ -638,6 +682,42 @@ fn open_controller(st: &mut Json) -> Result<Json> {
     put(&mut rc, "locked", Bool(false));
     put(st, "rc", rc);
     begin_hello(st)
+}
+
+fn handle_pair_link(st: &mut Json, inputs: &Json) -> Result<Json> {
+    let code = text(inputs, "qr_text");
+    let (ip, _key_str, opt_name) = parse_pair_code(&code)?;
+    let name = opt_name.unwrap_or_else(|| format!("Host {ip}"));
+    let mut rc = rc_state(st);
+    if cfg!(target_os = "android") && boolean(&rc, "lock_enabled") && !boolean(&rc, "unlocked") {
+        put(&mut rc, "locked", Bool(true));
+        put(&mut rc, "pending_pair", obj(vec![("code", s(&code)), ("ip", s(&ip)), ("name", s(&name))]));
+        put(st, "rc", rc);
+        return Ok(obj(vec![("kind", s("remote_unlock"))]));
+    }
+    let existing = array(st, "linked_hosts").iter().any(|h| text(h, "ip") == ip);
+    put(&mut rc, "pending_pair", obj(vec![
+        ("code", s(&code)),
+        ("ip", s(&ip)),
+        ("name", s(&name)),
+        ("replaces", Bool(existing)),
+    ]));
+    put(&mut rc, "active", Bool(true));
+    put(&mut rc, "screen", s("pair_confirm"));
+    put(st, "rc", rc);
+    Ok(Null)
+}
+
+fn confirm_pair_link(st: &mut Json) -> Result<Json> {
+    let rc = rc_state(st);
+    let code = text(get(&rc, "pending_pair"), "code");
+    if code.is_empty() {
+        return Err("No pending pairing link".into());
+    }
+    let mut rc2 = rc;
+    put(&mut rc2, "pending_pair", Null);
+    put(st, "rc", rc2);
+    handle_qr_result(st, &obj(vec![("qr_text", s(&code))]))
 }
 
 fn handle_qr_result(st: &mut Json, inputs: &Json) -> Result<Json> {
@@ -766,6 +846,24 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
                     if !text(&view, "record").is_empty() {
                         let mut v = view;
                         put(&mut v, "record", s(""));
+                        let cur_page = text(&v, "page");
+                        let list_page = match cur_page.as_str() {
+                            "file" => "files",
+                            "drive" => "drives",
+                            "revision" => "revisions",
+                            "artifact" => "artifacts",
+                            "mcp" => "mcp_list",
+                            "monitor" => "monitors",
+                            "gateway" => "gateways",
+                            "home" => "homes",
+                            "service" => "services",
+                            "traffic" => "traffic_list",
+                            "image" => "images",
+                            _ => "",
+                        };
+                        if !list_page.is_empty() {
+                            put(&mut v, "page", s(list_page));
+                        }
                         put(&mut rc, "view", v);
                     } else if !text(&view, "page").is_empty() {
                         let mut v = view;
@@ -824,8 +922,8 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
         "rc_pick_result" => {
             let data_b64 = text(inputs, "data_base64");
             let raw = network::unbase64(&data_b64)?;
-            if raw.is_empty() || raw.len() > MAX_UPLOAD_BYTES {
-                return Err("Choose a file up to 20 MiB".into());
+            if raw.is_empty() {
+                return Err("Selected file is empty".into());
             }
             let name = text(inputs, "name");
             let cmd = text(inputs, "cmd");

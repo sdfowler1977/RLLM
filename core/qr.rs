@@ -939,7 +939,8 @@ fn cross_check_vertical(bin: &[bool], w: usize, h: usize, cx: usize, cy: usize, 
 
 fn binarize(luma: &[u8], w: usize, h: usize) -> Vec<bool> {
     // Integral image for fast local adaptive thresholding.
-    let mut sat = vec![0u64; (w + 1) * (h + 1)];
+    let sat_len = w.checked_add(1).and_then(|w1| h.checked_add(1).and_then(|h1| w1.checked_mul(h1))).unwrap_or(0);
+    let mut sat = vec![0u64; sat_len];
     for y in 0..h {
         let mut row_sum = 0u64;
         for x in 0..w {
@@ -968,7 +969,11 @@ fn binarize(luma: &[u8], w: usize, h: usize) -> Vec<bool> {
 
 /// Locates and decodes a QR code in an 8-bit grayscale frame (`luma.len() == w * h`).
 pub(crate) fn decode_luma(w: usize, h: usize, luma: &[u8]) -> Result<String, String> {
-    if w < 21 || h < 21 || luma.len() < w * h {
+    let pixels = match w.checked_mul(h) {
+        Some(n) if w >= 21 && h >= 21 && w.checked_add(1).and_then(|w1| h.checked_add(1).and_then(|h1| w1.checked_mul(h1))).is_some() => n,
+        _ => return Err("Camera frame dimensions are invalid".into()),
+    };
+    if luma.len() < pixels {
         return Err("Camera frame is too small for a QR code".into());
     }
     let bin = binarize(luma, w, h);

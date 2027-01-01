@@ -758,7 +758,7 @@ fn project_profile(index: usize, p: &Json, active: Option<usize>) -> Json {
     let display_label = if label.is_empty() { text(p, "model") } else { label };
     let endpoint = text(p, "endpoint");
     let endpoint_clean = super::super::endpoint_summary(&endpoint);
-    let oauth_cfg = pick(
+    let mut oauth_cfg = pick(
         get(p, "oauth"),
         &[
             "authorization_endpoint",
@@ -772,6 +772,12 @@ fn project_profile(index: usize, p: &Json, active: Option<usize>) -> Json {
             "redirect_mode",
         ],
     );
+    for k in ["authorization_endpoint", "device_endpoint", "token_endpoint", "issuer"] {
+        let u = text(&oauth_cfg, k);
+        if !u.is_empty() {
+            put(&mut oauth_cfg, k, s(&super::super::endpoint_summary(&u)));
+        }
+    }
     let tokens = get(p, "oauth_tokens");
     let oauth_tokens_set = !text(tokens, "access_token").is_empty();
     let oauth_refresh_set = !text(tokens, "refresh_token").is_empty();
@@ -785,7 +791,9 @@ fn project_profile(index: usize, p: &Json, active: Option<usize>) -> Json {
         "No credentials".into()
     };
     let raw_extra = if matches!(get(p, "extra_body"), Obj(_)) {
-        get(p, "extra_body").string()
+        redact(get(p, "extra_body")).string()
+    } else if let Ok(parsed) = crate::parse(&text(p, "extra_body")) {
+        redact(&parsed).string()
     } else {
         text(p, "extra_body")
     };

@@ -60,29 +60,6 @@ pub(crate) fn derive_session_key(
 // through its normal dispatcher, so every setting and feature is reachable.
 // The rules below are shared by the host and the controlling device.
 
-/// Events the native shell sends without a matching control in the tree.
-pub(crate) const REMOTE_CHROME: &[&str] = &[
-    "back", "close", "cancel", "send", "new", "navigation", "chat", "history", "workspace",
-    "config", "settings", "agent_settings", "chat_models", "chat_agents", "permission_modes",
-    "profile_new", "profile_edit", "attachment_remove",
-];
-
-/// Inputs a platform adds about the device it runs on. They never travel to
-/// the host, so the controlling phone cannot overwrite the host's own facts.
-pub(crate) const REMOTE_PLATFORM_INPUTS: &[&str] = &[
-    "device",
-    "phone_access_granted",
-    "gateway_status",
-    "release_update_status",
-    "link_suggestion",
-    "connection_key",
-    "root",
-    "state",
-];
-
-/// Byte bound of one serialized UI chunk before escaping and sealing.
-pub(crate) const REMOTE_UI_CHUNK: usize = 48_000;
-
 /// Sharing administration stays on the host: a linked device cannot stop,
 /// restart or reveal sharing, or pair and revoke devices.
 pub(crate) fn remote_host_only(action: &str) -> bool {
@@ -110,257 +87,9 @@ pub(crate) fn remote_callback(action: &str) -> bool {
             | "oauth_cancel"
             | "cloud_cancel"
             | "document_cancel"
-    ) || action.ends_with("_result")
-        || action.ends_with("_failure")
-        || action.ends_with("_progress")
-}
-
-/// Every event a rendered UI tree offers.
-pub(crate) fn remote_events(ui: &Json, out: &mut std::collections::BTreeSet<String>) {
-    match ui {
-        Obj(fields) => {
-            for (key, value) in &fields.0 {
-                if key == "event" {
-                    if let Str(event) = value {
-                        out.insert(event.clone());
-                    }
-                } else {
-                    remote_events(value, out);
-                }
-            }
-        }
-        Arr(items) => {
-            for item in items {
-                remote_events(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Whether the host may run an event from a linked device: it must be shown in
-/// the host's current UI (or be shell navigation) and be neither a platform
-/// callback nor sharing administration.
-pub(crate) fn remote_admissible(
-    action: &str,
-    shown: &std::collections::BTreeSet<String>,
-) -> Result<()> {
-    if action.is_empty() || action.len() > 256 || action.chars().any(char::is_control) {
-        return Err("Invalid remote action".into());
-    }
-    if remote_host_only(action) {
-        return Err("Sharing administration stays on the host computer".into());
-    }
-    if remote_callback(action) {
-        return Err("That event belongs to the host platform".into());
-    }
-    if !REMOTE_CHROME.contains(&action) && !shown.contains(action) {
-        return Err("That control is no longer shown on the desktop. Refresh and try again.".into());
-    }
-    Ok(())
-}
-
-/// The inputs of a forwarded event without platform-owned facts.
-pub(crate) fn remote_inputs(inputs: &Json) -> Json {
-    let mut out = match inputs {
-        Obj(_) => inputs.clone(),
-        _ => obj(vec![]),
-    };
-    if let Obj(fields) = &mut out {
-        for key in REMOTE_PLATFORM_INPUTS {
-            fields.remove(key);
-        }
-    }
-    out
-}
-
-/// Whether this device is showing a linked host's full UI.
-pub(crate) fn remote_active(st: &Json) -> bool {
-    boolean(st, "link_remote") && get(st, "link_peer") != &Null
-}
-
-/// Whether an event belongs to the remote host while full control is open.
-pub(crate) fn remote_forwards(st: &Json, action: &str) -> bool {
-    if action.starts_with("link_remote_") || remote_callback(action) {
-        return false;
-    }
-    if REMOTE_CHROME.contains(&action) {
-        return true;
-    }
-    let mut shown = std::collections::BTreeSet::new();
-    remote_events(get(st, "link_remote_ui"), &mut shown);
-    shown.contains(action)
-}
-
-/// The UI shown while full control is open: the host's tree with a way back.
-pub(crate) fn remote_ui(st: &Json, local: Json) -> Json {
-    let name = text(get(st, "link_peer"), "name");
-    let note = text(st, "link_remote_note");
-    let remote = get(st, "link_remote_ui");
-    let exit = button(&format!("Exit remote control · {name}"), "link_remote_exit");
-    let refresh = button("Refresh from desktop", "link_remote_refresh");
-    if !matches!(remote, Obj(_)) {
-        let mut ui = local;
-        let status = if note.is_empty() {
-            text(st, "link_report")
-        } else {
-            note
-        };
-        put(
-            &mut ui,
-            "modal",
-            modal(
-                &format!("Remote control · {name}"),
-                vec![field_ui("link_remote_state", "Status", &status, "readonly")],
-                vec![refresh, exit],
-            ),
-        );
-        return ui;
-    }
-    let mut ui = remote.clone();
-    let mut rows = array(&ui, "rows");
-    rows.insert(0, refresh.clone());
-    rows.insert(0, exit.clone());
-    put(&mut ui, "rows", Arr(rows));
-    let mut tabs = array(&ui, "tabs");
-    tabs.push(tab("Exit remote", "link_remote_exit", "remote"));
-    put(&mut ui, "tabs", Arr(tabs));
-    let mut menu = array(&ui, "composer_menu");
-    menu.push(obj(vec![
-        ("icon", s("remote")),
-        ("label", s(&format!("Exit remote control · {name}"))),
-        ("event", s("link_remote_exit")),
-    ]));
-    put(&mut ui, "composer_menu", Arr(menu));
-    put(&mut ui, "config_status", s(&format!("Remote · {name}")));
-    put(&mut ui, "compact_status", s("Remote"));
-    if !note.is_empty() {
-        put(&mut ui, "visible_status", s(&note));
-        put(&mut ui, "status", s(&note));
-    }
-    if let Obj(_) = get(&ui, "modal") {
-        let mut modal = get(&ui, "modal").clone();
-        let mut buttons = array(&modal, "buttons");
-        buttons.push(exit);
-        put(&mut modal, "buttons", Arr(buttons));
-        put(&mut ui, "modal", modal);
-    }
-    ui
-}
-
-fn remote_clear(st: &mut Json) {
-    for key in [
-        "link_remote_ui",
-        "link_remote_job",
-        "link_remote_queued",
-        "link_remote_note",
-        "link_ui_buf",
-        "link_ui_rev",
-        "link_ui_wait",
-    ] {
-        put(st, key, Null);
-    }
-}
-
-/// Send one event, or keep it until the reply in flight arrives so a single
-/// request is outstanding at a time.
-fn remote_send(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
-    let job = obj(vec![
-        ("action", s(action)),
-        ("inputs", remote_inputs(inputs)),
-    ]);
-    if !text(st, "link_pending").is_empty() {
-        put(st, "link_remote_queued", job);
-        put(st, "link_remote_note", s("Sending after the current desktop update…"));
-        return Ok(Null);
-    }
-    put(st, "link_remote_job", job);
-    request(st, "action")
-}
-
-fn remote_fetch(st: &mut Json, wait: bool) -> Result<Json> {
-    put(st, "link_ui_wait", Bool(wait));
-    request(st, "ui")
-}
-
-/// Events while full control is open: local exit and refresh, everything
-/// else forwarded to the host.
-pub(crate) fn remote_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
-    match action {
-        "link_remote_exit" => {
-            remote_clear(st);
-            put(st, "link_remote", Null);
-            put(st, "link_pending", Null);
-            put(st, "busy", Bool(false));
-            put(st, "dialog", s("link_view"));
-            Ok(Null)
-        }
-        "link_remote_refresh" => {
-            put(st, "link_ui_buf", Null);
-            put(st, "link_ui_rev", Null);
-            if !text(st, "link_pending").is_empty() {
-                return Ok(Null);
-            }
-            remote_fetch(st, false)
-        }
-        _ => remote_send(st, action, inputs),
-    }
-}
-
-/// Continue full control after a verified reply.
-fn remote_reply(st: &mut Json, info: &Json) -> Result<Json> {
-    let note = text(info, "note");
-    let command = text(st, "link_command");
-    if command == "action" {
-        put(st, "link_remote_note", s(&note));
-        put(st, "link_remote_job", Null);
-        return remote_fetch(st, false);
-    }
-    if command != "ui" {
-        return Ok(Null);
-    }
-    let rev = text(info, "ui_rev");
-    let from = number(info, "ui_from");
-    let total = number(info, "ui_total");
-    let mut buf = text(st, "link_ui_buf");
-    if from == 0 || rev != text(st, "link_ui_rev") || from != buf.len() {
-        buf.clear();
-        if from != 0 {
-            put(st, "link_ui_buf", Null);
-            put(st, "link_ui_rev", Null);
-            return remote_fetch(st, false);
-        }
-    }
-    buf.push_str(&text(info, "ui_part"));
-    put(st, "link_ui_rev", s(&rev));
-    if total > buf.len() {
-        put(st, "link_ui_buf", s(&buf));
-        return remote_fetch(st, false);
-    }
-    put(st, "link_ui_buf", Null);
-    if !buf.is_empty() {
-        let tree = crate::parse(&buf)?;
-        if !matches!(tree, Obj(_)) {
-            return Err("Desktop returned an invalid view".into());
-        }
-        put(st, "link_remote_ui", tree);
-        put(st, "link_ui_rev", s(&rev));
-    }
-    if !note.is_empty() {
-        put(st, "link_remote_note", s(&note));
-    }
-    let queued = get(st, "link_remote_queued").clone();
-    if queued != Null {
-        put(st, "link_remote_queued", Null);
-        put(st, "link_remote_job", queued);
-        return request(st, "action");
-    }
-    let live = matches!(text(info, "state").as_str(), "Running" | "Paused" | "Pausing" | "Cancelling")
-        || boolean(info, "queued");
-    if live {
-        return remote_fetch(st, true);
-    }
-    Ok(Null)
+    ) || (action.ends_with("_result") && !action.starts_with("rc_"))
+        || (action.ends_with("_failure") && !action.starts_with("rc_"))
+        || (action.ends_with("_progress") && !action.starts_with("rc_"))
 }
 
 fn hosts(st: &Json) -> Vec<Json> {
@@ -803,21 +532,6 @@ fn request(st: &mut Json, command: &str) -> Result<Json> {
         }
         voice_inputs(&payload)?;
     }
-    if command == "action" {
-        let job = get(st, "link_remote_job");
-        put(&mut payload, "action", s(&text(job, "action")));
-        put(&mut payload, "inputs", remote_inputs(get(job, "inputs")));
-        put(&mut payload, "ui_rev", s(&text(st, "link_ui_rev")));
-    }
-    if command == "ui" {
-        put(&mut payload, "ui_rev", s(&text(st, "link_ui_rev")));
-        put(
-            &mut payload,
-            "ui_offset",
-            Num(text(st, "link_ui_buf").len().to_string()),
-        );
-        put(&mut payload, "wait", Bool(boolean(st, "link_ui_wait")));
-    }
     put(st, "link_command", s(command));
     let body = seal(&payload, &key)?;
     if body.len() > 196608 {
@@ -891,11 +605,6 @@ pub(super) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Jso
                 put(st, "link_review_offset", Null);
             }
             put(st, "link_report", s(&text(&info, "report")));
-            let remote = remote_active(st);
-            put(st, "link_info", info.clone());
-            if remote {
-                return remote_reply(st, &info);
-            }
         }
         Err(e) => {
             let hint = if e.starts_with("HTTP 401") || error.starts_with("HTTP 401") {
@@ -904,9 +613,6 @@ pub(super) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Jso
                 "No verified reply. Check RLLM is open, sharing is on and TCP 38471 is reachable over Tailscale or your LAN. Refresh to check the task."
             };
             put(st, "link_report", s(hint));
-            if remote_active(st) {
-                put(st, "link_remote_note", s(hint));
-            }
         }
     }
     Ok(Null)
@@ -1085,16 +791,7 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             put(st, "dialog", s("link_settings"));
         }
         "link_settings_save" => return request(st, "settings"),
-        "link_remote_open" => {
-            if get(st, "link_peer") == &Null {
-                return Err("Choose a linked desktop first".into());
-            }
-            remote_clear(st);
-            put(st, "link_remote", Bool(true));
-            put(st, "link_remote_note", s("Loading the desktop view…"));
-            return remote_fetch(st, false);
-        }
-        "link_remote_exit" | "link_remote_refresh" => return remote_event(st, action, inputs),
+        "link_remote_open" | "link_remote_exit" | "link_remote_refresh" => {}
         "link_history" | "link_back" => {
             reset_view(st);
             if action == "link_history" {
@@ -1124,7 +821,6 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
         }
         "link_forget" => {
             reset_view(st);
-            remote_clear(st);
             put(st, "link_remote", Null);
             put(st, "linked_link_message", Null);
             let mut list = hosts(st);
@@ -1150,7 +846,6 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
                 .map_err(|_| "Invalid desktop")?;
             let peer = hosts(st).get(i).cloned().ok_or("Desktop no longer saved")?;
             reset_view(st);
-            remote_clear(st);
             put(st, "link_remote", Null);
             put(st, "linked_link_message", Null);
             put(st, "link_peer", peer);
@@ -1159,169 +854,5 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
         _ => return Err("Unknown linked task action".into()),
     }
     Ok(Null)
-}
-
-#[cfg(test)]
-mod remote_tests {
-    use super::*;
-    use std::collections::BTreeSet;
-
-    fn controller() -> Json {
-        let key = network::b64(&[7u8; 32]);
-        let mut st = obj(vec![]);
-        put(
-            &mut st,
-            "link_peer",
-            obj(vec![("name", s("Home PC")), ("ip", s("100.64.0.9")), ("key", s(&key))]),
-        );
-        put(&mut st, "link_remote", Bool(true));
-        st
-    }
-
-    #[test]
-    fn admission_requires_a_shown_control_and_refuses_host_administration() {
-        let mut shown = BTreeSet::new();
-        remote_events(
-            &obj(vec![
-                ("tabs", Arr(vec![button("App settings", "config")])),
-                (
-                    "modal",
-                    modal("Connections", vec![], vec![button("Save", "profile_save"), button("Stop", "link_stop")]),
-                ),
-            ]),
-            &mut shown,
-        );
-        assert!(shown.contains("profile_save"));
-        assert!(remote_admissible("profile_save", &shown).is_ok());
-        assert!(remote_admissible("back", &shown).is_ok());
-        assert!(remote_admissible("agent_save", &shown).is_err());
-        assert!(remote_admissible("link_stop", &shown).is_err());
-        assert!(remote_admissible("link_device_revoke:x", &shown).is_err());
-        assert!(remote_admissible("network_result", &shown).is_err());
-        assert!(remote_admissible("tool_result", &shown).is_err());
-        assert!(remote_admissible("__linked", &shown).is_err());
-        assert!(remote_admissible("bad\nname", &shown).is_err());
-    }
-
-    #[test]
-    fn forwarded_inputs_drop_platform_facts() {
-        let inputs = obj(vec![
-            ("model", s("m")),
-            ("device", s("phone")),
-            ("connection_key", s("k")),
-            ("gateway_status", s("x")),
-        ]);
-        let out = remote_inputs(&inputs);
-        assert_eq!(text(&out, "model"), "m");
-        for key in REMOTE_PLATFORM_INPUTS {
-            assert_eq!(get(&out, key), &Null);
-        }
-        assert_eq!(remote_inputs(&Null), obj(vec![]));
-    }
-
-    #[test]
-    fn open_control_forwards_shown_events_and_keeps_local_callbacks() {
-        let mut st = controller();
-        put(
-            &mut st,
-            "link_remote_ui",
-            obj(vec![("rows", Arr(vec![button("Agents", "agents")]))]),
-        );
-        assert!(remote_active(&st));
-        assert!(remote_forwards(&st, "agents"));
-        assert!(remote_forwards(&st, "back"));
-        assert!(!remote_forwards(&st, "network_result"));
-        assert!(!remote_forwards(&st, "link_remote_exit"));
-        assert!(!remote_forwards(&st, "workspace_files"));
-        let shown = remote_ui(&st, obj(vec![]));
-        let mut events = BTreeSet::new();
-        remote_events(&shown, &mut events);
-        assert!(events.contains("link_remote_exit"));
-        assert!(events.contains("agents"));
-        assert_eq!(text(&shown, "compact_status"), "Remote");
-    }
-
-    #[test]
-    fn exit_restores_the_local_view() {
-        let mut st = controller();
-        put(&mut st, "link_remote_ui", obj(vec![]));
-        put(&mut st, "link_pending", s("id"));
-        put(&mut st, "busy", Bool(true));
-        assert_eq!(remote_event(&mut st, "link_remote_exit", &Null).unwrap(), Null);
-        assert!(!remote_active(&st));
-        assert_eq!(get(&st, "link_remote_ui"), &Null);
-        assert!(!boolean(&st, "busy"));
-        assert_eq!(text(&st, "dialog"), "link_view");
-    }
-
-    #[test]
-    fn events_wait_for_the_reply_in_flight() {
-        let mut st = controller();
-        put(&mut st, "link_pending", s("id"));
-        let effect = remote_event(&mut st, "agents", &obj(vec![("device", s("phone"))])).unwrap();
-        assert_eq!(effect, Null);
-        let queued = get(&st, "link_remote_queued");
-        assert_eq!(text(queued, "action"), "agents");
-        assert_eq!(get(get(queued, "inputs"), "device"), &Null);
-    }
-
-    #[test]
-    fn chunked_view_is_reassembled_before_display() {
-        let mut st = controller();
-        let tree = obj(vec![("title", s("Desktop")), ("rows", Arr(vec![button("Agents", "agents")]))]).string();
-        let (first, second) = tree.split_at(tree.len() / 2);
-        put(&mut st, "link_command", s("ui"));
-        let effect = remote_reply(
-            &mut st,
-            &obj(vec![
-                ("ui_rev", s("r1")),
-                ("ui_from", Num("0".into())),
-                ("ui_total", Num(tree.len().to_string())),
-                ("ui_part", s(first)),
-                ("state", s("Idle")),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(text(&effect, "kind"), "network");
-        assert_eq!(get(&st, "link_remote_ui"), &Null);
-        put(&mut st, "link_command", s("ui"));
-        put(&mut st, "link_pending", Null);
-        let effect = remote_reply(
-            &mut st,
-            &obj(vec![
-                ("ui_rev", s("r1")),
-                ("ui_from", Num(first.len().to_string())),
-                ("ui_total", Num(tree.len().to_string())),
-                ("ui_part", s(second)),
-                ("state", s("Idle")),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(effect, Null);
-        assert_eq!(text(get(&st, "link_remote_ui"), "title"), "Desktop");
-        // An unchanged view keeps the displayed tree.
-        put(&mut st, "link_command", s("ui"));
-        remote_reply(
-            &mut st,
-            &obj(vec![
-                ("ui_rev", s("r1")),
-                ("ui_from", Num("0".into())),
-                ("ui_total", Num("0".into())),
-                ("ui_part", s("")),
-                ("state", s("Idle")),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(text(get(&st, "link_remote_ui"), "title"), "Desktop");
-    }
-
-    #[test]
-    fn forwarded_event_is_sealed_for_the_host() {
-        let mut st = controller();
-        put(&mut st, "link_remote_ui", obj(vec![("rows", Arr(vec![button("Agents", "agents")]))]));
-        let effect = remote_event(&mut st, "agents", &obj(vec![("name", s("x"))])).unwrap();
-        assert_eq!(text(&effect, "kind"), "network");
-        assert_eq!(text(&st, "link_command"), "action");
-    }
 }
 

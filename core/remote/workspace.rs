@@ -80,6 +80,26 @@ fn safe_relative_join(base: &Path, rel: &str) -> Option<PathBuf> {
     if pushed { Some(out) } else { None }
 }
 
+fn push_download_in(
+    out: &mut Vec<Json>,
+    seen: &mut BTreeSet<PathBuf>,
+    base: &Path,
+    path: &Path,
+    display_name: Option<&str>,
+    kind: &str,
+) {
+    let Ok(canon_base) = std::fs::canonicalize(base) else {
+        return;
+    };
+    let Ok(canon_path) = std::fs::canonicalize(path) else {
+        return;
+    };
+    if !canon_path.starts_with(&canon_base) {
+        return;
+    }
+    push_download(out, seen, &canon_path, display_name, kind);
+}
+
 fn push_download(
     out: &mut Vec<Json>,
     seen: &mut BTreeSet<PathBuf>,
@@ -96,7 +116,9 @@ fn push_download(
     if !is_ordinary_file(&meta) {
         return;
     }
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Ok(key) = std::fs::canonicalize(path) else {
+        return;
+    };
     if !seen.insert(key) {
         return;
     }
@@ -144,7 +166,10 @@ fn scan_produced_dir(
         return;
     };
     let mut entries: Vec<(std::time::SystemTime, PathBuf, String)> = Vec::new();
-    for entry in rd.take(512).flatten() {
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !prefixes.iter().any(|p| name.starts_with(p)) {
             continue;
@@ -219,13 +244,22 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
         let exp_path = text(exp, "path");
         if !exp_path.is_empty() && Path::new(&exp_path).is_absolute() {
             let name = text(exp, "name");
-            push_download(
-                &mut out,
-                &mut seen,
-                Path::new(&exp_path),
-                if name.is_empty() { None } else { Some(&name) },
-                "export",
-            );
+            let p = Path::new(&exp_path);
+            let allowed_base = root_dir.as_deref().filter(|b| {
+                std::fs::canonicalize(b).ok().zip(std::fs::canonicalize(p).ok()).is_some_and(|(cb, cp)| cp.starts_with(&cb))
+            }).or_else(|| phone_dir.as_deref().filter(|b| {
+                std::fs::canonicalize(b).ok().zip(std::fs::canonicalize(p).ok()).is_some_and(|(cb, cp)| cp.starts_with(&cb))
+            }));
+            if let Some(base) = allowed_base {
+                push_download_in(
+                    &mut out,
+                    &mut seen,
+                    base,
+                    p,
+                    if name.is_empty() { None } else { Some(&name) },
+                    "export",
+                );
+            }
         }
     }
 
@@ -296,7 +330,7 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
         }
     }
 
-    // 5. Currently open reader / editor / inspection / revision files.
+    // 5. Currently open reader / editor / inspection / revision files (only when actually opened, never while pending/rejected approval).
     let dialog = text(st, "dialog");
     let edit = get(st, "edit");
     let edit_path = text(edit, "path");
@@ -307,12 +341,17 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
         ) {
             if let Some(pdir) = &phone_dir {
                 if let Some(full) = safe_relative_join(pdir, &edit_path) {
-                    push_download(&mut out, &mut seen, &full, None, "file");
+                    push_download_in(&mut out, &mut seen, pdir, &full, None, "file");
                 }
             }
-        } else if let Some(root) = &root_dir {
-            if let Some(full) = safe_relative_join(root, &edit_path) {
-                push_download(&mut out, &mut seen, &full, None, "file");
+        } else if matches!(
+            dialog.as_str(),
+            "file_reader" | "file_editor" | "investigation" | "revision"
+        ) {
+            if let Some(root) = &root_dir {
+                if let Some(full) = safe_relative_join(root, &edit_path) {
+                    push_download_in(&mut out, &mut seen, root, &full, None, "file");
+                }
             }
         }
     }
@@ -320,7 +359,7 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
         if let Some(root) = &root_dir {
             let other = text(edit, "other");
             if let Some(full) = safe_relative_join(root, &other) {
-                push_download(&mut out, &mut seen, &full, None, "file");
+                push_download_in(&mut out, &mut seen, root, &full, None, "file");
             }
         }
     }
@@ -878,15 +917,40 @@ fn plan_list_device_files(_st: &Json, _p: &Json) -> Result<Vec<Step>> {
     Ok(vec![bare("phone_files")])
 }
 
-fn plan_attach_device_file(_st: &Json, p: &Json) -> Result<Vec<Step>> {
+fn plan_attach_device_file(st: &Json, p: &Json) -> Result<Vec<Step>> {
     let uploaded = param_text(p, "file");
-    let host_path = param_text(p, "path");
-    let chosen = if !uploaded.is_empty() { uploaded } else { host_path };
-    if chosen.is_empty() {
-        Ok(vec![bare("phone_file")])
-    } else {
-        Ok(vec![step("phone_file", obj(vec![("path", s(&chosen))]))])
+    if !uploaded.is_empty() {
+        return Ok(vec![step("phone_file", obj(vec![("path", s(&uploaded))]))]);
     }
+    let host_path = param_text(p, "path");
+    if host_path.is_empty() {
+        return Ok(vec![bare("phone_file")]);
+    }
+    let mut allowed_bases: Vec<PathBuf> = Vec::new();
+    let approval_root = text(st, "approval_root");
+    if !approval_root.is_empty() {
+        if let Ok(c) = std::fs::canonicalize(&approval_root) {
+            allowed_bases.push(c);
+        }
+    }
+    let phone_root = text(st, "phone_root");
+    if !phone_root.is_empty() {
+        if let Ok(c) = std::fs::canonicalize(&phone_root) {
+            allowed_bases.push(c);
+        }
+    }
+    let candidate = Path::new(&host_path);
+    let resolved = if candidate.is_absolute() {
+        std::fs::canonicalize(candidate).map_err(|_| "Host file is not accessible".to_string())?
+    } else if let Some(base) = allowed_bases.first() {
+        std::fs::canonicalize(base.join(candidate)).map_err(|_| "Host file is not accessible".to_string())?
+    } else {
+        return Err("No active workspace root for relative file path".into());
+    };
+    if !allowed_bases.iter().any(|b| resolved.starts_with(b)) {
+        return Err("Remote attach path must be inside the active workspace or device folder".into());
+    }
+    Ok(vec![step("phone_file", obj(vec![("path", s(&resolved.to_string_lossy()))]))])
 }
 
 fn plan_read_device_file(_st: &Json, p: &Json) -> Result<Vec<Step>> {
@@ -3089,6 +3153,8 @@ mod tests {
         assert_eq!(text(&eff[0], "tool"), "phone_list");
         put(&mut st, "busy", Bool(false));
 
+        let _ = std::fs::write(format!("{dir_str}/sample.txt"), "sample");
+        put(&mut st, "approval_root", s(&dir_str));
         let (_, eff) = invoke_with_root(
             &mut st,
             Scope::Admin,
@@ -3098,6 +3164,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text(&eff[0], "kind"), "document");
+        assert!(invoke_with_root(
+            &mut st,
+            Scope::Admin,
+            "workspace.attach_device_file",
+            &obj(vec![("path", s("/etc/passwd"))]),
+            &root,
+        ).is_err());
 
         invoke_with_root(
             &mut st,
@@ -3630,6 +3703,7 @@ mod tests {
             ]),
         );
 
+        put(&mut st, "dialog", s("file_reader"));
         let proj = project(&st);
         let serialized = proj.string();
         assert!(!serialized.contains(secret), "projection leaked a secret!");

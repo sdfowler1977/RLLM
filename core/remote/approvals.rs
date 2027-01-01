@@ -560,7 +560,7 @@ fn project_pending(st: &Json) -> Json {
     } else if !text(&args, "content").is_empty() {
         let prev = text(&args, "expected");
         if !prev.is_empty() {
-            format!("--- previous\n{}\n+++ replacement\n{}", clip_str(&prev, 16384), clip_str(&text(&args, "content"), 16384))
+            format!("--- previous\n{}\n+++ replacement\n{}", &prev, text(&args, "content"))
         } else {
             text(&args, "content")
         }

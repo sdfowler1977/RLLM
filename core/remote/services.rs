@@ -436,21 +436,27 @@ fn plan_mcp_add(_st: &Json, p: &Json) -> Result<Vec<Step>> {
     Ok(vec![bare("mcp_client_new"), step(save_action, inputs)])
 }
 
-fn plan_mcp_save(_st: &Json, p: &Json) -> Result<Vec<Step>> {
+fn plan_mcp_save(st: &Json, p: &Json) -> Result<Vec<Step>> {
     let mut inputs = obj(vec![]);
     if get(p, "name") != &Null {
         put(&mut inputs, "name", s(&param_text(p, "name")));
     }
+    let prev_endpoint = text(get(st, "mcp"), "endpoint");
+    let mut endpoint_changed = false;
     if get(p, "endpoint") != &Null {
-        put(&mut inputs, "endpoint", s(&param_text(p, "endpoint")));
+        let ep = param_text(p, "endpoint");
+        endpoint_changed = ep.trim() != prev_endpoint.trim();
+        put(&mut inputs, "endpoint", s(&ep));
     }
-    // mcp_client_settings copies st.mcp into st.edit; omitting "key" keeps the saved secret.
+    // Never carry a saved secret across an endpoint change (prevents secret exfiltration).
     if boolean(p, "clear_key") {
         put(&mut inputs, "key", s(""));
     } else {
         let key = param_text(p, "key");
         if !key.is_empty() {
             put(&mut inputs, "key", s(&key));
+        } else if endpoint_changed {
+            put(&mut inputs, "key", s(""));
         }
     }
     if get(p, "access") != &Null {
@@ -570,12 +576,13 @@ fn plan_server_monitor_save(st: &Json, p: &Json) -> Result<Vec<Step>> {
     } else {
         text(cur, "url")
     };
+    let url_changed = url.trim() != text(cur, "url").trim();
     let key = if boolean(p, "clear_key") {
         String::new()
     } else {
         let entered = param_text(p, "key");
         if entered.is_empty() {
-            text(cur, "key")
+            if url_changed { String::new() } else { text(cur, "key") }
         } else {
             entered
         }
@@ -621,12 +628,13 @@ fn plan_web_save(st: &Json, p: &Json) -> Result<Vec<Step>> {
     } else {
         text(prev, "search_url")
     };
+    let url_changed = search_url.trim() != text(prev, "search_url").trim();
     let key = if boolean(p, "clear_key") {
         String::new()
     } else {
         let entered = param_text(p, "key");
         if entered.is_empty() {
-            text(prev, "key")
+            if url_changed { String::new() } else { text(prev, "key") }
         } else {
             entered
         }
@@ -3356,7 +3364,19 @@ mod tests {
         );
         assert_eq!(text(get(&st, "server_monitor"), "key"), "MON-SECRET-KEY");
 
-        // Blank key keeps saved secret
+        // Blank key keeps saved secret when URL is unchanged
+        let same_url = text(get(&st, "server_monitor"), "url");
+        invoke_locally(
+            &mut st,
+            "services.server_monitor_save",
+            &obj(vec![
+                ("url", s(&same_url)),
+                ("key", s("")),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(text(get(&st, "server_monitor"), "key"), "MON-SECRET-KEY");
+        // Changing URL with blank key MUST clear saved secret (prevents exfiltration)
         invoke_locally(
             &mut st,
             "services.server_monitor_save",
@@ -3366,7 +3386,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        assert_eq!(text(get(&st, "server_monitor"), "key"), "MON-SECRET-KEY");
+        assert_eq!(text(get(&st, "server_monitor"), "key"), "");
 
         invoke_locally(
             &mut st,

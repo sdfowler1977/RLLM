@@ -515,7 +515,7 @@ static REFINE_PARAMS: &[Param] = &[
     Param { key: "task", label: "Refinement task (optional; uses draft or last message)", kind: Kind::Multiline, required: false },
     Param { key: "response_check_method", label: "Response check method", kind: Kind::Choice(training_check_method_options), required: false },
     Param { key: "response_checks", label: "Response checks", kind: Kind::Multiline, required: false },
-    Param { key: "refinement_rounds", label: "Refinement rounds", kind: Kind::Number(1, 8), required: false },
+    Param { key: "refinement_rounds", label: "Refinement rounds", kind: Kind::Number(1, i64::MAX), required: false },
     Param { key: "reuse_lessons", label: "Reuse prior lessons", kind: Kind::Check, required: false },
     Param { key: "evaluation_task", label: "Separate evaluation task 1", kind: Kind::Multiline, required: false },
     Param { key: "evaluation_method", label: "Evaluation 1 check method", kind: Kind::Choice(evaluation_method_options), required: false },

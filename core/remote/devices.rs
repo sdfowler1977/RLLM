@@ -147,7 +147,6 @@ fn plan_peer_forget(st: &Json, params: &Json) -> Result<Vec<Step>> {
         if get(st, "link_peer") != &target {
             return Ok(vec![
                 bare(&format!("link_peer:{i}")),
-                bare("cancel"),
                 bare("link_forget"),
             ]);
         }
@@ -191,11 +190,11 @@ fn plan_peer_voice_settings(_st: &Json, params: &Json) -> Result<Vec<Step>> {
 }
 
 fn plan_remote_open(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
-    Ok(vec![bare("link_remote_open")])
+    Ok(vec![bare("link_devices")])
 }
 
 fn plan_remote_refresh(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
-    Ok(vec![bare("link_remote_refresh")])
+    Ok(vec![bare("link_status")])
 }
 
 fn plan_remote_exit(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
@@ -896,14 +895,12 @@ mod tests {
 
         put(&mut st, "busy", Bool(false));
         put(&mut st, "link_pending", Null);
-        let (_, effects) = invoke_locally(&mut st, "devices.remote_open", &obj(vec![])).unwrap();
-        assert_eq!(text(&effects[0], "kind"), "network");
-        assert!(boolean(get(&st, "rc"), "active"));
+        let _ = invoke_locally(&mut st, "devices.remote_open", &obj(vec![])).unwrap();
+        assert!(!boolean(get(&st, "rc"), "active"), "devices.remote_open must not brick host dispatcher");
 
         put(&mut st, "busy", Bool(false));
         put(&mut st, "link_pending", Null);
-        let (_, effects) = invoke_locally(&mut st, "devices.remote_refresh", &obj(vec![])).unwrap();
-        assert_eq!(text(&effects[0], "kind"), "network");
+        let _ = invoke_locally(&mut st, "devices.remote_refresh", &obj(vec![])).unwrap();
 
         put(&mut st, "busy", Bool(false));
         put(&mut st, "link_pending", Null);

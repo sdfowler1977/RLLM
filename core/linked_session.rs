@@ -70,8 +70,7 @@ struct Upload {
 /// Bytes of one upload or download chunk before base64 and sealing. Keeps a
 /// sealed request under the 192 KiB linked bound.
 const CHUNK: usize = 64 * 1024;
-/// Largest single upload.
-const UPLOAD_LIMIT: usize = 20 * 1024 * 1024;
+/// Uploads stream in 64 KiB chunks to disk with no artificial file-size cap.
 /// Accepted clock difference between controller and host.
 const SKEW_SECONDS: i64 = 120;
 /// Ephemeral session absolute and idle lifetimes.
@@ -194,6 +193,19 @@ pub(super) fn open_session(packet: &str) -> Option<Result<(Json, Peer, [u8; 32])
 /// Revokes all active sessions belonging to `device`.
 pub(super) fn revoke_device(device: &str) {
     desk().sessions.retain(|s| s.peer.device != device);
+}
+
+/// Revokes any active sessions whose device is no longer in keep_ids.
+pub(super) fn retain_devices(keep_ids: &[String]) {
+    let stale: Vec<String> = desk()
+        .sessions
+        .iter()
+        .map(|s| s.peer.device.clone())
+        .filter(|id| id != "master" && !keep_ids.iter().any(|k| k == id))
+        .collect();
+    for id in stale {
+        revoke_device(&id);
+    }
 }
 
 fn revision() -> Result<String> {
@@ -445,6 +457,9 @@ fn upload_dir(device: &str) -> std::path::PathBuf {
 
 fn upload(d: &mut Desktop, req: &Json, peer: &Peer, info: &mut Json) -> Result<()> {
     need(peer, api::Scope::Operate, "Uploading files")?;
+    if !peer.allows_area("workspace") && !peer.allows_area("chats") && !peer.allows_area("media") {
+        return Err("Uploading files is outside this device's allowed areas".into());
+    }
     let id = text(req, "upload");
     if !(8..=40).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err("Invalid upload id".into());
@@ -456,8 +471,8 @@ fn upload(d: &mut Desktop, req: &Json, peer: &Peer, info: &mut Json) -> Result<(
     }
     if offset == 0 && !d.uploads.iter().any(|u| u.id == id && u.device == peer.device) {
         let total = number(req, "total").max(0) as usize;
-        if total == 0 || total > UPLOAD_LIMIT {
-            return Err("Files up to 20 MiB can be sent".into());
+        if total == 0 {
+            return Err("Upload is empty".into());
         }
         let raw = text(req, "name");
         let name: String = raw
@@ -512,6 +527,9 @@ fn upload(d: &mut Desktop, req: &Json, peer: &Peer, info: &mut Json) -> Result<(
 
 fn download(d: &Desktop, req: &Json, peer: &Peer, info: &mut Json) -> Result<()> {
     need(peer, api::Scope::Read, "Downloading files")?;
+    if !peer.allows_area("workspace") && !peer.allows_area("chats") && !peer.allows_area("media") && !peer.allows_area("investigation") {
+        return Err("Downloading files is outside this device's allowed areas".into());
+    }
     let path = text(req, "path");
     let (_, size) = d
         .downloads
@@ -618,14 +636,31 @@ fn rc(
                 audit(d, peer, "hello", "connected");
             }
             "catalog" => {
-                let key = d.catalog_rev.clone();
-                let body = d.catalog.clone();
-                part(d, &format!("c{key}"), body, req, &mut info);
+                let (key, body) = if peer.areas.is_empty() {
+                    (format!("c{}", d.catalog_rev), d.catalog.clone())
+                } else {
+                    let mut parsed = crate::parse(&d.catalog).unwrap_or_else(|_| obj(vec![]));
+                    let filtered: Vec<Json> = match get(&parsed, "areas") { Arr(v) => v.clone(), _ => Vec::new() }
+                        .into_iter()
+                        .filter(|a| peer.allows_area(&text(a, "id")))
+                        .collect();
+                    put(&mut parsed, "areas", Arr(filtered));
+                    let body = parsed.string();
+                    (format!("c{}{}", d.catalog_rev, api::digest(&peer.areas.join(","))), body)
+                };
+                part(d, &key, body, req, &mut info);
             }
             "snapshot" => {
                 let known = get(req, "known");
-                let body = api::delta(&d.snapshot, known).string();
-                let key = format!("s{}{}", d.snapshot_rev, api::digest(&known.string()));
+                let allowed_snap = if peer.areas.is_empty() {
+                    d.snapshot.clone()
+                } else if let Obj(fields) = &d.snapshot {
+                    obj(fields.0.iter().filter(|(id, _)| peer.allows_area(id)).map(|(id, v)| (id.as_str(), v.clone())).collect())
+                } else {
+                    obj(vec![])
+                };
+                let body = api::delta(&allowed_snap, known).string();
+                let key = format!("s{}{}{}", d.snapshot_rev, api::digest(&known.string()), api::digest(&peer.areas.join(",")));
                 part(d, &key, body, req, &mut info);
             }
             "invoke" => {
@@ -669,6 +704,9 @@ fn rc(
             "task" => {
                 let what = text(req, "action");
                 need(peer, if what == "status" { api::Scope::Read } else { api::Scope::Operate }, "Task control")?;
+                if !peer.allows_area("turns") {
+                    return Err("Task control is outside this device's allowed areas".into());
+                }
                 let Some(r) = running else {
                     put(&mut info, "state", s("Idle"));
                     if what != "status" {
@@ -755,6 +793,21 @@ pub(super) fn respond(
         .unwrap_or_else(|| d.revision.clone());
     let mut note = d.note.clone();
     let mut current = rev.clone();
+    let legacy_area = match command {
+        "status" => None,
+        "send" | "pause" | "resume" | "cancel" => Some("turns"),
+        "new" | "open" => Some("chats"),
+        "approve" | "reject" => Some("approvals"),
+        "settings" => Some("media"),
+        _ => Some("turns"),
+    };
+    if let Some(req_area) = legacy_area {
+        if !peer.allows_area(req_area) {
+            put(&mut info, "accepted", Bool(false));
+            put(&mut info, "note", s("This action is outside this device's allowed areas."));
+            return Ok(info);
+        }
+    }
     if !matches!(command, "status" | "pause" | "resume" | "cancel") {
         let msg = text(req, "message");
         let accepted = if peer.scope < legacy_scope(command) {
@@ -824,13 +877,21 @@ pub(super) fn respond(
     put(&mut info, "queued", Bool(d.job.is_some()));
     put(&mut info, "note", s(&note));
     put(&mut info, "active", s(&d.active));
-    put(
-        &mut info,
-        "voice",
-        Arr(d.voice.iter().map(|v| s(v)).collect()),
-    );
+    if peer.allows_area("media") {
+        put(
+            &mut info,
+            "voice",
+            Arr(d.voice.iter().map(|v| s(v)).collect()),
+        );
+    }
     let offset = number(req, "offset").max(0) as usize;
-    if text(req, "view") == "history" {
+    if !peer.allows_area("chats") {
+        if d.decision.is_some() && !busy && peer.allows_area("approvals") {
+            let mut review = obj(vec![]);
+            page(&d.review, number(req, "review_offset").max(0) as usize, &mut review, "text");
+            put(&mut info, "review", review);
+        }
+    } else if text(req, "view") == "history" {
         let items = d
             .chats
             .iter()
@@ -857,7 +918,7 @@ pub(super) fn respond(
             put(&mut info, "title", s(&c.title));
             page(&c.body, offset, &mut info, "transcript");
         }
-        if d.decision.is_some() && !busy {
+        if d.decision.is_some() && !busy && peer.allows_area("approvals") {
             let mut review = obj(vec![]);
             page(
                 &d.review,
@@ -1146,7 +1207,7 @@ mod remote_host_tests {
         let staged = desk().uploads.iter().find(|u| u.id == "up-test-01").unwrap().path.clone();
         assert_eq!(staged.file_name().unwrap(), "notes.txt");
         assert_eq!(std::fs::read(&staged).unwrap(), bytes);
-        assert!(text(&ask(&req("upload", vec![("upload", s("up-test-02")), ("name", s("big")), ("total", Num((UPLOAD_LIMIT + 1).to_string())), ("offset", Num("0".into())), ("data", s(""))]), &admin), "error").contains("20 MiB"));
+        assert!(text(&ask(&req("upload", vec![("upload", s("up-test-02")), ("name", s("big")), ("total", Num("0".into())), ("offset", Num("0".into())), ("data", s(""))]), &admin), "error").contains("empty"));
         assert!(text(&ask(&req("upload", vec![("upload", s("up-test-03")), ("name", s("x")), ("total", Num("3".into())), ("offset", Num("0".into())), ("data", s("AAAA"))]), &reader), "error").contains("operate"));
 
         // Only offered files download.

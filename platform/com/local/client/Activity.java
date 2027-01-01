@@ -331,7 +331,9 @@ public final class Activity extends android.app.Activity {
         if(intent==null||state==null)return;
         Uri data=intent.getData();
         if(data==null||!"rllm".equals(data.getScheme())||!"pair".equals(data.getHost()))return;
-        try{dispatch("rc_qr_result",new JSONObject().put("qr_text",data.toString()));}catch(Exception ignored){}
+        String link=data.toString();
+        intent.setData(null);
+        try{dispatch("rc_pair_link",new JSONObject().put("qr_text",link));}catch(Exception ignored){}
     }
     @Override protected void onPostResume(){
         super.onPostResume();
@@ -3270,7 +3272,7 @@ public final class Activity extends android.app.Activity {
                         if(in==null)throw new IOException("Could not open selected file");
                         ByteArrayOutputStream out=new ByteArrayOutputStream();
                         byte[] buf=new byte[16384];int n;int total=0;
-                        while((n=in.read(buf))>0){total+=n;if(total>20*1024*1024)throw new IOException("File exceeds 20 MiB");out.write(buf,0,n);}
+                        while((n=in.read(buf))>0){total+=n;out.write(buf,0,n);}
                         String name=doc.getLastPathSegment();if(name==null||name.isEmpty())name="upload.bin";
                         if(name.contains("/"))name=name.substring(name.lastIndexOf('/')+1);
                         String b64=android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP);
@@ -3708,7 +3710,14 @@ public final class Activity extends android.app.Activity {
      * frames on Android. All QR detection, alignment, Reed-Solomon decoding, and
      * URI parsing execute in pure Rust (`core/qr.rs`, `core/remote_controller.rs`).
      */
+    private Runnable activeQrCloser;
+    private void stopRemoteQrCapture(){
+        Runnable c=activeQrCloser;
+        activeQrCloser=null;
+        if(c!=null)try{c.run();}catch(Throwable ignored){}
+    }
     private void startRemoteQrCapture(){
+        stopRemoteQrCapture();
         try{
             final android.hardware.camera2.CameraManager mgr=(android.hardware.camera2.CameraManager)getSystemService(CAMERA_SERVICE);
             if(mgr==null){Toast.makeText(this,"No camera service available",Toast.LENGTH_LONG).show();return;}
@@ -3728,11 +3737,13 @@ public final class Activity extends android.app.Activity {
             final android.hardware.camera2.CameraDevice[] opened=new android.hardware.camera2.CameraDevice[1];
             final Runnable closeAll=()->{
                 if(done.compareAndSet(false,true)){
+                    activeQrCloser=null;
                     try{if(opened[0]!=null)opened[0].close();}catch(Throwable ignored){}
                     try{reader.close();}catch(Throwable ignored){}
                     try{thread.quitSafely();}catch(Throwable ignored){}
                 }
             };
+            activeQrCloser=closeAll;
             camHandler.postDelayed(()->{
                 if(!done.get()){
                     closeAll.run();
@@ -3799,7 +3810,8 @@ public final class Activity extends android.app.Activity {
     @Override protected void onStop(){flushPendingSave();super.onStop();}
     @Override protected void onResume(){TurnService.stopRemoteWatch();boolean skipRootRefresh=skipNextDeviceRootResumeRefresh;skipNextDeviceRootResumeRefresh=false;ratePaused=false;media.resume();super.onResume();selfUpdate.resumed();if(state!=null&&!closed&&state.optBoolean("verification_launched"))dispatch("verification_return");if(!loopArmed){loopArmed=true;rateHandler.postDelayed(loopTick,15000);}if(state!=null&&!closed){if(state.optString("model_expected").isEmpty()){sendDispatchInFlight=false;turnActive=false;cancelSendWatchdog();}if(!skipRootRefresh)refreshDeviceRoot();deliverPendingAnnouncement();announcePendingProtectionLoss();dispatch("phone_access_status");refreshRateClock();openRequestedConversation();}}
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){super.onConfigurationChanged(configuration);viewportWidth=0;viewportHeight=0;queueViewport();}
-    @Override protected void onDestroy(){TurnService.stopRemoteWatch();flushPendingSave();pairingReply.close();cancelSendWatchdog();releasePlatformBack();VoiceSession.release(this);TurnService.detach(this);media.close();cancelAiCore();closed=true;pageDeadline.clear();resolution.close();try{JSONObject expected=state==null?null:state.optJSONObject("web_expected");if(expected!=null&&!expected.optString("capture_token").isEmpty())Core.call(new JSONObject().put("op","capture_document_cancel").put("ticket",expected.getString("capture_token")));}catch(Exception ignored){}try{if(state!=null){Core.call(new JSONObject().put("op","stream_owner_cancel").put("owner",state.optString("mcp_client_expected")));}}catch(Exception ignored){}try{if(state!=null&&state.has("mcp_client_resume_token")&&!state.isNull("mcp_client_resume_token"))Core.call(new JSONObject().put("op","stream_resume_close").put("token",state.get("mcp_client_resume_token")));}catch(Exception ignored){}cleanupWorkers.shutdownNow();for(Socket socket:cleanupConnections)try{socket.close();}catch(IOException ignored){}rateHandler.removeCallbacksAndMessages(null);stopExecution();generation++;cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}try{Core.call(new JSONObject().put("op","cancel_tool"));}catch(Throwable ignored){}deadlines.shutdownNow();workers.shutdownNow();super.onDestroy();}
+    @Override protected void onPause(){stopRemoteQrCapture();super.onPause();}
+    @Override protected void onDestroy(){stopRemoteQrCapture();TurnService.stopRemoteWatch();flushPendingSave();pairingReply.close();cancelSendWatchdog();releasePlatformBack();VoiceSession.release(this);TurnService.detach(this);media.close();cancelAiCore();closed=true;pageDeadline.clear();resolution.close();try{JSONObject expected=state==null?null:state.optJSONObject("web_expected");if(expected!=null&&!expected.optString("capture_token").isEmpty())Core.call(new JSONObject().put("op","capture_document_cancel").put("ticket",expected.getString("capture_token")));}catch(Exception ignored){}try{if(state!=null){Core.call(new JSONObject().put("op","stream_owner_cancel").put("owner",state.optString("mcp_client_expected")));}}catch(Exception ignored){}try{if(state!=null&&state.has("mcp_client_resume_token")&&!state.isNull("mcp_client_resume_token"))Core.call(new JSONObject().put("op","stream_resume_close").put("token",state.get("mcp_client_resume_token")));}catch(Exception ignored){}cleanupWorkers.shutdownNow();for(Socket socket:cleanupConnections)try{socket.close();}catch(IOException ignored){}rateHandler.removeCallbacksAndMessages(null);stopExecution();generation++;cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}try{Core.call(new JSONObject().put("op","cancel_tool"));}catch(Throwable ignored){}deadlines.shutdownNow();workers.shutdownNow();super.onDestroy();}
 
     /** Scroll view that restores a saved offset after layout and does not jump to the first field while that restore is in progress. */
     private final class StableScroll extends ScrollView {

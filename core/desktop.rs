@@ -4202,7 +4202,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                 inputs=obj(vec![]);
             }
             "rc_file_pick" if picker() => match choose_file("Choose file to upload to host", Files::Attachment) {
-                Ok(Some(path)) => match read_limited(&path, 20 * 1024 * 1024) {
+                Ok(Some(path)) => match std::fs::read(&path).map_err(|e| format!("Could not read file: {e}")) {
                     Ok(bytes) => {
                         let name = Path::new(&path)
                             .file_name()

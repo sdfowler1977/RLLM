@@ -45,11 +45,13 @@ fn plan_send(st: &Json, params: &Json) -> Result<Vec<Step>> {
     let message = param_text(params, "draft");
     let attachment = param_text(params, "file");
     if !attachment.is_empty() {
-        return Ok(vec![
-            step("compose", obj(vec![("draft", s(&message))])),
-            step("phone_file", obj(vec![("path", s(&attachment))])),
-            bare("send"),
-        ]);
+        let mut steps = Vec::new();
+        if !message.is_empty() {
+            steps.push(step("compose", obj(vec![("draft", s(&message))])));
+        }
+        steps.push(step("phone_file", obj(vec![("path", s(&attachment))])));
+        steps.push(bare("send"));
+        return Ok(steps);
     }
     if !message.trim().is_empty() {
         return Ok(vec![step("send", obj(vec![("draft", s(&message))]))]);
@@ -75,10 +77,15 @@ fn plan_loop(_st: &Json, params: &Json) -> Result<Vec<Step>> {
     let minutes = number(params, "minutes");
     let instructions = param_text(params, "instructions");
     let trimmed = instructions.trim();
+    let safe_trimmed = if !has_minutes && trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("-- {trimmed}")
+    } else {
+        trimmed.to_string()
+    };
     let draft = match (has_minutes && minutes > 0, !trimmed.is_empty()) {
         (true, true) => format!("/loop {minutes} {trimmed}"),
         (true, false) => format!("/loop {minutes}"),
-        (false, true) => format!("/loop {trimmed}"),
+        (false, true) => format!("/loop {safe_trimmed}"),
         (false, false) => "/loop".to_string(),
     };
     Ok(vec![step("send", obj(vec![("draft", s(&draft))]))])

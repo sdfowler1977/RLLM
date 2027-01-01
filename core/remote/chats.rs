@@ -3,7 +3,7 @@ use super::*;
 
 const MAX_ITEMS: usize = 500;
 const MAX_TEXT: usize = 64 * 1024;
-const MAX_BACKUP_BYTES: u64 = 5 * 1024 * 1024;
+// Conversation backup imports have no artificial 5 MiB cap.
 
 fn bound_text(value: &str) -> (String, bool) {
     if value.len() <= MAX_TEXT {
@@ -192,11 +192,8 @@ fn plan_import(_st: &Json, params: &Json) -> Result<Vec<Step>> {
     let file = param_text(params, "file");
     let content = param_text(params, "content");
     let body = if !file.is_empty() {
-        let meta = std::fs::metadata(&file)
+        let _meta = std::fs::metadata(&file)
             .map_err(|_| "Uploaded conversation backup file is unavailable".to_string())?;
-        if meta.len() > MAX_BACKUP_BYTES {
-            return Err("Conversation backup exceeds the 5 MiB limit".into());
-        }
         std::fs::read_to_string(&file)
             .map_err(|_| "Conversation backup must be valid UTF-8 JSON".to_string())?
     } else if !content.trim().is_empty() {

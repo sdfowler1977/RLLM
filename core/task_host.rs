@@ -32,6 +32,11 @@ pub(super) fn stop() {
 
 pub(super) fn apply(state: &mut Json) {
     stop();
+    let keep_ids: Vec<String> = match get(get(state, "task_host"), "devices") {
+        Arr(list) => list.iter().map(|d| text(d, "id")).filter(|id| !id.is_empty()).collect(),
+        _ => Vec::new(),
+    };
+    session::retain_devices(&keep_ids);
     let host = get(state, "task_host");
     let mut report = Vec::new();
     let mut listening = false;

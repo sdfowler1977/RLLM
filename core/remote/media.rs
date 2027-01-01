@@ -229,10 +229,13 @@ fn plan_file_remove(_st: &Json, params: &Json) -> Result<Vec<Step>> {
 
 fn plan_wallpaper_set(_st: &Json, params: &Json) -> Result<Vec<Step>> {
     let raw = text(params, "file");
+    let is_win_abs = raw.len() >= 3 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' && (raw.as_bytes()[2] == 92 || raw.as_bytes()[2] == b'/');
     let uri = if raw.starts_with("file:///") || raw.starts_with("content://") {
         raw
     } else if raw.starts_with('/') {
         format!("file://{raw}")
+    } else if is_win_abs {
+        format!("file:///{}", raw.replace(char::from(92), "/"))
     } else {
         return Err("Wallpaper file must be an uploaded host path or file:/// / content:// URI".into());
     };
@@ -258,9 +261,7 @@ fn plan_capture_file(_st: &Json, params: &Json) -> Result<Vec<Step>> {
             put(&mut inputs, dim, s(&v));
         }
     }
-    if boolean(params, "capture_scripts") {
-        put(&mut inputs, "capture_scripts", Bool(true));
-    }
+    put(&mut inputs, "capture_scripts", Bool(boolean(params, "capture_scripts")));
     Ok(vec![bare("investigation"), step("capture_file", inputs)])
 }
 
@@ -279,12 +280,8 @@ fn plan_capture_url(_st: &Json, params: &Json) -> Result<Vec<Step>> {
             put(&mut inputs, dim, s(&v));
         }
     }
-    if boolean(params, "capture_resources") {
-        put(&mut inputs, "capture_resources", Bool(true));
-    }
-    if boolean(params, "capture_scripts") {
-        put(&mut inputs, "capture_scripts", Bool(true));
-    }
+    put(&mut inputs, "capture_resources", Bool(boolean(params, "capture_resources")));
+    put(&mut inputs, "capture_scripts", Bool(boolean(params, "capture_scripts")));
     Ok(vec![bare("investigation"), step("capture_url", inputs)])
 }
 

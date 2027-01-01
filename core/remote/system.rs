@@ -124,7 +124,7 @@ fn plan_save_resources(st: &Json, params: &Json) -> Result<Vec<Step>> {
     };
     let inputs = obj(vec![
         ("performance", Bool(performance)),
-        ("percent", Num(percent.to_string())),
+        ("percent", s(&percent.to_string())),
         ("local", Bool(local)),
         ("fallback", Bool(fallback)),
     ]);
@@ -202,7 +202,7 @@ const COMMANDS: &[Command] = &[
     Command {
         id: "system.save_resources",
         title: "Save resource policy and mode",
-        scope: Scope::Configure,
+        scope: Scope::Admin,
         params: RESOURCES_PARAMS,
         plan: plan_save_resources,
         covers: &["resources_edit", "resources_save"],
