@@ -4039,13 +4039,23 @@ fn powershell_escape_backtick(reply: &str, at: usize) -> bool {
 }
 
 fn offset_inside_tool_markup(reply: &str, at: usize) -> bool {
-    let before = &reply[..at];
-    for (open, close) in [("<tool_call>", "</tool_call>"), ("<tool_calls>", "</tool_calls>"), ("<minimax:tool_call>", "</minimax:tool_call>"), ("<function=", "</function>"), ("<invoke ", "</invoke>"), ("<invoke>", "</invoke>")] {
-        if let Some(start) = before.rfind(open) {
-            if !before[start + open.len()..].contains(close) {
-                return true;
+    let spans = markdown_code_spans(reply);
+    let mut i = 0usize;
+    while i < at {
+        if position_in_spans(i, &spans) {
+            i += 1;
+            continue;
+        }
+        if reply.as_bytes()[i] == b'<' {
+            if let Some(len) = protected_tool_block(reply, i) {
+                if at < i + len {
+                    return true;
+                }
+                i += len;
+                continue;
             }
         }
+        i += 1;
     }
     false
 }
@@ -4246,95 +4256,157 @@ fn tool_markup_region(reply: &str, at: usize) -> Option<usize> {
     None
 }
 
+fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start {
+            let line_end = text[i..].find('\n').map(|n| i + n).unwrap_or(bytes.len());
+            let mut p = i;
+            while p < line_end && matches!(bytes[p], b' ' | b'\t') { p += 1; }
+            if p < line_end && (bytes[p] == b'`' || bytes[p] == b'~') {
+                let marker = bytes[p];
+                let mut n = 0usize;
+                while p + n < line_end && bytes[p + n] == marker { n += 1; }
+                let info = &text[p + n..line_end];
+                let needle = if marker == b'`' { "```" } else { "~~~" };
+                if n >= 3 && !info.contains(needle) {
+                    let mut q = (line_end + 1).min(bytes.len());
+                    let mut close_end = None;
+                    while q < bytes.len() {
+                        let q_end = text[q..].find('\n').map(|n| q + n).unwrap_or(bytes.len());
+                        let mut qp = q;
+                        while qp < q_end && matches!(bytes[qp], b' ' | b'\t') { qp += 1; }
+                        let mut qn = 0usize;
+                        while qp + qn < q_end && bytes[qp + qn] == marker { qn += 1; }
+                        if qn >= n {
+                            close_end = Some(qp + qn);
+                            break;
+                        }
+                        if q_end >= bytes.len() { break; }
+                        q = q_end + 1;
+                    }
+                    let end = close_end.unwrap_or(bytes.len());
+                    spans.push((i, end));
+                    i = end;
+                    if i < bytes.len() && bytes[i] == b'\n' { i += 1; }
+                    continue;
+                }
+            }
+        }
+        if text.is_char_boundary(i) && bytes[i] == b'<' {
+            if let Some(len) = protected_tool_block(text, i) {
+                i += len;
+                continue;
+            }
+        }
+        if bytes[i] == b'{' {
+            if let Some(slice) = extract_json_object(&text[i..]) {
+                if (slice.contains("\"tool\"") || slice.contains("\"name\"")) && parse(slice).is_ok_and(|v| json_value_is_tool_call(&v)) {
+                    i += slice.len();
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'`' {
+            let start = i;
+            let mut n = 0usize;
+            while i + n < bytes.len() && bytes[i + n] == b'`' { n += 1; }
+            let line_end = text[i..].find('\n').map(|n| i + n).unwrap_or(bytes.len());
+            let mut q = start + n;
+            let mut found = None;
+            while q < line_end {
+                if bytes[q] == b'`' {
+                    let r = q;
+                    while q < line_end && bytes[q] == b'`' { q += 1; }
+                    if q - r == n { found = Some(q); break; }
+                } else {
+                    q += 1;
+                }
+            }
+            if let Some(end) = found {
+                spans.push((start, end));
+                i = end;
+                continue;
+            }
+            i = start + n;
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
+fn protected_tool_block(text: &str, at: usize) -> Option<usize> {
+    const OPENERS: [(&str, &str); 6] = [
+        ("<tool_call>", "</tool_call>"),
+        ("<tool_calls>", "</tool_calls>"),
+        ("<minimax:tool_call>", "</minimax:tool_call>"),
+        ("<function=", "</function>"),
+        ("<invoke ", "</invoke>"),
+        ("<invoke>", "</invoke>"),
+    ];
+    let rest = &text[at..];
+    let line_start = text[..at].rfind('\n').map(|n| n + 1).unwrap_or(0);
+    let prefix = text[line_start..at].trim();
+    let prefix_ok = prefix.is_empty()
+        || prefix.chars().all(|c| c == '>')
+        || prefix.ends_with("</tool_call>")
+        || prefix.ends_with("</tool_calls>")
+        || prefix.ends_with("</minimax:tool_call>")
+        || prefix.ends_with("</function>")
+        || prefix.ends_with("</invoke>");
+    if !prefix_ok {
+        return None;
+    }
+    for (open, close) in OPENERS {
+        if !rest.starts_with(open) { continue; }
+        let end = rest[open.len()..].find(close)?;
+        let inner = &rest[open.len()..open.len() + end];
+        if open == "<function=" {
+            let structured = inner.contains("<parameter")
+                || inner.contains("<arg")
+                || inner.contains("<command")
+                || inner.contains("<content")
+                || inner.trim_start().starts_with('{');
+            if !structured { return None; }
+        }
+        return Some(open.len() + end + close.len());
+    }
+    None
+}
+
+fn position_in_spans(pos: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(start, end)| pos >= start && pos < end)
+}
+
+
 /// Remove fenced blocks and Markdown inline-code spans so quoted examples are
 /// not read as tool calls. Tool-call markup outside a fence is copied byte for
 /// byte, because its arguments can hold PowerShell backticks such as `n or `$.
 /// Each input line still yields one newline, as before.
 pub(super) fn strip_fences_and_inline_code(reply:&str)->String {
+    let spans = markdown_code_spans(reply);
+    if spans.is_empty() {
+        return reply.to_string();
+    }
     let mut out = String::with_capacity(reply.len());
-    let mut in_fence = false;
-    let mut in_tick = false;
-    let mut at_line_start = true;
-    let mut i = 0usize;
-    while i < reply.len() {
-        if at_line_start {
-            let line_end = reply[i..].find('\n').map(|n| i + n).unwrap_or(reply.len());
-            let trimmed = reply[i..line_end].trim();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                let ch = trimmed.chars().next().unwrap();
-                let marker = if ch == '`' { "```" } else { "~~~" };
-                let rest = trimmed.trim_start_matches(ch);
-                if in_fence {
-                    in_fence = false;
-                    in_tick = false;
-                    // Text after a closing fence on the same line, such as
-                    // ```<tool_call>..., is ordinary reply text. Resume the
-                    // normal scan there so tool markup keeps its backticks.
-                    if !rest.is_empty() {
-                        let line = &reply[i..line_end];
-                        let marker_at = i + line.len() - line.trim_start().len();
-                        let run = line.trim_start().chars().take_while(|c| *c == ch).count();
-                        let after_marker = marker_at + run;
-                        i = after_marker;
-                        at_line_start = false;
-                        continue;
-                    }
-                } else if !rest.contains(marker) {
-                    in_fence = true;
-                }
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        if start > cursor {
+            out.push_str(&reply[cursor..start]);
+        }
+        for ch in reply[start..end].chars() {
+            if ch == '\n' {
                 out.push('\n');
-                in_tick = false;
-                i = if line_end < reply.len() { line_end + 1 } else { reply.len() };
-                at_line_start = true;
-                continue;
-            }
-            at_line_start = false;
-            if in_fence {
-                out.push('\n');
-                i = if line_end < reply.len() { line_end + 1 } else { reply.len() };
-                at_line_start = true;
-                continue;
             }
         }
-        let c = reply[i..].chars().next().unwrap();
-        if c == '\n' {
-            out.push('\n');
-            in_tick = false;
-            at_line_start = true;
-            i += 1;
-            continue;
-        }
-        if c == '<' && !in_tick {
-            if let Some(len) = tool_markup_region(reply, i) {
-                let region = &reply[i..i + len];
-                // A region that ends exactly at a line break keeps that break as
-                // the line's own newline, so line counts stay the same.
-                let kept = region.strip_suffix('\n').unwrap_or(region);
-                out.push_str(kept);
-                i += kept.len();
-                continue;
-            }
-        }
-        if c == '`' {
-            if !in_tick {
-                let line_end = reply[i..].find('\n').map(|n| i + n).unwrap_or(reply.len());
-                // An unmatched backtick before the end of the line is a PowerShell
-                // escape such as `n or `$, not the start of a Markdown span.
-                if !reply[i + 1..line_end].contains('`') || powershell_escape_backtick(reply, i) {
-                    out.push('`');
-                    i += 1;
-                    continue;
-                }
-                in_tick = true;
-                i += 1;
-                continue;
-            }
-            in_tick = false;
-            i += 1;
-            continue;
-        }
-        if !in_tick { out.push(c); }
-        i += c.len_utf8();
+        cursor = end;
+    }
+    if cursor < reply.len() {
+        out.push_str(&reply[cursor..]);
     }
     out
 }
@@ -13228,6 +13300,24 @@ mod harness_fixes_tests {
         if let Some(calls) = task_text_calls(&bare) {
             assert_ne!(text(&calls[0], "tool"), "run_shell_command", "{calls:?}");
         }
+    }
+
+    #[test]
+    fn lol190_carbon_markdown_and_json_backticks() {
+        let json = r#"Running now:
+{"tool":"run_shell_command","args":{"command":"$a = \"x`ny\"; $b = `$false"}}"#;
+        let calls = task_text_calls(json).expect("embedded json");
+        assert_eq!(text(get(&calls[0], "args"), "command"), "$a = \"x`ny\"; $b = `$false", "{calls:?}");
+
+        let pair = r#"{"tool":"write","args":{"path":"a.ps1","content":"$lines -join \"`r`n\""}}"#;
+        let calls = task_text_calls(pair).unwrap_or_else(|| panic!("json pair escapes: {:?}", strip_fences_and_inline_code(pair)));
+        assert!(text(get(&calls[0], "args"), "content").contains("`r`n"), "{calls:?}");
+
+        let dbl = r#"Example: ``{"tool":"run_shell_command","args":{"command":"echo BAD"}}``"#;
+        assert!(task_text_calls(dbl).is_none(), "double-backtick example executed: {:?}", task_text_calls(dbl));
+
+        let nested = "````markdown\n```xml\n<tool_call><function=run_shell_command><parameter=command>echo BAD</parameter></function></tool_call>\n```\n````";
+        assert!(task_text_calls(nested).is_none(), "nested fence example executed: {:?}", task_text_calls(nested));
     }
 
     #[test]
