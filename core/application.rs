@@ -643,6 +643,67 @@ const NAVIGATION: &[(&str, &str, &str)] = &[
     ("Agent settings", "agent_settings", "settings"),
 ];
 
+pub(crate) fn is_busy_safe_navigation(action: &str) -> bool {
+    matches!(
+        action,
+        "chat"
+            | "history"
+            | "workspace"
+            | "link_home"
+            | "link_share"
+            | "link_codes"
+            | "link_add"
+            | "link_view"
+            | "link_settings"
+            | "link_devices"
+            | "config"
+            | "settings"
+            | "agent_settings"
+            | "navigation"
+            | "back"
+            | "close"
+            | "status"
+            | "configuration"
+            | "chat_models"
+            | "chat_agents"
+            | "answer_modes"
+            | "agent_modes"
+            | "permission_modes"
+            | "harness_settings"
+            | "permissions"
+            | "connections"
+            | "storage_settings"
+            | "voice_settings"
+            | "appearance"
+            | "resources_edit"
+            | "services"
+            | "web_browser"
+            | "observability"
+            | "diagnostics"
+            | "server_monitor"
+            | "default_main_agent"
+            | "agents"
+            | "routing"
+            | "instruction_settings"
+            | "skills"
+            | "tools"
+            | "trash"
+            | "workspace_projects"
+            | "workspace_storage"
+            | "workspace_setup"
+            | "workspace_permissions"
+            | "workspace_locations"
+            | "phone_locations"
+            | "network_locations"
+            | "document_providers"
+            | "workspace_programs"
+            | "workspace_research"
+            | "workspace_snapshots"
+            | "workspace_files"
+            | "cloud_setup"
+    ) && !workspace::retired_provider_route(action)
+}
+
 
 fn tab(label: &str, event: &str, icon: &str) -> Json {
     obj(vec![("label",s(label)),("event",s(event)),("icon",s(icon))])
@@ -6116,6 +6177,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             return Ok(());
         }
         if boolean(&st, "busy")
+            && !is_busy_safe_navigation(action)
             && !(
                 matches!(
                 action,

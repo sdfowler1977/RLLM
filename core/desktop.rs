@@ -4203,6 +4203,67 @@ fn advance(state: &mut Json, root: &str, action: &str, inputs: Json) -> Result<J
 
 /// The same, showing every surface the core renders on the way: the turn as it
 /// is sent, and the reply as it arrives.
+pub(crate) fn preview_busy_navigation(
+    base_state: &Json,
+    root: &str,
+    action: &str,
+    mut inputs: Json,
+) -> Result<Option<(Json, Json)>> {
+    if !application::is_busy_safe_navigation(action) {
+        return Ok(None);
+    }
+    if matches!(action, "settings" | "config") {
+        if inputs == Null {
+            inputs = obj(vec![]);
+        }
+        if let Obj(fields) = &mut inputs {
+            fields.insert("release_update_status".into(), s(&desktop_update::status()));
+        }
+    }
+    if action == "link_share" {
+        if inputs == Null {
+            inputs = obj(vec![]);
+        }
+        put(&mut inputs, "link_suggestion", s(&task_host::suggest()));
+    }
+    let workspace_root = conversation_workspace_root(base_state, root);
+    let mut reply = core_event(base_state, &workspace_root, action, &inputs)?;
+    let Obj(fields) = &mut reply else {
+        return Err("Invalid application reply".into());
+    };
+    let effect = fields.remove("effect").unwrap_or(Null);
+    if effect != Null {
+        return Ok(None);
+    }
+    let next_state = fields.remove("state").ok_or("Missing state")?;
+    let next_ui = fields.remove("ui").ok_or("Missing ui")?;
+    Ok(Some((next_state, next_ui)))
+}
+
+pub(crate) fn merge_busy_navigation(state: &mut Json, nav: &Json) -> Option<Json> {
+    if get(get(state, "rc"), "active") == &Bool(true) {
+        return None;
+    }
+    if get(state, "dialog") != &Null {
+        return None;
+    }
+    let page = text(nav, "page");
+    if !page.is_empty() {
+        put(state, "page", s(&page));
+    }
+    put(state, "dialog", get(nav, "dialog").clone());
+    if get(nav, "workspace_stack") != &Null {
+        put(state, "workspace_stack", get(nav, "workspace_stack").clone());
+    }
+    if text(nav, "dialog") == "link_share" && !text(nav, "link_suggestion").is_empty() {
+        put(state, "link_suggestion", get(nav, "link_suggestion").clone());
+    }
+    if text(nav, "dialog") == "app_settings" && !text(nav, "update_status").is_empty() {
+        put(state, "update_status", get(nav, "update_status").clone());
+    }
+    Some(application::ui(state))
+}
+
 fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown: &mut dyn FnMut(&Json)) -> Result<Json> {
     commit_inflight_local_steers();
     let mut result=if action=="__linked" {
@@ -9479,6 +9540,74 @@ fn round12_steer_failure_resume_and_commit_permit_callback() {
     assert_eq!(pending_local_steers("c1"), vec!["first hop steer".to_string()]);
     commit_inflight_local_steers();
     clear_local_steers();
+}
+
+#[test]
+fn sidebar_navigation_works_while_busy_and_merges_on_finish() {
+    let root = std::env::temp_dir().to_string_lossy().into_owned();
+    let resumed = core_event(&Null, &root, "resume", &Null).expect("resume");
+    let mut busy_state = get(&resumed, "state").clone();
+    put(&mut busy_state, "busy", Bool(true));
+
+    // Every sidebar button must work while busy == true and open its real page or modal.
+    let (st_hist, ui_hist) = preview_busy_navigation(&busy_state, &root, "history", obj(vec![]))
+        .expect("history while busy")
+        .expect("history is busy-safe");
+    assert_eq!(text(&st_hist, "page"), "history");
+    assert_eq!(text(&ui_hist, "page"), "history");
+
+    let (st_ws, ui_ws) = preview_busy_navigation(&st_hist, &root, "workspace", obj(vec![]))
+        .expect("workspace while busy")
+        .expect("workspace is busy-safe");
+    assert_eq!(text(&st_ws, "page"), "workspace");
+    assert_eq!(text(&ui_ws, "page"), "workspace");
+
+    let (st_remote, ui_remote) = preview_busy_navigation(&st_ws, &root, "link_home", obj(vec![]))
+        .expect("remote while busy")
+        .expect("link_home is busy-safe");
+    assert_eq!(text(&st_remote, "dialog"), "link_home");
+    assert_eq!(text(get(&ui_remote, "modal"), "title"), "Linked tasks");
+
+    let (st_cfg, ui_cfg) = preview_busy_navigation(&st_remote, &root, "config", obj(vec![]))
+        .expect("config while busy")
+        .expect("config is busy-safe");
+    assert_eq!(text(&st_cfg, "dialog"), "app_settings");
+    assert_eq!(text(get(&ui_cfg, "modal"), "title"), "App settings");
+
+    let (st_agent, ui_agent) = preview_busy_navigation(&st_cfg, &root, "agent_settings", obj(vec![]))
+        .expect("agent_settings while busy")
+        .expect("agent_settings is busy-safe");
+    assert_eq!(text(&st_agent, "dialog"), "agent_settings");
+    assert_eq!(text(get(&ui_agent, "modal"), "title"), "Agent settings");
+
+    // Closing modal and returning to chat while busy works cleanly.
+    let (st_chat, ui_chat) = preview_busy_navigation(&st_agent, &root, "chat", obj(vec![]))
+        .expect("chat while busy")
+        .expect("chat is busy-safe");
+    assert_eq!(text(&st_chat, "page"), "chat");
+    assert_eq!(get(&st_chat, "dialog"), &Null);
+    assert_eq!(text(&ui_chat, "page"), "chat");
+
+    // Mutating actions must not bypass busy locking.
+    assert!(preview_busy_navigation(&busy_state, &root, "new", obj(vec![])).expect("new").is_none());
+    assert!(preview_busy_navigation(&busy_state, &root, "profile_save", obj(vec![])).expect("profile_save").is_none());
+
+    // merge_busy_navigation preserves navigated panel when worker settles cleanly.
+    let mut settled = get(&resumed, "state").clone();
+    let merged_ui = merge_busy_navigation(&mut settled, &st_agent).expect("merge busy nav");
+    assert_eq!(text(&settled, "dialog"), "agent_settings");
+    assert_eq!(text(get(&merged_ui, "modal"), "title"), "Agent settings");
+
+    // merge_busy_navigation must NOT clobber an approval dialog from the worker.
+    let mut settled_approval = get(&resumed, "state").clone();
+    put(&mut settled_approval, "dialog", s("approval"));
+    assert!(merge_busy_navigation(&mut settled_approval, &st_agent).is_none());
+    assert_eq!(text(&settled_approval, "dialog"), "approval");
+
+    // merge_busy_navigation must NOT override remote controller UI.
+    let mut settled_rc = get(&resumed, "state").clone();
+    put(&mut settled_rc, "rc", obj(vec![("active", Bool(true))]));
+    assert!(merge_busy_navigation(&mut settled_rc, &st_agent).is_none());
 }
 
 }

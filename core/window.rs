@@ -444,6 +444,8 @@ struct App {
     menu: bool,
     /// One Esc, Back, or menu-close that arrived while a core action was busy. Applied once when that action settles.
     pending_back: String,
+    busy_nav: Option<Json>,
+    busy_live_ui: Option<Json>,
     /// Last text accepted for each dialog edit. An unfocused control that has moved off this value still holds a user edit.
     field_sync: BTreeMap<String, String>,
     synced_draft: String,
@@ -1552,9 +1554,59 @@ fn launch(action: String) {
                 toast(app, "Cancelling…");
                 place(app);
                 invalidate(app.frame);
+                return None;
+            }
+            if get(get(&app.state, "rc"), "active") != &Bool(true) {
+                let (name, extra) = match action.split_once('#') {
+                    Some((name, extra)) => (name.to_string(), extra.to_string()),
+                    None => (action.clone(), String::new()),
+                };
+                if super::application::is_busy_safe_navigation(&name) {
+                    let mut inputs = inputs_from(app, &name);
+                    for pair in extra.split('&') {
+                        if let Some((key, value)) = pair.split_once('=') {
+                            put(&mut inputs, key, if value.parse::<i64>().is_ok() { Num(value.to_string()) } else { s(value) });
+                        }
+                    }
+                    let mut nav_base = app.busy_nav.as_ref().unwrap_or(&app.state).clone();
+                    put(&mut nav_base, "busy", Bool(super::boolean(&app.ui, "busy")));
+                    match super::preview_busy_navigation(&nav_base, &app.root, &name, inputs) {
+                        Ok(Some((next_state, mut next_ui))) => {
+                            app.menu = false;
+                            if text(&next_state, "page") == "chat" && get(&next_state, "dialog") == &Null {
+                                app.busy_nav = None;
+                                if let Some(live) = app.busy_live_ui.clone() {
+                                    adopt(app, live, true);
+                                } else {
+                                    adopt(app, next_ui, true);
+                                }
+                            } else {
+                                if let Some(live) = &app.busy_live_ui {
+                                    if text(&next_ui, "visible_status").is_empty() && !text(live, "visible_status").is_empty() {
+                                        put(&mut next_ui, "visible_status", get(live, "visible_status").clone());
+                                    }
+                                }
+                                app.busy_nav = Some(next_state);
+                                adopt(app, next_ui, true);
+                            }
+                            return None;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            toast(app, &error);
+                            place(app);
+                            invalidate(app.frame);
+                            return None;
+                        }
+                    }
+                }
             }
             if action == "close" || action == "back" || action == "menu:close" {
                 app.pending_back = action;
+            } else {
+                toast(app, "Wait for the current operation or cancel it");
+                place(app);
+                invalidate(app.frame);
             }
             return None;
         }
@@ -1580,24 +1632,32 @@ fn launch(action: String) {
     let Some((mut state, vault, root, inputs, name)) = prepared else { return };
     std::thread::spawn(move || {
         let frame = FRAME.load(Ordering::Relaxed);
-        let outcome = advance_shown(&mut state, &root, &name, inputs, &mut |ui| {
-            if let Ok(mut slot) = SHOWN.lock() {
-                *slot = Some(ui.clone());
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let outcome = advance_shown(&mut state, &root, &name, inputs, &mut |ui| {
+                if let Ok(mut slot) = SHOWN.lock() {
+                    *slot = Some(ui.clone());
+                }
+                unsafe { PostMessageW(frame, WM_SHOWN, 0, 0); }
+            });
+            outcome.and_then(|ui| {
+                vault
+                    .save(&state)
+                    .map(|()| {
+                        super::commit_inflight_local_steers();
+                        (state, ui, vault)
+                    })
+                    .map_err(|err| {
+                        super::restore_inflight_local_steers();
+                        err
+                    })
+            })
+        })) {
+            Ok(result) => result,
+            Err(_) => {
+                super::restore_inflight_local_steers();
+                Err("The background operation failed unexpectedly".into())
             }
-            unsafe { PostMessageW(frame, WM_SHOWN, 0, 0); }
-        });
-        let result = outcome.and_then(|ui| {
-            vault
-                .save(&state)
-                .map(|()| {
-                    super::commit_inflight_local_steers();
-                    (state, ui, vault)
-                })
-                .map_err(|err| {
-                    super::restore_inflight_local_steers();
-                    err
-                })
-        });
+        };
         if let Ok(mut slot) = FINISHED.lock() {
             *slot = Some(Finished { result });
         }
@@ -1635,9 +1695,16 @@ fn finish() {
     let pending = with_app(|app| {
         app.busy = false;
         app.tick = 0;
+        app.busy_live_ui = None;
+        let busy_nav = app.busy_nav.take();
         unsafe { KillTimer(app.frame, 1); }
         match finished.result {
-            Ok((state, ui, vault)) => {
+            Ok((mut state, mut ui, vault)) => {
+                if let Some(nav) = busy_nav {
+                    if let Some(merged_ui) = super::merge_busy_navigation(&mut state, &nav) {
+                        ui = merged_ui;
+                    }
+                }
                 let before = text(&app.state, "notice");
                 let said = text(&state, "notice");
                 if let Some(tree) = chosen_work_tree(&state) {
@@ -1766,7 +1833,10 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
                             }
                             put(&mut ui, "messages", super::Arr(messages));
                         }
-                        adopt(app, ui, false);
+                        app.busy_live_ui = Some(ui.clone());
+                        if app.busy_nav.is_none() {
+                            adopt(app, ui, false);
+                        }
                     }
                 });
             }
@@ -2484,6 +2554,8 @@ fn session(frame: isize, state: Json, ui: Json, vault: Vault, root: String) -> A
         note: String::new(),
         menu: false,
         pending_back: String::new(),
+        busy_nav: None,
+        busy_live_ui: None,
         field_sync: BTreeMap::new(),
         synced_draft: String::new(),
         draft_lines: 1,
