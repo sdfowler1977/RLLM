@@ -269,7 +269,7 @@ fn resume_parallel(st:&mut Json)->Result<Json>{
    }
    put(&mut state, "delegation_stack", Arr(frames));
    if let Some(maybe_effect) = super::maybe_continue_prose_reply(&mut state, &reply)? {
-    if get(&state, "task_run") != &Null {
+    if get(&state, "task_run") != &Null && array(&state, "delegation_stack").last().is_some_and(|f| get(f, "parallel_batch") == get(&batch, "id") && number(f, "parallel_lane") == index) {
      let mut current = get(&state, "consult_batch").clone();
      save_lane_state(&mut current, index, &state, "active");
      put(&mut state, "consult_batch", current);

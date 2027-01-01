@@ -4502,6 +4502,7 @@ fn stage_model_proposal(st: &mut Json, mut proposed: Json, raw: &str) -> Result<
     if web_operation::is_web(&proposed) { web_operation::own_model(st, &mut proposed); }
     claim_records::own(st, &mut proposed)?;
     experiment_records::own(st, &mut proposed)?;
+    mark_tool_progress(st);
     put(st, "pending", proposed);
     put(st, "agent_pending", Bool(true));
     put(st, "dialog", s("approval"));
@@ -4555,7 +4556,6 @@ fn map_phone_image_coordinates(st: &Json, proposal: &mut Json) -> Result<()> {
 }
 
 fn model_proposal(st: &mut Json, proposed: Json) -> Result<Json> {
-    mark_tool_progress(st);
     let raw = proposed.string();
     put(st, "busy", Bool(false));
     put(st, "active_tool", Null);
