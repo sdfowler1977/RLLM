@@ -483,7 +483,7 @@ fn upload_dir(device: &str) -> std::path::PathBuf {
 
 fn upload(d: &mut Desktop, req: &Json, peer: &Peer, info: &mut Json) -> Result<()> {
     need(peer, api::Scope::Operate, "Uploading files")?;
-    if !peer.allows_area("workspace") && !peer.allows_area("chats") && !peer.allows_area("media") {
+    if !peer.allows_area("workspace") && !peer.allows_area("chats") && !peer.allows_area("media") && !peer.allows_area("connections") && !peer.allows_area("turns") {
         return Err("Uploading files is outside this device's allowed areas".into());
     }
     let id = text(req, "upload");
@@ -1028,9 +1028,12 @@ fn run_call(
                 put(&mut r, "expires_in_seconds", get(&permit, "expires_in_seconds").clone());
                 put(state, "remote_commit_permit", Null);
             }
-            let staged = text(state, "remote_export_file");
+            let staged = text(state, "remote_export_delivery");
             if !staged.is_empty() {
-                put(&mut r, "remote_export_file", s(&staged));
+                if !boolean(&r, "error") {
+                    put(&mut r, "remote_export_file", s(&staged));
+                }
+                put(state, "remote_export_delivery", Null);
             }
             let delivery = get(state, "remote_pairing_delivery").clone();
             if delivery != Null && (call.id == "devices.show_codes" || call.id == "devices.pair_device") && call.peer.scope == api::Scope::Admin && !boolean(&r, "error") {

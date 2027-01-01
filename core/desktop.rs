@@ -4117,6 +4117,53 @@ fn stop_service(slot:&'static ServiceSlot)->String {
     "Stopped".into()
 }
 
+
+static LOCAL_STEERS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn push_local_steer(chat_id: &str, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut queue) = LOCAL_STEERS.lock() {
+        queue.push((chat_id.to_string(), trimmed.to_string()));
+    }
+}
+
+pub(crate) fn pending_local_steers(chat_id: &str) -> Vec<String> {
+    LOCAL_STEERS
+        .lock()
+        .map(|queue| {
+            queue
+                .iter()
+                .filter(|(id, _)| id.is_empty() || id == chat_id)
+                .map(|(_, msg)| msg.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn take_local_steers(chat_id: &str) -> Vec<String> {
+    let Ok(mut queue) = LOCAL_STEERS.lock() else { return Vec::new() };
+    let mut taken = Vec::new();
+    let mut kept = Vec::new();
+    for (id, msg) in queue.drain(..) {
+        if id.is_empty() || id == chat_id {
+            taken.push(msg);
+        } else {
+            kept.push((id, msg));
+        }
+    }
+    *queue = kept;
+    taken
+}
+
+pub(crate) fn clear_local_steers() {
+    if let Ok(mut queue) = LOCAL_STEERS.lock() {
+        queue.clear();
+    }
+}
+
 /// Drive one user action to rest, executing each effect the core returns.
 fn advance(state: &mut Json, root: &str, action: &str, inputs: Json) -> Result<Json> {
     advance_shown(state, root, action, inputs, &mut |_| {})
@@ -4130,6 +4177,20 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
     }else{
         advance_inner(state,root,action,inputs,shown)
     };
+    while result.is_ok() && !boolean(state, "busy") && get(state, "task_run") == &Null && get(state, "pending") == &Null {
+        let active_id = text(state, "active");
+        for steer in take_local_steers(&active_id) {
+            let _ = application::queue_steer(state, &steer);
+        }
+        let next_msg = application::take_queued_steers_for_followup(state).ok().flatten();
+        let Some(msg) = next_msg else { break; };
+        let saved_draft = text(state, "draft");
+        result = advance_inner(state, root, "send", obj(vec![("draft", s(&msg))]), shown);
+        if !saved_draft.is_empty() {
+            put(state, "draft", s(&saved_draft));
+            if let Ok(ui) = &mut result { put(ui, "draft", s(&saved_draft)); }
+        }
+    }
     if get(state,"task_host")!=&Null{
         while result.is_ok(){
             task_host::session::collect(state);
@@ -4172,6 +4233,14 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
             provider_bytes=None;
             action="cancel".into();
             inputs=obj(vec![]);
+        }
+        if action == "cancel" {
+            clear_local_steers();
+        } else {
+            let active_id = text(state, "active");
+            for steer in take_local_steers(&active_id) {
+                let _ = application::queue_steer(state, &steer);
+            }
         }
         if get(state,"task_host")!=&Null {
             task_host::session::collect(state);
@@ -4530,9 +4599,12 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                     })();
                     match staged {
                         Ok(path) => {
-                            put(state, "remote_export_file", s(&path.to_string_lossy()));
+                            let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                            let canon_str = canon.to_string_lossy().into_owned();
+                            put(state, "remote_export_file", s(&canon_str));
+                            put(state, "remote_export_delivery", s(&canon_str));
                             let owner = text(state, "remote_command_device");
-                            let _ = std::fs::write(format!("{}.owner", path.display()), owner);
+                            let _ = std::fs::write(format!("{canon_str}.owner"), owner);
                             put(state, "notice", s(&format!("Export staged for remote download at {}", path.display())));
                             action = "export_done".into();
                             inputs = obj(vec![("ticket", ticket.clone())]);

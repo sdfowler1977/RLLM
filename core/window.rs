@@ -1524,7 +1524,30 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
 fn launch(action: String) {
     let prepared = with_app(|app| {
         if app.busy {
+            if action == "send" {
+                let msg = window_text(app.draft).trim().to_string();
+                if !msg.is_empty() {
+                    let chat_id = text(&app.state, "active");
+                    super::push_local_steer(&chat_id, &msg);
+                    set_text(app.draft, "");
+                    app.synced_draft.clear();
+                    app.draft_lines = 1;
+                    let mut messages = rows(&app.ui, "messages");
+                    messages.push(obj(vec![
+                        ("role", s("user")),
+                        ("speaker", s("You · Queued steer")),
+                        ("content", s(&msg)),
+                        ("queued_steer", Bool(true)),
+                    ]));
+                    put(&mut app.ui, "messages", super::Arr(messages));
+                    toast(app, "Queued steer for the next turn.");
+                    place(app);
+                    invalidate(app.frame);
+                }
+                return None;
+            }
             if action == "cancel" {
+                super::clear_local_steers();
                 super::set_cancel_flag(true);
                 toast(app, "Cancelling…");
                 place(app);
@@ -1703,6 +1726,20 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             if let Some(ui) = shown {
                 with_app(|app| {
                     if app.busy {
+                        let mut ui = ui;
+                        let pending = super::pending_local_steers(&text(&app.state, "active"));
+                        if !pending.is_empty() {
+                            let mut messages = rows(&ui, "messages");
+                            for msg in pending {
+                                messages.push(obj(vec![
+                                    ("role", s("user")),
+                                    ("speaker", s("You · Queued steer")),
+                                    ("content", s(&msg)),
+                                    ("queued_steer", Bool(true)),
+                                ]));
+                            }
+                            put(&mut ui, "messages", super::Arr(messages));
+                        }
                         adopt(app, ui, false);
                     }
                 });

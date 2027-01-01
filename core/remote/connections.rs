@@ -243,7 +243,7 @@ fn plan_test(st: &Json, params: &Json) -> Result<Vec<Step>> {
     if !raw.is_empty() {
         let index = parse_profile_index(st, params, "index")?;
         steps.extend(select_steps_if_needed(st, index));
-    } else if text(st, "oauth_target") != "storage" && array(st, "profiles").is_empty() {
+    } else if array(st, "profiles").is_empty() {
         return Err("Add a connection first".into());
     }
     steps.push(bare("connection_test"));
@@ -370,7 +370,7 @@ fn plan_oauth_for_profile(st: &Json, params: &Json, action: &str) -> Result<Vec<
     if !raw.is_empty() {
         let index = parse_profile_index(st, params, "index")?;
         steps.extend(select_steps_if_needed(st, index));
-    } else if array(st, "profiles").is_empty() {
+    } else if text(st, "oauth_target") != "storage" && array(st, "profiles").is_empty() {
         return Err("Add a connection first".into());
     }
     if text(st, "oauth_target") == "storage" && raw.is_empty() {
@@ -472,7 +472,7 @@ const CREATE_PARAMS: &[Param] = &[
 ];
 
 const UPDATE_PARAMS: &[Param] = &[
-    Param { key: "index", label: "Connection", kind: Kind::Choice(profile_options), required: false },
+    Param { key: "index", label: "Connection", kind: Kind::Choice(profile_options), required: true },
     Param { key: "protocol", label: "API type", kind: Kind::Choice(protocol_options), required: false },
     Param { key: "name", label: "Connection name", kind: Kind::Text, required: false },
     Param { key: "endpoint", label: "API URL", kind: Kind::Text, required: false },
@@ -525,7 +525,7 @@ const GENERATION_PARAMS: &[Param] = &[
 ];
 
 const OAUTH_SAVE_PARAMS: &[Param] = &[
-    Param { key: "index", label: "Connection", kind: Kind::Choice(profile_options), required: true },
+    Param { key: "index", label: "Connection", kind: Kind::Choice(profile_options), required: false },
     Param { key: "authorization_endpoint", label: "Browser authorization endpoint", kind: Kind::Text, required: false },
     Param { key: "device_endpoint", label: "Device authorization endpoint", kind: Kind::Text, required: false },
     Param { key: "token_endpoint", label: "Token endpoint", kind: Kind::Text, required: true },

@@ -858,6 +858,42 @@ fn plan_storage_oauth(_st: &Json, _p: &Json) -> Result<Vec<Step>> {
     Ok(vec![bare("storage_oauth_settings")])
 }
 
+const STORAGE_OAUTH_SAVE_PARAMS: &[Param] = &[
+    Param { key: "authorization_endpoint", label: "Browser authorization endpoint", kind: Kind::Text, required: false },
+    Param { key: "device_endpoint", label: "Device authorization endpoint", kind: Kind::Text, required: false },
+    Param { key: "token_endpoint", label: "Token endpoint", kind: Kind::Text, required: true },
+    Param { key: "client_id", label: "Public client identifier", kind: Kind::Text, required: true },
+    Param { key: "scope", label: "Requested scopes", kind: Kind::Text, required: false },
+    Param { key: "issuer", label: "Expected authorization issuer", kind: Kind::Text, required: false },
+    Param { key: "plain", label: "Allow HTTP on a trusted private server", kind: Kind::Check, required: false },
+];
+
+fn plan_storage_oauth_save(_st: &Json, params: &Json) -> Result<Vec<Step>> {
+    let mut o = obj(vec![]);
+    for key in ["authorization_endpoint", "device_endpoint", "token_endpoint", "client_id", "scope", "issuer"] {
+        let v = get(params, key);
+        if *v != Null {
+            put(&mut o, key, v.clone());
+        }
+    }
+    if let Bool(b) = get(params, "plain") {
+        put(&mut o, "plain", Bool(*b));
+    }
+    Ok(vec![bare("storage_oauth_settings"), step("oauth_save", o)])
+}
+
+fn plan_storage_oauth_sign_in(_st: &Json, _p: &Json) -> Result<Vec<Step>> {
+    Ok(vec![bare("storage_oauth_settings"), bare("oauth_sign_in")])
+}
+
+fn plan_storage_oauth_device_start(_st: &Json, _p: &Json) -> Result<Vec<Step>> {
+    Ok(vec![bare("storage_oauth_settings"), bare("oauth_device_start")])
+}
+
+fn plan_storage_oauth_refresh(_st: &Json, _p: &Json) -> Result<Vec<Step>> {
+    Ok(vec![bare("storage_oauth_settings"), bare("oauth_refresh")])
+}
+
 fn plan_list_files(_st: &Json, _p: &Json) -> Result<Vec<Step>> {
     Ok(vec![bare("files")])
 }
@@ -1350,6 +1386,38 @@ static COMMANDS: &[Command] = &[
         params: &[],
         plan: plan_storage_oauth,
         covers: &["storage_oauth_settings"],
+    },
+    Command {
+        id: "workspace.storage_oauth_save",
+        title: "Save storage authorization",
+        scope: Scope::Configure,
+        params: STORAGE_OAUTH_SAVE_PARAMS,
+        plan: plan_storage_oauth_save,
+        covers: &["storage_oauth_settings", "oauth_save"],
+    },
+    Command {
+        id: "workspace.storage_oauth_sign_in",
+        title: "Sign in to storage with browser",
+        scope: Scope::Configure,
+        params: &[],
+        plan: plan_storage_oauth_sign_in,
+        covers: &["storage_oauth_settings", "oauth_sign_in"],
+    },
+    Command {
+        id: "workspace.storage_oauth_device_start",
+        title: "Sign in to storage with device code",
+        scope: Scope::Configure,
+        params: &[],
+        plan: plan_storage_oauth_device_start,
+        covers: &["storage_oauth_settings", "oauth_device_start"],
+    },
+    Command {
+        id: "workspace.storage_oauth_refresh",
+        title: "Refresh storage authorization",
+        scope: Scope::Configure,
+        params: &[],
+        plan: plan_storage_oauth_refresh,
+        covers: &["storage_oauth_settings", "oauth_refresh"],
     },
     Command {
         id: "workspace.list_files",
@@ -2698,10 +2766,10 @@ fn screen_setup(sc: &Screen) -> Json {
             "workspace.storage_oauth",
             &[],
         ),
-        form_button("Save storage authorization", "connections.oauth_save", &[]),
-        call("Sign in to storage with browser", "connections.oauth_sign_in", &[]),
-        call("Sign in to storage with device code", "connections.oauth_device_start", &[]),
-        call("Refresh storage authorization", "connections.oauth_refresh", &[]),
+        form_button("Save storage authorization", "workspace.storage_oauth_save", &[]),
+        call("Sign in to storage with browser", "workspace.storage_oauth_sign_in", &[]),
+        call("Sign in to storage with device code", "workspace.storage_oauth_device_start", &[]),
+        call("Refresh storage authorization", "workspace.storage_oauth_refresh", &[]),
     ];
     card("Storage setup", &details, actions)
 }

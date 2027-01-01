@@ -1587,7 +1587,30 @@ fn set_focus(app: &mut App, focus: Focus) {
 
 fn launch(app: &mut App, action: String) {
     if app.busy {
+        if action == "send" {
+            let msg = app.draft.text.trim().to_string();
+            if !msg.is_empty() {
+                let chat_id = text(&app.state, "active");
+                super::push_local_steer(&chat_id, &msg);
+                app.draft = Edit::new("");
+                app.synced_draft.clear();
+                app.draft_lines = 1;
+                let mut messages = rows(&app.ui, "messages");
+                messages.push(obj(vec![
+                    ("role", s("user")),
+                    ("speaker", s("You · Queued steer")),
+                    ("content", s(&msg)),
+                    ("queued_steer", Bool(true)),
+                ]));
+                put(&mut app.ui, "messages", super::Arr(messages));
+                toast(app, "Queued steer for the next turn.");
+                place(app);
+                app.dirty = true;
+            }
+            return;
+        }
         if action == "cancel" {
+            super::clear_local_steers();
             super::set_cancel_flag(true);
             toast(app, "Cancelling…");
             place(app);
@@ -2395,6 +2418,20 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
         if let Ok(mut slot) = SHOWN.lock() {
             if let Some(ui) = slot.take() {
                 if app.busy {
+                    let mut ui = ui;
+                    let pending = super::pending_local_steers(&text(&app.state, "active"));
+                    if !pending.is_empty() {
+                        let mut messages = rows(&ui, "messages");
+                        for msg in pending {
+                            messages.push(obj(vec![
+                                ("role", s("user")),
+                                ("speaker", s("You · Queued steer")),
+                                ("content", s(&msg)),
+                                ("queued_steer", Bool(true)),
+                            ]));
+                        }
+                        put(&mut ui, "messages", super::Arr(messages));
+                    }
                     adopt(&mut app, ui, false);
                 }
             }

@@ -14,6 +14,27 @@ use super::task_link as link;
 /// Chunk size for controller-to-host uploads (fits inside the 192 KiB sealed cap).
 const UPLOAD_CHUNK: usize = 64 * 1024;
 
+fn clear_commit_permit(rc: &mut Json) {
+    put(rc, "commit_permit", Null);
+    put(rc, "commit_permit_at", Null);
+    let note = text(rc, "note");
+    if note.contains("Commit permit:") {
+        let cleaned = note
+            .lines()
+            .filter(|line| !line.starts_with("Commit permit:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        put(rc, "note", s(&cleaned));
+    }
+}
+
+fn expire_commit_permit(rc: &mut Json) {
+    let issued = number(rc, "commit_permit_at");
+    if issued > 0 && now_seconds().saturating_sub(issued as i64) >= 120 {
+        clear_commit_permit(rc);
+    }
+}
+
 fn now_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -766,6 +787,7 @@ pub(crate) fn intercept(st: &mut Json, action: &str, inputs: &Json) -> Option<Re
     }
     if action == "rc_pair_cancel" {
         let mut rc = rc_state(st);
+        clear_commit_permit(&mut rc);
         put(&mut rc, "pending_pair", Null);
         put(&mut rc, "active", Bool(false));
         put(&mut rc, "screen", s("home"));
@@ -795,6 +817,7 @@ fn open_controller(st: &mut Json) -> Result<Json> {
         .iter()
         .position(|h| text(h, "ip") == peer_ip)
         .unwrap_or(0);
+    clear_commit_permit(&mut rc);
     put(&mut rc, "active", Bool(true));
     put(&mut rc, "host_index", Num(idx.to_string()));
     put(&mut rc, "screen", s("chat"));
@@ -858,6 +881,7 @@ fn handle_qr_result(st: &mut Json, inputs: &Json) -> Result<Json> {
     put(st, "linked_hosts", Arr(list));
     put(st, "link_peer", peer);
     let mut rc = rc_state(st);
+    clear_commit_permit(&mut rc);
     put(&mut rc, "active", Bool(true));
     put(&mut rc, "host_index", Num(idx.to_string()));
     put(&mut rc, "screen", s("chat"));
@@ -869,6 +893,7 @@ fn handle_qr_result(st: &mut Json, inputs: &Json) -> Result<Json> {
 
 fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
     let mut rc = rc_state(st);
+    expire_commit_permit(&mut rc);
     if boolean(&rc, "locked") {
         if action == "rc_unlocked" {
             put(&mut rc, "locked", Bool(false));
@@ -882,8 +907,7 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
             return begin_hello(st);
         }
         if matches!(action, "rc_exit" | "link_remote_exit") {
-            put(&mut rc, "commit_permit", Null);
-            put(&mut rc, "commit_permit_at", Null);
+            clear_commit_permit(&mut rc);
             put(&mut rc, "active", Bool(false));
             put(st, "rc", rc);
             return Ok(Null);
@@ -893,8 +917,7 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
 
     match action {
         "rc_exit" | "link_remote_exit" => {
-            put(&mut rc, "commit_permit", Null);
-            put(&mut rc, "commit_permit_at", Null);
+            clear_commit_permit(&mut rc);
             put(&mut rc, "active", Bool(false));
             put(&mut rc, "pending_id", Null);
             put(st, "rc", rc);
@@ -1019,7 +1042,7 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
                     put(&mut rc, "pending_pair", Null);
                     put(&mut rc, "screen", s("home"));
                 }
-                _ => put(&mut rc, "active", Bool(false)),
+                _ => { clear_commit_permit(&mut rc); put(&mut rc, "active", Bool(false)); }
             }
             put(st, "rc", rc);
             Ok(Null)
@@ -1116,8 +1139,7 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
             let hosts = array(st, "linked_hosts");
             let peer = hosts.get(i).cloned().ok_or("Host not found")?;
             put(st, "link_peer", peer);
-            put(&mut rc, "commit_permit", Null);
-            put(&mut rc, "commit_permit_at", Null);
+            clear_commit_permit(&mut rc);
             put(&mut rc, "host_index", Num(i.to_string()));
             put(&mut rc, "screen", s("chat"));
             put(&mut rc, "snapshot", obj(vec![]));

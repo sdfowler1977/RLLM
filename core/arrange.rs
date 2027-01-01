@@ -754,14 +754,27 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
     pen.edge(composer, 14, pal.border);
     let side = pen.d(44);
     pen.glyph_button(cx + pen.d(6), composer[1] + tall - side - pen.d(6), side, "addition", "menu:open", pal.accent);
-    let send = [cx + cw - side - pen.d(6), composer[1] + tall - side - pen.d(6), side, side];
-    pen.fill(send, 12, pal.accent);
-    if !boolean(ui, "capture_active") {
-        pen.hit(send, if busy { "cancel" } else { "send" }, 12, true);
-    }
     let mark = pen.d(22);
-    pen.icon(send[0] + (side - mark) / 2, send[1] + (side - mark) / 2, mark, if busy { "cancellation" } else { "arrow_up" }, pal.surface);
-    scene.draft = Some([cx + side + pen.d(14), composer[1] + (tall - lines * line) / 2, cw - side * 2 - pen.d(30), lines * line]);
+    let right_btn = [cx + cw - side - pen.d(6), composer[1] + tall - side - pen.d(6), side, side];
+    if busy {
+        let steer = [right_btn[0] - side - pen.d(6), right_btn[1], side, side];
+        pen.fill(steer, 12, pal.accent);
+        pen.fill(right_btn, 12, pal.raised);
+        if !boolean(ui, "capture_active") {
+            pen.hit(steer, "send", 12, true);
+            pen.hit(right_btn, "cancel", 12, true);
+        }
+        pen.icon(steer[0] + (side - mark) / 2, steer[1] + (side - mark) / 2, mark, "arrow_up", pal.surface);
+        pen.icon(right_btn[0] + (side - mark) / 2, right_btn[1] + (side - mark) / 2, mark, "cancellation", pal.ink);
+        scene.draft = Some([cx + side + pen.d(14), composer[1] + (tall - lines * line) / 2, (cw - side * 3 - pen.d(36)).max(pen.d(80)), lines * line]);
+    } else {
+        pen.fill(right_btn, 12, pal.accent);
+        if !boolean(ui, "capture_active") {
+            pen.hit(right_btn, "send", 12, true);
+        }
+        pen.icon(right_btn[0] + (side - mark) / 2, right_btn[1] + (side - mark) / 2, mark, "arrow_up", pal.surface);
+        scene.draft = Some([cx + side + pen.d(14), composer[1] + (tall - lines * line) / 2, cw - side * 2 - pen.d(30), lines * line]);
+    }
     let mut floor = composer[1] - pen.d(4);
 
     for (index, item) in rows(ui, "draft_attachments").iter().enumerate().rev() {
@@ -886,7 +899,7 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
             if user {
                 pen.panel(area, 12, pal.card);
             }
-            if !boolean(message, "streaming") {
+            if !boolean(message, "streaming") && !boolean(message, "queued_steer") {
                 pen.hit(area, &format!("branch:{index}"), 12, true);
             }
             let speaker = caption(&text(message, "speaker"), if user { "You" } else { "Assistant" });

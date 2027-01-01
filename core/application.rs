@@ -840,7 +840,7 @@ fn ui(st: &Json) -> Json {
                 number(get(st, "policy"), "workers")
             )),
         ),
-        ("messages", {let mut messages=array(&current,"messages");let partial=text(st,"stream_text");if !partial.is_empty(){messages.push(obj(vec![("role",s("assistant")),("content",s(&partial)),("model",s(&text(st,"request_model"))),("streaming",Bool(true))]));}for message in &mut messages {if get(message,"attachments")!=&Null{let metadata=array(message,"attachments").iter().filter_map(|value|crate::attachments::metadata(value).ok()).collect();put(message,"attachments",Arr(metadata));}let model=text(message,"model");let source=text(message,"web_result_label");let search_status=web_operation::search_status_message(message);let page_status=web_operation::page_status_message(message);let operation_result=operation_result_message(message);let speaker=if !source.is_empty(){"RLLM · Web".to_string()}else if operation_result{"RLLM · Tool status".to_string()}else if text(message,"role")=="user" {"You".to_string()}else{format!("{}{}",if model.is_empty(){"Assistant"}else{&model},if boolean(message,"interrupted"){" · Interrupted"}else if boolean(message,"streaming"){" · Responding"}else{""})};put(message,"speaker",s(&speaker));if search_status{put(message,"content",s("A search source could not return results. Tap for details."));}else if page_status{put(message,"content",s("A page could not be opened. Tap for details."));}else if !source.is_empty(){put(message,"content",s(&format!("{source} received. Tap to view details.")));}else if operation_result{if text(message,"content").trim().is_empty(){put(message,"content",s("Tool result · Details"));}}else if let Some(tool)=operation_request_name(message){if text(message,"content").trim().is_empty(){put(message,"content",s(&format!("{} · Details",tool.replace('_'," "))));}}else if text(message,"role")=="assistant" {if boolean(message,"tool_format_error")||unsupported_tool_markup(&text(message,"content")){put(message,"content",s(&tool_format::display(message)));}else{let content=tool_format::preview(message);put(message,"content",s(&content));}}}Arr(messages)}),
+        ("messages", {let mut messages=array(&current,"messages");let partial=text(st,"stream_text");if !partial.is_empty(){messages.push(obj(vec![("role",s("assistant")),("content",s(&partial)),("model",s(&text(st,"request_model"))),("streaming",Bool(true))]));}for message in &mut messages {if get(message,"attachments")!=&Null{let metadata=array(message,"attachments").iter().filter_map(|value|crate::attachments::metadata(value).ok()).collect();put(message,"attachments",Arr(metadata));}let model=text(message,"model");let source=text(message,"web_result_label");let search_status=web_operation::search_status_message(message);let page_status=web_operation::page_status_message(message);let operation_result=operation_result_message(message);let speaker=if !source.is_empty(){"RLLM · Web".to_string()}else if operation_result{"RLLM · Tool status".to_string()}else if text(message,"role")=="user" {"You".to_string()}else{format!("{}{}",if model.is_empty(){"Assistant"}else{&model},if boolean(message,"interrupted"){" · Interrupted"}else if boolean(message,"streaming"){" · Responding"}else{""})};put(message,"speaker",s(&speaker));if search_status{put(message,"content",s("A search source could not return results. Tap for details."));}else if page_status{put(message,"content",s("A page could not be opened. Tap for details."));}else if !source.is_empty(){put(message,"content",s(&format!("{source} received. Tap to view details.")));}else if operation_result{if text(message,"content").trim().is_empty(){put(message,"content",s("Tool result · Details"));}}else if let Some(tool)=operation_request_name(message){if text(message,"content").trim().is_empty(){put(message,"content",s(&format!("{} · Details",tool.replace('_'," "))));}}else if text(message,"role")=="assistant" {if boolean(message,"tool_format_error")||unsupported_tool_markup(&text(message,"content")){put(message,"content",s(&tool_format::display(message)));}else{let content=tool_format::preview(message);put(message,"content",s(&content));}}}for q in array(&current,"queued_steers"){let qt=q.text().unwrap_or("");if !qt.is_empty(){messages.push(obj(vec![("role",s("user")),("speaker",s("You · Queued steer")),("content",s(qt)),("queued_steer",Bool(true))]));}}Arr(messages)}),
         ("telemetry", get(st, "telemetry").clone()),
         ("local_rate",throughput::ui(st)),
         ("palette", interaction::palette(st)),
@@ -1443,8 +1443,93 @@ fn adopt_loaded_model(st: &mut Json, error: &str) -> Result<Option<Json>> {
     put(st, "hosted_request", Null);
     Ok(Some(model_request_at(st, index, true)?))
 }
+
+pub(crate) fn queue_steer(st: &mut Json, message: &str) -> Result<()> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a message to queue as a steer".into());
+    }
+    let mut current = chat(st);
+    let mut queued = array(&current, "queued_steers");
+    queued.push(s(trimmed));
+    put(&mut current, "queued_steers", Arr(queued));
+    replace_chat(st, current);
+    put(st, "draft", s(""));
+    put(st, "notice", s("Queued steer for the next turn."));
+    Ok(())
+}
+
+fn clear_queued_steers(st: &mut Json) {
+    let mut current = chat(st);
+    if !array(&current, "queued_steers").is_empty() {
+        put(&mut current, "queued_steers", Arr(vec![]));
+        replace_chat(st, current);
+    }
+}
+
+fn drain_queued_steers(st: &mut Json) -> Result<bool> {
+    if !array(st, "delegation_stack").is_empty() || get(st, "pending") != &Null {
+        return Ok(false);
+    }
+    let mut current = chat(st);
+    let queued = array(&current, "queued_steers");
+    if queued.is_empty() {
+        return Ok(false);
+    }
+    put(&mut current, "queued_steers", Arr(vec![]));
+    replace_chat(st, current);
+    let mut combined = Vec::new();
+    for item in queued {
+        let msg = item.text().unwrap_or("").trim().to_string();
+        if msg.is_empty() {
+            continue;
+        }
+        append(st, "user", &msg)?;
+        combined.push(msg);
+    }
+    if combined.is_empty() {
+        return Ok(false);
+    }
+    let joined = combined.join("
+");
+    if get(st, "task_run") != &Null {
+        let mut run = get(st, "task_run").clone();
+        let task = format!("{}
+Additional user instructions:
+{joined}", text(&run, "task"));
+        put(&mut run, "task", s(&task));
+        put(st, "task_run", run);
+    }
+    if get(st, "run_steer") != &Null {
+        let _ = interrupt_steer::execute(st, &obj(vec![("action", s("steer")), ("text", s(&joined))]), false);
+    }
+    Ok(true)
+}
+
+pub(crate) fn take_queued_steers_for_followup(st: &mut Json) -> Result<Option<String>> {
+    let mut current = chat(st);
+    let queued = array(&current, "queued_steers");
+    if queued.is_empty() {
+        return Ok(None);
+    }
+    put(&mut current, "queued_steers", Arr(vec![]));
+    replace_chat(st, current);
+    let lines: Vec<String> = queued
+        .into_iter()
+        .filter_map(|v| v.text().ok().map(|x| x.trim().to_string()))
+        .filter(|x| !x.is_empty())
+        .collect();
+    if lines.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(lines.join("
+")))
+    }
+}
+
 fn model_effect_at(st: &mut Json, index: usize) -> Result<Json> {
     task_link::steer(st)?;
+    drain_queued_steers(st)?;
     if interrupt_steer::paused(st) {
         return interrupt_steer::hold(st);
     }
@@ -3687,7 +3772,18 @@ fn task_json_call(value: &Json) -> Json {
 fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
     let body = reply.trim().strip_prefix("<tool_call>")?.strip_suffix("</tool_call>")?.trim();
     let (name, parameters) = body.strip_prefix("<function=")?.split_once('>')?;
-    let mut rest = parameters.strip_suffix("</function>")?.trim();
+    let mut rest = if let Some(stripped) = parameters.strip_suffix("</function>") {
+        stripped.trim()
+    } else if let Some(end) = markup_outside_json(parameters, "</function>") {
+        let after = parameters[end + "</function>".len()..].trim();
+        if after.is_empty() || !after.contains('<') {
+            parameters[..end].trim()
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
     let mut fields = JsonObject::new();
     while !rest.is_empty() {
         let (key, after) = rest.strip_prefix("<parameter=")?.split_once('>')?;
@@ -4175,8 +4271,9 @@ fn markup_outside_json(text: &str, needle: &str) -> Option<usize> {
     let mut depth = 0i32;
     let mut in_string = false;
     let mut escape = false;
+    let mut in_param = false;
     while i < bytes.len() {
-        if depth == 0 && !in_string && text[i..].starts_with(needle) {
+        if !in_param && depth == 0 && !in_string && text.is_char_boundary(i) && text[i..].starts_with(needle) {
             return Some(i);
         }
         let c = bytes[i];
@@ -4194,6 +4291,13 @@ fn markup_outside_json(text: &str, needle: &str) -> Option<usize> {
             depth += 1;
         } else if c == b'}' && depth > 0 {
             depth -= 1;
+        }
+        if text.is_char_boundary(i) {
+            if text[i..].starts_with("<parameter") {
+                in_param = true;
+            } else if text[i..].starts_with("</parameter>") {
+                in_param = false;
+            }
         }
         i += 1;
     }
@@ -4267,7 +4371,11 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
                 let trimmed_block = if let Some(end) = markup_outside_json(block, "</function>") {
                     let after = block[end + "</function>".len()..].trim().trim_end_matches("</tool_call>").trim();
                     if after.is_empty() || !after.contains('<') {
-                        &block[..end + "</function>".len()]
+                        if block.trim_start().starts_with("<tool_call>") {
+                  block
+              } else {
+                  &block[..end + "</function>".len()]
+              }
                     } else {
                         block
                     }
@@ -4342,7 +4450,12 @@ fn parse_computer_tool_calls(after: &str) -> Result<Vec<Json>> {
         return Err("Wrapped tool_calls parameter is missing".into());
     };
     let payload = &tail[start + "<parameter=tool_calls>".len()..];
-    let payload = payload.split("</parameter>").next().unwrap_or(payload).trim();
+    let payload = payload.trim();
+    let payload = if payload.starts_with('[') {
+        extract_json_array(payload).unwrap_or(payload)
+    } else {
+        payload.split("</parameter>").next().unwrap_or(payload).trim()
+    };
     let Ok(Arr(items)) = parse(payload) else {
         return Err("Wrapped tool_calls parameter is not a JSON array".into());
     };
@@ -4369,8 +4482,11 @@ fn parse_computer_tool_calls(after: &str) -> Result<Vec<Json>> {
 
 fn parse_function_json_payload(raw: &str) -> Result<Vec<Json>> {
     let json = raw.trim();
-    let json = json.split("</parameter>").next().unwrap_or(json);
-    let json = json.split("</function>").next().unwrap_or(json).trim();
+    let json = if json.starts_with('{') {
+        extract_json_object(json).unwrap_or(json)
+    } else {
+        json.split("</parameter>").next().unwrap_or(json).split("</function>").next().unwrap_or(json).trim()
+    };
     let Ok(value) = parse(json) else {
         return Err("Tool-call JSON inside function markup could not be parsed".into());
     };
@@ -4419,6 +4535,33 @@ fn parameter_text(body: &str, key: &str) -> Option<String> {
     let rest = &body[start..];
     let end = rest.find("</parameter>")?;
     Some(rest[..end].trim().to_string())
+}
+
+
+fn extract_json_array(slice: &str) -> Option<&str> {
+    let bytes = slice.as_bytes();
+    if bytes.first() != Some(&b'[') { return None; }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc { esc = false; }
+            else if *b == b'\\' { esc = true; }
+            else if *b == b'"' { in_str = false; }
+            continue;
+        }
+        match *b {
+            b'"' => in_str = true,
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 { return Some(&slice[..=i]); }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn extract_json_object(slice: &str) -> Option<&str> {
@@ -5984,7 +6127,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     | "cloud_result" | "cloud_text_result" | "cloud_release_result" | "cloud_disconnect" | "cloud_failure" | "cloud_cancel" | "workspace_access_save" | "workspace_projects" | "workspace_storage" | "workspace_setup" | "workspace_permissions" | "workspace_locations" | "phone_locations" | "network_locations"                     | "document_providers" | "workspace_programs" | "workspace_research" | "workspace_snapshots" | "workspace_files" | "cloud_setup"
                     | "phone_access" | "phone_access_status" | "apps_view" | "apps_result" | "apps_disable"
                     | "server_monitor" | "chat_models" | "agent_settings" | "storage_settings" | "instruction_settings" | "connections" | "services" | "observability"
-                    | "parallel_result"
+                    | "parallel_result" | "send"
                 ) && !workspace::retired_provider_route(action)
             ) && !(app_observation::controls(action) && get(&st,"apps_expected")!=&Null)
             && !action.starts_with("workspace_source_access:")
@@ -6286,6 +6429,13 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 if draft.trim().is_empty() && array(&chat(&st),"draft_attachments").is_empty() {
                     return Err("Enter a message or attach an image".into());
                 }
+                if action == "send" && (get(&st,"task_run")!=&Null || boolean(&st,"busy")) {
+                    if !array(&chat(&st),"draft_attachments").is_empty() {
+                        return Err("Wait for the current operation or cancel it before sending attachments".into());
+                    }
+                    queue_steer(&mut st, &draft)?;
+                    return Ok(());
+                }
                 if get(&st,"task_run")!=&Null{
                     let waiting=if get(&st,"pending")==&Null{"Current task is active.".into()}else{format!("Current task is waiting for {} review.",text(get(&st,"pending"),"tool"))};
                     let notice=format!("{waiting} Your message stays in the composer. {}",delegation::status(&st));put(&mut st,"notice",s(&notice));return Ok(());
@@ -6423,6 +6573,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             "hosted_details" => {put(&mut st,"dialog",s("hosted_details"));},
             "hosted_continue" => {effect=hosted_continue(&mut st)?;},
             "cancel" => {
+                clear_queued_steers(&mut st);
                 clear_continuation_guard(&mut st);
                 clear_pending_question(&mut st);
                 release_model_route_seat(&mut st);
@@ -13101,6 +13252,77 @@ mod harness_fixes_tests {
         assert_eq!(text(get(&parsed_live[0], "args"), "command"), "echo LIVE_OK");
         assert!(unsupported_tool_markup("<function=run_shell_command><parameter=command>echo x"));
         assert!(!unsupported_tool_markup("Done. Mentioned `<function=foo>` in prose. TASK_COMPLETE"));
+    }
+
+
+    #[test]
+    fn queued_steer_during_active_task_injects_at_next_turn_without_cancelling() {
+        let dir_path = std::env::temp_dir().join(format!("rllm-queued-steer-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir_path);
+        let dir = dir_path.to_string_lossy().into_owned();
+        let profile = obj(vec![
+            ("name", s("Strata")),
+            ("protocol", s("chat")),
+            ("endpoint", s("http://127.0.0.1:8080/v1/chat/completions")),
+            ("model", s("qwen3-coder")),
+            ("key", s("")),
+        ]);
+        let agent = obj(vec![
+            ("name", s("Default")),
+            ("role", s("primary")),
+            ("instructions", s("")),
+            ("tools", Arr(vec![])),
+        ]);
+        let chat_obj = obj(vec![
+            ("id", s("c-steer")),
+            ("title", s("Steer test")),
+            ("messages", Arr(vec![obj(vec![("role", s("user")), ("content", s("Build the mod"))])])),
+        ]);
+        let mut st = obj(vec![
+            ("selected", Num("0".into())),
+            ("agent_selected", Num("0".into())),
+            ("active", s("c-steer")),
+            ("approval_root", s(&dir)),
+            ("profiles", Arr(vec![profile])),
+            ("agents", Arr(vec![agent])),
+            ("chats", Arr(vec![chat_obj])),
+            ("instructions", s("")),
+        ]);
+        put(&mut st, "busy", Bool(true));
+        put(&mut st, "agent_running", Bool(true));
+        put(&mut st, "task_run", obj(vec![("task", s("Build the mod")), ("step", Num("1".into()))]));
+
+        // Sending a new user message while the task runs must queue it without cancelling or leaving it in the composer.
+        let reply = dispatch(st, &dir_path, "send", obj(vec![("draft", s("Use 3.5 meter reach instead"))]));
+        let st = reply.get("state").expect("state").clone();
+        let ui_now = reply.get("ui").expect("ui").clone();
+        assert_eq!(text(&st, "draft"), "");
+        assert!(boolean(&st, "busy"), "running lane must not be stopped");
+        assert!(boolean(&st, "agent_running"), "agent_running must stay true");
+        assert!(get(&st, "task_run") != &Null, "task_run must stay active");
+        let msgs = array(&ui_now, "messages");
+        assert!(
+            msgs.iter().any(|m| boolean(m, "queued_steer")
+                && text(m, "speaker") == "You · Queued steer"
+                && text(m, "content") == "Use 3.5 meter reach instead"),
+            "chat UI must display the queued steer message: {msgs:?}"
+        );
+
+        // At the next turn boundary (model_effect_at), the queued steer is injected into the conversation and task_run.
+        let mut next_st = st.clone();
+        let effect = model_effect_at(&mut next_st, 0).expect("next turn model effect");
+        assert_eq!(text(&effect, "kind"), "network");
+        assert!(array(&chat(&next_st), "queued_steers").is_empty(), "queued steers must be drained");
+        assert!(
+            text(get(&next_st, "task_run"), "task").contains("Use 3.5 meter reach instead"),
+            "task_run must receive the steered instruction"
+        );
+        let conv_msgs = array(&chat(&next_st), "messages");
+        assert!(
+            conv_msgs.iter().any(|m| text(m, "role") == "user" && text(m, "content") == "Use 3.5 meter reach instead"),
+            "conversation messages must include the injected user steer"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
