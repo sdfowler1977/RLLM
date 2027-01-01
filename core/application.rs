@@ -3659,7 +3659,11 @@ fn markup_parameter_body<'a>(tool: &str, key: &str, raw: &'a str) -> &'a str {
     // A closing tag on its own line cannot be told apart from a final newline
     // in the content, so only the layout newline after the opening tag is removed.
     let body = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n')).unwrap_or(raw);
-    if key == "command" || (key == "content" && tool != "write") {
+    let file_content = matches!(tool, "write" | "self_build" | "drive_create" | "drive_update" | "phone_create" | "phone_create_file" | "phone_write" | "phone_update");
+    if key == "content" && matches!(tool, "inspect" | "compare") {
+        return body.trim();
+    }
+    if key == "command" || (key == "content" && !file_content) {
         // A command is one shell line or block, and content on tools other than
         // write is a mode word such as complete_digest. The layout newline before
         // the closing tag is not part of either. Interior newlines stay.
@@ -4089,20 +4093,38 @@ fn fenced_tool_calls(reply: &str) -> Option<Vec<Json>> {
     if calls.is_empty() { None } else { Some(calls) }
 }
 
-fn fence_line_between(text: &str, from: usize, to: usize) -> bool {
-    let slice = &text[from..to];
-    let mut offset = 0usize;
-    for line in slice.split_inclusive('\n') {
-        let line_start = from + offset;
-        offset += line.len();
-        if line_start == from || text.as_bytes().get(line_start - 1) == Some(&b'\n') {
-            let trimmed = line.trim();
+/// True when `close_at` sits inside a fenced block that opened after `from`.
+/// A fence that opens and closes again before the closing tag is file content
+/// inside a real tool call, and does not make the closing tag an example.
+fn close_inside_fence(text: &str, from: usize, close_at: usize) -> bool {
+    let mut in_fence = false;
+    let mut line_start = from;
+    while line_start < close_at {
+        let line_end = text[line_start..].find('\n').map(|n| line_start + n).unwrap_or(text.len());
+        let at_line_start = line_start == 0 || text.as_bytes()[line_start - 1] == b'\n';
+        if at_line_start {
+            let trimmed = text[line_start..line_end].trim();
             if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                return true;
+                in_fence = !in_fence;
             }
         }
+        if line_end >= close_at {
+            break;
+        }
+        line_start = line_end + 1;
     }
-    false
+    in_fence
+}
+
+/// True when the closing tag at `close_at` is inside a Markdown inline-code span.
+fn close_inside_inline_code(text: &str, close_at: usize) -> bool {
+    let line_start = text[..close_at].rfind('\n').map(|n| n + 1).unwrap_or(0);
+    let before = text[line_start..close_at].bytes().filter(|b| *b == b'`').count();
+    if before % 2 == 0 {
+        return false;
+    }
+    let line_end = text[close_at..].find('\n').map(|n| close_at + n).unwrap_or(text.len());
+    text[close_at..line_end].contains('`')
 }
 
 /// Length of the tool-call markup region starting at `at`, if a tool-call tag
@@ -4127,7 +4149,14 @@ fn tool_markup_region(reply: &str, at: usize) -> Option<usize> {
             let region_end = open.len() + end + close.len();
             // A closing tag that only appears after a fence line belongs to a
             // quoted example, not to this opener.
-            if fence_line_between(rest, open.len(), open.len() + end) {
+            let close_at = open.len() + end;
+            if close_inside_fence(rest, open.len(), close_at) || close_inside_inline_code(rest, close_at) {
+                return None;
+            }
+            // A prose mention such as <function=foo> is not a call unless the
+            // span holds argument markup or a JSON body.
+            let inner = &rest[open.len()..close_at];
+            if !inner.contains("<parameter") && !inner.contains('{') && !inner.contains("<invoke") {
                 return None;
             }
             return Some(region_end);
@@ -10870,7 +10899,12 @@ fn orphan_tool_markup_fragment(trimmed: &str) -> bool {
     }
     let mut saw = false;
     while !rest.is_empty() {
-        let Some(after) = rest.strip_prefix("</parameter>").or_else(|| rest.strip_prefix("</invoke>")).or_else(|| rest.strip_prefix("</function>")) else {
+        let Some(after) = rest.strip_prefix("</parameter>")
+            .or_else(|| rest.strip_prefix("</invoke>"))
+            .or_else(|| rest.strip_prefix("</function>"))
+            .or_else(|| rest.strip_prefix("</tool_call>"))
+            .or_else(|| rest.strip_prefix("</tool_calls>"))
+            .or_else(|| rest.strip_prefix("</minimax:tool_call>")) else {
             return false;
         };
         saw = true;
@@ -13043,6 +13077,19 @@ mod harness_fixes_tests {
     fn lol190_orphan_closing_tags_are_markup_but_xml_prose_is_not() {
         assert!(unsupported_tool_markup("</parameter>\n</invoke>"));
         assert!(!unsupported_tool_markup("The XML element </parameter> closes a parameter in that schema."));
+    }
+
+    #[test]
+    fn lol190_fenced_code_inside_write_content_stays_byte_exact() {
+        let content = "Use \"`n\" in PowerShell:\n```powershell\n$joined = $lines -join \"`n\"\n```\n";
+        let reply = format!("<tool_call>\n<function=write>\n<parameter=path>README.md</parameter>\n<parameter=content>\n{content}</parameter>\n</function>\n</tool_call>");
+        let calls = task_text_calls(&reply).expect("write with fenced content parses");
+        assert_eq!(text(get(&calls[0], "args"), "content"), content);
+    }
+
+    #[test]
+    fn lol190_tool_call_closing_tail_is_unsupported_markup() {
+        assert!(unsupported_tool_markup("</parameter>\n</function>\n</tool_call>"));
     }
 
     #[test]
