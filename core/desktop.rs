@@ -4201,6 +4201,45 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                 action="link_applied".into();
                 inputs=obj(vec![]);
             }
+            "rc_file_pick" if picker() => match choose_file("Choose file to upload to host", Files::Attachment) {
+                Ok(Some(path)) => match read_limited(&path, 20 * 1024 * 1024) {
+                    Ok(bytes) => {
+                        let name = Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "upload.bin".into());
+                        action = "rc_pick_result".into();
+                        inputs = obj(vec![
+                            ("cmd", get(&effect, "cmd").clone()),
+                            ("key", get(&effect, "key").clone()),
+                            ("name", s(&name)),
+                            ("data_base64", s(&network::b64(&bytes))),
+                        ]);
+                    }
+                    Err(error) => {
+                        action = "failure".into();
+                        inputs = obj(vec![("error", s(&error))]);
+                    }
+                },
+                Ok(None) => return Ok(reply.get("ui")?.clone()),
+                Err(error) => {
+                    action = "failure".into();
+                    inputs = obj(vec![("error", s(&error))]);
+                }
+            },
+            "remote_download_ready" => {
+                let name = text(&effect, "name");
+                let bytes = network::unbase64(&text(&effect, "data_base64")).unwrap_or_default();
+                if picker() {
+                    if let Ok(Some(dest)) = save_file("Save file from remote host", &name) {
+                        let _ = std::fs::write(&dest, &bytes);
+                    }
+                }
+                return Ok(reply.get("ui")?.clone());
+            }
+            "remote_notify" => {
+                return Ok(reply.get("ui")?.clone());
+            }
             "network" => {
                 let ticket = text(&effect, "model_ticket");
                 let started = std::time::Instant::now();
@@ -4235,6 +4274,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                     if let Ok(reply) = core_event(state, root, "model_progress", &progress) {
                         if let (Ok(next), Ok(ui)) = (reply.get("state"), reply.get("ui")) {
                             *state = next.clone();
+                            task_host::session::publish_progress(state, ui);
                             if let Ok(retry) = progress.get("retrying") {
                                 let mut display = ui.clone();
                                 put(&mut display, "provider_retry", retry.clone());
@@ -4382,13 +4422,13 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                 let _ = core_call(obj(vec![("op", s("cancel_tool"))]));
                 return Ok(reply.get("ui")?.clone());
             }
-            "document" if picker() => {
-                let (next, callback) = attachment(root, get(&effect, "document_ticket"));
+            "document" if !attach_path.is_empty() => {
+                let (next, callback) = attachment_from_path(root, get(&effect, "document_ticket"), &attach_path);
                 action = next.into();
                 inputs = callback;
             }
-            "document" if !attach_path.is_empty() => {
-                let (next, callback) = attachment_from_path(root, get(&effect, "document_ticket"), &attach_path);
+            "document" if picker() => {
+                let (next, callback) = attachment(root, get(&effect, "document_ticket"));
                 action = next.into();
                 inputs = callback;
             }

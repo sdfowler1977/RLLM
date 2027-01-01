@@ -124,6 +124,8 @@ pub(crate) use permissions::stands_down;
 #[path="request_metrics.rs"] mod request_metrics;
 #[path="remote_monitor.rs"] mod remote_monitor;
 #[path="task_link.rs"] pub(crate) mod task_link;
+#[path="remote_api.rs"] pub(crate) mod remote_api;
+#[path="remote_controller.rs"] pub(crate) mod remote_controller;
 #[path="project_store.rs"] pub(crate) mod project_store;
 #[path="model_metadata.rs"] mod model_metadata;
 #[path="workspace.rs"] mod workspace;
@@ -923,7 +925,7 @@ fn ui(st: &Json) -> Json {
  "drive"=>{let d=get(st,"drive");let header=text(d,"auth_header");let prefix=if get(d,"auth_prefix")==&Null{"Bearer".to_string()}else{text(d,"auth_prefix")};modal("Network drive connection",vec![field_ui("url","WebDAV folder URL, port and share path",&text(d,"url"),"uri"),field_ui("tls_name","Certificate DNS hostname",&text(d,"tls_name"),"text"),field_ui("user","Username",&text(d,"user"),"text"),field_ui("password","Password",&text(d,"password"),"secret"),field_ui("key","Access key/token (optional; overrides username/password)",&text(d,"key"),"secret"),field_ui("auth_header","Key/token header name",if header.is_empty(){"Authorization"}else{&header},"text"),field_ui("auth_prefix","Header value prefix (empty sends the raw key)",&prefix,"text"),field_ui("auth_status","Current saved method",&if boolean(d,"oauth_enabled"){network::storage_authorization(d).map(|_|"Storage authorization active; manual credentials retained".to_string()).unwrap_or_else(|e|e)}else if !text(d,"key").is_empty(){"Key/token header active; username/password retained".into()}else if !text(d,"user").is_empty(){"Username/password credentials active".into()}else{"No network credentials configured".into()},"readonly"),field_ui("plain","Allow HTTP on this LAN or VPN",if boolean(d,"plain"){"true"}else{"false"},"check"),field_ui("access","Allow network storage access",if workspace::allowed(st,"network"){"true"}else{"false"},"check")],vec![button("Save network connection","drive_save"),button("Connection authorization","storage_oauth_settings")])},
  "remote_save_review"=>{let r=get(st,"remote_save");modal("Pending remote save",vec![field_ui("target","Destination",&endpoint_summary(&text(r,"target")),"readonly"),field_ui("phase","Verification state",&text(r,"phase"),"readonly"),field_ui("warning","Status","Not reported as saved until an exact GET readback matches the encrypted pending snapshot.","readonly")],vec![button("Verify existing destination","remote_save_verify"),button("Retry save (verify before creating)","remote_save_retry"),button("Discard pending snapshot","remote_save_discard")])},
  "resources"=>{let r=get(st,"resources");let percent=text(r,"percent");modal("Resources and mode",vec![field_ui("performance","Performance mode",if boolean(r,"performance"){"true"}else{"false"},"check"),field_ui("percent","Performance memory limit: 50–95% of measured heap",if percent.is_empty(){"75"}else{&percent},"text"),field_ui("local","Pause remote model requests (keep file tools available)",if text(st,"capability_mode")=="local"{"true"}else{"false"},"check"),field_ui("fallback","Use next compatible profile if connection fails before sending",if boolean(r,"fallback"){"true"}else{"false"},"check"),field_ui("measurement","Current policy",&get(st,"policy").string(),"readonly")],vec![button("Apply and stop gateway","resources_save")])},
- "link_home"|"link_share"|"link_codes"|"link_add"|"link_view"|"link_settings"=>task_link::dialog(st),
+ "link_home"|"link_share"|"link_codes"|"link_add"|"link_view"|"link_settings"|"link_devices"|"link_device_code"|"link_device_edit"=>task_link::dialog(st),
  "gateway"=>{let g=get(st,"gateway");modal("Device API gateway",vec![field_ui("listen","Listen address: 127.0.0.1 or 0.0.0.0",&text(g,"listen"),"text"),field_ui("port","TCP port",&text(g,"port"),"text"),field_ui("token","Client bearer token",&text(g,"token"),"secret"),field_ui("lan","Allow unencrypted traffic from LAN clients",if boolean(g,"lan"){"true"}else{"false"},"check"),field_ui("a2a","Enable read-only A2A for this workspace (127.0.0.1 only)",if boolean(g,"a2a"){"true"}else{"false"},"check"),field_ui("workspace","A2A scope: the currently selected workspace; inspect and compare only",&text(st,"approval_root"),"readonly"),field_ui("status","Current service status",&text(st,"gateway_status"),"readonly")],vec![button("Start gateway","gateway_start"),button("Stop gateway","gateway_stop")])},
  "instructions"=>modal("Agent instructions",vec![field_ui("instructions","Instructions included with each request",&text(st,"instructions"),"multiline")],vec![button("Save instructions","instructions_save")]),
  "phone_update_editor"=>modal("Device text update",vec![field_ui("path","Existing path relative to selected device folder",&text(edit,"path"),"text"),field_ui("content","Replacement UTF-8 text",&text(edit,"content"),"multiline")],vec![button("Load existing device text","phone_update_load"),button("Review device revision and update","phone_update_review")]),
@@ -1082,7 +1084,7 @@ fn capture(st: &mut Json, inputs: &Json) {
                 if dialog=="investigation_records" && k!="query" {continue;}
                 if dialog=="traffic_map" && !["host","path","waf_vendor"].contains(&k.as_str()) {continue;}
                 if dialog=="reconstruction_editor" && !["record","snapshot","node","mode","output"].contains(&k.as_str()){continue;}
-                if dialog=="experiment_editor" && !["experiment_claim","experiment_tool","experiment_content","path","other","source_snapshot","source_path_hex","left_snapshot","left_path_hex","right_snapshot","right_path_hex"].contains(&k.as_str()){continue;}
+                if dialog=="experiment_editor" && !["experiment_claim","experiment_tool","experiment_content","path","other","source_snapshot","source_path_hex","left_snapshot","left_path_hex","right_snapshot","right_path_hex","url","query","web_args"].contains(&k.as_str()){continue;}
                 if dialog=="claim_editor" && !["question","hypothesis","criterion_method","source_record","source_snapshot","source_node","expected","other_record","other_snapshot","other_node"].contains(&k.as_str()){continue;}
                 if !["draft","device","gateway_status","generated_token","stream_text","model_metadata"].contains(&k.as_str()) {
                     if dialog=="phone_update_editor" && k=="path" && get(&edit,"path")!=v {put(&mut edit,"expected",Null);}
@@ -1095,9 +1097,13 @@ fn capture(st: &mut Json, inputs: &Json) {
         for key in ["link_message","voice_silence_ms","voice_threshold","voice_max_seconds"]{
             if let Str(v)|Num(v)=get(inputs,key){put(st,&format!("linked_{key}"),s(v));}
         }
-    } else if matches!(dialog.as_str(),"link_add"|"link_share") {
+    } else if matches!(dialog.as_str(),"link_add"|"link_share"|"link_devices"|"link_device_edit") {
         let mut form=if text(st,"form_dialog")==dialog {get(st,"form_inputs").clone()} else {obj(vec![])};
-        let keys=if dialog=="link_add" {["link_name","link_code"]} else {["tail","lan_ip"]};
+        let keys: &[&str] = match dialog.as_str() {
+            "link_add" => &["link_name","link_code"],
+            "link_share" => &["tail","lan_ip"],
+            _ => &["link_device_name","link_device_scope","link_device_areas"],
+        };
         for key in keys {
             if let Str(value)=get(inputs,key) {put(&mut form,key,s(value));}
         }
@@ -5288,7 +5294,9 @@ fn finish_event(v: &Json, mut result: Json) -> Result<Json> {
   let effect=get(&result,"effect").clone();if !text(&effect,"capture_token").is_empty(){capture_job::cancel(&text(&effect,"capture_token"));}
   if let Obj(fields)=&mut result{if let Some(state)=fields.get_mut("state"){operation::interrupt(state);}}
   return Err(reason);
- }if let Obj(fields)=&mut result{if let Some(state)=fields.get_mut("state"){harness_rules::adopt_current(state)?;risk_guard::flush(state);}}}Ok(result)
+ }if let Obj(fields)=&mut result{if let Some(state)=fields.get_mut("state"){harness_rules::adopt_current(state)?;risk_guard::flush(state);}}}
+ if remote_controller::active(get(&result,"state")){let local=get(&result,"ui").clone();let shown=remote_controller::ui(get(&result,"state"),local);put(&mut result,"ui",shown);}
+ Ok(result)
 }
 pub fn harness_policy_commit(v:&Json)->Result<Json>{let state=get(v,"state");if !matches!(state,Obj(_))||get(state,"version")!=&Num("1".into()){return Err("Policy commit requires the actual application state object with version1".into());}let mut imported=state.clone();connection_migration::apply(&mut imported);harness_rules::publish_global(&imported)?;Ok(Null)}
 pub(super) fn gateway_policy_current(config:&Json)->Result<Json>{harness_rules::gateway_current(get(config,"harness_global"))}
@@ -5387,6 +5395,33 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     }}
     if matches!(requested_action,"network_result"|"failure")&&text(&inputs_owned,"purpose")=="model"&&text(&st,"request_protocol")=="aicore"&&get(&st,"aicore_expected_handle")!=&Null&&get(&st,"aicore_expected_handle")==get(&inputs_owned,"handle")&&!text(&st,"model_expected").is_empty(){put(&mut inputs_owned,"model_ticket",s(&text(&st,"model_expected")));}
     let inputs = &inputs_owned;
+    // Protocol v2 native remote controller: handles rc:* network replies and
+    // controller navigation/command events before local dispatch.
+    if matches!(requested_action, "network_result" | "failure") {
+        if let Some(effect) = remote_controller::callback(&mut st, inputs, requested_action == "failure")? {
+            let display = ui(&st);
+            return Ok(obj(vec![("state", st), ("ui", display), ("effect", effect)]));
+        }
+    }
+    if let Some(outcome) = remote_controller::intercept(&mut st, requested_action, inputs) {
+        let effect = match outcome {
+            Ok(effect) => effect,
+            Err(error) => {
+                let mut rc = get(&st, "rc").clone();
+                if matches!(rc, Obj(_)) {
+                    put(&mut rc, "note", s(&error));
+                    put(&mut rc, "error", Bool(true));
+                    put(&mut st, "rc", rc);
+                } else {
+                    put(&mut st, "notice", s(&error));
+                    put(&mut st, "notice_error", Bool(true));
+                }
+                Null
+            }
+        };
+        let display = ui(&st);
+        return Ok(obj(vec![("state", st), ("ui", display), ("effect", effect)]));
+    }
     let callback_original=st.clone();
     let observation_descriptor=get(get(&st,"operation_expected"),"observation").clone();
     let experiment_descriptor=get(get(&st,"operation_expected"),"experiment").clone();

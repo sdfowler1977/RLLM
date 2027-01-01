@@ -1374,7 +1374,7 @@ fn md5(data: &[u8]) -> [u8; 16] {
     out
 }
 fn hmac_md5(key: &[u8], msg: &[u8]) -> [u8; 16] { hmac16(md5, key, msg) }
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut block = [0u8; 64];
     if key.len() > 64 { block[..32].copy_from_slice(&sha256(key)); } else { block[..key.len()].copy_from_slice(key); }
     let mut ipad = [0u8; 64];

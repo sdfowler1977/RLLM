@@ -40,6 +40,7 @@ mod aicore;
 mod resources;
 mod stream;
 mod state_crypto;
+mod qr;
 mod mcp_lifecycle;
 mod mcp_schema;
 mod mcp_identity;
@@ -1247,6 +1248,20 @@ fn operation(input: &str) -> Result<Json> {
         "turn" => turn_operation(&v),
         "classify_waf" => waf_classifier::operation(&v),
         "traffic_map" => application::traffic_map::operation(&v),
+        "qr_decode" => {
+            let w = match v.get("width") { Ok(Num(n)) => n.parse::<usize>().unwrap_or(0), _ => 0 };
+            let h = match v.get("height") { Ok(Num(n)) => n.parse::<usize>().unwrap_or(0), _ => 0 };
+            let luma = network::unbase64(field(&v, "luma_base64")?)?;
+            let decoded = qr::decode_luma(w, h, &luma)?;
+            Ok(obj(vec![("text", s(&decoded))]))
+        }
+        "qr_encode" => {
+            let mat = qr::encode(field(&v, "text")?)?;
+            Ok(obj(vec![
+                ("size", Num(mat.size.to_string())),
+                ("grid", s(&mat.to_grid_string())),
+            ]))
+        }
         _ => Err("Unknown operation".into()),
     }
 }
