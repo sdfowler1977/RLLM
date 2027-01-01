@@ -776,7 +776,7 @@ fn ondevice_capability_fields(provider:&str)->Vec<Json>{
     ]
 }
 pub(crate) fn linked_ui(st:&Json)->Json {ui(st)}
-fn ui(st: &Json) -> Json {
+pub(crate) fn ui(st: &Json) -> Json {
     let page = text(st, "page");
     let current = chat(st);
     let p = harness_rules::display_profile(st,profile(st).unwrap_or(Null));
@@ -1500,9 +1500,7 @@ Additional user instructions:
         put(&mut run, "task", s(&task));
         put(st, "task_run", run);
     }
-    if get(st, "run_steer") != &Null {
-        let _ = interrupt_steer::execute(st, &obj(vec![("action", s("steer")), ("text", s(&joined))]), false);
-    }
+
     Ok(true)
 }
 
@@ -1528,8 +1526,6 @@ pub(crate) fn take_queued_steers_for_followup(st: &mut Json) -> Result<Option<St
 }
 
 fn model_effect_at(st: &mut Json, index: usize) -> Result<Json> {
-    task_link::steer(st)?;
-    drain_queued_steers(st)?;
     if interrupt_steer::paused(st) {
         return interrupt_steer::hold(st);
     }
@@ -1548,6 +1544,8 @@ fn model_effect_at(st: &mut Json, index: usize) -> Result<Json> {
             }
         }
     }
+    task_link::steer(st)?;
+    drain_queued_steers(st)?;
     model_request_at(st, index, false)
 }
 fn routing_state_for_request(st: &Json) -> Json {
@@ -4273,8 +4271,24 @@ fn markup_outside_json(text: &str, needle: &str) -> Option<usize> {
     let mut escape = false;
     let mut in_param = false;
     while i < bytes.len() {
-        if !in_param && depth == 0 && !in_string && text.is_char_boundary(i) && text[i..].starts_with(needle) {
-            return Some(i);
+        if in_param {
+            if text.is_char_boundary(i) && text[i..].starts_with("</parameter>") {
+                in_param = false;
+                i += "</parameter>".len();
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 0 && !in_string && text.is_char_boundary(i) {
+            if text[i..].starts_with(needle) {
+                return Some(i);
+            }
+            if text[i..].starts_with("<parameter") {
+                in_param = true;
+                i += "<parameter".len();
+                continue;
+            }
         }
         let c = bytes[i];
         if in_string {
@@ -4291,13 +4305,6 @@ fn markup_outside_json(text: &str, needle: &str) -> Option<usize> {
             depth += 1;
         } else if c == b'}' && depth > 0 {
             depth -= 1;
-        }
-        if text.is_char_boundary(i) {
-            if text[i..].starts_with("<parameter") {
-                in_param = true;
-            } else if text[i..].starts_with("</parameter>") {
-                in_param = false;
-            }
         }
         i += 1;
     }
@@ -5959,7 +5966,8 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         }
         put(&mut st,"document_expected",Null);
     }
-    if matches!(action,"resume"|"cancel"|"send"|"new") || action.starts_with("history:"){put(&mut st,"document_expected",Null);}
+    let queuing_steer = action == "send" && (boolean(&st, "busy") || get(&st, "task_run") != &Null);
+    if (!queuing_steer && matches!(action,"resume"|"cancel"|"send"|"new")) || action.starts_with("history:"){put(&mut st,"document_expected",Null);}
     // A local tool completion cannot belong to an outstanding model request.
     if action=="tool_result"&&!text(&st,"model_expected").is_empty(){let display=ui(&st);return Ok(obj(vec![("state",st),("ui",display),("effect",Null)]));}
     let operation_was_busy=boolean(&st,"busy");
@@ -6169,7 +6177,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         if action=="profile_delete_list"{put(&mut st,"dialog",s("profile_delete_list"));return Ok(());}
         if let Some(raw)=action.strip_prefix("profile_delete_review:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}put(&mut st,"profile_delete_index",Num(i.to_string()));put(&mut st,"dialog",s("profile_delete_review"));return Ok(());}
         if let Some(raw)=action.strip_prefix("profile_delete:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if text(&st,"dialog")!="profile_delete_review"||number(&st,"profile_delete_index")!=i{return Err("Confirm deletion from the connection list first".into());}if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}remove_profile(&mut st,i)?;return Ok(());}
-        if matches!(action,"new"|"send"|"loop_due"|"retry"|"regenerate"|"resume"|"branch_accept"|"conversation_accept") || action.starts_with("history:") {put(&mut st,"harness_failed_connections",Null);clear_continuation_guard(&mut st);}
+        if (!queuing_steer && matches!(action,"new"|"send"|"loop_due"|"retry"|"regenerate"|"resume"|"branch_accept"|"conversation_accept")) || action.starts_with("history:") {put(&mut st,"harness_failed_connections",Null);clear_continuation_guard(&mut st);}
         match action {
             "continue_operation_feedback" => {
                 if !CALLER_DRIVES_APPROVAL.with(std::cell::Cell::get) {
@@ -6413,6 +6421,17 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 };
             }
             "send" | "loop_due" => {
+                if action == "send" && (get(&st,"task_run")!=&Null || boolean(&st,"busy")) {
+                    let draft = text(&st, "draft");
+                    if draft.trim().is_empty() && array(&chat(&st),"draft_attachments").is_empty() {
+                        return Err("Enter a message or attach an image".into());
+                    }
+                    if !array(&chat(&st),"draft_attachments").is_empty() {
+                        return Err("Wait for the current operation or cancel it before sending attachments".into());
+                    }
+                    queue_steer(&mut st, &draft)?;
+                    return Ok(());
+                }
                 put(&mut st, "served_model_retry", Null);
                 if action == "loop_due" {
                     if !routines::due(&st) { return Ok(()); }
@@ -6428,13 +6447,6 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 if draft.trim().is_empty() && array(&chat(&st),"draft_attachments").is_empty() {
                     return Err("Enter a message or attach an image".into());
-                }
-                if action == "send" && (get(&st,"task_run")!=&Null || boolean(&st,"busy")) {
-                    if !array(&chat(&st),"draft_attachments").is_empty() {
-                        return Err("Wait for the current operation or cancel it before sending attachments".into());
-                    }
-                    queue_steer(&mut st, &draft)?;
-                    return Ok(());
                 }
                 if get(&st,"task_run")!=&Null{
                     let waiting=if get(&st,"pending")==&Null{"Current task is active.".into()}else{format!("Current task is waiting for {} review.",text(get(&st,"pending"),"tool"))};
@@ -8987,6 +8999,13 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     if !child_callback&&background_callback&&!array(&st,"delegation_stack").is_empty(){put(&mut st,"busy",Bool(operation_was_busy));}
     if !boolean(&st,"busy"){
         put(&mut st,"web_answer_binding",Null);put(&mut st,"web_answer_prepare",Null);put(&mut st,"web_answer_only",Bool(false));
+        if effect == Null && get(&st, "task_run") == &Null && get(&st, "pending") == &Null && !matches!(action, "cancel" | "resume" | "new") && !action.starts_with("history:") {
+            if let Ok(true) = drain_queued_steers(&mut st) {
+                if let Ok(next_effect) = model_effect(&mut st) {
+                    effect = next_effect;
+                }
+            }
+        }
     }
     if !boolean(&st,"busy") && (matches!(action,"new"|"resume"|"cancel")||action.starts_with("history:")){put(&mut st,"hosted_request",Null);put(&mut st,"hosted_received",Null);}
     if text(&st,"dialog")!=previous_dialog {

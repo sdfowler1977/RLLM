@@ -4178,13 +4178,16 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
         advance_inner(state,root,action,inputs,shown)
     };
     while result.is_ok() && !boolean(state, "busy") && get(state, "task_run") == &Null && get(state, "pending") == &Null {
+        let saved_draft = text(state, "draft");
         let active_id = text(state, "active");
         for steer in take_local_steers(&active_id) {
             let _ = application::queue_steer(state, &steer);
         }
         let next_msg = application::take_queued_steers_for_followup(state).ok().flatten();
-        let Some(msg) = next_msg else { break; };
-        let saved_draft = text(state, "draft");
+        let Some(msg) = next_msg else {
+            if !saved_draft.is_empty() { put(state, "draft", s(&saved_draft)); }
+            break;
+        };
         result = advance_inner(state, root, "send", obj(vec![("draft", s(&msg))]), shown);
         if !saved_draft.is_empty() {
             put(state, "draft", s(&saved_draft));
@@ -4236,7 +4239,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
         }
         if action == "cancel" {
             clear_local_steers();
-        } else {
+        } else if action != "failure" {
             let active_id = text(state, "active");
             for steer in take_local_steers(&active_id) {
                 let _ = application::queue_steer(state, &steer);

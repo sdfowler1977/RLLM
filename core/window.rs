@@ -1524,7 +1524,7 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
 fn launch(action: String) {
     let prepared = with_app(|app| {
         if app.busy {
-            if action == "send" {
+            if action == "send" && get(get(&app.state, "rc"), "active") != &Bool(true) {
                 let msg = window_text(app.draft).trim().to_string();
                 if !msg.is_empty() {
                     let chat_id = text(&app.state, "active");
@@ -1643,6 +1643,21 @@ fn finish() {
                 adopt(app, ui, true);
             }
             Err(error) => {
+                let active_id = text(&app.state, "active");
+                let pending = super::pending_local_steers(&active_id);
+                super::clear_local_steers();
+                if !pending.is_empty() {
+                    let mut combined = pending.join("\n");
+                    let existing = window_text(app.draft);
+                    if !existing.trim().is_empty() {
+                        combined.push('\n');
+                        combined.push_str(existing.trim());
+                    }
+                    set_text(app.draft, &combined);
+                    app.synced_draft = combined;
+                    app.draft_lines = draft_lines(app);
+                }
+                app.ui = super::application::ui(&app.state);
                 toast(app, &error);
                 place(app);
                 invalidate(app.frame);

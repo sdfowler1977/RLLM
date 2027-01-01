@@ -28,10 +28,25 @@ fn clear_commit_permit(rc: &mut Json) {
     }
 }
 
-fn expire_commit_permit(rc: &mut Json) {
+fn expire_commit_permit(rc: &mut Json) -> bool {
     let issued = number(rc, "commit_permit_at");
     if issued > 0 && now_seconds().saturating_sub(issued as i64) >= 120 {
         clear_commit_permit(rc);
+        return true;
+    }
+    false
+}
+
+fn visible_note(rc: &Json) -> String {
+    let note = text(rc, "note");
+    let issued = number(rc, "commit_permit_at");
+    if issued > 0 && now_seconds().saturating_sub(issued as i64) >= 120 {
+        note.lines()
+            .filter(|line| !line.starts_with("Commit permit:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        note
     }
 }
 
@@ -893,7 +908,9 @@ fn handle_qr_result(st: &mut Json, inputs: &Json) -> Result<Json> {
 
 fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
     let mut rc = rc_state(st);
-    expire_commit_permit(&mut rc);
+    if expire_commit_permit(&mut rc) {
+        put(st, "rc", rc.clone());
+    }
     if boolean(&rc, "locked") {
         if action == "rc_unlocked" {
             put(&mut rc, "locked", Bool(false));
@@ -1339,7 +1356,7 @@ fn home_modal(st: &Json, rc: &Json) -> Json {
     }
     buttons.push(button("Refresh", "rc_refresh"));
     buttons.push(button("Exit remote", "rc_exit"));
-    let note = text(rc, "note");
+    let note = visible_note(rc);
     if !note.is_empty() {
         fields.insert(0, field_ui("rc_note", "Status", &note, "readonly"));
     }

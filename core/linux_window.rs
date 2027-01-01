@@ -1587,7 +1587,7 @@ fn set_focus(app: &mut App, focus: Focus) {
 
 fn launch(app: &mut App, action: String) {
     if app.busy {
-        if action == "send" {
+        if action == "send" && get(get(&app.state, "rc"), "active") != &Bool(true) {
             let msg = app.draft.text.trim().to_string();
             if !msg.is_empty() {
                 let chat_id = text(&app.state, "active");
@@ -1678,6 +1678,20 @@ fn finish(app: &mut App, finished: Finished) {
             adopt(app, ui, true);
         }
         Err(error) => {
+            let active_id = text(&app.state, "active");
+            let pending = super::pending_local_steers(&active_id);
+            super::clear_local_steers();
+            if !pending.is_empty() {
+                let mut combined = pending.join("\n");
+                if !app.draft.text.trim().is_empty() {
+                    combined.push('\n');
+                    combined.push_str(app.draft.text.trim());
+                }
+                app.draft = Edit::new(&combined);
+                app.synced_draft = combined;
+                app.draft_lines = draft_lines(app);
+            }
+            app.ui = super::application::ui(&app.state);
             toast(app, &error);
             place(app);
             app.dirty = true;
