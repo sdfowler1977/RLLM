@@ -262,16 +262,20 @@ fn resume_parallel(st:&mut Json)->Result<Json>{
   let inputs=obj(vec![("purpose",s("model")),("model_ticket",get(&lane,"ticket").clone()),("sent",Bool(true))]);harness::finish_attempt(&mut state,&inputs,"success");put(&mut state,"model_expected",Null);release_model_route_seat(&mut state);
   let is_tool_proposal = parse(reply.trim()).is_ok_and(|proposed| get(&proposed, "tool") != &Null);
   if !is_tool_proposal {
+   let mut frames = array(&state, "delegation_stack");
+   if let Some(frame) = frames.last_mut() {
+    put(frame, "parallel_batch", get(&batch, "id").clone());
+    put(frame, "parallel_lane", Num(index.to_string()));
+   }
+   put(&mut state, "delegation_stack", Arr(frames));
    if let Some(maybe_effect) = super::maybe_continue_prose_reply(&mut state, &reply)? {
-    if let Some(next_effect) = maybe_effect {
+    if get(&state, "task_run") != &Null {
      let mut current = get(&state, "consult_batch").clone();
      save_lane_state(&mut current, index, &state, "active");
      put(&mut state, "consult_batch", current);
-     *st = state;
-     return Ok(next_effect);
     }
     *st = state;
-    return Ok(Null);
+    return Ok(maybe_effect.unwrap_or(Null));
    }
   }
   match harness::model_reply(&mut state,&reply){
@@ -365,7 +369,7 @@ pub(super) fn complete(st:&mut Json,reply:&str)->Result<Option<Json>>{
  if let Some((reason,detail,partial))=planner_handoff(reply){return friction(st,&reason,&detail,&partial);}
  settle(st,reply,"response_received")
 }
-fn settle(st:&mut Json,reply:&str,status:&str)->Result<Option<Json>>{
+fn settle(st:&mut Json,reply:&str,status:&str)->Result<Option<Json>>{super::clear_continuation_guard(st);
  let mut stack=array(st,"delegation_stack");let Some(frame)=stack.pop()else{return Ok(None)};let child=text(get(get(st,"task_run"),"agent"),"name");let parallel_batch=text(&frame,"parallel_batch");let parallel_lane=number(&frame,"parallel_lane");let mut next=st.clone();put(&mut next,"delegation_stack",Arr(stack));put(&mut next,"task_run",get(&frame,"run").clone());put(&mut next,"agent_running",Bool(true));let output=if status.starts_with("friction_"){reply.to_string()}else{format!("Subagent {child} result:
 {reply}")};
  if get(&next,"task_run")==&Null{inquiry::restore_parent(&mut next,&text(&frame,"inquiry_id"));}

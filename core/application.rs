@@ -4197,7 +4197,7 @@ pub(super) fn needs_user_only_input(reply: &str) -> bool {
     let secret_nouns = ["password", "passphrase", "api key", "secret key", "access token", "bearer token", "credentials", "2fa", "otp", "verification code", "private key", "license key"];
     ask_verbs.iter().any(|v| {
         lower.match_indices(v).any(|(pos, _)| {
-            let window = &lower[pos + v.len()..lower.len().min(pos + v.len() + 48)];
+            let window: String = lower[pos + v.len()..].chars().take(48).collect();
             secret_nouns.iter().any(|n| window.contains(n))
         })
     })
@@ -4245,13 +4245,6 @@ pub(super) fn asks_clarifying_question(reply: &str) -> bool {
         "would you like me to",
         "do you want me to",
         "should i ",
-        "which approach",
-        "which option",
-        "which one",
-        "which format",
-        "which version",
-        "which directory",
-        "which file",
         "do you prefer",
         "before i proceed",
         "before proceeding",
@@ -4260,6 +4253,8 @@ pub(super) fn asks_clarifying_question(reply: &str) -> bool {
         "please clarify",
         "please confirm",
         "please provide",
+        "please specify which",
+        "tell me which",
         "what should i ",
         "how would you like",
         "let me know which",
@@ -4314,6 +4309,9 @@ pub(super) fn continue_stalled_reply(
 
 pub(super) fn maybe_continue_prose_reply(st: &mut Json, reply: &str) -> Result<Option<Option<Json>>> {
     if !can_continue_task(st) || task_marked_complete(reply) {
+        return Ok(None);
+    }
+    if parse(reply.trim()).is_ok_and(|v| get(&v, "planner_handoff") != &Null) {
         return Ok(None);
     }
     if tool_format::incomplete_tool_attempt(reply) {
@@ -4463,7 +4461,6 @@ pub(super) fn task_narration(reply: &str) -> bool {
 }
 
 fn stage_model_proposal(st: &mut Json, mut proposed: Json, raw: &str) -> Result<Json> {
-    mark_tool_progress(st);
     if text(&proposed, "tool") == "delegate" { delegation::unreviewed(&mut proposed); }
     if let Some(reason) = proposed.get("task_text_error").ok().and_then(|value| value.text().ok()) {
         return proposal_failure(st, &proposed, reason, raw);
@@ -4558,6 +4555,7 @@ fn map_phone_image_coordinates(st: &Json, proposal: &mut Json) -> Result<()> {
 }
 
 fn model_proposal(st: &mut Json, proposed: Json) -> Result<Json> {
+    mark_tool_progress(st);
     let raw = proposed.string();
     put(st, "busy", Bool(false));
     put(st, "active_tool", Null);
@@ -5629,7 +5627,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 let has_images=!images.is_empty();
                 clear_continuation_guard(&mut next);
                 let pending_q = get(&chat(&next), "pending_user_question").clone();
-                let resumed_original = if pending_q != Null && !text(&pending_q, "original_task").is_empty() {
+                let resumed_original = if action == "send" && pending_q != Null && !text(&pending_q, "original_task").is_empty() {
                     Some(text(&pending_q, "original_task"))
                 } else {
                     None
@@ -6938,11 +6936,6 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 }
                             } else {
                                 clear_pending_question(&mut st);
-                                let mut current = chat(&st);
-                                if !text(&current, "active_original_task").is_empty() {
-                                    put(&mut current, "active_original_task", Null);
-                                    replace_chat(&mut st, current);
-                                }
                             }
                             put(&mut st,"agent_running",Bool(false));put(&mut st,"agent_pending",Bool(false));
                             put(&mut st,"busy",Bool(false));put(&mut st,"model_expected",Null);put(&mut st,"aicore_expected_handle",Null);put(&mut st,"aicore_expected_target",Null);
@@ -12106,6 +12099,22 @@ mod harness_fixes_tests {
                 assert_eq!(text(&eff, "purpose"), "model", "parent must resume after child no-progress failure");
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn finish_task_utf8_and_declarative_and_planner_handoff_under_yolo() {
+        // Multi-byte UTF-8 right around 48-byte window must never panic.
+        let utf8_q = "Please provide the café résumé naïve password — thank you!";
+        assert!(needs_user_only_input(utf8_q));
+        // Declarative prose mentioning "which file" or "which format" must NOT look like a clarifying question.
+        assert!(!asks_clarifying_question("I checked which file had the bug and fixed which format it writes."));
+        // planner_handoff JSON must NEVER be intercepted by maybe_continue_prose_reply in YOLO mode.
+        let dir = temp_ws("finish-task-handoff");
+        let mut st = desktop_chat_state(&dir, "json", "yolo", "list,read,write");
+        let handoff = "{\"planner_handoff\":{\"reason\":\"design_unsettled\",\"detail\":\"which option?\",\"partial_work\":\"none\"}}";
+        assert!(maybe_continue_prose_reply(&mut st, handoff).unwrap().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

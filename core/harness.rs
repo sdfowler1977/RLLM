@@ -1662,6 +1662,7 @@ fn dispatch_rea(st:&mut Json,reply:&str)->Result<Option<Json>>{
  put(st,"active_tool",Null);
  put(st,"pending",Null);
  put(st,"dialog",Null);
+ super::mark_tool_progress(st);
  put(st,"steps",Num((number(st,"steps")+1).to_string()));
  Ok(Some(completed_tool(st,&output)?))
 }
