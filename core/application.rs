@@ -4025,15 +4025,37 @@ fn json_value_is_tool_call(value: &Json) -> bool {
     false
 }
 
+fn offset_inside_tool_markup(reply: &str, at: usize) -> bool {
+    let before = &reply[..at];
+    for (open, close) in [("<tool_call>", "</tool_call>"), ("<tool_calls>", "</tool_calls>"), ("<minimax:tool_call>", "</minimax:tool_call>"), ("<invoke ", "</invoke>"), ("<invoke>", "</invoke>")] {
+        if let Some(start) = before.rfind(open) {
+            if !before[start + open.len()..].contains(close) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn fenced_tool_calls(reply: &str) -> Option<Vec<Json>> {
     let mut calls = Vec::new();
     let lines: Vec<&str> = reply.lines().collect();
+    let mut line_offsets = Vec::with_capacity(lines.len());
+    let mut cursor = 0usize;
+    for line in &lines {
+        line_offsets.push(cursor);
+        cursor += line.len() + 1;
+    }
     let mut i = 0usize;
     while i < lines.len() {
         let trimmed = lines[i].trim_start();
         let Some(fence_char) = trimmed.chars().next() else { i += 1; continue; };
         let ticks = trimmed.chars().take_while(|c| *c == fence_char).count();
         if matches!(fence_char, '`' | '~') && ticks >= 3 {
+            if offset_inside_tool_markup(reply, line_offsets[i]) {
+                i += 1;
+                continue;
+            }
             let lang = trimmed[ticks..].trim().to_ascii_lowercase();
             let mut body_lines = Vec::new();
             let mut j = i + 1;
@@ -4093,43 +4115,67 @@ fn fenced_tool_calls(reply: &str) -> Option<Vec<Json>> {
     if calls.is_empty() { None } else { Some(calls) }
 }
 
-/// True when `close_at` sits inside a fenced block that opened after `from`.
-/// A fence that opens and closes again before the closing tag is file content
-/// inside a real tool call, and does not make the closing tag an example.
-fn close_inside_fence(text: &str, from: usize, close_at: usize) -> bool {
-    let mut in_fence = false;
+fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = line.trim();
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let ticks = trimmed.chars().take_while(|c| *c == ch).count();
+    if ticks < 3 {
+        return None;
+    }
+    Some((ch, ticks, trimmed[ticks..].trim()))
+}
+
+/// True when the closing tag is inside a fenced example that later closes.
+/// A fence that opens and closes before the tag, or a fence that never closes,
+/// is file content inside the tool call.
+fn close_inside_closed_fence(text: &str, from: usize, close_at: usize) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    let mut close_was_inside = false;
     let mut line_start = from;
-    while line_start < close_at {
+    let mut seen_newline = from == 0 || text.as_bytes().get(from.wrapping_sub(1)) == Some(&b'\n');
+    while line_start <= close_at || line_start < text.len() {
         let line_end = text[line_start..].find('\n').map(|n| line_start + n).unwrap_or(text.len());
         let at_line_start = line_start == 0 || text.as_bytes()[line_start - 1] == b'\n';
-        if at_line_start {
-            let trimmed = text[line_start..line_end].trim();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                in_fence = !in_fence;
+        if at_line_start || seen_newline {
+            if let Some((ch, ticks, rest)) = fence_marker(&text[line_start..line_end]) {
+                match open {
+                    None => {
+                        if !rest.contains(if ch == '`' { "```" } else { "~~~" }) {
+                            open = Some((ch, ticks));
+                        }
+                    }
+                    Some((open_ch, open_ticks)) => {
+                        if ch == open_ch && ticks >= open_ticks && rest.is_empty() {
+                            if close_was_inside {
+                                return true;
+                            }
+                            open = None;
+                        }
+                    }
+                }
             }
         }
-        if line_end >= close_at {
+        if line_start <= close_at && close_at < line_end.max(line_start + 1) && open.is_some() {
+            close_was_inside = true;
+        }
+        if line_end >= text.len() {
             break;
         }
         line_start = line_end + 1;
+        seen_newline = true;
+        if line_start > close_at && open.is_none() && !close_was_inside {
+            break;
+        }
     }
-    in_fence
+    false
 }
 
-/// True when the closing tag at `close_at` is inside a Markdown inline-code span.
-fn close_inside_inline_code(text: &str, close_at: usize) -> bool {
-    let line_start = text[..close_at].rfind('\n').map(|n| n + 1).unwrap_or(0);
-    let before = text[line_start..close_at].bytes().filter(|b| *b == b'`').count();
-    if before % 2 == 0 {
-        return false;
-    }
-    let line_end = text[close_at..].find('\n').map(|n| close_at + n).unwrap_or(text.len());
-    text[close_at..line_end].contains('`')
-}
-
-/// Length of the tool-call markup region starting at `at`, if a tool-call tag
-/// starts there. Inside the region every byte is argument data: a PowerShell
-/// backtick, a quote or a newline is content, not Markdown.
+/// Length of a real tool-call markup region starting at `at`.
+/// The region is copied byte for byte so PowerShell backticks, quotes and
+/// Markdown fences inside arguments stay content.
 fn tool_markup_region(reply: &str, at: usize) -> Option<usize> {
     const OPENERS: [(&str, &str); 6] = [
         ("<tool_call>", "</tool_call>"),
@@ -4141,26 +4187,39 @@ fn tool_markup_region(reply: &str, at: usize) -> Option<usize> {
     ];
     let rest = &reply[at..];
     for (open, close) in OPENERS {
-        if rest.starts_with(open) {
-            // Only a closed region is argument data. An unclosed opener is prose
-            // or a truncated call, and copying the rest of the reply verbatim would
-            // stop fence and inline-code stripping for everything after it.
-            let end = rest[open.len()..].find(close)?;
-            let region_end = open.len() + end + close.len();
-            // A closing tag that only appears after a fence line belongs to a
-            // quoted example, not to this opener.
-            let close_at = open.len() + end;
-            if close_inside_fence(rest, open.len(), close_at) || close_inside_inline_code(rest, close_at) {
-                return None;
-            }
-            // A prose mention such as <function=foo> is not a call unless the
-            // span holds argument markup or a JSON body.
-            let inner = &rest[open.len()..close_at];
-            if !inner.contains("<parameter") && !inner.contains('{') && !inner.contains("<invoke") {
-                return None;
-            }
-            return Some(region_end);
+        if !rest.starts_with(open) {
+            continue;
         }
+        let end = rest[open.len()..].find(close)?;
+        let close_at = open.len() + end;
+        let inner = &rest[open.len()..close_at];
+        if open == "<function=" {
+            // A bare <function=...> mention in prose is not a call unless it
+            // carries argument markup. Wrapped calls are covered by <tool_call>.
+            let structured = inner.contains("<parameter")
+                || inner.contains("<arg")
+                || inner.contains("<command")
+                || inner.contains("<content")
+                || inner.trim_start().starts_with('{');
+            if !structured {
+                return None;
+            }
+        }
+        if close_inside_closed_fence(rest, open.len(), close_at) {
+            return None;
+        }
+        // Argument markup that only appears inside a fenced example is quoted,
+        // even when the closing tag itself is outside that fence.
+        if let Some(arg_at) = ["<parameter", "<arg", "<command", "<content", "{"]
+            .iter()
+            .filter_map(|needle| inner.find(needle))
+            .min()
+        {
+            if close_inside_closed_fence(rest, open.len(), open.len() + arg_at) {
+                return None;
+            }
+        }
+        return Some(close_at + close.len());
     }
     None
 }
@@ -4234,7 +4293,24 @@ pub(super) fn strip_fences_and_inline_code(reply:&str)->String {
                 continue;
             }
         }
-        if c == '`' { in_tick = !in_tick; i += 1; continue; }
+        if c == '`' {
+            if !in_tick {
+                let line_end = reply[i..].find('\n').map(|n| i + n).unwrap_or(reply.len());
+                // An unmatched backtick before the end of the line is a PowerShell
+                // escape such as `n or `$, not the start of a Markdown span.
+                if !reply[i + 1..line_end].contains('`') {
+                    out.push('`');
+                    i += 1;
+                    continue;
+                }
+                in_tick = true;
+                i += 1;
+                continue;
+            }
+            in_tick = false;
+            i += 1;
+            continue;
+        }
         if !in_tick { out.push(c); }
         i += c.len_utf8();
     }
@@ -13090,6 +13166,31 @@ mod harness_fixes_tests {
     #[test]
     fn lol190_tool_call_closing_tail_is_unsupported_markup() {
         assert!(unsupported_tool_markup("</parameter>\n</function>\n</tool_call>"));
+    }
+
+    #[test]
+    fn lol190_audit_markup_variants_stay_exact_and_examples_do_not_execute() {
+        let two = "<tool_call><function=run_shell_command><parameter=command>echo \"a`nb\"</parameter></function></tool_call><tool_call><function=run_shell_command><parameter=command>echo \"c`nd\"</parameter></function></tool_call>";
+        let calls = task_text_calls(two).expect("two single-line calls");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(text(get(&calls[0], "args"), "command"), "echo \"a`nb\"");
+        assert_eq!(text(get(&calls[1], "args"), "command"), "echo \"c`nd\"");
+
+        let invoke = "<invoke name=\"run_shell_command\"><command>echo \"a`nb\"</command></invoke>";
+        let calls = task_text_calls(invoke).expect("invoke command parses");
+        assert_eq!(text(get(&calls[0], "args"), "command"), "echo \"a`nb\"");
+
+        let inline = "The log showed <function=foo> and `{\"tool\":\"run_shell_command\",\"args\":{\"command\":\"echo BAD\"}}` before </function>.";
+        assert!(task_text_calls(inline).is_none(), "inline quoted JSON after a prose opener must not execute: {:?}", task_text_calls(inline));
+
+        let fenced = "The log showed <function=foo>\n```xml\n<invoke name=\"run_shell_command\"><parameter name=\"command\">echo BAD</parameter></invoke>\n```\nand finally </function>.\nTASK_COMPLETE";
+        assert!(task_text_calls(fenced).is_none(), "fenced example between prose tags must not execute: {:?}", task_text_calls(fenced));
+
+        let nested = "<tool_call>\n<function=write>\n<parameter=path>README.md</parameter>\n<parameter=content>\n```text\n~~~\n```\n$x = \"`n\"\n</parameter>\n</function>\n</tool_call>";
+        let calls = task_text_calls(nested).expect("write with mixed fences parses");
+        let content = text(get(&calls[0], "args"), "content");
+        assert!(content.contains("$x = \"`n\""), "mixed fence content lost backticks: {content:?}");
+        assert!(content.contains("~~~"), "mixed fence content lost tilde fence: {content:?}");
     }
 
     #[test]
