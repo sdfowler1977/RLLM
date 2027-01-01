@@ -317,6 +317,67 @@ public final class TurnService extends Service {
         }catch(RuntimeException unavailable){/* A refused notification never blocks the committed reply. */}
     }
 
+    // R1/R15 Android OS boundary: Android NotificationManager channels with
+    // VISIBILITY_PRIVATE and redacted lock-screen publicVersion have no NDK/Rust
+    // API. All notification decision logic (approval/finish state transitions)
+    // stays in core/remote_controller.rs; this shim only delivers the OS alert.
+    private static final int REMOTE_NEEDS_YOU_ID = 5;
+    private static final int REMOTE_FINISHED_ID = 6;
+    private static volatile java.util.concurrent.ScheduledFuture<?> remoteWatchTask;
+
+    static void postRemoteAlert(android.content.Context context, String channel, String title, String summary) {
+        if (context == null || title == null || title.trim().isEmpty()) return;
+        try {
+            NotificationManager manager = (NotificationManager) context.getSystemService(NOTIFICATION_SERVICE);
+            boolean urgent = "remote_needs_you".equals(channel);
+            String id = urgent ? "remote_needs_you" : "remote_finished";
+            String name = urgent ? "Remote: Needs you" : "Remote: Finished runs";
+            int importance = urgent ? NotificationManager.IMPORTANCE_HIGH : NotificationManager.IMPORTANCE_DEFAULT;
+            NotificationChannel ch = new NotificationChannel(id, name, importance);
+            ch.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+            manager.createNotificationChannel(ch);
+            Intent open = new Intent(context, Activity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent tap = PendingIntent.getActivity(
+                context,
+                urgent ? REMOTE_NEEDS_YOU_ID : REMOTE_FINISHED_ID,
+                open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
+            Notification redacted = new Notification.Builder(context, id)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle("RLLM remote update")
+                .setContentText("Unlock device to view")
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .build();
+            Notification note = new Notification.Builder(context, id)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle(title.trim())
+                .setContentText(summary == null ? "" : summary.trim())
+                .setContentIntent(tap)
+                .setAutoCancel(true)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(redacted)
+                .setCategory(urgent ? Notification.CATEGORY_ALARM : Notification.CATEGORY_STATUS)
+                .build();
+            manager.notify(urgent ? REMOTE_NEEDS_YOU_ID : REMOTE_FINISHED_ID, note);
+        } catch (RuntimeException ignored) {}
+    }
+
+    /** Periodic background poll while the user is watching a remote host away from the Activity. */
+    static void startRemoteWatch(Runnable poll) {
+        stopRemoteWatch();
+        if (poll == null) return;
+        remoteWatchTask = DEADLINES.scheduleWithFixedDelay(() -> {
+            try { poll.run(); } catch (Throwable ignored) {}
+        }, 10, 10, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    static void stopRemoteWatch() {
+        java.util.concurrent.ScheduledFuture<?> held = remoteWatchTask;
+        remoteWatchTask = null;
+        if (held != null) held.cancel(false);
+    }
+
     private static boolean openTicket(String value,String holderToken){Live held=live;return held!=null&&value!=null&&value.equals(held.ticket)&&holderToken!=null&&holderToken.equals(held.holder);}
     private static void lost(){lost("");}
     /**

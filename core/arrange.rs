@@ -566,6 +566,29 @@ fn dialog_body(pen: &mut Pen, modal: &Json, buttons: &[Json], x: i32, top: i32, 
             let tall = pen.ruler.height(BODY, &shown, width);
             pen.text([x, y, width, tall], BODY, pal.ink, &shown, WRAP);
             y += tall + pen.d(14);
+        } else if kind == "qr" {
+            let lines: Vec<&str> = value.lines().filter(|l| !l.is_empty()).collect();
+            let n = lines.len();
+            if n > 0 {
+                let quiet = 2usize;
+                let total = n + quiet * 2;
+                let max_side = width.min(pen.d(220));
+                let cell = (max_side / total as i32).max(2);
+                let side = cell * total as i32;
+                let ox = x + (width - side) / 2;
+                pen.fill([ox, y, side, side], 8, 0xFFFFFFFF);
+                pen.edge([ox, y, side, side], 8, pal.border);
+                for (row_i, line) in lines.iter().enumerate() {
+                    for (col_i, ch) in line.bytes().enumerate() {
+                        if ch == b'1' {
+                            let rx = ox + (col_i + quiet) as i32 * cell;
+                            let ry = y + (row_i + quiet) as i32 * cell;
+                            pen.fill([rx, ry, cell, cell], 0, 0xFF000000);
+                        }
+                    }
+                }
+                y += side + pen.d(14);
+            }
         } else {
             let multiline = kind == "multiline";
             let tall = if multiline { body * 5 + pen.d(16) } else { pen.d(40) };
@@ -647,7 +670,7 @@ fn dialog(pen: &mut Pen, view: &View, scene: &mut Scene) {
         else { "" };
     if !save.is_empty() { buttons.retain(|button| text(button, "event") != save); }
     let fields = rows(modal, "fields");
-    let entry = fields.iter().any(|field| !matches!(text(field, "kind").as_str(), "readonly"));
+    let entry = fields.iter().any(|field| !matches!(text(field, "kind").as_str(), "readonly" | "qr"));
     let list = text(modal, "presentation") == "list";
     let wide = (w - pen.d(48)).min(pen.d(if list { 460 } else if buttons.len() > MANY { 760 } else if entry { 640 } else { 520 })).max(pen.d(240));
     let pad = pen.d(24);

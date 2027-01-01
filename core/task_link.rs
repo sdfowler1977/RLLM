@@ -37,6 +37,24 @@ pub(crate) fn open(data: &str, key: &[u8; 32]) -> Result<Json> {
     crate::parse(std::str::from_utf8(&bytes).map_err(|_| "Invalid linked message")?)
 }
 
+/// Derives an ephemeral 256-bit session key from a device's long-term key and
+/// both sides' handshake challenges.
+pub(crate) fn derive_session_key(
+    device_key: &[u8; 32],
+    client_challenge: &str,
+    server_challenge: &str,
+    session_id: &str,
+) -> [u8; 32] {
+    let mut info = Vec::with_capacity(64 + client_challenge.len() + server_challenge.len() + session_id.len());
+    info.extend_from_slice(b"rllm-rc-v2-session\0");
+    info.extend_from_slice(session_id.as_bytes());
+    info.push(0);
+    info.extend_from_slice(client_challenge.as_bytes());
+    info.push(0);
+    info.extend_from_slice(server_challenge.as_bytes());
+    network::hmac_sha256(device_key, &info)
+}
+
 // Full remote control. A linked device renders the host's own UI tree and
 // sends back the same events a local click would. The host runs each one
 // through its normal dispatcher, so every setting and feature is reachable.
@@ -395,16 +413,17 @@ pub(super) fn dialog(st: &Json) -> Json {
             }
         }
         "link_codes" => {
-            let mut fields=vec![field_ui("link_help","Copy a code to your device","A linked device has full remote control of this computer: every setting, connection, agent and task. Sharing and device pairing stay on this computer. Keep codes private.","readonly")];
-            for (field, label) in [("tail", "Tailscale code"), ("lan_ip", "LAN code")] {
+            let mut fields=vec![field_ui("link_help","Pair with QR or link","Scan the QR code from Android RLLM or paste the rllm://pair link on another desktop. Sharing and device pairing stay on this computer. Keep codes private.","readonly")];
+            let host_name = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "RLLM Host".into());
+            for (field, label) in [("tail", "Tailscale"), ("lan_ip", "LAN")] {
                 let ip = text(host, field);
                 if !ip.is_empty() {
-                    fields.push(field_ui(
-                        field,
-                        label,
-                        &format!("{ip}@{}", text(host, "key")),
-                        "text",
-                    ));
+                    let uri = super::remote_controller::pair_uri(&ip, &text(host, "key"), &host_name);
+                    if let Ok(mat) = crate::qr::encode(&uri) {
+                        fields.push(field_ui(&format!("{field}_qr"), &format!("{label} QR"), &mat.to_grid_string(), "qr"));
+                    }
+                    fields.push(field_ui(&format!("{field}_uri"), &format!("{label} link"), &uri, "text"));
+                    fields.push(field_ui(field, &format!("{label} code"), &format!("{ip}@{}", text(host, "key")), "text"));
                 }
             }
             modal(
@@ -417,54 +436,122 @@ pub(super) fn dialog(st: &Json) -> Json {
             let mut fields = vec![field_ui(
                 "link_help",
                 "Paired devices",
-                "Each device gets its own code with full remote control of this computer. Revoke a device to cut only that device off. Stopping sharing revokes every code.",
+                "Each device gets its own key, access scope, and optional area restriction. Revoke a device to cut only that device off.",
                 "readonly",
             )];
             fields.push(field_ui("link_device_name", "New device name", "", "text"));
+            let mut scope_field = field_ui("link_device_scope", "Access scope", "admin", "choice");
+            put(
+                &mut scope_field,
+                "options",
+                Arr(super::remote_api::Scope::ALL
+                    .iter()
+                    .map(|sc| obj(vec![("value", s(sc.name())), ("label", s(sc.name()))]))
+                    .collect()),
+            );
+            fields.push(scope_field);
+            fields.push(field_ui(
+                "link_device_areas",
+                "Allowed areas (blank for all, or e.g. chats,turns,approvals)",
+                "",
+                "text",
+            ));
             let mut buttons = vec![button("Pair new device", "link_device_add")];
             for device in array(host, "devices") {
-                buttons.push(button(
-                    &format!("Revoke · {}", text(&device, "name")),
-                    &format!("link_device_revoke:{}", text(&device, "id")),
-                ));
+                let id = text(&device, "id");
+                let name = text(&device, "name");
+                let sc = {
+                    let v = text(&device, "scope");
+                    if v.is_empty() { "admin".to_string() } else { v }
+                };
+                buttons.push(button(&format!("Edit scope · {name} ({sc})"), &format!("link_device_edit:{id}")));
+                buttons.push(button(&format!("Revoke · {name}"), &format!("link_device_revoke:{id}")));
             }
             buttons.push(button("Back", "link_share"));
             modal("Paired devices", fields, buttons)
         }
+        "link_device_edit" => {
+            let target_id = text(st, "link_device_edit_id");
+            let dev = array(host, "devices")
+                .into_iter()
+                .find(|d| text(d, "id") == target_id)
+                .unwrap_or_else(|| obj(vec![]));
+            let cur_scope = {
+                let v = text(&dev, "scope");
+                if v.is_empty() { "admin".to_string() } else { v }
+            };
+            let cur_areas: Vec<String> = array(&dev, "areas")
+                .into_iter()
+                .filter_map(|v| v.text().ok().map(|t| t.to_string()))
+                .collect();
+            let mut scope_field = field_ui("link_device_scope", "Access scope", &cur_scope, "choice");
+            put(
+                &mut scope_field,
+                "options",
+                Arr(super::remote_api::Scope::ALL
+                    .iter()
+                    .map(|sc| obj(vec![("value", s(sc.name())), ("label", s(sc.name()))]))
+                    .collect()),
+            );
+            modal(
+                &format!("Edit {}", text(&dev, "name")),
+                vec![
+                    scope_field,
+                    field_ui(
+                        "link_device_areas",
+                        "Allowed areas (blank for all, or comma-separated area ids)",
+                        &cur_areas.join(","),
+                        "text",
+                    ),
+                ],
+                vec![
+                    button("Save scope", "link_device_save"),
+                    button("Back", "link_devices"),
+                ],
+            )
+        }
         "link_device_code" => {
             let device = get(st, "link_device_new");
+            let dev_name = text(device, "name");
+            let host_name = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "RLLM Host".into());
             let mut fields = vec![field_ui(
                 "link_help",
-                &format!("Code for {}", text(device, "name")),
-                "Paste one of these codes into Remote → Link a desktop on that device. Keep it private.",
+                &format!("Pairing for {dev_name} ({})", text(device, "scope")),
+                "Scan the QR code from Android RLLM or paste the rllm://pair link into Remote → Link a desktop. Shown once; keep private.",
                 "readonly",
             )];
-            for (field, label) in [("tail", "Tailscale code"), ("lan_ip", "LAN code")] {
+            for (field, label) in [("tail", "Tailscale"), ("lan_ip", "LAN")] {
                 let ip = text(host, field);
                 if !ip.is_empty() {
-                    fields.push(field_ui(
-                        field,
-                        label,
-                        &format!("{ip}@{}", text(device, "key")),
-                        "text",
-                    ));
+                    let uri = super::remote_controller::pair_uri(&ip, &text(device, "key"), &host_name);
+                    if let Ok(mat) = crate::qr::encode(&uri) {
+                        fields.push(field_ui(&format!("{field}_qr"), &format!("{label} QR"), &mat.to_grid_string(), "qr"));
+                    }
+                    fields.push(field_ui(&format!("{field}_uri"), &format!("{label} link"), &uri, "text"));
+                    fields.push(field_ui(field, &format!("{label} code"), &format!("{ip}@{}", text(device, "key")), "text"));
                 }
             }
             modal("New device code", fields, vec![button("Done", "link_devices")])
         }
-        "link_add" => modal(
-            "Link a desktop",
-            vec![
-                field_ui("link_name", "Name (for example, Home PC)", "", "text"),
-                field_ui(
-                    "link_code",
-                    "Paste the private code from Share this desktop",
-                    "",
-                    "secret",
-                ),
-            ],
-            vec![button("Connect", "link_connect")],
-        ),
+        "link_add" => {
+            let mut buttons = vec![button("Connect", "link_connect")];
+            if cfg!(target_os = "android") {
+                buttons.push(button("Scan QR code", "rc_qr_scan"));
+            }
+            modal(
+                "Link a desktop",
+                vec![
+                    field_ui("link_name", "Name (optional when pasting rllm://pair)", "", "text"),
+                    field_ui(
+                        "link_code",
+                        "Paste rllm://pair link or ip@code from Share this desktop",
+                        "",
+                        "secret",
+                    ),
+                ],
+                buttons,
+            )
+        }
         "link_settings" => {
             let mut fields = Vec::new();
             for (i, (key, label)) in VOICE.iter().enumerate() {
@@ -878,6 +965,18 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             if name.is_empty() || name.chars().any(char::is_control) {
                 return Err("Enter a name for the device".into());
             }
+            let scope_raw = text(inputs, "link_device_scope");
+            let scope = if scope_raw.trim().is_empty() {
+                super::remote_api::Scope::Admin
+            } else {
+                super::remote_api::Scope::parse(scope_raw.trim())
+            };
+            let areas: Vec<Json> = text(inputs, "link_device_areas")
+                .split(',')
+                .map(|a| a.trim())
+                .filter(|a| !a.is_empty() && super::remote_api::areas().iter().any(|ar| ar.id == *a))
+                .map(s)
+                .collect();
             let mut devices = array(&host, "devices");
             if devices.len() >= 16 {
                 return Err("Maximum 16 paired devices. Revoke one first.".into());
@@ -885,12 +984,52 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             let key = network::b64(&crate::state_crypto::random_bytes(32)?);
             let id = network::b64(&crate::state_crypto::random_bytes(9)?)
                 .replace(['+', '/', '='], "");
-            let device = obj(vec![("id", s(&id)), ("name", s(&name)), ("key", s(&key))]);
+            let device = obj(vec![
+                ("id", s(&id)),
+                ("name", s(&name)),
+                ("key", s(&key)),
+                ("scope", s(scope.name())),
+                ("areas", Arr(areas)),
+            ]);
             devices.push(device.clone());
             put(&mut host, "devices", Arr(devices));
             put(st, "task_host", host);
             put(st, "link_device_new", device);
             put(st, "dialog", s("link_device_code"));
+            return Ok(obj(vec![("kind", s("link_apply"))]));
+        }
+        _ if action.starts_with("link_device_edit:") && !cfg!(target_os = "android") => {
+            let id = &action["link_device_edit:".len()..];
+            put(st, "link_device_edit_id", s(id));
+            put(st, "dialog", s("link_device_edit"));
+        }
+        "link_device_save" if !cfg!(target_os = "android") => {
+            let id = text(st, "link_device_edit_id");
+            let mut host = get(st, "task_host").clone();
+            let mut devices = array(&host, "devices");
+            let scope_raw = text(inputs, "link_device_scope");
+            let scope = super::remote_api::Scope::parse(scope_raw.trim());
+            let areas: Vec<Json> = text(inputs, "link_device_areas")
+                .split(',')
+                .map(|a| a.trim())
+                .filter(|a| !a.is_empty() && super::remote_api::areas().iter().any(|ar| ar.id == *a))
+                .map(s)
+                .collect();
+            let mut found = false;
+            for d in &mut devices {
+                if text(d, "id") == id {
+                    put(d, "scope", s(scope.name()));
+                    put(d, "areas", Arr(areas.clone()));
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err("Device no longer paired".into());
+            }
+            put(&mut host, "devices", Arr(devices));
+            put(st, "task_host", host);
+            put(st, "dialog", s("link_devices"));
             return Ok(obj(vec![("kind", s("link_apply"))]));
         }
         _ if action.starts_with("link_device_revoke:") && !cfg!(target_os = "android") => {
@@ -909,7 +1048,7 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             return Ok(obj(vec![("kind", s("link_apply"))]));
         }
         "link_applied" => {
-            if !matches!(text(st, "dialog").as_str(), "link_devices" | "link_device_code") {
+            if !matches!(text(st, "dialog").as_str(), "link_devices" | "link_device_code" | "link_device_edit") {
                 put(st, "dialog", s("link_share"));
             }
             put(st, "form_dialog", Null);
@@ -917,18 +1056,16 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
         }
         "link_connect" => {
             let code = text(inputs, "link_code");
-            let (ip, k) = code
-                .trim()
-                .split_once('@')
-                .ok_or("Paste the full desktop link code")?;
-            let ip = address(ip)?.to_string();
-            key(k)?;
-            let name = text(inputs, "link_name");
-            let name = name.trim();
-            if name.is_empty() {
+            let (ip, k, uri_name) = super::remote_controller::parse_pair_code(&code)?;
+            let entered = text(inputs, "link_name");
+            let name = if !entered.trim().is_empty() {
+                entered.trim().to_string()
+            } else if let Some(n) = uri_name {
+                n
+            } else {
                 return Err("Enter a name for this desktop".into());
-            }
-            let peer = obj(vec![("name", s(name)), ("ip", s(&ip)), ("key", s(k))]);
+            };
+            let peer = obj(vec![("name", s(&name)), ("ip", s(&ip)), ("key", s(&k))]);
             let mut list = hosts(st);
             list.retain(|h| text(h, "ip") != ip);
             list.push(peer.clone());

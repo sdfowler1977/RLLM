@@ -43,7 +43,14 @@ import org.json.*;
 /** Android platform bindings. Product state, protocols and workspace operations reside in Rust. */
 public final class Activity extends android.app.Activity {
     private static final int PICK_APK = 57;
+    private static final int RC_UNLOCK = 60;
+    private static final int RC_CAMERA_PERM = 61;
+    private static final int RC_DICTATE = 62;
+    private static final int RC_FILE_PICK = 63;
+    private static final int RC_DOWNLOAD_SAVE = 64;
     private String apkPickerChat = "";
+    private String pendingRcPickCmd = "", pendingRcPickKey = "";
+    private String pendingRcDownloadName = "", pendingRcDownloadB64 = "";
     private String pendingCalendarEffect;
     private String documentTicket="";
     private int documentGeneration;
@@ -191,7 +198,7 @@ public final class Activity extends android.app.Activity {
         transferStore=new TransferStore(getFilesDir());
         pendingExportTicket=bundle==null?null:bundle.getString("export_ticket");
         pendingCalendarEffect=bundle==null?null:bundle.getString("calendar_effect");
-        documentJobs.execute(()->{try{JSONObject loadedFromDisk=load();final JSONObject loaded=(stateRecovered&&loadedFromDisk==null)?new JSONObject():loadedFromDisk;if(stateRecovered){loaded.put("notice","Saved state could not be read and was kept as "+recoveredStateName+". A fresh saved state was started.").put("notice_error",true);}String selected=loaded==null?"":loaded.optString("workspace_selected");if(!selected.isEmpty()&&!selected.matches("[0-9]{1,24}-[0-9]{1,2}"))throw new IllegalStateException("Invalid workspace selection");File selectedWorkspace=new File(getFilesDir(),selected.isEmpty()?"workspace":"workspace-"+selected);if(!selectedWorkspace.isDirectory()&&!selectedWorkspace.mkdirs())throw new IOException("Workspace directory could not be opened");JSONObject recovered=new JSONObject();try{JSONObject record=exportStore.load(key());recovered.put("export_record",record==null?new JSONObject():ExportStore.metadata(record)).put("export_empty",record==null);}catch(Exception problem){try{recovered.put("export_error",safe(problem));}catch(JSONException ignored){}}try{transferRecovery(recovered);}catch(Exception problem){try{recovered.put("project_error",safe(problem));}catch(JSONException ignored){}}if(stateRecovered)recovered.put("state_recovered",recoveredStateName);runOnUiThread(()->{if(!closed){state=loaded;storageAccess();dispatch("resume",recovered);rebindTurn();deliverPendingAnnouncement();authorizationReturn(getIntent());requestConversation(getIntent());openRequestedConversation();}});}catch(Throwable e){runOnUiThread(()->{if(!closed)fatal("Saved state could not be opened. It has not been overwritten.\n"+safe(e));});}});
+        documentJobs.execute(()->{try{JSONObject loadedFromDisk=load();final JSONObject loaded=(stateRecovered&&loadedFromDisk==null)?new JSONObject():loadedFromDisk;if(stateRecovered){loaded.put("notice","Saved state could not be read and was kept as "+recoveredStateName+". A fresh saved state was started.").put("notice_error",true);}String selected=loaded==null?"":loaded.optString("workspace_selected");if(!selected.isEmpty()&&!selected.matches("[0-9]{1,24}-[0-9]{1,2}"))throw new IllegalStateException("Invalid workspace selection");File selectedWorkspace=new File(getFilesDir(),selected.isEmpty()?"workspace":"workspace-"+selected);if(!selectedWorkspace.isDirectory()&&!selectedWorkspace.mkdirs())throw new IOException("Workspace directory could not be opened");JSONObject recovered=new JSONObject();try{JSONObject record=exportStore.load(key());recovered.put("export_record",record==null?new JSONObject():ExportStore.metadata(record)).put("export_empty",record==null);}catch(Exception problem){try{recovered.put("export_error",safe(problem));}catch(JSONException ignored){}}try{transferRecovery(recovered);}catch(Exception problem){try{recovered.put("project_error",safe(problem));}catch(JSONException ignored){}}if(stateRecovered)recovered.put("state_recovered",recoveredStateName);runOnUiThread(()->{if(!closed){state=loaded;storageAccess();dispatch("resume",recovered);rebindTurn();deliverPendingAnnouncement();authorizationReturn(getIntent());pairLinkReturn(getIntent());requestConversation(getIntent());openRequestedConversation();}});}catch(Throwable e){runOnUiThread(()->{if(!closed)fatal("Saved state could not be opened. It has not been overwritten.\n"+safe(e));});}});
     }
     private void prepareWindow(){
         if(android.os.Build.VERSION.SDK_INT>=30){
@@ -319,7 +326,13 @@ public final class Activity extends android.app.Activity {
         }
     }
     private void showNotice(AlertDialog.Builder builder){AlertDialog popup=builder.create();ownDialogBack(popup,()->popup.dismiss());popup.show();}
-    @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);authorizationReturn(intent);requestConversation(intent);}
+    @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);authorizationReturn(intent);pairLinkReturn(intent);requestConversation(intent);}
+    private void pairLinkReturn(Intent intent){
+        if(intent==null||state==null)return;
+        Uri data=intent.getData();
+        if(data==null||!"rllm".equals(data.getScheme())||!"pair".equals(data.getHost()))return;
+        try{dispatch("rc_qr_result",new JSONObject().put("qr_text",data.toString()));}catch(Exception ignored){}
+    }
     @Override protected void onPostResume(){
         super.onPostResume();
         PackageInstall.resume(this);
@@ -455,7 +468,7 @@ public final class Activity extends android.app.Activity {
         else{refreshDeviceRoot();dispatch("phone_access_status");}
         if(ratePaused)skipNextDeviceRootResumeRefresh=true;
     }
-    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){super.onRequestPermissionsResult(code,permissions,grants);media.permission(code,grants);if(code==48)finishPhoneAccessRequest();if(code==56)deliverPendingAnnouncement();if(code==57)pairingReply.permission(grants);
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){super.onRequestPermissionsResult(code,permissions,grants);media.permission(code,grants);if(code==48)finishPhoneAccessRequest();if(code==56)deliverPendingAnnouncement();if(code==57)pairingReply.permission(grants);if(code==RC_CAMERA_PERM){if(grants!=null&&grants.length>0&&grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED)startRemoteQrCapture();else Toast.makeText(this,"Camera permission is needed to scan a pairing QR code",Toast.LENGTH_LONG).show();}
         if(code==58 && pendingCalendarEffect!=null){
             String pending=pendingCalendarEffect;pendingCalendarEffect=null;
             try{effect(new JSONObject(pending).put("calendar_permission_returned",true));}
@@ -2221,6 +2234,22 @@ public final class Activity extends android.app.Activity {
             if(kind.equals("choice")||kind.equals("editable_choice")){TextView fieldLabel=label(f.optString("label"),12);fieldLabel.setContentDescription(f.optString("label"));content.addView(fieldLabel);JSONArray choices=f.getJSONArray("options");ChoicePills select=new ChoicePills(this);select.room(choiceRoom());for(int j=0;j<choices.length();j++){JSONObject option=choices.getJSONObject(j);select.option(option.getString("label"),option.getString("value"));}select.select(value);LinearLayout.LayoutParams choiceBounds=new LinearLayout.LayoutParams(-1,-2);choiceBounds.setMargins(0,dp(4),0,dp(12));content.addView(select,choiceBounds);fields.put(name,select);if(kind.equals("editable_choice")){EditText entry=new DialogField(this);entry.setText(value);entry.setTextColor(ink);entry.setSingleLine(true);entry.setHint("Type a model ID");entry.setMinHeight(dp(48));content.addView(entry,new LinearLayout.LayoutParams(-1,-2));select.listener=chosen->entry.setText(chosen);fields.put(name,entry);}}
             else if(kind.equals("check")){CheckBox c=new CheckBox(this);c.setText(f.optString("label"));c.setTextColor(ink);c.setTypeface(proseFont);c.setTextSize(14*textScale);c.setChecked(value.equals("true"));c.setMinHeight(dp(48));c.setPadding(dp(8),dp(8),dp(8),dp(8));content.addView(c,new LinearLayout.LayoutParams(-1,-2));fields.put(name,c);}
             else{TextView fieldLabel=label(f.optString("label"),12);content.addView(fieldLabel);if(kind.equals("readonly")){TextView t=label(value,13);t.setTextIsSelectable(true);t.setTypeface(proseFont);content.addView(t);}
+                else if(kind.equals("qr")){
+                    final String[] qrRows=value.split("\n");
+                    View qrView=new View(this){
+                        final android.graphics.Paint p=new android.graphics.Paint();
+                        @Override protected void onMeasure(int ws,int hs){int s=Math.min(View.MeasureSpec.getSize(ws),dp(220));setMeasuredDimension(s,s);}
+                        @Override protected void onDraw(android.graphics.Canvas c){
+                            p.setColor(Color.WHITE);c.drawRect(0,0,getWidth(),getHeight(),p);
+                            int n=qrRows.length;if(n==0)return;
+                            int total=n+4;float cell=(float)Math.min(getWidth(),getHeight())/total;
+                            float ox=(getWidth()-cell*total)/2f,oy=(getHeight()-cell*total)/2f;
+                            p.setColor(Color.BLACK);
+                            for(int r=0;r<n;r++){String row=qrRows[r];for(int col=0;col<row.length();col++){if(row.charAt(col)=='1')c.drawRect(ox+(col+2)*cell,oy+(r+2)*cell,ox+(col+3)*cell,oy+(r+3)*cell,p);}}
+                        }
+                    };
+                    LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(220),dp(220));lp.gravity=Gravity.CENTER_HORIZONTAL;lp.setMargins(0,dp(8),0,dp(12));content.addView(qrView,lp);
+                }
                 else{EditText e=new DialogField(this);e.setId(View.generateViewId());fieldLabel.setLabelFor(e.getId());e.setHint(f.optString("label"));e.setMinHeight(dp(48));e.setTextSize(15*textScale);e.setTypeface(proseFont);e.setTextColor(ink);e.setText(value);if(name.equals("endpoint"))e.setHint("Local IP → http://; explicit https:// is kept");e.setHintTextColor(muted);e.setBackgroundTintList(new android.content.res.ColorStateList(new int[][]{new int[]{android.R.attr.state_focused},new int[]{}},new int[]{accent,muted}));e.setSingleLine(!kind.equals("multiline"));if(kind.equals("secret")){e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);}else if(kind.equals("uri"))e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);else if(kind.equals("number"))e.setInputType(InputType.TYPE_CLASS_NUMBER);else if(kind.equals("multiline")){e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE);e.setMinLines(5);e.setGravity(Gravity.TOP);}if(connectionForm()&&(name.equals("name")||name.equals("endpoint")||name.equals("key")))declineFill(e);content.addView(e,new LinearLayout.LayoutParams(-1,-2));fields.put(name,e);}}
         }}
         String formScreen=state==null?"":state.optString("dialog");
@@ -2344,6 +2373,66 @@ public final class Activity extends android.app.Activity {
         }
         if(kind.equals("direct_ui_settings")){
             startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));return;
+        }
+        // R1/R15 Android OS boundary: device credential gate (KeyguardManager),
+        // Camera2 Y-plane frame grab (decoding runs in Rust core/qr.rs),
+        // OS speech recognizer, SAF file picker/saver, and NotificationManager
+        // channels have no NDK/Rust entry points. All protocol and state logic
+        // stays in core/remote_controller.rs and core/qr.rs.
+        if(kind.equals("remote_unlock")){
+            android.app.KeyguardManager km=(android.app.KeyguardManager)getSystemService(KEYGUARD_SERVICE);
+            Intent confirm=km==null?null:km.createConfirmDeviceCredentialIntent("Unlock RLLM Remote","Confirm your screen lock or biometrics to access linked hosts.");
+            if(confirm==null)dispatch("rc_unlocked");
+            else startActivityForResult(confirm,RC_UNLOCK);
+            return;
+        }
+        if(kind.equals("remote_qr_scan")){
+            if(checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+                requestPermissions(new String[]{android.Manifest.permission.CAMERA},RC_CAMERA_PERM);
+            }else{
+                startRemoteQrCapture();
+            }
+            return;
+        }
+        if(kind.equals("remote_dictate")){
+            try{
+                Intent intent=new Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                    .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                startActivityForResult(intent,RC_DICTATE);
+            }catch(Exception unavailable){
+                Toast.makeText(this,"Speech dictation is not available on this device",Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if(kind.equals("rc_file_pick")){
+            pendingRcPickCmd=e.optString("cmd");
+            pendingRcPickKey=e.optString("key");
+            try{
+                Intent picker=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(picker,RC_FILE_PICK);
+            }catch(RuntimeException failure){
+                pendingRcPickCmd="";pendingRcPickKey="";
+                Toast.makeText(this,"Could not open file picker: "+safe(failure),Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if(kind.equals("remote_download_ready")){
+            pendingRcDownloadName=e.optString("name","download.bin");
+            pendingRcDownloadB64=e.optString("data_base64");
+            try{
+                Intent save=new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("*/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,pendingRcDownloadName);
+                startActivityForResult(save,RC_DOWNLOAD_SAVE);
+            }catch(RuntimeException failure){
+                pendingRcDownloadName="";pendingRcDownloadB64="";
+                Toast.makeText(this,"Could not save file: "+safe(failure),Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if(kind.equals("remote_notify")){
+            TurnService.postRemoteAlert(this,e.optString("channel"),e.optString("title"),e.optString("summary"));
+            return;
         }
         if(kind.equals("phone_pairing_settings")){pairingReply.open(e.getString("id"));return;}
         if(kind.equals("phone_pairing_run")){runPairing(e);return;}
@@ -3154,6 +3243,60 @@ public final class Activity extends android.app.Activity {
 
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==RC_UNLOCK){
+            if(result==RESULT_OK)dispatch("rc_unlocked");
+            else dispatch("rc_exit");
+            return;
+        }
+        if(request==RC_DICTATE){
+            if(result==RESULT_OK&&data!=null){
+                ArrayList<String> heard=data.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS);
+                if(heard!=null&&!heard.isEmpty()){
+                    try{dispatch("rc_dictate_result",new JSONObject().put("transcript",heard.get(0)));}catch(Exception ignored){}
+                }
+            }
+            return;
+        }
+        if(request==RC_FILE_PICK){
+            String cmd=pendingRcPickCmd,key=pendingRcPickKey;
+            pendingRcPickCmd="";pendingRcPickKey="";
+            Uri doc=data==null?null:data.getData();
+            if(result==RESULT_OK&&doc!=null){
+                workers.execute(()->{
+                    try(InputStream in=getContentResolver().openInputStream(doc)){
+                        if(in==null)throw new IOException("Could not open selected file");
+                        ByteArrayOutputStream out=new ByteArrayOutputStream();
+                        byte[] buf=new byte[16384];int n;int total=0;
+                        while((n=in.read(buf))>0){total+=n;if(total>20*1024*1024)throw new IOException("File exceeds 20 MiB");out.write(buf,0,n);}
+                        String name=doc.getLastPathSegment();if(name==null||name.isEmpty())name="upload.bin";
+                        if(name.contains("/"))name=name.substring(name.lastIndexOf('/')+1);
+                        String b64=android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP);
+                        JSONObject payload=new JSONObject().put("cmd",cmd).put("key",key).put("name",name).put("data_base64",b64);
+                        runOnUiThread(()->{if(!closed)dispatch("rc_pick_result",payload);});
+                    }catch(Exception ex){
+                        runOnUiThread(()->{if(!closed)Toast.makeText(Activity.this,"Upload failed: "+safe(ex),Toast.LENGTH_LONG).show();});
+                    }
+                });
+            }
+            return;
+        }
+        if(request==RC_DOWNLOAD_SAVE){
+            String b64=pendingRcDownloadB64;
+            pendingRcDownloadName="";pendingRcDownloadB64="";
+            Uri dest=data==null?null:data.getData();
+            if(result==RESULT_OK&&dest!=null&&b64!=null&&!b64.isEmpty()){
+                workers.execute(()->{
+                    try(OutputStream out=getContentResolver().openOutputStream(dest)){
+                        if(out==null)throw new IOException("Could not write file");
+                        out.write(android.util.Base64.decode(b64,android.util.Base64.DEFAULT));
+                        runOnUiThread(()->Toast.makeText(Activity.this,"Saved file from host",Toast.LENGTH_SHORT).show());
+                    }catch(Exception ex){
+                        runOnUiThread(()->Toast.makeText(Activity.this,"Save failed: "+safe(ex),Toast.LENGTH_LONG).show());
+                    }
+                });
+            }
+            return;
+        }
         if(request==PICK_APK){
             String chat=apkPickerChat;
             apkPickerChat="";
@@ -3557,11 +3700,103 @@ public final class Activity extends android.app.Activity {
     @Override public boolean onKeyDown(int keyCode,android.view.KeyEvent event){if(keyCode==android.view.KeyEvent.KEYCODE_BACK&&event.getRepeatCount()==0){handleBack();return true;}return super.onKeyDown(keyCode,event);}
     @SuppressWarnings("deprecation")
     @Override public void onBackPressed(){handleBack();}
-    @Override protected void onPause(){PackageInstall.pause(this);ratePaused=true;if(activeAiCoreHandle!=0&&!activeAiCorePhoneTask)try{dispatch("cancel");}catch(Throwable ignored){cancelAiCore();}boolean background=state!=null&&VoiceSession.owns(this,state.optString("voice_consent"));if(state!=null&&state.optBoolean("voice_open")&&!background&&!media.permissionPending())dispatch("voice_suspend");media.pause(background);preserveInputs();flushPendingSave();uiStale=true;super.onPause();}
+    /**
+     * R1/R15 Android OS boundary: Camera2 is required to obtain raw grayscale camera
+     * frames on Android. All QR detection, alignment, Reed-Solomon decoding, and
+     * URI parsing execute in pure Rust (`core/qr.rs`, `core/remote_controller.rs`).
+     */
+    private void startRemoteQrCapture(){
+        try{
+            final android.hardware.camera2.CameraManager mgr=(android.hardware.camera2.CameraManager)getSystemService(CAMERA_SERVICE);
+            if(mgr==null){Toast.makeText(this,"No camera service available",Toast.LENGTH_LONG).show();return;}
+            String chosen=null;
+            for(String id:mgr.getCameraIdList()){
+                Integer facing=mgr.getCameraCharacteristics(id).get(android.hardware.camera2.CameraCharacteristics.LENS_FACING);
+                if(facing!=null&&facing==android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK){chosen=id;break;}
+                if(chosen==null)chosen=id;
+            }
+            if(chosen==null){Toast.makeText(this,"No camera found",Toast.LENGTH_LONG).show();return;}
+            Toast.makeText(this,"Point camera at the host QR code…",Toast.LENGTH_SHORT).show();
+            final android.os.HandlerThread thread=new android.os.HandlerThread("rllm-qr-cam");
+            thread.start();
+            final Handler camHandler=new Handler(thread.getLooper());
+            final android.media.ImageReader reader=android.media.ImageReader.newInstance(640,480,android.graphics.ImageFormat.YUV_420_888,2);
+            final java.util.concurrent.atomic.AtomicBoolean done=new java.util.concurrent.atomic.AtomicBoolean(false);
+            final android.hardware.camera2.CameraDevice[] opened=new android.hardware.camera2.CameraDevice[1];
+            final Runnable closeAll=()->{
+                if(done.compareAndSet(false,true)){
+                    try{if(opened[0]!=null)opened[0].close();}catch(Throwable ignored){}
+                    try{reader.close();}catch(Throwable ignored){}
+                    try{thread.quitSafely();}catch(Throwable ignored){}
+                }
+            };
+            camHandler.postDelayed(()->{
+                if(!done.get()){
+                    closeAll.run();
+                    runOnUiThread(()->Toast.makeText(Activity.this,"No QR code detected. Try again or paste the rllm://pair link.",Toast.LENGTH_LONG).show());
+                }
+            },15000);
+            reader.setOnImageAvailableListener(r->{
+                android.media.Image img=null;
+                try{
+                    img=r.acquireLatestImage();
+                    if(img==null||done.get())return;
+                    int w=img.getWidth(),h=img.getHeight();
+                    android.media.Image.Plane yPlane=img.getPlanes()[0];
+                    java.nio.ByteBuffer buf=yPlane.getBuffer();
+                    int rowStride=yPlane.getRowStride();
+                    byte[] luma=new byte[w*h];
+                    byte[] row=new byte[rowStride];
+                    for(int y=0;y<h;y++){
+                        buf.position(y*rowStride);
+                        buf.get(row,0,Math.min(rowStride,buf.remaining()));
+                        System.arraycopy(row,0,luma,y*w,w);
+                    }
+                    String b64=android.util.Base64.encodeToString(luma,android.util.Base64.NO_WRAP);
+                    JSONObject decoded=(JSONObject)Core.call(new JSONObject().put("op","qr_decode").put("width",w).put("height",h).put("luma_base64",b64));
+                    String qrText=decoded.optString("text","");
+                    if(!qrText.isEmpty()){
+                        closeAll.run();
+                        runOnUiThread(()->{
+                            if(!closed){
+                                try{dispatch("rc_qr_result",new JSONObject().put("qr_text",qrText));}catch(Exception ignored){}
+                            }
+                        });
+                    }
+                }catch(Throwable ignored){
+                }finally{
+                    if(img!=null)try{img.close();}catch(Throwable ignored){}
+                }
+            },camHandler);
+            mgr.openCamera(chosen,new android.hardware.camera2.CameraDevice.StateCallback(){
+                @Override public void onOpened(android.hardware.camera2.CameraDevice camera){
+                    opened[0]=camera;
+                    try{
+                        final android.hardware.camera2.CaptureRequest.Builder req=camera.createCaptureRequest(android.hardware.camera2.CameraDevice.TEMPLATE_PREVIEW);
+                        req.addTarget(reader.getSurface());
+                        camera.createCaptureSession(java.util.Collections.singletonList(reader.getSurface()),new android.hardware.camera2.CameraCaptureSession.StateCallback(){
+                            @Override public void onConfigured(android.hardware.camera2.CameraCaptureSession session){
+                                try{session.setRepeatingRequest(req.build(),null,camHandler);}catch(Throwable ignored){closeAll.run();}
+                            }
+                            @Override public void onConfigureFailed(android.hardware.camera2.CameraCaptureSession session){closeAll.run();}
+                        },camHandler);
+                    }catch(Throwable ignored){closeAll.run();}
+                }
+                @Override public void onDisconnected(android.hardware.camera2.CameraDevice camera){closeAll.run();}
+                @Override public void onError(android.hardware.camera2.CameraDevice camera,int err){closeAll.run();}
+            },camHandler);
+        }catch(SecurityException denied){
+            Toast.makeText(this,"Camera permission denied",Toast.LENGTH_LONG).show();
+        }catch(Throwable problem){
+            Toast.makeText(this,"Camera unavailable: "+safe(problem),Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override protected void onPause(){PackageInstall.pause(this);ratePaused=true;if(activeAiCoreHandle!=0&&!activeAiCorePhoneTask)try{dispatch("cancel");}catch(Throwable ignored){cancelAiCore();}boolean background=state!=null&&VoiceSession.owns(this,state.optString("voice_consent"));if(state!=null&&state.optBoolean("voice_open")&&!background&&!media.permissionPending())dispatch("voice_suspend");media.pause(background);JSONObject rcObj=state==null?null:state.optJSONObject("rc");if(rcObj!=null&&rcObj.optBoolean("active")){TurnService.startRemoteWatch(()->runOnUiThread(()->{if(!closed)try{dispatch("rc_refresh");}catch(Throwable ignored){}}));}preserveInputs();flushPendingSave();uiStale=true;super.onPause();}
     @Override protected void onStop(){flushPendingSave();super.onStop();}
-    @Override protected void onResume(){boolean skipRootRefresh=skipNextDeviceRootResumeRefresh;skipNextDeviceRootResumeRefresh=false;ratePaused=false;media.resume();super.onResume();selfUpdate.resumed();if(state!=null&&!closed&&state.optBoolean("verification_launched"))dispatch("verification_return");if(!loopArmed){loopArmed=true;rateHandler.postDelayed(loopTick,15000);}if(state!=null&&!closed){if(state.optString("model_expected").isEmpty()){sendDispatchInFlight=false;turnActive=false;cancelSendWatchdog();}if(!skipRootRefresh)refreshDeviceRoot();deliverPendingAnnouncement();announcePendingProtectionLoss();dispatch("phone_access_status");refreshRateClock();openRequestedConversation();}}
+    @Override protected void onResume(){TurnService.stopRemoteWatch();boolean skipRootRefresh=skipNextDeviceRootResumeRefresh;skipNextDeviceRootResumeRefresh=false;ratePaused=false;media.resume();super.onResume();selfUpdate.resumed();if(state!=null&&!closed&&state.optBoolean("verification_launched"))dispatch("verification_return");if(!loopArmed){loopArmed=true;rateHandler.postDelayed(loopTick,15000);}if(state!=null&&!closed){if(state.optString("model_expected").isEmpty()){sendDispatchInFlight=false;turnActive=false;cancelSendWatchdog();}if(!skipRootRefresh)refreshDeviceRoot();deliverPendingAnnouncement();announcePendingProtectionLoss();dispatch("phone_access_status");refreshRateClock();openRequestedConversation();}}
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){super.onConfigurationChanged(configuration);viewportWidth=0;viewportHeight=0;queueViewport();}
-    @Override protected void onDestroy(){flushPendingSave();pairingReply.close();cancelSendWatchdog();releasePlatformBack();VoiceSession.release(this);TurnService.detach(this);media.close();cancelAiCore();closed=true;pageDeadline.clear();resolution.close();try{JSONObject expected=state==null?null:state.optJSONObject("web_expected");if(expected!=null&&!expected.optString("capture_token").isEmpty())Core.call(new JSONObject().put("op","capture_document_cancel").put("ticket",expected.getString("capture_token")));}catch(Exception ignored){}try{if(state!=null){Core.call(new JSONObject().put("op","stream_owner_cancel").put("owner",state.optString("mcp_client_expected")));}}catch(Exception ignored){}try{if(state!=null&&state.has("mcp_client_resume_token")&&!state.isNull("mcp_client_resume_token"))Core.call(new JSONObject().put("op","stream_resume_close").put("token",state.get("mcp_client_resume_token")));}catch(Exception ignored){}cleanupWorkers.shutdownNow();for(Socket socket:cleanupConnections)try{socket.close();}catch(IOException ignored){}rateHandler.removeCallbacksAndMessages(null);stopExecution();generation++;cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}try{Core.call(new JSONObject().put("op","cancel_tool"));}catch(Throwable ignored){}deadlines.shutdownNow();workers.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){TurnService.stopRemoteWatch();flushPendingSave();pairingReply.close();cancelSendWatchdog();releasePlatformBack();VoiceSession.release(this);TurnService.detach(this);media.close();cancelAiCore();closed=true;pageDeadline.clear();resolution.close();try{JSONObject expected=state==null?null:state.optJSONObject("web_expected");if(expected!=null&&!expected.optString("capture_token").isEmpty())Core.call(new JSONObject().put("op","capture_document_cancel").put("ticket",expected.getString("capture_token")));}catch(Exception ignored){}try{if(state!=null){Core.call(new JSONObject().put("op","stream_owner_cancel").put("owner",state.optString("mcp_client_expected")));}}catch(Exception ignored){}try{if(state!=null&&state.has("mcp_client_resume_token")&&!state.isNull("mcp_client_resume_token"))Core.call(new JSONObject().put("op","stream_resume_close").put("token",state.get("mcp_client_resume_token")));}catch(Exception ignored){}cleanupWorkers.shutdownNow();for(Socket socket:cleanupConnections)try{socket.close();}catch(IOException ignored){}rateHandler.removeCallbacksAndMessages(null);stopExecution();generation++;cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}try{Core.call(new JSONObject().put("op","cancel_tool"));}catch(Throwable ignored){}deadlines.shutdownNow();workers.shutdownNow();super.onDestroy();}
 
     /** Scroll view that restores a saved offset after layout and does not jump to the first field while that restore is in progress. */
     private final class StableScroll extends ScrollView {
