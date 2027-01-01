@@ -1574,9 +1574,11 @@ fn launch(action: String) {
                         Ok(Some((next_state, mut next_ui))) => {
                             app.menu = false;
                             if text(&next_state, "page") == "chat" && get(&next_state, "dialog") == &Null {
-                                let live_is_chat = app.busy_live_ui.as_ref().map(|live| {
-                                    text(live, "page") == "chat" && get(live, "dialog") == &Null
-                                }).unwrap_or(true);
+                                let live_is_chat = if let Some(live) = app.busy_live_ui.as_ref() {
+                                    text(live, "page") == "chat" && get(live, "modal") == &Null
+                                } else {
+                                    text(&app.state, "page") == "chat" && get(&app.state, "dialog") == &Null
+                                };
                                 if live_is_chat {
                                     app.busy_nav = None;
                                     if let Some(live) = app.busy_live_ui.clone() {
@@ -1746,10 +1748,22 @@ fn finish() {
                     app.synced_draft = combined;
                     app.draft_lines = draft_lines(app);
                 }
-                app.ui = super::application::ui(&app.state);
+                if let Some(nav) = busy_nav.as_ref() {
+                    let mut state = app.state.clone();
+                    if let Some(ui) = super::merge_busy_navigation(&mut state, nav) {
+                        app.state = state;
+                        adopt(app, ui, true);
+                    } else {
+                        app.ui = super::application::ui(&app.state);
+                        place(app);
+                        invalidate(app.frame);
+                    }
+                } else {
+                    app.ui = super::application::ui(&app.state);
+                    place(app);
+                    invalidate(app.frame);
+                }
                 toast(app, &error);
-                place(app);
-                invalidate(app.frame);
             }
         }
         std::mem::take(&mut app.pending_back)

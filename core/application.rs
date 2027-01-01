@@ -702,7 +702,20 @@ pub(crate) fn is_busy_safe_navigation(action: &str) -> bool {
             | "workspace_snapshots"
             | "workspace_files"
             | "cloud_setup"
+            | "connection_choose"
+            | "connection_current"
+            | "connection_tools"
+            | "instructions"
+            | "investigation_preferences"
+            | "apps_view"
+            | "phone_access"
+            | "workspace_defaults"
+            | "mcp_client_connections"
+            | "mcp_tools"
+            | "mcp_streams"
     ) && !workspace::retired_provider_route(action)
+        || action.starts_with("monitor:")
+        || action.starts_with("server_monitor_panel:")
 }
 
 

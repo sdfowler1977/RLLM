@@ -4203,6 +4203,22 @@ fn advance(state: &mut Json, root: &str, action: &str, inputs: Json) -> Result<J
 
 /// The same, showing every surface the core renders on the way: the turn as it
 /// is sent, and the reply as it arrives.
+thread_local! {
+    static BUSY_NAV_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn busy_nav_preview_active() -> bool {
+    BUSY_NAV_PREVIEW.with(|flag| flag.get())
+}
+
+struct BusyNavPreviewGuard;
+
+impl Drop for BusyNavPreviewGuard {
+    fn drop(&mut self) {
+        BUSY_NAV_PREVIEW.with(|flag| flag.set(false));
+    }
+}
+
 pub(crate) fn preview_busy_navigation(
     base_state: &Json,
     root: &str,
@@ -4227,6 +4243,8 @@ pub(crate) fn preview_busy_navigation(
         put(&mut inputs, "link_suggestion", s(&task_host::suggest()));
     }
     let workspace_root = conversation_workspace_root(base_state, root);
+    BUSY_NAV_PREVIEW.with(|flag| flag.set(true));
+    let _preview_guard = BusyNavPreviewGuard;
     let mut reply = core_event(base_state, &workspace_root, action, &inputs)?;
     let Obj(fields) = &mut reply else {
         return Err("Invalid application reply".into());
