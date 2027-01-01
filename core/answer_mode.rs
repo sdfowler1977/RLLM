@@ -203,6 +203,10 @@ fn continuation(parts:&[&str])->bool{
  let command=command.strip_suffix(&["please"]).unwrap_or(command);
  matches!(command,["continue"|"proceed"|"resume"]|["keep","going"|"on"]|["go","on"|"ahead"]|["carry","on"])
 }
+pub(super) fn is_continuation(prompt: &str) -> bool {
+ let lower = prompt.to_lowercase();
+ continuation(&words(&lower))
+}
 pub(super) fn local_media_request(prompt: &str) -> bool {
     let lower = prompt.to_lowercase();
     let parts = words(&lower);

@@ -325,6 +325,8 @@ fn resume_parallel(st:&mut Json)->Result<Json>{
  if let Some(index)=array(&batch,"lanes").iter().position(|lane|text(lane,"status")=="ready"){
   let mut lanes=array(&batch,"lanes");let lane=lanes[index].clone();put(&mut lanes[index],"status",s("active"));put(&mut batch,"lanes",Arr(lanes));
   let mut state=lane_state(st,&batch,index)?;let mut reply=text(&lane,"reply");let calls=array(&lane,"proposals");
+  let lane_interrupted=boolean(&lane,"interrupted");
+  let lane_stop_reason=text(&lane,"stop_reason");
   let had_proposals=!calls.is_empty();
   if !calls.is_empty(){let mut calls=calls.into_iter();let first=calls.next().unwrap();retain_proposal_batch(&mut state,calls.collect());reply=first.string();}
   if reply.len()>131072{let detail="Executor reply exceeded the saved lane response allowance";let mut state=lane_state(st,&batch,index)?;attach_parallel_frame(&mut state,&batch,index);let effect=settle(&mut state,&format!("Child request result: failed. {detail}."),"failed")?;*st=state;return Ok(effect.unwrap_or(Null));}
@@ -368,6 +370,11 @@ fn resume_parallel(st:&mut Json)->Result<Json>{
   }
   let is_tool_proposal = parse(reply.trim()).is_ok_and(|proposed| matches!(proposed, Obj(_)) && get(&proposed, "tool") != &Null);
   if !is_tool_proposal {
+   if lane_interrupted && !lane_stop_reason.contains("model_context_window_exceeded") {
+    let feedback="Your previous reply was cut off before finishing. Continue from where it stopped, run any remaining tool calls, verify the result, and finish with TASK_COMPLETE only when done.";
+    let next=super::continue_stalled_reply(&mut state,&reply,"lane_interrupted",feedback,"Continuing truncated child lane")?;
+    return lane_settle_or_return(st,state,&batch,index,next,"Child reply stopped at output limit");
+   }
    if !super::task_marked_complete(&visible_text) && (super::unsupported_tool_markup(&visible_text) || super::malformed_tool_request(&visible_text) || (tool_format::proposal_phase(&state) && tool_format::embedded(&super::strip_fences_and_inline_code(&visible_text)))) {
     let feedback="Your reply contained tool markup or malformed/embedded JSON that could not be parsed. Return one complete bare JSON object with \"tool\" and \"args\", or answer in ordinary text if the task is verified.";
     let next=super::continue_stalled_reply(&mut state,&reply,"malformed_tool",feedback,"Repairing child tool markup")?;
@@ -450,6 +457,46 @@ fn endpoint_fallback_index(st:&Json,current:usize)->Option<usize>{
  if !boolean(get(st,"resources"),"fallback"){return None;}let profiles=array(st,"profiles");let reference=profiles.get(current)?;
  ((current+1)..profiles.len()).find(|index|text(&profiles[*index],"model")==text(reference,"model")&&text(&profiles[*index],"protocol")==text(reference,"protocol")&&text(&profiles[*index],"endpoint")!=text(reference,"endpoint"))
 }
+fn retry_lane_same_connection(st:&mut Json,batch:&mut Json,index:usize,lane:&Json,current:usize,error:&str,retry_after:Option<u64>)->Result<Option<Json>>{
+ let status=network::http_error_status(error).map(usize::from).unwrap_or(0);
+ let attempt=number(lane,"transient_retries");
+ if attempt>=2 || !super::is_transient_provider_failure(error,status) {
+  return Ok(None);
+ }
+ let delay_ms=retry_after.map(|secs|secs.clamp(1,3)*1000).unwrap_or(if attempt==0{150}else{350});
+ if delay_ms>0 {std::thread::sleep(std::time::Duration::from_millis(delay_ms));}
+ let mut retry_state=lane_state(st,batch,index)?;
+ let inputs=obj(vec![("purpose",s("model")),("model_ticket",get(lane,"ticket").clone()),("error",s(error)),("sent",Bool(true))]);
+ harness::finish_attempt(&mut retry_state,&inputs,"error");
+ put(&mut retry_state,"model_expected",Null);put(&mut retry_state,"busy",Bool(false));put(&mut retry_state,"consult_batch",batch.clone());
+ put(&mut retry_state,"schedule_route_override",Bool(true));
+ put(&mut retry_state,"schedule_route_connection",Num(current.to_string()));
+ match model_request_at(&mut retry_state,current,false){
+  Ok(mut effect) if text(&effect,"purpose")=="model"=>{
+   let profile=array(&retry_state,"profiles").get(current).cloned().ok_or("Parallel retry connection is missing")?;
+   let limit=super::provider::streams(&profile).max(1);
+   put(&mut effect,"lane",Num(current.to_string()));put(&mut effect,"lane_limit",Num(limit.to_string()));
+   let route_seat_id=get(&retry_state,"model_route_seat_id").clone();
+   if route_seat_id!=Null{
+    if let Some(seat)=array(&retry_state,"harness_route_seats").into_iter().find(|seat|get(seat,"id")==&route_seat_id){
+     let mut seats=array(st,"harness_route_seats");
+     if !seats.iter().any(|existing|get(existing,"id")==&route_seat_id){seats.push(seat);}
+     put(st,"harness_route_seats",Arr(seats));
+    }
+   }
+   save_lane_state(batch,index,&retry_state,"waiting");
+   let mut lanes=array(batch,"lanes");
+   if let Some(next)=lanes.get_mut(index){
+    put(next,"error",Null);put(next,"reply",Null);put(next,"proposals",Arr(vec![]));
+    put(next,"interrupted",Bool(false));put(next,"stop_reason",Null);
+    put(next,"transient_retries",Num((attempt+1).to_string()));
+   }
+   put(batch,"lanes",Arr(lanes));
+   Ok(Some(effect))
+  }
+  _=>Ok(None),
+ }
+}
 fn retry_lane(st:&mut Json,batch:&mut Json,index:usize,error:&str,sent:bool)->Result<Option<Json>>{
  let lane=array(batch,"lanes").get(index).cloned().ok_or("Parallel lane no longer exists")?;let mut state=lane_state(st,batch,index)?;let current=number(&state,"request_index");let failed_label=lane_label(&lane);
  let endpoint=if sent{None}else if boolean(&lane,"pre_send_fallback_tried"){None}else{endpoint_fallback_index(&state,current)};
@@ -460,11 +507,17 @@ fn retry_lane(st:&mut Json,batch:&mut Json,index:usize,error:&str,sent:bool)->Re
  match model_request_at(&mut state,route,false){
   Ok(effect) if get(&state,"harness_route_waiting")!=&Null=>{put(&mut state,"harness_route_waiting",Null);put(&mut state,"busy",Bool(false));let mut lanes=array(batch,"lanes");if let Some(next)=lanes.get_mut(index){put(next,"retry",Bool(true));put(next,"retry_after_seconds",Null);}put(batch,"lanes",Arr(lanes));save_lane_state(batch,index,&state,"queued");Ok(None)},
   Ok(mut effect) if text(&effect,"purpose")=="model"=>{let connection=number(&state,"request_index");let profile=array(&state,"profiles").get(connection).cloned().ok_or("Parallel failover connection is missing")?;
-   if connection==current{let mut lanes=array(batch,"lanes");if let Some(next)=lanes.get_mut(index){put(next,"status",s("failed"));put(next,"error",s(&format!("{error}. No later available role pool or backup endpoint remains.")));}put(batch,"lanes",Arr(lanes));return Ok(None);}
-   let limit=super::provider::streams(&profile).max(1);put(&mut effect,"lane",Num(connection.to_string()));put(&mut effect,"lane_limit",Num(limit.to_string()));let route_seat_id=get(&state,"model_route_seat_id").clone();if route_seat_id!=Null{if let Some(seat)=array(&state,"harness_route_seats").into_iter().find(|seat|get(seat,"id")==&route_seat_id){let mut seats=array(st,"harness_route_seats");if !seats.iter().any(|existing|get(existing,"id")==&route_seat_id){seats.push(seat);}put(st,"harness_route_seats",Arr(seats));}}save_lane_state(batch,index,&state,"waiting");let mut lanes=array(batch,"lanes");if let Some(next)=lanes.get_mut(index){put(next,"error",Null);put(next,"reply",Null);put(next,"proposals",Arr(vec![]));put(next,"model",s(&text(&profile,"model")));put(next,"role",s(&harness_rules::execution_role(&state)));if !sent{put(next,"pre_send_fallback_tried",Bool(true));}}put(batch,"lanes",Arr(lanes));Ok(Some(effect))},
+   if connection==current{
+    if let Some(same)=retry_lane_same_connection(st,batch,index,&lane,current,error,retry_after)?{return Ok(Some(same));}
+    let mut lanes=array(batch,"lanes");if let Some(next)=lanes.get_mut(index){put(next,"status",s("failed"));put(next,"error",s(&format!("{error}. No later available role pool or backup endpoint remains.")));}put(batch,"lanes",Arr(lanes));return Ok(None);
+   }
+   let limit=super::provider::streams(&profile).max(1);put(&mut effect,"lane",Num(connection.to_string()));put(&mut effect,"lane_limit",Num(limit.to_string()));let route_seat_id=get(&state,"model_route_seat_id").clone();if route_seat_id!=Null{if let Some(seat)=array(&state,"harness_route_seats").into_iter().find(|seat|get(seat,"id")==&route_seat_id){let mut seats=array(st,"harness_route_seats");if !seats.iter().any(|existing|get(existing,"id")==&route_seat_id){seats.push(seat);}put(st,"harness_route_seats",Arr(seats));}}save_lane_state(batch,index,&state,"waiting");let mut lanes=array(batch,"lanes");if let Some(next)=lanes.get_mut(index){put(next,"error",Null);put(next,"reply",Null);put(next,"proposals",Arr(vec![]));put(next,"interrupted",Bool(false));put(next,"stop_reason",Null);put(next,"model",s(&text(&profile,"model")));put(next,"role",s(&harness_rules::execution_role(&state)));if !sent{put(next,"pre_send_fallback_tried",Bool(true));}}put(batch,"lanes",Arr(lanes));Ok(Some(effect))},
   Ok(effect)=>{let detail=format!("{failed_label} failover could not produce a model request ({}).",text(&effect,"kind"));let mut lanes=array(batch,"lanes");if let Some(next)=lanes.get_mut(index){put(next,"status",s("failed"));put(next,"error",s(&detail));}put(batch,"lanes",Arr(lanes));Ok(None)},
   Err(reason) if harness_rules::is_all_busy(&reason)=>{let mut lanes=array(batch,"lanes");if let Some(next)=lanes.get_mut(index){put(next,"retry",Bool(true));}put(batch,"lanes",Arr(lanes));save_lane_state(batch,index,&state,"queued");Ok(None)},
-  Err(reason)=>{let mut lanes=array(batch,"lanes");if let Some(next)=lanes.get_mut(index){put(next,"status",s("failed"));put(next,"error",s(&format!("{error}. No later available role pool: {reason}")));}put(batch,"lanes",Arr(lanes));Ok(None)}
+  Err(reason)=>{
+   if let Some(same)=retry_lane_same_connection(st,batch,index,&lane,current,error,retry_after)?{return Ok(Some(same));}
+   let mut lanes=array(batch,"lanes");if let Some(next)=lanes.get_mut(index){put(next,"status",s("failed"));put(next,"error",s(&format!("{error}. No later available role pool: {reason}")));}put(batch,"lanes",Arr(lanes));Ok(None)
+  }
  }
 }pub(super) fn finish_parallel(st:&mut Json,inputs:&Json,root:&str)->Result<Json>{
  let mut batch=get(st,"consult_batch").clone();
@@ -475,8 +528,8 @@ fn retry_lane(st:&mut Json,batch:&mut Json,index:usize,error:&str,sent:bool)->Re
    Err(error)=>{put(lane,"status",s("error_ready"));put(lane,"error",s(&error[..error.floor_char_boundary(error.len().min(4096))]));}
    Ok((bytes,status,_body)) if !(200..300).contains(&status)=>{put(lane,"retry_after_seconds",super::application::response_retry_after_seconds(&bytes).map(|seconds|Num(seconds.to_string())).unwrap_or(Null));put(lane,"status",s("error_ready"));put(lane,"error",s(&format!("HTTP {status}")));}
    Ok((_bytes,_status,body))=>{harness_rules::mark_connection_succeeded(st,number(lane,"connection"));put(lane,"retry_after_seconds",Null);match super::provider::reply(&text(lane,"protocol"),&body){
-    Ok(reply) if reply.proposal.is_some()=>{let proposals=match reply.proposal.unwrap(){Arr(calls)=>calls,value=>vec![value]};put(lane,"proposals",Arr(proposals));put(lane,"reply",s(""));put(lane,"status",s("ready"));}
-    Ok(reply) if reply.text.len()<=131072=>{put(lane,"proposals",Arr(vec![]));put(lane,"reply",s(&reply.text));put(lane,"status",s("ready"));}
+    Ok(reply) if reply.proposal.is_some()=>{let proposals=match reply.proposal.unwrap(){Arr(calls)=>calls,value=>vec![value]};put(lane,"proposals",Arr(proposals));put(lane,"reply",s(""));put(lane,"interrupted",Bool(false));put(lane,"stop_reason",Null);put(lane,"transient_retries",Num("0".into()));put(lane,"status",s("ready"));}
+    Ok(reply) if reply.text.len()<=131072=>{put(lane,"proposals",Arr(vec![]));put(lane,"reply",s(&reply.text));put(lane,"interrupted",Bool(reply.interrupted));put(lane,"stop_reason",reply.stop_reason.map(|reason|s(&reason)).unwrap_or(Null));put(lane,"transient_retries",Num("0".into()));put(lane,"status",s("ready"));}
     Ok(_)=>{put(lane,"status",s("error_ready"));put(lane,"error",s("Executor reply exceeded the saved lane response allowance"));}
     Err(error)=>{put(lane,"status",s("error_ready"));put(lane,"error",s(&error[..error.floor_char_boundary(error.len().min(4096))]));}
    }}

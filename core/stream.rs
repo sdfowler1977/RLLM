@@ -1037,6 +1037,10 @@ fn wire_call(protocol: &str, call: &Json, index: usize) -> Option<Json> {
     Some(obj(vec![("id", s(&format!("namespaced-{index}"))), ("type", s("function")), ("function", function)]))
 }
 
+fn has_task_complete_line(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == "TASK_COMPLETE")
+}
+
 pub(super) fn namespaced_tool_calls(text: &str) -> (String, Vec<Json>) {
     if !namespaced_markup(text) { return (text.to_string(), Vec::new()); }
     let mut ordered: Vec<(usize, usize, Json)> = Vec::new();
@@ -1045,10 +1049,12 @@ pub(super) fn namespaced_tool_calls(text: &str) -> (String, Vec<Json>) {
     while let Some((start, open_end)) = find_wrapped(text, cursor, "tool_call", false) {
         if let Some((close_start, close_end)) = find_wrapped(text, open_end, "tool_call", true) {
             let inner = &text[open_end..close_start];
-            // The controller decodes function/parameter tags with the active
-            // tool schema. Their embedded JSON describes arguments, not an
-            // independent call. Preserve the complete reply for that decoder.
-            if inner.trim_start().starts_with("<function=") {
+            // The controller decodes function/parameter and attribute-named invoke
+            // tags with the active tool schema. Preserve the complete reply raw.
+            if inner.trim_start().starts_with("<function=")
+                || inner.contains("<parameter=")
+                || inner.contains("<parameter ")
+            {
                 return (text.to_owned(), Vec::new());
             }
             let invokes = invoke_spans(inner);
@@ -1062,15 +1068,21 @@ pub(super) fn namespaced_tool_calls(text: &str) -> (String, Vec<Json>) {
             ranges.push((start, close_end));
             cursor = close_end;
         } else {
-            ranges.push((start, open_end));
-            cursor = open_end;
+            // Leave unclosed tool_call markup untouched so application.rs can
+            // detect and re-prompt it instead of treating it as plain prose.
+            return (text.to_owned(), Vec::new());
         }
         if cursor <= start { break; }
     }
-    for (call, start, end) in json_call_spans(text) {
-        if range_covers(&ranges, start) { continue; }
-        ordered.push((start, end, call));
-        ranges.push((start, end));
+    if text.contains("<function=") || text.contains("<parameter=") || text.contains("<parameter ") {
+        return (text.to_owned(), Vec::new());
+    }
+    if !has_task_complete_line(text) {
+        for (call, start, end) in json_call_spans(text) {
+            if range_covers(&ranges, start) { continue; }
+            ordered.push((start, end, call));
+            ranges.push((start, end));
+        }
     }
     for (call, start, end) in invoke_spans(text) {
         if range_covers(&ranges, start) { continue; }
@@ -1083,6 +1095,9 @@ pub(super) fn namespaced_tool_calls(text: &str) -> (String, Vec<Json>) {
         push_call(&mut calls, call);
         if calls.len() >= 32 { break; }
         ranges.push((start, end));
+    }
+    if calls.is_empty() {
+        return (text.to_owned(), Vec::new());
     }
     for needle in [NAMESPACE_MARK, "<tool_call>", "</tool_call>", "<tool_calls>", "</tool_calls>"] {
         let mut from = 0;
@@ -1103,9 +1118,6 @@ fn push_call(calls: &mut Vec<Json>, call: Json) {
 fn range_covers(ranges: &[(usize, usize)], index: usize) -> bool {
     ranges.iter().any(|(start, end)| index >= *start && index < *end)
 }
-
-fn invoke_calls(text: &str) -> Vec<Json> { invoke_spans(text).into_iter().map(|(call, _, _)| call).collect() }
-fn json_calls(text: &str) -> Vec<Json> { json_call_spans(text).into_iter().map(|(call, _, _)| call).collect() }
 
 fn invoke_spans(text: &str) -> Vec<(Json, usize, usize)> {
     let mut out = Vec::new();
@@ -1130,7 +1142,65 @@ fn json_call_spans(text: &str) -> Vec<(Json, usize, usize)> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut index = 0;
+    let mut in_fence: Option<(u8, usize)> = None;
     while index < text.len() {
+        if index == 0 || bytes[index - 1] == b'\n' {
+            let line_end = bytes[index..].iter().position(|&b| b == b'\n').map(|p| index + p).unwrap_or(bytes.len());
+            let mut p = index;
+            while p < line_end && matches!(bytes[p], b' ' | b'\t') { p += 1; }
+            let marker = if p < line_end { bytes[p] } else { 0 };
+            let mut n = 0;
+            while p + n < line_end && bytes[p + n] == marker { n += 1; }
+            if let Some((fch, fcount)) = in_fence {
+                if marker == fch && n >= fcount {
+                    in_fence = None;
+                    index = p + n;
+                    continue;
+                }
+                index = (line_end + 1).min(bytes.len());
+                continue;
+            }
+            if matches!(marker, b'`' | b'~') && n >= 3 {
+                let tail = &text[p + n..line_end];
+                let close_marker: String = std::iter::repeat(marker as char).take(n).collect();
+                if !tail.contains(&close_marker) {
+                    in_fence = Some((marker, n));
+                    index = (line_end + 1).min(bytes.len());
+                    continue;
+                }
+            }
+        }
+        if in_fence.is_some() {
+            let line_end = bytes[index..].iter().position(|&b| b == b'\n').map(|p| index + p).unwrap_or(bytes.len());
+            index = (line_end + 1).min(bytes.len());
+            continue;
+        }
+        if bytes[index] == b'`' {
+            let start = index;
+            let mut n = 0;
+            while index + n < bytes.len() && bytes[index + n] == b'`' { n += 1; }
+            let line_end = bytes[index..].iter().position(|&b| b == b'\n').map(|p| index + p).unwrap_or(bytes.len());
+            let mut q = index + n;
+            let mut closed = None;
+            while q < line_end {
+                if bytes[q] == b'`' {
+                    let r = q;
+                    while q < line_end && bytes[q] == b'`' { q += 1; }
+                    if q - r == n {
+                        closed = Some(q);
+                        break;
+                    }
+                } else {
+                    q += 1;
+                }
+            }
+            if let Some(end) = closed {
+                index = end;
+                continue;
+            }
+            index = start + n;
+            continue;
+        }
         if bytes[index] == b'{' {
             if let Some((end, value)) = balanced_object(text, index) {
                 if let Some(call) = tool_call_value(&value) {

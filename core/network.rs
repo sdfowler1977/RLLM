@@ -845,7 +845,7 @@ pub(super) fn http_error_status(message: &str) -> Option<u16> {
     let rest = message.strip_prefix("HTTP ")?;
     let digits = rest.get(..3)?;
     if !digits.bytes().all(|byte| byte.is_ascii_digit())
-        || !matches!(rest.as_bytes().get(3), Some(b'.' | b':' | b' '))
+        || !matches!(rest.as_bytes().get(3), None | Some(b'.' | b':' | b' '))
     {
         return None;
     }

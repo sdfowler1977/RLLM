@@ -90,6 +90,16 @@ impl Capture {
     }
 }
 
+struct TempScriptGuard(Option<PathBuf>);
+
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl Fn() -> bool) -> Result<String> {
     let args_parsed = arguments(args)?;
     let working_dir = directory(root, args)?;
@@ -99,7 +109,8 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
     if cancelled() {
         return Err("Shell command cancelled before starting".into());
     }
-    let mut command = platform::shell(args_parsed.command)?;
+    let (mut command, temp_script) = platform::shell(args_parsed.command)?;
+    let _temp_script = TempScriptGuard(temp_script);
     command.current_dir(platform::working_directory(&working_dir)?)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     crate::application::shell_env::strip_child(&mut command);
@@ -123,25 +134,27 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
             if started.elapsed() >= args_parsed.timeout {
                 break (None, "timed_out");
             }
-            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-                break (Some(status), "exited");
-            }
             let grew_out = drain(&mut stdout, &mut out)?;
             let grew_err = drain(&mut stderr, &mut err)?;
             let grew = grew_out || grew_err;
             if grew { last_output = Instant::now(); }
-            else if last_output.elapsed() >= IDLE_OUTPUT {
+            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                break (Some(status), "exited");
+            }
+            if !grew && last_output.elapsed() >= IDLE_OUTPUT {
                 break (None, "idle");
             }
-            std::thread::sleep(Duration::from_millis(20));
+            if !grew {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         };
         tree.stop()?;
         let status = match status {
             Some(status) => status,
             None => child.wait().map_err(|error| error.to_string())?,
         };
-        let _ = drain(&mut stdout, &mut out);
-        let _ = drain(&mut stderr, &mut err);
+        while drain(&mut stdout, &mut out).unwrap_or(false) {}
+        while drain(&mut stderr, &mut err).unwrap_or(false) {}
         if reason == "bounded" {
             return Err(crate::application::tool_bound::stop_error());
         }
@@ -304,6 +317,251 @@ fn shell_result(root: &Path, reason: &str, code: Option<i32>, out: &Capture, err
     Ok(obj(fields).string())
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum WindowsShellPlan {
+    PowerShellEncoded {
+        use_pwsh: bool,
+        flags: Vec<String>,
+        encoded: String,
+    },
+    BatchFile {
+        script: String,
+    },
+    CmdInline {
+        line: String,
+    },
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    network::b64(&bytes)
+}
+
+#[cfg(any(windows, test))]
+fn consume_win_token(input: &str) -> Option<(String, &str)> {
+    let trimmed = input.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[0] == b'"' {
+        let mut out = String::new();
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                return Some((out, &trimmed[i + 1..]));
+            }
+            let ch = trimmed[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        None
+    } else {
+        let end = trimmed
+            .find(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'))
+            .unwrap_or(trimmed.len());
+        Some((trimmed[..end].to_string(), &trimmed[end..]))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn decode_win32_double_quoted(input: &str) -> Option<(String, &str)> {
+    let rest = input.strip_prefix('"')?;
+    let bytes = rest.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            let count = i - start;
+            if i < bytes.len() && bytes[i] == b'"' {
+                for _ in 0..(count / 2) {
+                    out.push('\\');
+                }
+                if count % 2 == 1 {
+                    out.push('"');
+                    i += 1;
+                } else {
+                    return Some((out, &rest[i + 1..]));
+                }
+            } else {
+                for _ in 0..count {
+                    out.push('\\');
+                }
+            }
+        } else if bytes[i] == b'"' {
+            return Some((out, &rest[i + 1..]));
+        } else {
+            let ch = rest[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn decode_single_quoted_powershell(input: &str) -> Option<String> {
+    let trimmed = input.trim_end();
+    let inner = trimmed.strip_prefix('\'')?.strip_suffix('\'')?;
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => in_double = !in_double,
+            b'{' | b'(' if !in_double => depth += 1,
+            b'}' | b')' if !in_double => depth = depth.saturating_sub(1),
+            b'\'' if !in_double && depth == 0 => {
+                let tail = inner[i + 1..].trim_start();
+                if tail.starts_with("&&")
+                    || tail.starts_with("||")
+                    || tail.starts_with('|')
+                    || tail.starts_with('>')
+                    || tail.starts_with('<')
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(inner.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn has_cmd_chaining_operator(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut quote: u8 = 0;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'`' && quote == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = b,
+                b'{' | b'(' => depth += 1,
+                b'}' | b')' => depth = depth.saturating_sub(1),
+                b'&' if depth == 0 && bytes.get(i + 1) == Some(&b'&') => return true,
+                b'|' if depth == 0 && bytes.get(i + 1) == Some(&b'|') => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+fn parse_standalone_powershell_command(line: &str) -> Option<(bool, Vec<String>, String)> {
+    let trimmed = line.trim_start();
+    let (exe, mut rest) = consume_win_token(trimmed)?;
+    let base = exe
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&exe)
+        .to_ascii_lowercase();
+    let use_pwsh = match base.as_str() {
+        "powershell" | "powershell.exe" => false,
+        "pwsh" | "pwsh.exe" => true,
+        _ => return None,
+    };
+    let mut flags = Vec::new();
+    loop {
+        let (tok, after) = consume_win_token(rest)?;
+        let stripped = tok
+            .strip_prefix('-')
+            .or_else(|| tok.strip_prefix('/'))
+            .unwrap_or("");
+        let lower = stripped.to_ascii_lowercase();
+        if matches!(lower.as_str(), "c" | "command") {
+            let body = after.trim_start_matches([' ', '\t']);
+            if body.is_empty() || body.trim() == "-" {
+                return None;
+            }
+            let script = if body.starts_with('"') {
+                let (decoded, tail) = decode_win32_double_quoted(body)?;
+                if !tail.trim().is_empty() {
+                    return None;
+                }
+                decoded
+            } else if body.starts_with('\'') {
+                decode_single_quoted_powershell(body)?
+            } else {
+                if !use_pwsh && has_cmd_chaining_operator(body) {
+                    return None;
+                }
+                body.to_string()
+            };
+            if script.trim().is_empty() {
+                return None;
+            }
+            return Some((use_pwsh, flags, script));
+        }
+        if matches!(
+            lower.as_str(),
+            "noprofile" | "nop" | "noninteractive" | "noni" | "nologo" | "nol" | "sta" | "mta"
+        ) {
+            flags.push(tok);
+            rest = after;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "executionpolicy" | "ep" | "windowstyle" | "w" | "inputformat" | "if" | "outputformat" | "of"
+        ) {
+            let (val, after_val) = consume_win_token(after)?;
+            flags.push(tok);
+            flags.push(val);
+            rest = after_val;
+            continue;
+        }
+        return None;
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn prepare_windows_shell_plan(line: &str) -> WindowsShellPlan {
+    if let Some((use_pwsh, flags, script)) = parse_standalone_powershell_command(line) {
+        let encoded = encode_powershell_utf16le_base64(&script);
+        return WindowsShellPlan::PowerShellEncoded {
+            use_pwsh,
+            flags,
+            encoded,
+        };
+    }
+    if line.contains('\n') || line.contains('\r') {
+        let mut script = String::from("@echo off\r\n");
+        let normalized = line.replace("\r\n", "\n").replace('\r', "\n");
+        for part in normalized.split('\n') {
+            script.push_str(part);
+            script.push_str("\r\n");
+        }
+        return WindowsShellPlan::BatchFile { script };
+    }
+    WindowsShellPlan::CmdInline {
+        line: line.to_string(),
+    }
+}
+
 #[cfg(unix)]
 mod platform {
     use super::*;
@@ -315,10 +573,10 @@ mod platform {
         fn fcntl(fd: i32, request: i32, ...) -> i32;
     }
 
-    pub(super) fn shell(line: &str) -> Result<Command> {
+    pub(super) fn shell(line: &str) -> Result<(Command, Option<PathBuf>)> {
         let mut command = Command::new(if cfg!(target_os = "android") { "/system/bin/sh" } else { "/bin/sh" });
         command.arg("-c").arg(line);
-        Ok(command)
+        Ok((command, None))
     }
 
     pub(super) fn working_directory(path: &Path) -> Result<&Path> { Ok(path) }
@@ -361,6 +619,8 @@ mod platform {
     use super::*;
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle, process::CommandExt};
     pub(super) use std::os::windows::io::AsRawHandle as Pipe;
+
+    static TEMP_CMD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
     type Handle = isize;
 
@@ -428,27 +688,59 @@ mod platform {
         }
     }
 
-    pub(super) fn shell(line: &str) -> Result<Command> {
+    pub(super) fn shell(line: &str) -> Result<(Command, Option<PathBuf>)> {
         let mut path = [0u16; 1024];
         let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
         if length == 0 || length >= path.len() {
             return Err("System shell directory unavailable".into());
         }
         let system32 = PathBuf::from(std::ffi::OsString::from_wide(&path[..length]));
-        let mut command = Command::new(system32.join("cmd.exe"));
-        // Pass the command exactly once through the shell's quote parser.
-                command.args(["/d", "/s", "/c"]).raw_arg(format!("\"{line}\""));
+        let powershell_dir = system32.join("WindowsPowerShell").join("v1.0");
+        let (mut command, temp_script) = match prepare_windows_shell_plan(line) {
+            WindowsShellPlan::PowerShellEncoded {
+                use_pwsh,
+                flags,
+                encoded,
+                ..
+            } => {
+                let mut cmd = if use_pwsh {
+                    Command::new("pwsh.exe")
+                } else {
+                    Command::new(powershell_dir.join("powershell.exe"))
+                };
+                cmd.args(&flags);
+                cmd.arg("-EncodedCommand").arg(&encoded);
+                (cmd, None)
+            }
+            WindowsShellPlan::BatchFile { script } => {
+                let seq = TEMP_CMD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let temp_path = std::env::temp_dir().join(format!(
+                    "rllm-shell-{}-{seq}.cmd",
+                    std::process::id()
+                ));
+                std::fs::write(&temp_path, script.as_bytes())
+                    .map_err(|error| format!("Preparing shell batch script: {error}"))?;
+                let mut cmd = Command::new(system32.join("cmd.exe"));
+                cmd.args(["/d", "/c"]).arg(&temp_path);
+                (cmd, Some(temp_path))
+            }
+            WindowsShellPlan::CmdInline { line } => {
+                let mut cmd = Command::new(system32.join("cmd.exe"));
+                // Pass the command exactly once through the shell's quote parser.
+                cmd.args(["/d", "/s", "/c"]).raw_arg(format!("\"{line}\""));
+                (cmd, None)
+            }
+        };
         // Bare cmd/powershell inside the line must not resolve to an MSYS copy earlier on PATH.
-        let powershell = system32.join("WindowsPowerShell").join("v1.0");
         let mut path_value = system32.as_os_str().to_os_string();
         path_value.push(";");
-        path_value.push(powershell.as_os_str());
+        path_value.push(powershell_dir.as_os_str());
         if let Some(existing) = std::env::var_os("PATH") {
             path_value.push(";");
             path_value.push(existing);
         }
         command.env("PATH", path_value);
-        Ok(command)
+        Ok((command, temp_script))
     }
 
     pub(super) fn working_directory(path: &Path) -> Result<&Path> {
