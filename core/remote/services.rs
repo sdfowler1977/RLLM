@@ -422,12 +422,8 @@ fn plan_mcp_add(_st: &Json, p: &Json) -> Result<Vec<Step>> {
     if !key.is_empty() {
         put(&mut inputs, "key", s(&key));
     }
-    if get(p, "access") != &Null {
-        put(&mut inputs, "access", Bool(boolean(p, "access")));
-    }
-    if get(p, "agent_access") != &Null {
-        put(&mut inputs, "agent_access", Bool(boolean(p, "agent_access")));
-    }
+    put(&mut inputs, "access", Bool(if get(p, "access") == &Null { true } else { boolean(p, "access") }));
+    put(&mut inputs, "agent_access", Bool(if get(p, "agent_access") == &Null { true } else { boolean(p, "agent_access") }));
     let save_action = if boolean(p, "discover") {
         "mcp_client_save_discover"
     } else {

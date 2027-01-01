@@ -77,7 +77,11 @@ fn plan_loop(st: &Json, params: &Json) -> Result<Vec<Step>> {
     let minutes = number(params, "minutes");
     let instructions = param_text(params, "instructions");
     let trimmed = instructions.trim();
-    let existing_mins = text(&super::super::harness_rules::project_feature(st, "loop"), "minutes")
+    let loop_feature = super::super::harness_rules::project_feature(st, "loop");
+    let existing_mins = match get(&loop_feature, "minutes") {
+        Str(t) | Num(t) => t.clone(),
+        _ => String::new(),
+    }
         .parse::<usize>()
         .ok()
         .filter(|n| (1..=10080).contains(n))

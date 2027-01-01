@@ -113,7 +113,14 @@ fn plan_show_codes(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
 fn plan_device_add(_st: &Json, params: &Json) -> Result<Vec<Step>> {
     Ok(vec![step(
         "link_device_add",
-        inputs_from(params, &[("name", "link_device_name")]),
+        inputs_from(
+            params,
+            &[
+                ("name", "link_device_name"),
+                ("scope", "link_device_scope"),
+                ("areas", "link_device_areas"),
+            ],
+        ),
     )])
 }
 
@@ -166,7 +173,12 @@ fn plan_peer_send(st: &Json, params: &Json) -> Result<Vec<Step>> {
     } else {
         "link_send"
     };
-    Ok(vec![step(action, obj(vec![("link_message", s(&message))]))])
+    let mut steps = Vec::new();
+    if !matches!(text(st, "dialog").as_str(), "link_view" | "link_settings") {
+        steps.push(bare("link_view"));
+    }
+    steps.push(step(action, obj(vec![("link_message", s(&message))])));
+    Ok(steps)
 }
 
 fn plan_peer_read_chat(_st: &Json, params: &Json) -> Result<Vec<Step>> {
@@ -191,7 +203,7 @@ fn plan_remote_open(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
 }
 
 fn plan_remote_refresh(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
-    Ok(vec![bare("link_status")])
+    Ok(vec![bare("link_refresh")])
 }
 
 fn plan_remote_exit(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
@@ -277,12 +289,26 @@ static COMMANDS: &[Command] = &[
         id: "devices.pair_device",
         title: "Pair new remote device",
         scope: Scope::Admin,
-        params: &[Param {
-            key: "name",
-            label: "Device name",
-            kind: Kind::Text,
-            required: true,
-        }],
+        params: &[
+            Param {
+                key: "name",
+                label: "Device name",
+                kind: Kind::Text,
+                required: true,
+            },
+            Param {
+                key: "scope",
+                label: "Access scope",
+                kind: Kind::Text,
+                required: false,
+            },
+            Param {
+                key: "areas",
+                label: "Allowed areas",
+                kind: Kind::Text,
+                required: false,
+            },
+        ],
         plan: plan_device_add,
         covers: &["link_device_add"],
     },

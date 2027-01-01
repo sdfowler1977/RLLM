@@ -35,8 +35,8 @@ pub(super) fn apply(state: &mut Json) {
         Arr(list) => list.iter().map(|d| text(d, "id")).filter(|id| !id.is_empty()).collect(),
         _ => Vec::new(),
     };
-    session::retain_devices(&keep_ids);
-    stop();
+    stop_service(&TAIL);
+    stop_service(&LAN);
     let host = get(state, "task_host");
     let mut report = Vec::new();
     let mut listening = false;
@@ -60,6 +60,11 @@ pub(super) fn apply(state: &mut Json) {
             listening |= status.starts_with("Listening on ");
             report.push(status);
         }
+    }
+    if listening {
+        session::retain_devices(&keep_ids);
+    } else {
+        session::reset();
     }
     if !listening && get(state, "task_host") != &Null {
         report.push("No active address. Check your network and retry.".into());
@@ -299,6 +304,15 @@ pub(super) fn exchange(stream: &mut TcpStream, config: &Json, header: &str) -> R
                                 }
                                 std::thread::sleep(std::time::Duration::from_millis(50));
                             }
+                        }
+                    }
+                    if text(&r, "command") == "rc" && text(&r, "op") == "result" && boolean(&r, "wait") {
+                        let req_id = text(&r, "request");
+                        for _ in 0..30 {
+                            if session::result_ready(&req_id).is_some() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(40));
                         }
                     }
                     let mut info = answer(&r, &peer, &reply_key)?;

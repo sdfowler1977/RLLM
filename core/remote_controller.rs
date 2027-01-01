@@ -456,6 +456,10 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
             let detail = text(&info, "report");
             update_host_status(&mut rc, &ip, status_badge, &detail, needs_you, running || queued, finished);
             put(st, "rc", rc);
+            let pending_req = text(get(st, "rc"), "pending_result_req");
+            if !pending_req.is_empty() {
+                return Ok(Some(send_rc(st, "result", vec![("request", s(&pending_req)), ("wait", Bool(true))], true)?));
+            }
             // Emit redacted OS notification when approval appears or a run finishes.
             if needs_you && !prev_needs {
                 return Ok(Some(obj(vec![
@@ -472,10 +476,6 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                     ("title", s("RLLM finished a run")),
                     ("summary", s("Your remote host completed its task.")),
                 ])));
-            }
-            let pending_req = text(get(st, "rc"), "pending_result_req");
-            if !pending_req.is_empty() {
-                return Ok(Some(send_rc(st, "result", vec![("request", s(&pending_req))], true)?));
             }
             if running || queued {
                 return Ok(Some(begin_snapshot(st, true)?));
@@ -534,6 +534,9 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                 put(&mut rc, "pending_result_req", Null);
             }
             put(st, "rc", rc);
+            if boolean(&info, "pending") {
+                return Ok(Some(begin_snapshot(st, true)?));
+            }
             return Ok(Some(begin_snapshot(st, false)?));
         }
         "task" => {
@@ -895,6 +898,10 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
                 }
                 "areas" | "activity" => put(&mut rc, "screen", s("chat")),
                 "chat" => put(&mut rc, "screen", s("home")),
+                "pair_confirm" => {
+                    put(&mut rc, "pending_pair", Null);
+                    put(&mut rc, "screen", s("home"));
+                }
                 _ => put(&mut rc, "active", Bool(false)),
             }
             put(st, "rc", rc);
@@ -1391,15 +1398,14 @@ pub(crate) fn ui(st: &Json, mut local: Json) -> Json {
             } else {
                 format!("Pair with {pname} ({pip})?")
             };
-            obj(vec![
-                ("title", s("Confirm Host Pairing")),
-                ("subtitle", s(&warn)),
-                ("rows", Arr(vec![
+            modal(
+                "Confirm Host Pairing",
+                vec![field_ui("rc_pair_warning", "Pairing", &warn, "readonly")],
+                vec![
                     button("Confirm & Pair", "rc_pair_confirm"),
                     button("Cancel", "rc_pair_cancel"),
-                ])),
-                ("back", s("rc_pair_cancel")),
-            ])
+                ],
+            )
         }
         "form" => {
             let cmd = text(view, "form_cmd");
@@ -1417,6 +1423,25 @@ pub(crate) fn ui(st: &Json, mut local: Json) -> Json {
             }
         }
     };
+    let mut active_modal = active_modal;
+    let form_values = get(view, "form_values").clone();
+    if let Obj(fields) = &form_values {
+        if let Arr(modal_fields) = get(&active_modal, "fields") {
+            let mut next = modal_fields.clone();
+            for field in &mut next {
+                let key = text(field, "key");
+                if let Some((_, value)) = fields.0.iter().find(|(k, _)| *k == key) {
+                    let shown = match value {
+                        Str(t) | Num(t) => t.clone(),
+                        Bool(b) => b.to_string(),
+                        _ => continue,
+                    };
+                    put(field, "value", s(&shown));
+                }
+            }
+            put(&mut active_modal, "fields", Arr(next));
+        }
+    }
     put(&mut local, "modal", active_modal);
     local
 }

@@ -374,23 +374,34 @@ pub(crate) fn invoke(
         return Err(format!("{}: nothing to do", c.title));
     }
     let mut ran = Vec::new();
+    let mut commit_permit = Null;
     for Step { action, inputs } in steps {
         if task_link::remote_host_only(&action) && granted < Scope::Admin {
             return Err(format!("{} is limited to administrator devices", c.title));
         }
-        run(st, &action, inputs)?;
+        let out = run(st, &action, inputs)?;
+        if action == "self_commit_review" {
+            let permit = get(get(&out, "effect"), "commit_permit").clone();
+            if permit != Null {
+                commit_permit = permit;
+            }
+        }
         ran.push(s(&action));
         if boolean(st, "notice_error") {
             break;
         }
     }
-    Ok(obj(vec![
+    let mut result = obj(vec![
         ("command", s(c.id)),
         ("area", s(area.id)),
         ("steps", Arr(ran)),
         ("notice", s(&text(st, "notice"))),
         ("error", Bool(boolean(st, "notice_error"))),
-    ]))
+    ]);
+    if commit_permit != Null {
+        put(&mut result, "commit_permit", commit_permit);
+    }
+    Ok(result)
 }
 
 // ------------------------------------------------------ projection helpers

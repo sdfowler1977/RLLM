@@ -360,6 +360,9 @@ fn plan_experiment_create(_st: &Json, params: &Json) -> Result<Vec<Step>> {
         "left_path_hex",
         "right_snapshot",
         "right_path_hex",
+        "url",
+        "query",
+        "web_args",
     ] {
         let v = text(params, key);
         if !v.is_empty() {
@@ -673,11 +676,22 @@ fn project(st: &Json) -> Json {
 
     let raw_current = array(get(st, "investigation_records"), "items");
     let raw_legacy = array(st, "observations");
-    let records_total = raw_current.len() + raw_legacy.len();
+    let records_total = raw_current
+        .iter()
+        .filter(|r| super::super::observation_records::remote_visible(st, r))
+        .count()
+        + raw_legacy
+            .iter()
+            .filter(|r| super::super::observation_store::remote_visible(st, r))
+            .count();
 
     let mut records = Vec::new();
+    let record_query = text(get(st, "edit"), "query").to_lowercase();
     for r in raw_current.iter().rev() {
         if !super::super::observation_records::remote_visible(st, r) {
+            continue;
+        }
+        if !record_query.is_empty() && !r.string().to_lowercase().contains(&record_query) {
             continue;
         }
         if records.len() >= MAX_LIST {
@@ -707,6 +721,9 @@ fn project(st: &Json) -> Json {
     }
     for r in raw_legacy.iter().rev() {
         if !super::super::observation_store::remote_visible(st, r) {
+            continue;
+        }
+        if !record_query.is_empty() && !r.string().to_lowercase().contains(&record_query) {
             continue;
         }
         if records.len() >= MAX_LIST {

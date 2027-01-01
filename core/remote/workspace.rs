@@ -1143,18 +1143,41 @@ fn plan_export_project(_st: &Json, _p: &Json) -> Result<Vec<Step>> {
     Ok(vec![bare("project_export")])
 }
 
-fn plan_import_project(_st: &Json, p: &Json) -> Result<Vec<Step>> {
+fn plan_import_project(st: &Json, p: &Json) -> Result<Vec<Step>> {
     let uploaded = param_text(p, "archive");
     let host_path = param_text(p, "archive_path");
-    let chosen = if !uploaded.is_empty() { uploaded } else { host_path };
-    if chosen.is_empty() {
-        Ok(vec![bare("project_import")])
-    } else {
-        Ok(vec![step(
+    if !uploaded.is_empty() {
+        return Ok(vec![step(
             "project_import",
-            obj(vec![("archive_path", s(&chosen))]),
-        )])
+            obj(vec![("archive_path", s(&uploaded))]),
+        )]);
     }
+    if host_path.is_empty() {
+        return Ok(vec![bare("project_import")]);
+    }
+    let mut allowed_bases: Vec<PathBuf> = Vec::new();
+    for base in [text(st, "approval_root"), text(st, "phone_uri")] {
+        if !base.is_empty() {
+            if let Ok(c) = std::fs::canonicalize(&base) {
+                allowed_bases.push(c);
+            }
+        }
+    }
+    let candidate = Path::new(&host_path);
+    let resolved = if candidate.is_absolute() {
+        std::fs::canonicalize(candidate).map_err(|_| "Host archive is not accessible".to_string())?
+    } else if let Some(base) = allowed_bases.first() {
+        std::fs::canonicalize(base.join(candidate)).map_err(|_| "Host archive is not accessible".to_string())?
+    } else {
+        return Err("No active workspace root for relative archive path".into());
+    };
+    if !allowed_bases.iter().any(|b| resolved.starts_with(b)) {
+        return Err("Remote import path must be inside the active workspace or device folder".into());
+    }
+    Ok(vec![step(
+        "project_import",
+        obj(vec![("archive_path", s(&resolved.to_string_lossy()))]),
+    )])
 }
 
 fn plan_accept_archive(_st: &Json, _p: &Json) -> Result<Vec<Step>> {
@@ -3489,11 +3512,21 @@ mod tests {
         assert_eq!(text(&eff[0], "kind"), "archive_clear");
         assert_eq!(text(&st, "dialog"), "");
 
-        invoke_with_root(
+        let outside = invoke_with_root(
             &mut st,
             Scope::Admin,
             "workspace.import_project",
             &obj(vec![("archive_path", s(&zip_path.to_string_lossy()))]),
+            &target_root,
+        );
+        assert!(outside.is_err(), "host archive outside the workspace must be refused");
+        let inside_zip = target_dir.join("sample.zip");
+        std::fs::copy(&zip_path, &inside_zip).unwrap();
+        invoke_with_root(
+            &mut st,
+            Scope::Admin,
+            "workspace.import_project",
+            &obj(vec![("archive_path", s(&inside_zip.to_string_lossy()))]),
             &target_root,
         )
         .unwrap();

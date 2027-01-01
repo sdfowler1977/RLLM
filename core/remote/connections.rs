@@ -797,7 +797,8 @@ fn project_profile(index: usize, p: &Json, active: Option<usize>) -> Json {
     } else {
         text(p, "extra_body")
     };
-    let (extra_body, extra_truncated) = bounded_str(&raw_extra);
+    let extra_body = raw_extra;
+    let extra_truncated = false;
     let model_choices: Vec<Json> = array(p, "model_choices").into_iter().take(MAX_LIST_ITEMS).collect();
     let mut item = obj(vec![
         ("index", Num(index.to_string())),
@@ -1042,7 +1043,7 @@ fn screen(sc: &Screen) -> Json {
     if pg == "routing" {
         let r = get(sc.data, "routing");
         let values = obj(vec![
-            ("primary_index", s(&text(r, "primary"))),
+            ("primary_index", s(&match get(r, "primary") { Str(t) | Num(t) => t.clone(), _ => String::new() })),
             ("subagent", s(&text(r, "subagent"))),
             ("compaction", s(&text(r, "compaction"))),
         ]);

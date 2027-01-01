@@ -786,9 +786,9 @@ fn screen(sc: &Screen) -> Json {
                 }
                 let diff = text(pending, "diff");
                 if !diff.is_empty() {
-                    details.push(("Preview / Diff", clip_str(&diff, 4096)));
+                    details.push(("Preview / Diff", diff.clone()));
                 } else {
-                    details.push(("Arguments", clip_str(&get(pending, "arguments").string(), 4096)));
+                    details.push(("Arguments", get(pending, "arguments").string()));
                 }
                 let mut actions = vec![call("Approve once", "approvals.approve", &[])];
                 if boolean(pending, "can_save_rule") {
