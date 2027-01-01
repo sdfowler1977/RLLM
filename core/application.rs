@@ -3656,7 +3656,23 @@ fn task_json_call(value: &Json) -> Json {
     let args = match value.get("args").or_else(|_| value.get("arguments")) {
         Ok(Str(json)) => parse(json),
         Ok(args) => Ok(args.clone()),
-        Err(_) => Err("Tool proposal is missing its arguments".into()),
+        Err(_) => {
+            if let Obj(fields) = value {
+                let mut flat = JsonObject::new();
+                for (k, v) in fields {
+                    if !matches!(k.as_str(), "tool" | "name" | "id" | "type") {
+                        flat.insert(k.clone(), v.clone());
+                    }
+                }
+                if !flat.is_empty() {
+                    Ok(Obj(flat))
+                } else {
+                    Err("Tool proposal is missing its arguments".into())
+                }
+            } else {
+                Err("Tool proposal is missing its arguments".into())
+            }
+        }
     };
     task_text_call(name, args)
 }
@@ -3842,8 +3858,9 @@ fn is_recognized_tool_name(name: &str) -> bool {
 fn json_value_is_tool_call(value: &Json) -> bool {
     let Obj(fields) = value else { return false; };
     if let Some(Str(name)) = fields.get("tool") {
+        let has_flat_arg = fields.keys().any(|k| !matches!(k.as_str(), "tool" | "name" | "id" | "type"));
         return is_recognized_tool_name(name)
-            && (fields.contains_key("args") || fields.contains_key("arguments") || name == "delegate");
+            && (fields.contains_key("args") || fields.contains_key("arguments") || has_flat_arg || name == "delegate");
     }
     if let Some(Str(name)) = fields.get("name") {
         return is_recognized_tool_name(name)
@@ -4134,6 +4151,9 @@ pub(super) fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
     match parse(reply.trim()) {
         Ok(Arr(values)) if values.iter().any(|value| get(value, "tool") != &Null || get(value, "arguments") != &Null) => {
             return Some(values.iter().map(task_json_call).collect());
+        }
+        Ok(val) if !completed && get(&val, "args") == &Null && json_value_is_tool_call(&val) => {
+            return Some(vec![task_json_call(&val)]);
         }
         Ok(_) => return None,
         Err(_) => {}
@@ -12643,11 +12663,7 @@ mod harness_fixes_tests {
         assert!(!harness_rules::readonly("run_shell_command", &obj(vec![("command", s("git grep -O sh foo"))])));
         assert!(!harness_rules::readonly("run_shell_command", &obj(vec![("command", s("git branch --set-upstream-to=origin/main"))])));
         assert!(!harness_rules::readonly("run_shell_command", &obj(vec![("command", s("echo \"$\\\n(id)\""))])));
-        let live_fence_plus_tag = "Resuming. Diagnosing err=126.\n\n```json\n[]\n```<tool_call>\n<function=run_shell_command>\n<parameter=command>\necho LIVE_OK\n</parameter>\n<parameter=timeout_seconds>\n240\n</parameter>\n</function>\n</tool_call>";
-        let parsed_live = task_text_calls(live_fence_plus_tag).expect("closing fence immediately followed by <tool_call> must parse");
-        assert_eq!(parsed_live.len(), 1);
-        assert_eq!(text(&parsed_live[0], "tool"), "run_shell_command");
-        assert_eq!(text(get(&parsed_live[0], "args"), "command"), "echo LIVE_OK");
+
         assert!(!harness_rules::readonly("rea", &obj(vec![("action", s("offload_configure"))])));
         assert!(harness_rules::readonly("run_shell_command", &obj(vec![("command", s("objdump -p ScriptHookV.dll"))])));
         assert!(harness_rules::readonly("run_shell_command", &obj(vec![("command", s("git status && ls -la"))])));
@@ -12729,4 +12745,33 @@ mod harness_fixes_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-}
+
+
+    #[test]
+    fn closing_fence_trailing_tool_call_parses() {
+        let live_fence_plus_tag = "Resuming. Diagnosing err=126.\n\n```json\n[]\n```<tool_call>\n<function=run_shell_command>\n<parameter=command>\necho LIVE_OK\n</parameter>\n<parameter=timeout_seconds>\n240\n</parameter>\n</function>\n</tool_call>";
+        let parsed_live = task_text_calls(live_fence_plus_tag).expect("closing fence immediately followed by <tool_call> must parse");
+        assert_eq!(parsed_live.len(), 1);
+        assert_eq!(text(&parsed_live[0], "tool"), "run_shell_command");
+        assert_eq!(text(get(&parsed_live[0], "args"), "command"), "echo LIVE_OK");
+        assert!(unsupported_tool_markup("<function=run_shell_command><parameter=command>echo x"));
+        assert!(!unsupported_tool_markup("Done. Mentioned `<function=foo>` in prose. TASK_COMPLETE"));
+    }
+
+    #[test]
+    fn flat_json_fenced_and_bare_tool_calls_parse() {
+        let live_flat_fenced = "Parser fixed. Resuming.\n\n```json\n[\n  {\n    \"command\": \"echo FLAT_FENCED_OK\",\n    \"timeout_seconds\": 180,\n    \"tool\": \"run_shell_command\"\n  }\n]\n```";
+        let parsed_flat = task_text_calls(live_flat_fenced).expect("fenced JSON array with flat tool args must parse");
+        assert_eq!(parsed_flat.len(), 1);
+        assert_eq!(text(&parsed_flat[0], "tool"), "run_shell_command");
+        assert_eq!(text(get(&parsed_flat[0], "args"), "command"), "echo FLAT_FENCED_OK");
+        assert_eq!(number(get(&parsed_flat[0], "args"), "timeout_seconds"), 180);
+        assert_eq!(get(get(&parsed_flat[0], "args"), "tool"), &Null);
+        let bare_flat = "{\"tool\":\"run_shell_command\",\"command\":\"echo BARE_FLAT_OK\"}";
+        let parsed_bare = task_text_calls(bare_flat).expect("bare flat JSON tool call must parse");
+        assert_eq!(parsed_bare.len(), 1);
+        assert_eq!(text(&parsed_bare[0], "tool"), "run_shell_command");
+        assert_eq!(text(get(&parsed_bare[0], "args"), "command"), "echo BARE_FLAT_OK");
+        assert!(task_text_calls("{\"tool\":\"run_shell_command\",\"id\":\"1\",\"type\":\"function\"}").is_none());
+        assert!(task_text_calls("{\"tool\":\"not_a_real_tool\",\"command\":\"echo x\"}").is_none());
+    }}
