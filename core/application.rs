@@ -4025,9 +4025,22 @@ fn json_value_is_tool_call(value: &Json) -> bool {
     false
 }
 
+fn powershell_escape_backtick(reply: &str, at: usize) -> bool {
+    let next = reply[at + 1..].chars().next();
+    let Some(next) = next else { return false };
+    if next == '$' || next == '"' || next == '\'' {
+        return true;
+    }
+    if matches!(next, 'n' | 't' | 'r' | '0' | 'a' | 'b' | 'e' | 'f' | 'v') {
+        let after = reply[at + 1 + next.len_utf8()..].chars().next();
+        return !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '`');
+    }
+    false
+}
+
 fn offset_inside_tool_markup(reply: &str, at: usize) -> bool {
     let before = &reply[..at];
-    for (open, close) in [("<tool_call>", "</tool_call>"), ("<tool_calls>", "</tool_calls>"), ("<minimax:tool_call>", "</minimax:tool_call>"), ("<invoke ", "</invoke>"), ("<invoke>", "</invoke>")] {
+    for (open, close) in [("<tool_call>", "</tool_call>"), ("<tool_calls>", "</tool_calls>"), ("<minimax:tool_call>", "</minimax:tool_call>"), ("<function=", "</function>"), ("<invoke ", "</invoke>"), ("<invoke>", "</invoke>")] {
         if let Some(start) = before.rfind(open) {
             if !before[start + open.len()..].contains(close) {
                 return true;
@@ -4042,9 +4055,12 @@ fn fenced_tool_calls(reply: &str) -> Option<Vec<Json>> {
     let lines: Vec<&str> = reply.lines().collect();
     let mut line_offsets = Vec::with_capacity(lines.len());
     let mut cursor = 0usize;
-    for line in &lines {
+    for line in reply.split_inclusive('\n') {
         line_offsets.push(cursor);
-        cursor += line.len() + 1;
+        cursor += line.len();
+    }
+    if line_offsets.len() < lines.len() {
+        line_offsets.push(cursor);
     }
     let mut i = 0usize;
     while i < lines.len() {
@@ -4136,7 +4152,7 @@ fn close_inside_closed_fence(text: &str, from: usize, close_at: usize) -> bool {
     let mut close_was_inside = false;
     let mut line_start = from;
     let mut seen_newline = from == 0 || text.as_bytes().get(from.wrapping_sub(1)) == Some(&b'\n');
-    while line_start <= close_at || line_start < text.len() {
+    while line_start <= close_at {
         let line_end = text[line_start..].find('\n').map(|n| line_start + n).unwrap_or(text.len());
         let at_line_start = line_start == 0 || text.as_bytes()[line_start - 1] == b'\n';
         if at_line_start || seen_newline {
@@ -4148,7 +4164,7 @@ fn close_inside_closed_fence(text: &str, from: usize, close_at: usize) -> bool {
                         }
                     }
                     Some((open_ch, open_ticks)) => {
-                        if ch == open_ch && ticks >= open_ticks && rest.is_empty() {
+                        if ch == open_ch && ticks >= open_ticks && (rest.is_empty() || rest.starts_with('<')) {
                             if close_was_inside {
                                 return true;
                             }
@@ -4186,6 +4202,12 @@ fn tool_markup_region(reply: &str, at: usize) -> Option<usize> {
         ("<invoke>", "</invoke>"),
     ];
     let rest = &reply[at..];
+    let line_start = reply[..at].rfind('\n').map(|n| n + 1).unwrap_or(0);
+    let prefix = reply[line_start..at].trim();
+    // A tag mentioned in the middle of a sentence is prose, not a call.
+    if !prefix.is_empty() && !prefix.ends_with('>') && !prefix.starts_with("```") {
+        return None;
+    }
     for (open, close) in OPENERS {
         if !rest.starts_with(open) {
             continue;
@@ -4210,7 +4232,7 @@ fn tool_markup_region(reply: &str, at: usize) -> Option<usize> {
         }
         // Argument markup that only appears inside a fenced example is quoted,
         // even when the closing tag itself is outside that fence.
-        if let Some(arg_at) = ["<parameter", "<arg", "<command", "<content", "{"]
+        if let Some(arg_at) = ["<parameter", "<arg", "<command", "<content"]
             .iter()
             .filter_map(|needle| inner.find(needle))
             .min()
@@ -4298,7 +4320,7 @@ pub(super) fn strip_fences_and_inline_code(reply:&str)->String {
                 let line_end = reply[i..].find('\n').map(|n| i + n).unwrap_or(reply.len());
                 // An unmatched backtick before the end of the line is a PowerShell
                 // escape such as `n or `$, not the start of a Markdown span.
-                if !reply[i + 1..line_end].contains('`') {
+                if !reply[i + 1..line_end].contains('`') || powershell_escape_backtick(reply, i) {
                     out.push('`');
                     i += 1;
                     continue;
@@ -13191,6 +13213,21 @@ mod harness_fixes_tests {
         let content = text(get(&calls[0], "args"), "content");
         assert!(content.contains("$x = \"`n\""), "mixed fence content lost backticks: {content:?}");
         assert!(content.contains("~~~"), "mixed fence content lost tilde fence: {content:?}");
+    }
+
+    #[test]
+    fn lol190_crlf_and_fenced_json_inside_write_do_not_execute_examples() {
+        let crlf = "a\r\na\r\n—\r\n```json\r\n{\"tool\":\"read\",\"args\":{\"path\":\"x\"}}\r\n```\r\n";
+        let _ = task_text_calls(crlf);
+        let content = "```json\n{\"tool\":\"run_shell_command\",\"args\":{\"command\":\"echo BAD\"}}\n```\n";
+        let reply = format!("<tool_call>\n<function=write>\n<parameter=path>a.md</parameter>\n<parameter=content>\n{content}</parameter>\n</function>\n</tool_call>");
+        let calls = task_text_calls(&reply).expect("write parses");
+        assert_eq!(text(&calls[0], "tool"), "write", "{calls:?}");
+        assert!(text(get(&calls[0], "args"), "content").contains("echo BAD"));
+        let bare = format!("<function=write><parameter=path>README.md</parameter><parameter=content>\n{content}</parameter></function>");
+        if let Some(calls) = task_text_calls(&bare) {
+            assert_ne!(text(&calls[0], "tool"), "run_shell_command", "{calls:?}");
+        }
     }
 
     #[test]
