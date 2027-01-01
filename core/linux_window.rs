@@ -1632,15 +1632,26 @@ fn launch(app: &mut App, action: String) {
                     }
                 }
                 let mut nav_base = app.busy_nav.as_ref().unwrap_or(&app.state).clone();
-                put(&mut nav_base, "busy", Bool(super::boolean(&app.ui, "busy")));
+                put(&mut nav_base, "busy", Bool(true));
                 match super::preview_busy_navigation(&nav_base, &app.root, &name, inputs) {
                     Ok(Some((next_state, mut next_ui))) => {
                         app.menu = false;
                         if text(&next_state, "page") == "chat" && get(&next_state, "dialog") == &Null {
-                            app.busy_nav = None;
-                            if let Some(live) = app.busy_live_ui.clone() {
-                                adopt(app, live, true);
+                            let live_is_chat = app.busy_live_ui.as_ref().map(|live| {
+                                text(live, "page") == "chat" && get(live, "dialog") == &Null
+                            }).unwrap_or(true);
+                            if live_is_chat {
+                                app.busy_nav = None;
+                                if let Some(live) = app.busy_live_ui.clone() {
+                                    adopt(app, live, true);
+                                } else {
+                                    adopt(app, next_ui, true);
+                                }
                             } else {
+                                // Live worker UI is showing another page or modal.
+                                // Keep the user's return to chat, and keep busy_nav
+                                // so the next live update does not snap back.
+                                app.busy_nav = Some(next_state);
                                 adopt(app, next_ui, true);
                             }
                         } else {

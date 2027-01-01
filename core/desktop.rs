@@ -4261,6 +4261,11 @@ pub(crate) fn merge_busy_navigation(state: &mut Json, nav: &Json) -> Option<Json
     if text(nav, "dialog") == "app_settings" && !text(nav, "update_status").is_empty() {
         put(state, "update_status", get(nav, "update_status").clone());
     }
+    // Panels such as workspace permissions, snapshots, and voice settings clear
+    // or replace edit when they open. Keep that panel's edit, not a stale one.
+    if get(nav, "dialog") != &Null {
+        put(state, "edit", get(nav, "edit").clone());
+    }
     Some(application::ui(state))
 }
 
@@ -9608,6 +9613,57 @@ fn sidebar_navigation_works_while_busy_and_merges_on_finish() {
     let mut settled_rc = get(&resumed, "state").clone();
     put(&mut settled_rc, "rc", obj(vec![("active", Bool(true))]));
     assert!(merge_busy_navigation(&mut settled_rc, &st_agent).is_none());
+
+    // Read-only submenus that used to reject busy must open while busy.
+    let mut locked_busy = busy_state.clone();
+    put(&mut locked_busy, "task_run", obj(vec![("task", s("running"))]));
+    let (st_harness, _) = preview_busy_navigation(&locked_busy, &root, "harness_settings", obj(vec![]))
+        .expect("harness_settings while busy")
+        .expect("harness_settings is busy-safe");
+    assert_eq!(text(&st_harness, "dialog"), "harness_settings");
+    assert!(boolean(&st_harness, "busy"));
+
+    let (st_agents, _) = preview_busy_navigation(&locked_busy, &root, "chat_agents", obj(vec![]))
+        .expect("chat_agents while busy")
+        .expect("chat_agents is busy-safe");
+    assert_eq!(text(&st_agents, "dialog"), "chat_agents");
+
+    let (st_trash, _) = preview_busy_navigation(&locked_busy, &root, "trash", obj(vec![]))
+        .expect("trash while busy")
+        .expect("trash is busy-safe");
+    assert_eq!(text(&st_trash, "dialog"), "trash");
+
+    let (st_modes, _) = preview_busy_navigation(&locked_busy, &root, "permission_modes", obj(vec![]))
+        .expect("permission_modes while busy")
+        .expect("permission_modes is busy-safe");
+    assert_eq!(text(&st_modes, "dialog"), "permission_modes");
+
+    let (st_mcp, _) = preview_busy_navigation(&locked_busy, &root, "mcp_client_menu", obj(vec![]))
+        .expect("mcp_client_menu while busy")
+        .expect("mcp_client_menu is busy-safe");
+    assert_eq!(text(&st_mcp, "dialog"), "mcp_client_menu");
+
+    let (st_prefs, _) = preview_busy_navigation(&busy_state, &root, "link_preferences", obj(vec![]))
+        .expect("link_preferences while busy")
+        .expect("link_preferences is busy-safe");
+    assert_eq!(text(&st_prefs, "dialog"), "link_settings");
+
+    // Mutating submenu actions stay blocked while busy.
+    assert!(preview_busy_navigation(&busy_state, &root, "harness_rules", obj(vec![])).is_err()
+        || preview_busy_navigation(&busy_state, &root, "harness_rules", obj(vec![])).expect("harness_rules").is_none());
+    assert!(preview_busy_navigation(&locked_busy, &root, "chat_agent:0", obj(vec![])).expect("chat_agent").is_none());
+    assert!(preview_busy_navigation(&locked_busy, &root, "trash_empty", obj(vec![])).expect("trash_empty").is_none());
+
+    // Merging a panel keeps the edit that panel opened with.
+    let mut settled_edit = get(&resumed, "state").clone();
+    put(&mut settled_edit, "edit", obj(vec![("stale", s("yes"))]));
+    let mut nav_edit = st_agent.clone();
+    put(&mut nav_edit, "dialog", s("voice_settings"));
+    put(&mut nav_edit, "edit", obj(vec![]));
+    let merged_edit = merge_busy_navigation(&mut settled_edit, &nav_edit).expect("merge edit");
+    assert_eq!(text(&settled_edit, "dialog"), "voice_settings");
+    assert_eq!(get(&settled_edit, "edit"), &obj(vec![]));
+    let _ = merged_edit;
 }
 
 }

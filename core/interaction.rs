@@ -41,7 +41,7 @@ fn trash_snapshot(st:&Json)->Result<Json>{
 
 pub(super) fn handles(a:&str)->bool {matches!(a,"chat_agents"|"trash"|"trash_empty_review"|"trash_empty"|"chat_delete_review"|"chat_delete"|"chat_restore"|"chat_purge_review"|"chat_purge"|"appearance_save"|"appearance_preview"|"appearance_reset"|"wallpaper_choose"|"wallpaper_result")||["chat_delete_choose:","chat_delete_review:","chat_delete:","chat_restore:","chat_purge_review:","chat_purge:"].iter().any(|p|a.starts_with(p))||a.starts_with("chat_agent:")||a.starts_with("chat_options:")||a.starts_with("trash_options:")}
 pub(super) fn event(st:&mut Json,a:&str,inputs:&Json)->Result<Json>{
-    if locked(st){return Err("Finish or cancel the current task or tool review first".into());}
+    if locked(st)&&a!="chat_agents"&&a!="trash"{return Err("Finish or cancel the current task or tool review first".into());}
     // A button's captured target must still match the current review. Old row
     // callbacks cannot silently act on a different conversation's confirmation.
     if let Some(id)=a.strip_prefix("chat_delete_choose:") {

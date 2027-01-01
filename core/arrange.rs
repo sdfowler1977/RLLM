@@ -807,7 +807,7 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
     let rate_wide = pen.fit(BUTTON, &rate, pen.d(24), pen.d(72), cw / 3);
     let mut left = cx + pen.d(4);
     let limit = cx + cw - rate_wide - pen.d(12);
-    for (label, action, enabled) in [(model, "chat_models", true), (agent, "chat_agents", !busy), (mode, "permission_modes", !busy)] {
+    for (label, action, enabled) in [(model, "chat_models", true), (agent, "chat_agents", !busy || super::super::application::is_busy_safe_navigation("chat_agents")), (mode, "permission_modes", !busy || super::super::application::is_busy_safe_navigation("permission_modes"))] {
         let wide = pen.fit(BUTTON, &label, pen.d(24), pen.d(72), (limit - left).max(pen.d(72)));
         if left + wide > limit {
             break;
@@ -975,7 +975,7 @@ fn history(pen: &mut Pen, view: &View, scene: &mut Scene, area: [i32; 4]) {
             y += high + pen.d(8);
         }
         let event = text(entry, "event");
-        pen.button([left, y, wide, high], &label, &event, if event == "new" { Style::Primary } else { Style::Tonal }, !busy);
+        pen.button([left, y, wide, high], &label, &event, if event == "new" { Style::Primary } else { Style::Tonal }, !busy || super::super::application::is_busy_safe_navigation(&event));
         left += wide + pen.d(8);
     }
     y += high + pen.d(14);
@@ -1043,7 +1043,7 @@ fn listing(pen: &mut Pen, view: &View, scene: &mut Scene, area: [i32; 4]) {
         for (index, entry) in group.iter().enumerate() {
             let cell = [cx + index as i32 * (each + gap), y, each, *band];
             let event = text(entry, "event");
-            let enabled = !busy || matches!(event.as_str(), "configuration" | "configuration_export" | "export_review");
+            let enabled = !busy || matches!(event.as_str(), "configuration" | "configuration_export" | "export_review") || super::super::application::is_busy_safe_navigation(&event);
             pen.panel(cell, 12, pal.card);
             if enabled {
                 pen.hit(cell, &event, 12, true);
@@ -1079,7 +1079,7 @@ fn paged(pen: &mut Pen, view: &View, scene: &mut Scene, area: [i32; 4]) {
         let slot = (index - start) as i32;
         let cell = [cx + (slot % columns) * (each + gap), top + (slot / columns) * (block + gap), each, block];
         let event = text(entry, "event");
-        let enabled = !busy || matches!(event.as_str(), "configuration" | "configuration_export" | "export_review");
+        let enabled = !busy || matches!(event.as_str(), "configuration" | "configuration_export" | "export_review") || super::super::application::is_busy_safe_navigation(&event);
         pen.panel(cell, 12, pal.card);
         if enabled && !event.is_empty() {
             pen.hit(cell, &event, 12, true);
