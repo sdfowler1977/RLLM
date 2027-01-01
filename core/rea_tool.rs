@@ -5,7 +5,7 @@
 //! that server and falls back to the local core whenever the server is absent.
 #![allow(unexpected_cfgs)]
 use super::{obj, parse, s, Json, JsonObject, Result};
-use super::Json::{Null, Obj, Str};
+use super::Json::{Arr, Bool, Null, Obj, Str};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -88,6 +88,105 @@ pub fn operation(v: &Json) -> Result<Json> {
         copy
     };
     Ok(Str(invoke(&hint, &args)?))
+}
+
+fn has_output_path_arg(val: &Json) -> bool {
+    const OUTPUT_KEYS: &[&str] = &[
+        "output", "output_path", "output_file", "output_dir",
+        "out", "out_path", "out_file", "out_dir",
+        "dest", "dest_dir", "destination", "target_dir",
+        "save_to", "write_to", "export_path", "dump_path", "extract_to",
+    ];
+    match val {
+        Obj(map) => {
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                if OUTPUT_KEYS.contains(&kl.as_str()) {
+                    match v {
+                        Null | Bool(false) => {}
+                        Str(s) if s.trim().is_empty() => {}
+                        _ => return true,
+                    }
+                }
+                if has_output_path_arg(v) {
+                    return true;
+                }
+            }
+            false
+        }
+        Arr(items) => items.iter().any(has_output_path_arg),
+        _ => false,
+    }
+}
+
+pub fn read_only(args: &Json) -> bool {
+    if has_output_path_arg(args) {
+        return false;
+    }
+    let action = text_of(args, "action").to_ascii_lowercase();
+    if !action.is_empty() {
+        return matches!(action.as_str(), "discover" | "list" | "schema" | "catalog" | "route" | "offload_status");
+    }
+    let mut name = text_of(args, "name");
+    if name.is_empty() {
+        name = text_of(args, "tool");
+    }
+    if name.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    const MUTATING_SEGMENTS: &[&str] = &[
+        "patch", "write", "modify", "save", "delete", "remove", "create",
+        "inject", "hook", "attach", "spawn", "kill", "install", "repack",
+        "edit", "replace", "set", "configure", "clear", "erase", "flash",
+        "push", "upload", "exec", "run", "shell", "apply", "extract",
+        "unpack", "rename", "move", "copy", "download", "sign", "build",
+        "strip", "rebuild", "add", "truncate", "chmod", "append", "mkdir",
+        "pack", "assemble", "reset", "export", "dump",
+    ];
+    if lower.split('_').any(|seg| MUTATING_SEGMENTS.contains(&seg)) {
+        return false;
+    }
+    const EXACT_READONLY: &[&str] = &[
+        "inspect", "analyze", "analyse", "read", "list", "query", "search",
+        "scan", "disasm", "disassemble", "diff", "stat", "hash", "strings",
+        "imports", "exports", "sections", "symbols", "headers", "entropy",
+        "info", "discover", "catalog", "schema", "route", "xref", "xrefs",
+        "cfg", "callgraph", "rtti", "vtable", "pdb", "dwarf", "reloc",
+        "manifest", "resources",
+    ];
+    if EXACT_READONLY.contains(&lower.as_str()) {
+        return true;
+    }
+    const READONLY_VERB_PREFIXES: &[&str] = &[
+        "inspect_", "analyze_", "analyse_", "read_", "list_", "get_", "query_",
+        "search_", "scan_", "disasm_", "disassemble_", "diff_", "stat_",
+        "hash_", "show_", "check_", "verify_", "detect_", "classify_",
+        "describe_", "resolve_", "find_", "lookup_", "count_", "discover_",
+    ];
+    if READONLY_VERB_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    const TARGET_NOUN_PREFIXES: &[&str] = &[
+        "pe_", "elf_", "macho_", "dex_", "apk_", "binary_", "file_", "dir_",
+    ];
+    const READONLY_SUFFIXES: &[&str] = &[
+        "inspect", "analyze", "analyse", "read", "list", "get", "query",
+        "search", "scan", "disasm", "disassemble", "diff", "stat", "hash",
+        "strings", "imports", "exports", "sections", "symbols", "headers",
+        "entropy", "info", "xref", "xrefs", "cfg", "callgraph", "rtti",
+        "vtable", "vtables", "pdb", "dwarf", "reloc", "relocs", "relocations",
+        "manifest", "resources", "metadata", "deps", "dependencies",
+        "signatures", "certs", "version", "debug_info",
+    ];
+    for prefix in TARGET_NOUN_PREFIXES {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if READONLY_SUFFIXES.contains(&rest) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn invoke(_hint: &str, args: &Json) -> Result<String> {

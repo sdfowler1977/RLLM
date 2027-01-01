@@ -9,7 +9,7 @@ const CHUNK:usize=65536;
 const METHOD:&str="SHA-256 of every byte read from the complete held regular file";
 fn u64_value(v:&Json)->Result<u64>{match v{Num(s)=>s.parse().map_err(|_|"Invalid complete-file byte count".into()),_=>Err("Complete-file byte count must be an integer".into())}}
 fn hex(v:&[u8])->String{v.iter().map(|b|format!("{b:02x}")).collect()}
-pub(super) fn normalize(value:&str)->Result<Vec<u8>>{let mut p=PathBuf::new();for c in Path::new(value).components(){match c{std::path::Component::Normal(n)=>p.push(n),std::path::Component::CurDir=>{},_=>return Err("Selected file must stay within the workspace".into())}}let raw=p.as_os_str().as_encoded_bytes().to_vec();reconstruction::raw(&hex(&raw))?;Ok(raw)}
+pub(super) fn normalize(value:&str)->Result<Vec<u8>>{let normalized=value.replace('\\',"/");let mut parts:Vec<String>=Vec::new();for c in Path::new(&normalized).components(){match c{std::path::Component::Normal(n)=>{let seg=n.to_str().ok_or("Selected file path must be valid UTF-8")?;if seg.is_empty()||seg.contains('/')||seg.contains('\\'){return Err("Selected file must stay within the workspace".into());}parts.push(seg.to_string());},std::path::Component::CurDir=>{},_=>return Err("Selected file must stay within the workspace".into())}}if parts.is_empty(){return Err("Selected file must stay within the workspace".into());}let raw=parts.join("/").into_bytes();reconstruction::raw(&hex(&raw))?;Ok(raw)}
 struct Guard<'a>{access:&'a operation::InspectionAccess,policy:String,tool:String,args:Json}
 impl<'a> Guard<'a>{
  fn new(tool:&str,args:&Json,access:&'a operation::InspectionAccess)->Result<Self>{let p=harness_rules::gateway_current(&Null)?;harness_rules::gateway_check(&p,tool,args)?;Ok(Self{access,policy:harness_rules::digest(&p),tool:tool.into(),args:args.clone()})}
@@ -23,7 +23,7 @@ impl Held{
   let m=r.metadata().map_err(|e|e.to_string())?;
   if access.root_identity.is_some_and(|(d,i)|d!=m.dev()||i!=m.ino()){return Err("Selected workspace identity changed".into());}
   let root_identity=s(&format!("{}:{}",m.dev(),m.ino()));
-  let components:Vec<Vec<u8>>=path.split(|b|*b==b'/').map(|p|p.to_vec()).collect();
+  let components:Vec<Vec<u8>>=path.split(|b|*b==b'/'||*b==b'\\').filter(|p|!p.is_empty()).map(|p|p.to_vec()).collect();
   if components.is_empty()||components.len()>512{return Err("Selected file path exceeds the 1024-byte workspace path allowance".into());}
   // Keep root and selected file open. Intermediate identities are re-walked
   // from the held root; path depth cannot exhaust one descriptor per segment.
@@ -51,14 +51,15 @@ impl<'a> Source<'a>{
  pub(super) fn open(root:&Path,relative:&str,tool:&str,args:&Json,access:&'a operation::InspectionAccess)->Result<Self>{
   if !access.read{return Err("File observation requires read permission".into());}
   let guard=Guard::new(tool,args,access)?;guard.check()?;
-  let held=Held::open(root,normalize(relative)?,access)?;
+  let rel=super::workspace_relative_path(root,relative)?;
+  let held=Held::open(root,normalize(&rel)?,access)?;
   let out=Self{held,guard};out.check()?;Ok(out)
  }
  pub(super) fn file(&self)->Result<fs::File>{self.check()?;self.held.handles.last().unwrap().try_clone().map_err(|e|e.to_string())}
  pub(super) fn check(&self)->Result<()>{self.guard.check()?;self.held.binding()}
 }
 pub(super) fn validate_mode(args:&Json)->Result<()>{if get(args,"content")!=&Null&&text(args,"content")!="complete_digest"{return Err("Inspection content mode must be complete_digest when selected".into());}Ok(())}
-fn observe(root:&Path,args:&Json,access:&operation::InspectionAccess,tool:&str,selected:&str)->Result<(String,Json)>{if !access.read{return Err("Complete-file observation requires current read permission".into());}if access.budget<CHUNK+32768{return Err("Current response allowance cannot admit a 64 KiB complete-file buffer".into());}let g=Guard::new(tool,args,access)?;g.check()?;let mut held=Held::open(root,normalize(selected)?,access)?;let(n,digest)=held.scan(&g,|_|Ok(()))?;
+fn observe(root:&Path,args:&Json,access:&operation::InspectionAccess,tool:&str,selected:&str)->Result<(String,Json)>{if !access.read{return Err("Complete-file observation requires current read permission".into());}if access.budget<CHUNK+32768{return Err("Current response allowance cannot admit a 64 KiB complete-file buffer".into());}let g=Guard::new(tool,args,access)?;g.check()?;let rel=super::workspace_relative_path(root,selected)?;let mut held=Held::open(root,normalize(&rel)?,access)?;let(n,digest)=held.scan(&g,|_|Ok(()))?;
  let node=obj(vec![("id",Num("0".into())),("path_hex",s(&hex(&held.path))),("path",s(&String::from_utf8_lossy(&held.path))),("kind",s("File")),("identity",held.identity.clone()),("coverage",s("Complete")),("sample",obj(vec![("offset",Num("0".into())),("length",Num(n.to_string())),("complete_file",Bool(true)),("sha256",s(&digest)),("method",s(METHOD))])),("format_candidates",Arr(vec![])),("notes",Arr(vec![s("Every byte was read; content bytes were not retained. This is not an atomic filesystem snapshot.")]))]);
  let graph=obj(vec![("schema",Num("1".into())),("kind",s("complete_file")),("selected_hex",s(&hex(&held.path))),("workspace_identity",reconstruction::identity(&held.handles[0].metadata().map_err(|e|e.to_string())?)),("coverage",s("Complete")),("sampled_bytes",Num(n.to_string())),("bytes_read",Num(n.to_string())),("nodes",Arr(vec![node])),("edges",Arr(vec![])),("notes",Arr(vec![]))]);validate_graph(&graph)?;g.check()?;Ok((format!("Complete selected-file observation: {}. Read all {n} bytes in 64 KiB chunks; SHA-256 {digest}. Held source/component identities and name bindings remained stable across the scan. No content bytes retained; no atomic snapshot or behavior claim.",selected),graph))}
 pub(super) fn inspect(root:&Path,args:&Json,access:&operation::InspectionAccess)->Result<String>{let(display,g)=observe(root,args,access,"inspect",&text(args,"path"))?;Ok(if access.graph{observation_graph::envelope(display,Ok(vec![g]),access.budget)}else{display})}
@@ -70,7 +71,8 @@ pub(super) fn saved_file_capture(root:&Path,relative:&str,access:&operation::Ins
     let args=obj(vec![("path",s(relative))]);
     let g=Guard::new("inspect",&args,access)?;
     g.check()?;
-    let mut held=Held::open(root,normalize(relative)?,access)?;
+    let rel=super::workspace_relative_path(root,relative)?;
+    let mut held=Held::open(root,normalize(&rel)?,access)?;
     let expected=u64_value(get(&held.identity,"size"))?;
     if expected>super::super::archive::UNPACK_BYTE_LIMIT as u64{
         g.check()?;

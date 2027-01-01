@@ -23,6 +23,7 @@ const TICKETS: &[&str] = &[
     "child_ticket",
     "session",
     "ticket",
+    "web_ticket",
     "capture_token",
     "stream_ticket",
     "tool_ticket",
@@ -122,11 +123,84 @@ fn has_flag(args: &[std::ffi::OsString], flag: &str) -> bool {
 }
 
 fn option_path(args: &[std::ffi::OsString], flag: &str) -> Result<Option<PathBuf>> {
-    let Some(index) = args.iter().position(|value| value == flag) else {
-        return Ok(None);
-    };
-    let value = args.get(index + 1).ok_or_else(|| format!("{flag} needs a value"))?;
-    Ok(Some(PathBuf::from(value)))
+    let prefix = format!("{flag}=");
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == flag {
+            let value = args.get(i + 1).ok_or_else(|| format!("{flag} needs a value"))?;
+            if value.is_empty() || (value.to_string_lossy().starts_with('-') && value.len() > 1) {
+                return Err(format!("{flag} needs a value"));
+            }
+            return Ok(Some(PathBuf::from(value)));
+        }
+        if let Some(text) = arg.to_str() {
+            if let Some(rest) = text.strip_prefix(&prefix) {
+                if rest.is_empty() {
+                    return Err(format!("{flag} needs a value"));
+                }
+                return Ok(Some(PathBuf::from(rest)));
+            }
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn validate_cli_args(args: &[std::ffi::OsString]) -> Result<()> {
+    const BOOL_FLAGS: &[&str] = &[
+        "--mcp", "--stdio", "--check", "--linked", "--jsonl",
+        "--tls-self-check", "--self-continue", "--scene-report",
+        "--help", "-h",
+    ];
+    const VALUE_FLAGS: &[&str] = &[
+        "--state", "--state-dir", "--key", "--root", "--write-icon",
+    ];
+    let mut i = 0usize;
+    let mut saw_state = false;
+    let mut saw_state_dir = false;
+    while i < args.len() {
+        let raw = args[i].to_string_lossy();
+        if BOOL_FLAGS.contains(&raw.as_ref()) {
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&raw.as_ref()) {
+            if raw == "--state" { if saw_state { return Err("--state specified more than once".into()); } saw_state = true; }
+            if raw == "--state-dir" { if saw_state_dir { return Err("--state-dir specified more than once".into()); } saw_state_dir = true; }
+            let Some(next) = args.get(i + 1) else {
+                return Err(format!("{raw} needs a value"));
+            };
+            let next_str = next.to_string_lossy();
+            if next.is_empty() || (next_str.starts_with('-') && next_str.len() > 1) {
+                return Err(format!("{raw} needs a value"));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(utf8) = args[i].to_str() {
+            if let Some((flag, value)) = utf8.split_once('=') {
+                if VALUE_FLAGS.contains(&flag) {
+                    if value.is_empty() {
+                        return Err(format!("{flag} needs a value"));
+                    }
+                    if flag == "--state" { if saw_state { return Err("--state specified more than once".into()); } saw_state = true; }
+                    if flag == "--state-dir" { if saw_state_dir { return Err("--state-dir specified more than once".into()); } saw_state_dir = true; }
+                    i += 1;
+                    continue;
+                }
+            }
+        } else if let Some((flag, _)) = raw.split_once('=') {
+            if VALUE_FLAGS.contains(&flag) {
+                return Err(format!("{flag}=<path> requires UTF-8; pass {flag} <path> as separate arguments"));
+            }
+        }
+        return Err(format!("Unknown CLI option or unexpected argument: {raw}. Use --help for valid options."));
+    }
+    if saw_state && saw_state_dir {
+        return Err("Cannot specify both --state and --state-dir".into());
+    }
+    Ok(())
 }
 
 fn path_text(path: &Path) -> String {
@@ -716,14 +790,14 @@ enum ExchangeDeadline {
 
 impl WriteDeadline {
     fn begin_response(&self) {
-        let mut phase = self.phase.lock().unwrap();
+        let mut phase = self.phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(*phase, ExchangeDeadline::Upload(_)) {
             *phase = ExchangeDeadline::Reading(silence_deadline());
         }
     }
 
     fn received_response_bytes(&self) {
-        let mut phase = self.phase.lock().unwrap();
+        let mut phase = self.phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let ExchangeDeadline::Reading(ref mut deadline) = *phase {
             *deadline = silence_deadline();
         }
@@ -737,7 +811,7 @@ impl WriteDeadline {
     }
 
     fn expired(&self) -> bool {
-        matches!(*self.phase.lock().unwrap(), ExchangeDeadline::Expired)
+        matches!(*self.phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), ExchangeDeadline::Expired)
     }
 }
 
@@ -766,7 +840,7 @@ fn arm_write_deadline(stream: &TcpStream, deadline: std::time::Instant) -> Write
     let worker = stream.try_clone().ok().map(|poke| {
         std::thread::spawn(move || {
             while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                let mut phase = worker_phase.lock().unwrap();
+                let mut phase = worker_phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let expired = match *phase {
                     ExchangeDeadline::Upload(until) | ExchangeDeadline::Reading(until) => Instant::now() >= until,
                     ExchangeDeadline::Expired => true,
@@ -816,10 +890,13 @@ fn write_all_until(stream: &mut dyn Write, mut bytes: &[u8], deadline: std::time
         if std::time::Instant::now() >= deadline {
             return Err(UPLOAD_STALL.into());
         }
+        let started = std::time::Instant::now();
         match stream.write(bytes) {
             Ok(0) => return Err("peer closed early".into()),
             Ok(count) => bytes = &bytes[count..],
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
+                pause_if_poll_returned_early(started, deadline);
+            }
             Err(_) if std::time::Instant::now() >= deadline || CANCEL.load(std::sync::atomic::Ordering::Relaxed) => {
                 if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(CANCELLED.into());
@@ -960,6 +1037,33 @@ const PROVIDER_ATTEMPTS: u32 = 3;
 const PROVIDER_SERVER_ERROR_ATTEMPTS: u32 = 3;
 const MAX_RETRY_AFTER_SECS: u64 = 120;
 
+fn provider_retry_delay(
+    retry: Option<RetryDelay>,
+    attempt: u32,
+    progress_attempt: u32,
+    server_failure_seen: bool,
+    idle: bool,
+) -> Option<Duration> {
+    match retry {
+        Some(RetryDelay::After(delay)) => Some(delay.min(Duration::from_secs(MAX_RETRY_AFTER_SECS))),
+        Some(RetryDelay::ServerFailure) => Some(Duration::from_millis(if progress_attempt == 1 { 250 } else { 500 })),
+        Some(RetryDelay::Backoff) if server_failure_seen => Some(Duration::from_millis(if progress_attempt == 1 { 250 } else { 500 })),
+        Some(RetryDelay::Backoff) => Some(Duration::from_secs(if idle {
+            match attempt {
+                1 => 10,
+                _ => 20,
+            }
+        } else {
+            match attempt {
+                1 => 5,
+                2 => 15,
+                _ => 30,
+            }
+        })),
+        None => None,
+    }
+}
+
 enum ExchangeProgress<'a> {
     Preview(&'a str, u128),
     TaskText(&'a str),
@@ -1008,22 +1112,14 @@ fn exchange(
         if server_failure_seen {
             attempt_limit = attempt + (PROVIDER_SERVER_ERROR_ATTEMPTS - server_attempts);
         }
-        let delay = match failure.retry {
-            Some(RetryDelay::After(delay)) => delay.min(Duration::from_secs(MAX_RETRY_AFTER_SECS)),
-            Some(RetryDelay::ServerFailure) => Duration::from_millis(if progress_attempt == 1 { 250 } else { 500 }),
-            Some(RetryDelay::Backoff) if server_failure_seen => Duration::from_millis(if progress_attempt == 1 { 250 } else { 500 }),
-            Some(RetryDelay::Backoff) => Duration::from_secs(if failure.message == RESPONSE_SILENCE {
-                match attempt {
-                    1 => 10,
-                    _ => 20,
-                }
-            } else {
-                match attempt {
-                    1 => 5,
-                    2 => 15,
-                    _ => 30,
-                }
-            }),
+        let delay = match provider_retry_delay(
+            failure.retry,
+            attempt,
+            progress_attempt,
+            server_failure_seen,
+            failure.message == RESPONSE_SILENCE,
+        ) {
+            Some(delay) => delay,
             None if attempt == 1 => return Err(failure),
             None if provider_calls::rejection(&failure.message).is_some()
                 || failure.message == network::MODEL_RESPONSE_ALLOWANCE => {
@@ -1370,7 +1466,25 @@ fn operation_stopped(started: std::time::Instant) -> Option<&'static str> {
     None
 }
 
+const EARLY_POLL_BACKOFF: Duration = Duration::from_millis(20);
+
+fn early_poll_pause(elapsed: Duration, remaining: Duration) -> Duration {
+    if elapsed >= EARLY_POLL_BACKOFF {
+        return Duration::ZERO;
+    }
+    remaining.min(EARLY_POLL_BACKOFF)
+}
+
 /// Wait for the next read. The caller owns the current deadline.
+fn pause_if_poll_returned_early(started: std::time::Instant, deadline: std::time::Instant) {
+    // A socket timeout that returns at once must not become a busy poll.
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let pause = early_poll_pause(started.elapsed(), remaining);
+    if !pause.is_zero() {
+        std::thread::sleep(pause);
+    }
+}
+
 fn wait_until(stream: &mut dyn Read, chunk: &mut [u8], deadline: std::time::Instant) -> Result<usize> {
     loop {
         if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1379,9 +1493,12 @@ fn wait_until(stream: &mut dyn Read, chunk: &mut [u8], deadline: std::time::Inst
         if std::time::Instant::now() >= deadline {
             return Err(RESPONSE_SILENCE.into());
         }
+        let started = std::time::Instant::now();
         match stream.read(chunk) {
             Ok(read) => return Ok(read),
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
+                pause_if_poll_returned_early(started, deadline);
+            }
             Err(error) => return Err(format!("peer closed before finishing: {error}")),
         }
     }
@@ -3596,12 +3713,29 @@ fn callback_inputs(effect: &Json, state: &Json) -> Json {
 
 /// Desktop events already have typed inputs and use the same application entry
 /// point as transport callers, without encoding history on every progress tick.
+fn conversation_workspace_root(state: &Json, root: &str) -> String {
+    if !host_fs::is_windows_system_directory(root) {
+        return root.to_string();
+    }
+    for key in ["approval_root", "phone_uri"] {
+        let candidate = text(state, key);
+        if candidate.is_empty() || host_fs::is_windows_system_directory(&candidate) {
+            continue;
+        }
+        if std::path::Path::new(&candidate).is_dir() {
+            return candidate;
+        }
+    }
+    root.to_string()
+}
+
 fn core_event(state: &Json, root: &str, action: &str, inputs: &Json) -> Result<Json> {
+    let root = conversation_workspace_root(state, root);
     application::event(&obj(vec![
         ("state", state.clone()),
         ("action", s(action)),
         ("inputs", inputs.clone()),
-        ("root", s(root)),
+        ("root", s(&root)),
     ]))
 }
 
@@ -4007,6 +4141,7 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
 }
 
 fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&mut dyn FnMut(&Json))->Result<Json>{
+    let base_root = root;
     let mut action = action.to_string();
     let mut inputs = inputs;
     // stdio and other hosts without a native picker can name the file the
@@ -4023,6 +4158,8 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
     let mut task=task_host::Task::default();
     let mut provider_bytes = None::<Vec<u8>>;
     for _ in 0..EFFECT_HOPS {
+        let workspace_root = conversation_workspace_root(state, base_root);
+        let root = workspace_root.as_str();
         if action!="cancel" && !task.ready() {
             provider_bytes=None;
             action="cancel".into();
@@ -7806,6 +7943,12 @@ fn main() {
     {
         attach_parent_console();
     }
+    if let Err(error) = validate_cli_args(&args) {
+        #[cfg(windows)]
+        attach_parent_console();
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     if has_flag(&args, "--help") || has_flag(&args, "-h") {
         #[cfg(windows)]
         attach_parent_console();
@@ -7819,7 +7962,8 @@ Options:
   --stdio          Drive the runtime one JSON action per line on standard input
   --check          Run the self-test against a scratch vault
   --linked         Wait for shared tasks (requires link_start)
-  --state <path>   Saved state file (default: state.bin in the data directory)
+  --state <path>    Saved state file (default: state.bin in the data directory)
+  --state-dir <dir> State directory containing state.bin and key
   --key <path>     State key file (default: key in the data directory)
   --root <path>    Workspace root (default: the current directory)
   --help, -h       Show this help and exit
@@ -7909,13 +8053,25 @@ fn next_line_bounded(reader: &mut impl std::io::BufRead, limit: usize) -> Result
     String::from_utf8(line).map(Some).map_err(|_| "Input is not UTF-8".to_string())
 }
 
+fn clean_stdio_line(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace()).trim()
+}
+
 fn parse_stdio_request(line: &str) -> Result<Json> {
     // The reader has already admitted this line against the host memory budget.
-    let mut parser = Parser { b: line.as_bytes(), i: 0 };
-    let request = parser.value(0)?;
+    let cleaned = clean_stdio_line(line);
+    if cleaned.is_empty() {
+        return Err("Invalid stdio JSON request (Empty input)".into());
+    }
+    let mut preview: String = cleaned.chars().take(120).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if cleaned.chars().count() > 120 {
+        preview.push_str("...");
+    }
+    let mut parser = Parser { b: cleaned.as_bytes(), i: 0 };
+    let request = parser.value(0).map_err(|error| format!("Invalid stdio JSON request ({error}): {preview}"))?;
     parser.ws();
-    if parser.i != line.len() {
-        return Err("Trailing JSON data".into());
+    if parser.i != cleaned.len() {
+        return Err(format!("Invalid stdio JSON request (Trailing JSON data): {preview}"));
     }
     Ok(request)
 }
@@ -7934,7 +8090,15 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         Some(path) => path_text(&path),
         None => std::env::current_dir().map(|value| path_text(&value)).unwrap_or_else(|_| ".".into()),
     };
-    let directory = data_directory();
+    let state_dir = option_path(args, "--state-dir")?;
+    let directory = match &state_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .map_err(|error| format!("State directory {}: {error}", dir.display()))?;
+            dir.clone()
+        }
+        None => data_directory(),
+    };
     let state_path = option_path(args, "--state")?.unwrap_or_else(|| directory.join("state.bin"));
     let key_path = option_path(args, "--key")?.unwrap_or_else(|| directory.join("key"));
     #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
@@ -7965,7 +8129,8 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     }
     let (mut state, ui) = startup(&vault, &root)?;
     if has_flag(args, "--mcp") {
-        return harness_mcp::serve(&mut state, &vault, &root);
+        let mcp_root = conversation_workspace_root(&state, &root);
+        return harness_mcp::serve(&mut state, &vault, &mcp_root);
     }
     if get(&state,"task_host")!=&Null {
         task_host::apply(&mut state);
@@ -8012,14 +8177,15 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>continue,
             _=>break
         };
-        if line.trim().is_empty() {
+        if clean_stdio_line(&line).is_empty() {
             continue;
         }
         let outcome = (|| -> Result<Json> {
             let request = parse_stdio_request(&line)?;
             let action = field(&request, "action")?.to_string();
             if action == "native_file" {
-                return device_folder_tool(get(&request, "inputs"), &root).map(|value| s(&value));
+                let tool_root = conversation_workspace_root(&state, &root);
+                return device_folder_tool(get(&request, "inputs"), &tool_root).map(|value| s(&value));
             }
             set_cancel_flag(false);
             let ui = advance_shown(&mut state, &root, &action, get(&request, "inputs").clone(), &mut |surface| {
@@ -8826,3 +8992,198 @@ mod release_https;
 // include! brings those declarations into this crate, so a second one here
 // would be a duplicate. This binary still links rea_native.
 mod desktop_update;
+
+#[cfg(test)]
+mod desktop_harness_tests {
+    use super::*;
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rllm-desktop-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn item2_desktop_conversation_workspace_root_and_window_chosen_work_tree() {
+        let proj = temp_dir("sys32-fallback");
+        let proj_str = proj.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let state_approved = obj(vec![
+            ("approval_root", s(&proj_str)),
+            ("phone_uri", s("")),
+        ]);
+        for sys in [
+            r"C:\Windows\System32",
+            r"C:\Windows\System32\",
+            r"C:\Windows\System32\drivers",
+            r"C:\Windows\SysWOW64",
+            r"\\?\C:\Windows\System32",
+        ] {
+            assert_eq!(
+                conversation_workspace_root(&state_approved, sys),
+                proj_str,
+                "conversation_workspace_root must fall back from {sys}"
+            );
+        }
+        assert_eq!(conversation_workspace_root(&state_approved, &proj_str), proj_str);
+
+        // Fallback to phone_uri when approval_root is empty or polluted with System32.
+        let state_phone = obj(vec![
+            ("approval_root", s(r"C:\Windows\System32")),
+            ("phone_uri", s(&proj_str)),
+        ]);
+        assert_eq!(conversation_workspace_root(&state_phone, r"C:\Windows\SysWOW64"), proj_str);
+
+        #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+        {
+            let sys_only = obj(vec![
+                ("approval_root", s(r"C:\Windows\System32")),
+                ("phone_uri", s(r"C:\Windows\SysWOW64")),
+            ]);
+            assert_eq!(window::chosen_work_tree(&sys_only), None);
+            assert_eq!(window::chosen_work_tree(&state_phone), Some(proj_str.clone()));
+            assert_eq!(window::chosen_work_tree(&state_approved), Some(proj_str.clone()));
+        }
+
+        let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn item4_stdio_utf8_bom_and_malformed_json_errors() {
+        // BOM-prefixed valid JSON parses cleanly.
+        let req = parse_stdio_request("\u{feff}{\"action\":\"resume\"}").unwrap();
+        assert_eq!(text(&req, "action"), "resume");
+
+        // Leading whitespace + BOM + valid JSON parses cleanly.
+        let req2 = parse_stdio_request("  \u{feff}{\"action\":\"send\",\"inputs\":{\"draft\":\"ok\"}}  ").unwrap();
+        assert_eq!(text(&req2, "action"), "send");
+        assert_eq!(text(get(&req2, "inputs"), "draft"), "ok");
+
+        // BOM-only and BOM+whitespace blank lines clean to empty (skipped by --stdio loop).
+        assert!(clean_stdio_line("\u{feff}").is_empty());
+        assert!(clean_stdio_line("\u{feff}   \t\r\n").is_empty());
+        assert!(clean_stdio_line("  \u{feff}\u{feff} ").is_empty());
+        let empty_err = parse_stdio_request("\u{feff}  ").unwrap_err();
+        assert!(empty_err.contains("Invalid stdio JSON request"), "{empty_err}");
+
+        // Malformed JSON reports clear reason + sanitized preview (no control chars).
+        let bad_err = parse_stdio_request("\u{feff}{\"action\":\x07broken").unwrap_err();
+        assert!(bad_err.contains("Invalid stdio JSON request"), "{bad_err}");
+        assert!(!bad_err.chars().any(char::is_control), "error preview must sanitize control chars: {bad_err:?}");
+        assert!(bad_err.contains("broken"), "{bad_err}");
+
+        // Trailing JSON garbage reports clear error.
+        let trailing_err = parse_stdio_request("{\"action\":\"resume\"} trailing").unwrap_err();
+        assert!(trailing_err.contains("Trailing JSON data"), "{trailing_err}");
+
+        // Long malformed JSON truncates preview cleanly with ellipsis.
+        let long_bad = format!("{{\"bad\":\"{}\"", "z".repeat(200));
+        let long_err = parse_stdio_request(&long_bad).unwrap_err();
+        assert!(long_err.contains("Invalid stdio JSON request"), "{long_err}");
+        assert!(long_err.ends_with("..."), "{long_err}");
+    }
+
+    struct ImmediateWouldBlock {
+        calls: AtomicUsize,
+    }
+
+    impl Read for ImmediateWouldBlock {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            let kind = match n % 3 {
+                0 => io::ErrorKind::WouldBlock,
+                1 => io::ErrorKind::TimedOut,
+                _ => io::ErrorKind::Interrupted,
+            };
+            Err(io::Error::new(kind, "immediate poll return"))
+        }
+    }
+
+    impl Write for ImmediateWouldBlock {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            let kind = match n % 3 {
+                0 => io::ErrorKind::WouldBlock,
+                1 => io::ErrorKind::TimedOut,
+                _ => io::ErrorKind::Interrupted,
+            };
+            Err(io::Error::new(kind, "immediate poll return"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn item5_poll_backoff_no_busy_spin_and_provider_retry_bounds() {
+        // 1. early_poll_pause bounds.
+        assert_eq!(early_poll_pause(Duration::from_millis(0), Duration::from_millis(500)), Duration::from_millis(20));
+        assert_eq!(early_poll_pause(Duration::from_millis(5), Duration::from_millis(7)), Duration::from_millis(7));
+        assert_eq!(early_poll_pause(Duration::from_millis(20), Duration::from_millis(500)), Duration::ZERO);
+        assert_eq!(early_poll_pause(Duration::from_millis(0), Duration::ZERO), Duration::ZERO);
+
+        // 2. wait_until does NOT busy-spin on immediate WouldBlock/TimedOut/Interrupted returns.
+        set_cancel_flag(false);
+        let mut reader = ImmediateWouldBlock { calls: AtomicUsize::new(0) };
+        let mut buf = [0u8; 64];
+        let deadline = Instant::now() + Duration::from_millis(90);
+        let err = wait_until(&mut reader, &mut buf, deadline).unwrap_err();
+        assert_eq!(err, RESPONSE_SILENCE);
+        let read_calls = reader.calls.load(Ordering::Relaxed);
+        assert!(
+            read_calls <= 15,
+            "wait_until busy-spun with {read_calls} calls in 90ms"
+        );
+
+        // 3. write_all_until does NOT busy-spin on immediate WouldBlock/TimedOut/Interrupted returns.
+        let mut writer = ImmediateWouldBlock { calls: AtomicUsize::new(0) };
+        let write_deadline = Instant::now() + Duration::from_millis(90);
+        let write_err = write_all_until(&mut writer, b"payload", write_deadline).unwrap_err();
+        assert_eq!(write_err, UPLOAD_STALL);
+        let write_calls = writer.calls.load(Ordering::Relaxed);
+        assert!(
+            write_calls <= 15,
+            "write_all_until busy-spun with {write_calls} calls in 90ms"
+        );
+
+        // 4. Provider retry backoff bounds for idle timeouts, transient errors, server errors, and Retry-After.
+        assert_eq!(provider_retry_delay(Some(RetryDelay::Backoff), 1, 1, false, true), Some(Duration::from_secs(10)));
+        assert_eq!(provider_retry_delay(Some(RetryDelay::Backoff), 2, 2, false, true), Some(Duration::from_secs(20)));
+        assert_eq!(provider_retry_delay(Some(RetryDelay::Backoff), 1, 1, false, false), Some(Duration::from_secs(5)));
+        assert_eq!(provider_retry_delay(Some(RetryDelay::Backoff), 2, 2, false, false), Some(Duration::from_secs(15)));
+        assert_eq!(provider_retry_delay(Some(RetryDelay::Backoff), 3, 3, false, false), Some(Duration::from_secs(30)));
+        assert_eq!(provider_retry_delay(Some(RetryDelay::ServerFailure), 1, 1, true, false), Some(Duration::from_millis(250)));
+        assert_eq!(provider_retry_delay(Some(RetryDelay::ServerFailure), 2, 2, true, false), Some(Duration::from_millis(500)));
+        assert_eq!(
+            provider_retry_delay(Some(RetryDelay::After(Duration::from_secs(999))), 1, 1, false, false),
+            Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
+        );
+        assert_eq!(provider_retry_delay(None, 1, 1, false, false), None);
+    }
+
+    #[test]
+    fn item9_desktop_callback_inputs_forwards_web_and_child_tickets() {
+        let state = obj(vec![("model_expected", s("mt-1"))]);
+        let effect = obj(vec![
+            ("purpose", s("web_tool")),
+            ("web_ticket", s("wt-42")),
+            ("ticket", s("wt-42")),
+            ("child_ticket", s("ct-9")),
+        ]);
+        let inputs = callback_inputs(&effect, &state);
+        assert_eq!(text(&inputs, "purpose"), "web_tool");
+        assert_eq!(text(&inputs, "web_ticket"), "wt-42");
+        assert_eq!(text(&inputs, "ticket"), "wt-42");
+        assert_eq!(text(&inputs, "child_ticket"), "ct-9");
+    }
+}

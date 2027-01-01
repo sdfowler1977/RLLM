@@ -144,6 +144,9 @@ pub(super) fn current_step(messages: &[Json]) -> String {
 }
 
 pub(super) fn retrieve_into_prompt(st: &Json, messages: &mut Vec<Json>) {
+    if text(get(st, "task_run"), "phase") == "compact" {
+        return;
+    }
     let saved = array(&chat(st), "messages");
     if saved.len() < 3 {
         return;
@@ -229,7 +232,7 @@ pub(super) fn context_window_tokens(profile: &Json) -> usize {
         if value > 0 {
             return value as usize;
         }
-        if let Ok(parsed) = text(profile, key).parse::<usize>() {
+        if let Ok(parsed) = text(profile, key).trim().parse::<usize>() {
             if parsed > 0 {
                 return parsed;
             }
@@ -239,22 +242,42 @@ pub(super) fn context_window_tokens(profile: &Json) -> usize {
 }
 
 pub(super) fn estimated_tokens(messages: &[Json]) -> usize {
-    let bytes: usize = messages.iter().map(|message| text(message, "content").len()).sum();
+    let bytes: usize = messages
+        .iter()
+        .map(|message| {
+            let text_bytes = text(message, "content").len();
+            let attachment_bytes: usize = array(message, "attachments")
+                .iter()
+                .map(|attachment| text(attachment, "data").len())
+                .sum();
+            text_bytes.saturating_add(attachment_bytes)
+        })
+        .sum();
     bytes.saturating_add(3) / 4
 }
 
 pub(super) fn should_compact(st: &Json, profile: &Json, messages: &[Json]) -> bool {
-    if text(get(st, "task_run"), "mode") == "compact" {
+    if get(st, "task_run") != &Null {
+        return false;
+    }
+    if !array(st, "delegation_stack").is_empty()
+        || boolean(st, "parallel_lane")
+        || boolean(st, "consult_plain")
+    {
         return false;
     }
     if boolean(st, "auto_compact_active") {
         return false;
     }
-    let saved = array(&chat(st), "messages");
-    if saved.len() < 5 {
+    let current = chat(st);
+    let saved = array(&current, "messages");
+    let already_compacted = mcp_history::summary_count(&current);
+    let target_count = saved.len().saturating_sub(4);
+    if saved.len() < 5 || target_count <= already_compacted {
         return false;
     }
     let window = context_window_tokens(profile);
-    let estimated = estimated_tokens(messages);
+    let uncompacted = saved.get(already_compacted..).unwrap_or(&[]);
+    let estimated = estimated_tokens(messages).max(estimated_tokens(uncompacted));
     estimated.saturating_mul(100) >= window.saturating_mul(80)
 }

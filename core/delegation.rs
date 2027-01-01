@@ -3,18 +3,59 @@ use super::*;
 fn index_arg(a:&Json,key:&str)->Result<Option<usize>>{match get(a,key){Null=>Ok(None),Num(v)|Str(v)=>v.parse::<usize>().ok().filter(|i|*i<64).map(Some).ok_or_else(||format!("{key} must be an exact nonnegative catalog index below64")),_=>Err(format!("{key} must be a catalog index"))}}
 fn prerequisites(task:&Json)->Result<Vec<usize>>{let value=get(task,"depends_on");if value==&Null{return Ok(vec![]);}let values=value.array().map_err(|_|"depends_on must be a list of earlier sibling indexes".to_string())?;if values.len()>7{return Err("A parallel task may name at most seven prerequisite siblings".into());}let mut out=vec![];for value in values{let raw=match value{Num(n)|Str(n)=>n.parse::<usize>().ok().filter(|index|*index<8).ok_or("Prerequisite sibling indexes must be integers from 0 to 7")?,_=>return Err("Prerequisite sibling indexes must be integers from 0 to 7".into())};if out.contains(&raw){return Err("A prerequisite sibling may be listed only once".into());}out.push(raw);}Ok(out)}
 pub(super) fn batch(p:&Json)->bool{matches!(get(get(p,"args"),"tasks"),Arr(v)if !v.is_empty())}
+fn coerce_task_item(item:&Json)->Json{
+ match item{
+  Str(task_text)=>obj(vec![("task",s(task_text))]),
+  Arr(parts)=>{
+   let joined=parts.iter().filter_map(|v|v.text().ok()).collect::<Vec<_>>().join("\n");
+   obj(vec![("task",s(&joined))])
+  }
+  Obj(fields)=>{
+   let nested=get(item,"args").clone();
+   if fields.len()==1 && matches!(&nested, Obj(_)|Arr(_)|Str(_)) {
+    return coerce_task_item(&nested);
+   }
+   item.clone()
+  }
+  _=>item.clone(),
+ }
+}
 pub(super) fn unwrap_args(p:&Json)->Json{
- let nested=get(get(p,"args"),"args");
- if matches!(get(p,"args"),Obj(fields) if fields.len()==1 && matches!(nested, Obj(_))) {
-  let mut out=p.clone();
-  put(&mut out,"args",nested.clone());
-  out
- } else { p.clone() }
+ let mut out=p.clone();
+ let mut a=get(&out,"args").clone();
+ let nested=get(&a,"args").clone();
+ if matches!(&a,Obj(fields) if fields.len()==1 && matches!(&nested, Obj(_)|Arr(_)|Str(_))) {
+  a=nested;
+ }
+ match &a {
+  Str(task_text)=>{ a=obj(vec![("task",s(task_text))]); }
+  Arr(items)=>{
+   let coerced:Vec<Json>=items.iter().map(coerce_task_item).collect();
+   a=obj(vec![("tasks",Arr(coerced))]);
+  }
+  Obj(_)=>{
+   match get(&a,"tasks").clone() {
+    Str(raw_tasks)=>{
+     if let Ok(Arr(items))=parse(raw_tasks.trim()) {
+      let coerced:Vec<Json>=items.iter().map(coerce_task_item).collect();
+      put(&mut a,"tasks",Arr(coerced));
+     }
+    }
+    Arr(items)=>{
+     let coerced:Vec<Json>=items.iter().map(coerce_task_item).collect();
+     put(&mut a,"tasks",Arr(coerced));
+    }
+    _=>{}
+   }
+  }
+  _=>{}
+ }
+ put(&mut out,"args",a);
+ out
 }
 pub(super) fn validate(p:&Json)->Result<()>{
- let nested=get(get(p,"args"),"args");
- let unwrapped;
- let p=if matches!(get(p,"args"),Obj(fields) if fields.len()==1 && matches!(nested, Obj(_))) { unwrapped=obj(vec![("tool",get(p,"tool").clone()),("args",nested.clone())]); &unwrapped } else { p };
+ let normalized=unwrap_args(p);
+ let p=&normalized;
  let a=get(p,"args");let Obj(fields)=a else{return Err("Delegate arguments must be an object".into());};if get(a,"temporary")==&Bool(true){if fields.keys().any(|k|!["task","temporary"].contains(&k.as_str())){return Err("A temporary subagent takes only a task. It runs on the current LLM and is not saved for any other LLM.".into());}let task=get(a,"task").text()?;if task.trim().is_empty()||task.len()>32768{return Err("Delegated task must contain 1–32768 bytes".into());}return Ok(());}if get(a,"temporary")!=&Null{return Err("temporary must be true or omitted".into());}if fields.keys().any(|k|!["task","agent","role","specialty","model","connection","tasks","expected_interface","depends_on"].contains(&k.as_str())){return Err("Delegate accepts task and an exact agent, model or connection selector, or a declared role/specialty; unknown fields are not ignored".into());}
  if get(a,"tasks")!=&Null{if fields.len()!=1{return Err("A parallel task list stands alone. Do not mix it with task, agent, model or connection.".into());}let tasks=get(a,"tasks").array().map_err(|_| "tasks must be a list".to_string())?;if tasks.is_empty()||tasks.len()>8{return Err("Delegate 1 to 8 tasks at once".into());}for (index,task) in tasks.iter().enumerate(){if get(task,"tasks")!=&Null{return Err("Nested task lists are not accepted".into());}validate(&obj(vec![("tool",s("delegate")),("args",task.clone()),("parallel_item",Bool(true))]))?;if prerequisites(task)?.iter().any(|dependency|*dependency>=index||*dependency>=tasks.len()){return Err("depends_on must name earlier sibling task indexes in this parallel request".into());}}return Ok(());}
  let task=get(a,"task").text()?;if task.trim().is_empty()||task.len()>32768{return Err("Delegated task must contain1–32768 bytes".into());}
@@ -115,7 +156,7 @@ fn finish_blocked_error(st:&mut Json,mut next:Json,detail:String)->Result<Json>{
 pub(super) fn blocked(st:&mut Json,error:&str,raw:Option<&str>)->Result<Json>{
  let output=format!("Delegation result: blocked before start. Reason: {}. Select a matching entry from the current callable-agent catalog and use the ordinary review flow.",&error[..error.floor_char_boundary(error.len().min(2048))]);
  let mut next=st.clone();record_status(&mut next,"blocked_before_start",&output,"");put(&mut next,"pending",Null);put(&mut next,"agent_pending",Bool(false));put(&mut next,"dialog",Null);put(&mut next,"active_tool",Null);
- if get(&next,"task_run")!=&Null{if let Some(raw)=raw{let mut run=get(&next,"task_run").clone();let mut trail=array(&run,"tool_trail");let mut message=obj(vec![("role",s("assistant")),("content",s(raw))]);hosted_decorate(&next,&mut message);trail.push(message);put(&mut run,"tool_trail",Arr(trail));put(&mut next,"task_run",run);}}
+ if get(&next,"task_run")!=&Null{if let Some(raw)=raw{let mut run=get(&next,"task_run").clone();let mut trail=array(&run,"tool_trail");let mut message=obj(vec![("role",s("assistant")),("content",s(raw))]);hosted_decorate(&next,&mut message);trail.push(message);put(&mut run,"tool_trail",Arr(trail));put(&mut next,"task_run",run);}put(&mut next,"agent_running",Bool(true));}
  put(&mut next,"delegate_feedback_used",Bool(true));let index=number(st,"request_index");
  let prepared=if get(&next,"task_run")!=&Null{harness::task_tool_result_at(&mut next,&output,Some(index)).and_then(|e|e.ok_or("The requesting task is no longer active".into()))}else{append(&mut next,"user",&output)?;model_effect_at(&mut next,index)};
  let effect=match prepared{Ok(effect)=>effect,Err(reason)=>{return finish_blocked_error(st,next,format!("{error}. Rejection recorded; model continuation preparation failed: {reason}"));}};
@@ -128,6 +169,8 @@ pub(super) fn start(st:&mut Json,p:&Json)->Result<Json>{
  put(&mut next,"pending",Null);put(&mut next,"dialog",Null);put(&mut next,"agent_pending",Bool(false));put(&mut next,"agent_running",Bool(false));record_status(&mut next,"started",&format!("Actual child request prepared on configured connection{connection}; waiting for its owned response"),"");let effect=model_effect_at(&mut next,connection)?;*st=next;Ok(effect)
 }
 pub(super) fn start_parallel(st:&mut Json,p:&Json)->Result<Json>{
+ let normalized=unwrap_args(p);
+ let p=&normalized;
  harness::allowed_tool(st,p)?;
  if text(p,"delegate_parent_guard")!=parent_guard(st){return Err("Delegation owner or settings changed after review; no sub-agents were started".into());}
  let tasks=get(get(p,"args"),"tasks").array()?.clone();
@@ -185,11 +228,11 @@ fn lane_state(st:&Json,batch:&Json,index:usize)->Result<Json>{
  put(&mut state,"consult_batch",batch.clone());put(&mut state,"task_run",get(&lane,"run").clone());put(&mut state,"delegation_stack",get(&lane,"stack").clone());
  put(&mut state,"request_index",get(&lane,"connection").clone());put(&mut state,"model_expected",get(&lane,"ticket").clone());put(&mut state,"model_route_seat_id",get(&lane,"route_seat_id").clone());put(&mut state,"request_model",get(&lane,"model").clone());put(&mut state,"request_protocol",get(&lane,"protocol").clone());put(&mut state,"request_agent_name",get(&lane,"request_agent_name").clone());
  put(&mut state,"request_record",get(&lane,"request_record").clone());put(&mut state,"harness_failed_connections",get(&lane,"failed_connections").clone());put(&mut state,"request_chat",get(batch,"chat").clone());put(&mut state,"request_hosted_search",Bool(false));put(&mut state,"request_hosted_mode",Bool(false));put(&mut state,"request_native_task_tools",Bool(false));put(&mut state,"web_answer_only",Bool(false));put(&mut state,"parallel_lane",Bool(true));put(&mut state,"parallel_lane_index",Num(index.to_string()));put(&mut state,"parallel_reservations",Arr(vec![]));put(&mut state,"consult_plain",Bool(false));
- let request_profile=array(&state,"profiles").get(number(&lane,"connection")).cloned().unwrap_or(Null);put(&mut state,"format_request_profile",request_profile);put(&mut state,"format_request_agent",get(&lane,"agent").clone());put(&mut state,"pending",Null);put(&mut state,"dialog",Null);put(&mut state,"agent_pending",Bool(false));put(&mut state,"agent_running",Bool(true));put(&mut state,"busy",Bool(false));
+ let request_profile=array(&state,"profiles").get(number(&lane,"connection")).cloned().unwrap_or(Null);put(&mut state,"format_request_profile",request_profile);put(&mut state,"format_request_agent",get(&lane,"agent").clone());put(&mut state,"pending",Null);put(&mut state,"dialog",Null);put(&mut state,"agent_pending",Bool(false));put(&mut state,"agent_running",Bool(true));put(&mut state,"busy",Bool(false));put(&mut state,"continuation_guard",get(&lane,"continuation_guard").clone());put(&mut state,"tool_progress_seq",get(&lane,"tool_progress_seq").clone());
  Ok(state)
 }
 fn save_lane_state(batch:&mut Json,index:usize,state:&Json,status:&str){
- let mut lanes=array(batch,"lanes");if let Some(lane)=lanes.get_mut(index){put(lane,"run",get(state,"task_run").clone());put(lane,"stack",get(state,"delegation_stack").clone());put(lane,"connection",get(state,"request_index").clone());put(lane,"ticket",get(state,"model_expected").clone());put(lane,"route_seat_id",get(state,"model_route_seat_id").clone());put(lane,"model",get(state,"request_model").clone());put(lane,"protocol",get(state,"request_protocol").clone());put(lane,"request_record",get(state,"request_record").clone());put(lane,"failed_connections",get(state,"harness_failed_connections").clone());put(lane,"request_agent_name",get(state,"request_agent_name").clone());put(lane,"status",s(status));}put(batch,"lanes",Arr(lanes));
+ let mut lanes=array(batch,"lanes");if let Some(lane)=lanes.get_mut(index){put(lane,"run",get(state,"task_run").clone());put(lane,"stack",get(state,"delegation_stack").clone());put(lane,"connection",get(state,"request_index").clone());put(lane,"ticket",get(state,"model_expected").clone());put(lane,"route_seat_id",get(state,"model_route_seat_id").clone());put(lane,"model",get(state,"request_model").clone());put(lane,"protocol",get(state,"request_protocol").clone());put(lane,"request_record",get(state,"request_record").clone());put(lane,"failed_connections",get(state,"harness_failed_connections").clone());put(lane,"request_agent_name",get(state,"request_agent_name").clone());put(lane,"continuation_guard",get(state,"continuation_guard").clone());put(lane,"tool_progress_seq",get(state,"tool_progress_seq").clone());put(lane,"status",s(status));}put(batch,"lanes",Arr(lanes));
 }
 fn lane_label(lane:&Json)->String{let name=text(get(lane,"agent"),"name");let model=text(lane,"model");if name.is_empty(){model}else if model.is_empty(){name}else{format!("{name} ({model})")}}
 fn release_lane_seat(st:&mut Json,lane:&mut Json){
@@ -252,22 +295,150 @@ fn dispatch_queued_lanes(st:&mut Json,batch:&mut Json)->Result<Option<Json>>{
  put(batch,"pending_lanes",Arr(started.iter().map(|index|Num(index.to_string())).collect()));put(st,"consult_batch",batch.clone());put(st,"busy",Bool(true));put(st,"notice",s(&format!("Running {} ready executor lane(s); other lanes remain queued for prerequisites or a released seat.",requests.len())));
  Ok(Some(obj(vec![("kind",s("parallel")),("purpose",s("parallel")),("consult",get(batch,"id").clone()),("requests",Arr(requests))])))
 }
+fn attach_parallel_frame(state:&mut Json,batch:&Json,index:usize){
+ let mut frames=array(state,"delegation_stack");
+ if let Some(frame)=frames.last_mut(){
+  put(frame,"parallel_batch",get(batch,"id").clone());
+  put(frame,"parallel_lane",Num(index.to_string()));
+ }
+ put(state,"delegation_stack",Arr(frames));
+}
+fn persist_active_parallel_lane(state:&mut Json,batch:&Json,index:usize){
+ if get(state,"task_run")!=&Null && array(state,"delegation_stack").last().is_some_and(|f| get(f,"parallel_batch")==get(batch,"id") && number(f,"parallel_lane")==index) {
+  let mut current=get(state,"consult_batch").clone();
+  save_lane_state(&mut current,index,state,"active");
+  put(state,"consult_batch",current);
+ }
+}
 fn resume_parallel(st:&mut Json)->Result<Json>{
  let mut batch=get(st,"consult_batch").clone();if batch==Null{return Ok(Null);}
+ {
+  let mut lanes=array(&batch,"lanes");
+  for lane in &mut lanes {
+   if matches!(text(lane,"status").as_str(),"done"|"failed"|"interrupted") {
+    release_lane_seat(st,lane);
+   }
+  }
+  put(&mut batch,"lanes",Arr(lanes));
+  put(st,"consult_batch",batch.clone());
+ }
  if let Some(index)=array(&batch,"lanes").iter().position(|lane|text(lane,"status")=="ready"){
   let mut lanes=array(&batch,"lanes");let lane=lanes[index].clone();put(&mut lanes[index],"status",s("active"));put(&mut batch,"lanes",Arr(lanes));
   let mut state=lane_state(st,&batch,index)?;let mut reply=text(&lane,"reply");let calls=array(&lane,"proposals");
+  let had_proposals=!calls.is_empty();
   if !calls.is_empty(){let mut calls=calls.into_iter();let first=calls.next().unwrap();retain_proposal_batch(&mut state,calls.collect());reply=first.string();}
-  if reply.len()>131072{let detail="Executor reply exceeded the saved lane response allowance";let mut state=lane_state(st,&batch,index)?;let mut frames=array(&state,"delegation_stack");if let Some(frame)=frames.last_mut(){put(frame,"parallel_batch",get(&batch,"id").clone());put(frame,"parallel_lane",Num(index.to_string()));}put(&mut state,"delegation_stack",Arr(frames));let effect=settle(&mut state,&format!("Child request result: failed. {detail}."),"failed")?;*st=state;return Ok(effect.unwrap_or(Null));}
+  if reply.len()>131072{let detail="Executor reply exceeded the saved lane response allowance";let mut state=lane_state(st,&batch,index)?;attach_parallel_frame(&mut state,&batch,index);let effect=settle(&mut state,&format!("Child request result: failed. {detail}."),"failed")?;*st=state;return Ok(effect.unwrap_or(Null));}
   let inputs=obj(vec![("purpose",s("model")),("model_ticket",get(&lane,"ticket").clone()),("sent",Bool(true))]);harness::finish_attempt(&mut state,&inputs,"success");put(&mut state,"model_expected",Null);release_model_route_seat(&mut state);
+  attach_parallel_frame(&mut state,&batch,index);
+  let lane_settle_or_return = |st:&mut Json, mut state:Json, batch:&Json, index:usize, next:Option<Json>, reason:&str| -> Result<Json> {
+   persist_active_parallel_lane(&mut state,batch,index);
+   if let Some(eff)=next {
+    if eff!=Null || get(&state,"pending")!=&Null {
+     *st=state;
+     return Ok(eff);
+    }
+   }
+   if array(&state,"delegation_stack").last().is_some_and(|f| get(f,"parallel_batch")==get(batch,"id") && number(f,"parallel_lane")==index) {
+    let settled=settle(&mut state,&format!("Child request result: failed. Reason: {reason}."),"failed")?;
+    *st=state;
+    return Ok(settled.unwrap_or(Null));
+   }
+   *st=state;
+   resume_parallel(st)
+  };
+  let projected=reasoning_text::project(&reply,false);
+  let visible_text=projected.text.to_string();
+  let visible_pending=projected.pending;
+  if !had_proposals && tool_format::proposal_phase(&state) && !visible_pending {
+   if let Some(mut extracted)=super::task_text_calls(&visible_text) {
+    if !extracted.is_empty() {
+     let first=extracted.remove(0);
+     if get(&first,"task_text_error")!=&Null {
+      let err_detail=text(&first,"task_text_error");
+      let feedback=format!("Your tool call could not be parsed ({err_detail}). Return one complete bare JSON object with \"tool\" and \"args\", then continue until the task is verified.");
+      let next=super::continue_stalled_reply(&mut state,&reply,"malformed_tool",&feedback,"Repairing child tool call")?;
+      return lane_settle_or_return(st,state,&batch,index,next,"Unparseable child tool call");
+     }
+     if !extracted.is_empty() {
+      retain_proposal_batch(&mut state,extracted);
+     }
+     reply=first.string();
+    }
+   }
+  }
+  let is_tool_proposal = parse(reply.trim()).is_ok_and(|proposed| matches!(proposed, Obj(_)) && get(&proposed, "tool") != &Null);
+  if !is_tool_proposal {
+   if !super::task_marked_complete(&visible_text) && (super::unsupported_tool_markup(&visible_text) || super::malformed_tool_request(&visible_text) || (tool_format::proposal_phase(&state) && tool_format::embedded(&super::strip_fences_and_inline_code(&visible_text)))) {
+    let feedback="Your reply contained tool markup or malformed/embedded JSON that could not be parsed. Return one complete bare JSON object with \"tool\" and \"args\", or answer in ordinary text if the task is verified.";
+    let next=super::continue_stalled_reply(&mut state,&reply,"malformed_tool",feedback,"Repairing child tool markup")?;
+    return lane_settle_or_return(st,state,&batch,index,next,"Unparseable child tool markup");
+   }
+   if let Some(maybe_effect) = super::maybe_continue_prose_reply(&mut state, &reply)? {
+    return lane_settle_or_return(st,state,&batch,index,maybe_effect,"Child made no progress");
+   }
+  }
   match harness::model_reply(&mut state,&reply){
-   Ok(effect)=>{if get(&state,"pending")!=&Null{let mut current=get(&state,"consult_batch").clone();save_lane_state(&mut current,index,&state,"active");put(&mut state,"consult_batch",current);*st=state;return Ok(effect.unwrap_or(Null));}*st=state;return Ok(effect.unwrap_or(Null));}
-   Err(reason)=>{let mut frames=array(&state,"delegation_stack");if let Some(frame)=frames.last_mut(){put(frame,"parallel_batch",get(&batch,"id").clone());put(frame,"parallel_lane",Num(index.to_string()));}put(&mut state,"delegation_stack",Arr(frames));put(&mut state,"pending",Null);put(&mut state,"dialog",Null);put(&mut state,"agent_pending",Bool(false));let effect=settle(&mut state,&format!("Child request result: failed. Reason: {reason}."),"failed")?;*st=state;return Ok(effect.unwrap_or(Null));}
+   Ok(effect)=>{
+    persist_active_parallel_lane(&mut state,&batch,index);
+    let out=effect.unwrap_or(Null);
+    if out==Null && get(&state,"pending")==&Null && get(&state,"task_run")!=&Null && array(&state,"delegation_stack").last().is_some_and(|f| get(f,"parallel_batch")==get(&batch,"id") && number(f,"parallel_lane")==index) {
+     let settled=settle(&mut state,&reply,"response_received")?;
+     *st=state;
+     return Ok(settled.unwrap_or(Null));
+    }
+    *st=state;
+    return Ok(out);
+   }
+   Err(reason)=>{
+    attach_parallel_frame(&mut state,&batch,index);
+    put(&mut state,"pending",Null);put(&mut state,"dialog",Null);put(&mut state,"agent_pending",Bool(false));
+    let effect=settle(&mut state,&format!("Child request result: failed. Reason: {reason}."),"failed")?;
+    *st=state;
+    return Ok(effect.unwrap_or(Null));
+   }
+  }
+ }
+ // Retry any error_ready lanes before dispatching queued lanes.
+ let error_indexes=array(&batch,"lanes").iter().enumerate().filter_map(|(index,lane)|(text(lane,"status")=="error_ready").then_some(index)).collect::<Vec<_>>();
+ if !error_indexes.is_empty() {
+  let mut requests=vec![];let mut retry_indexes=vec![];
+  for index in error_indexes {
+   let lane=&array(&batch,"lanes")[index];
+   let error=text(lane,"error");
+   let sent=get(lane,"sent")==&Null||boolean(lane,"sent");
+   if let Some(effect)=retry_lane(st,&mut batch,index,&error,sent)? {
+    if text(&effect,"purpose")=="model"{requests.push(effect);retry_indexes.push(index);}
+    else if requests.is_empty() {put(st,"consult_batch",batch.clone());put(st,"busy",Bool(true));return Ok(effect);}
+    else {let mut lanes=array(&batch,"lanes");if let Some(l)=lanes.get_mut(index){put(l,"status",s("error_ready"));}put(&mut batch,"lanes",Arr(lanes));}
+   }
+  }
+  if !requests.is_empty() {
+   put(&mut batch,"pending_lanes",Arr(retry_indexes.iter().map(|index|Num(index.to_string())).collect()));
+   put(st,"consult_batch",batch);put(st,"busy",Bool(true));
+   put(st,"notice",s("Retrying failed parallel executor lane(s)."));
+   return Ok(obj(vec![("kind",s("parallel")),("purpose",s("parallel")),("consult",get(get(st,"consult_batch"),"id").clone()),("requests",Arr(requests))]));
   }
  }
  if let Some(effect)=dispatch_queued_lanes(st,&mut batch)?{return Ok(effect);}
- let lanes=array(&batch,"lanes");
- if lanes.iter().any(|lane|matches!(text(lane,"status").as_str(),"waiting"|"active"|"ready"|"error_ready"|"queued")){put(st,"consult_batch",batch);put(st,"busy",Bool(true));put(st,"notice",s("Executor lanes are waiting for prerequisite outputs or a released model seat."));return Ok(Null);}
+ if !array(&batch,"pending_lanes").is_empty() {
+  put(st,"consult_batch",batch);
+  put(st,"busy",Bool(true));
+  return Ok(Null);
+ }
+ let has_queued=array(&batch,"lanes").iter().any(|lane|text(lane,"status")=="queued");
+ if has_queued {
+  release_batch_lane_seats(st,&mut batch);
+  if let Some(effect)=dispatch_queued_lanes(st,&mut batch)?{return Ok(effect);}
+ }
+ let mut lanes=array(&batch,"lanes");
+ for lane in &mut lanes {
+  match text(lane,"status").as_str() {
+   "queued"=>{release_lane_seat(st,lane);put(lane,"status",s("failed"));put(lane,"error",s("Queued lane could not start (unmet prerequisite or unavailable model seat)"));}
+   "waiting"|"active"|"error_ready"=>{release_lane_seat(st,lane);put(lane,"status",s("failed"));put(lane,"error",s("Parallel lane ended without producing a follow-up effect"));}
+   _=>{}
+  }
+ }
+ put(&mut batch,"lanes",Arr(lanes));
  aggregate_parallel(st,&batch)
 }
 pub(super) fn wake_queued_parallel(st:&mut Json)->Result<Json>{
@@ -351,7 +522,7 @@ pub(super) fn complete(st:&mut Json,reply:&str)->Result<Option<Json>>{
  if let Some((reason,detail,partial))=planner_handoff(reply){return friction(st,&reason,&detail,&partial);}
  settle(st,reply,"response_received")
 }
-fn settle(st:&mut Json,reply:&str,status:&str)->Result<Option<Json>>{
+pub(super) fn settle(st:&mut Json,reply:&str,status:&str)->Result<Option<Json>>{super::clear_continuation_guard(st);
  let mut stack=array(st,"delegation_stack");let Some(frame)=stack.pop()else{return Ok(None)};let child=text(get(get(st,"task_run"),"agent"),"name");let parallel_batch=text(&frame,"parallel_batch");let parallel_lane=number(&frame,"parallel_lane");let mut next=st.clone();put(&mut next,"delegation_stack",Arr(stack));put(&mut next,"task_run",get(&frame,"run").clone());put(&mut next,"agent_running",Bool(true));let output=if status.starts_with("friction_"){reply.to_string()}else{format!("Subagent {child} result:
 {reply}")};
  if get(&next,"task_run")==&Null{inquiry::restore_parent(&mut next,&text(&frame,"inquiry_id"));}

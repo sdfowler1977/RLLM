@@ -91,9 +91,236 @@ pub(super) fn readonly(t:&str,a:&Json)->bool{
  if t==crate::device_tools::TOOL {return crate::device_tools::read_only(a);}
  if t==crate::runtime_loop::TOOL {return crate::runtime_loop::read_only(a);}
  if t==resolve::TOOL {return resolve::read_only(a);}
+ if t=="rea" {return crate::rea_tool::read_only(a);}
+ if t==workspace_command::TOOL {return workspace_command_read_only(a);}
  if t=="device_phone" {return matches!(text(a,"action").as_str(),"info"|"foreground"|"apps"|"recent_app"|"ui_tree"|"screen");}
  ["list","read","search","inspect","compare","web_search","phone_list","phone_read","phone_stat","phone_search","drive_list","drive_read","script_check","observation","observations","import","device_shell_status","device_shell_list","device_shell_stat","device_shell_read"].contains(&t)||t=="hypotheses"||t=="experiments"||(t=="web_read"&&get(a,"capture")==&Null)
 }
+fn split_shell_segments_readonly(command:&str)->Option<Vec<String>> {
+ let chars:Vec<char>=command.chars().collect();
+ let mut segments=Vec::new();
+ let mut current=String::new();
+ let mut quote:char='\0';
+ let mut i=0usize;
+ while i<chars.len() {
+  let ch=chars[i];
+  if ch=='\n' || ch=='\r' { return None; }
+  if quote!='\0' {
+   if quote=='"' {
+    if ch=='\\' && matches!(chars.get(i+1), Some(&'"') | Some(&'$') | Some(&'`') | Some(&'\\')) {
+     return None;
+    }
+    if ch=='`' || (ch=='$' && chars.get(i+1)==Some(&'(')) {
+     return None;
+    }
+   }
+   if ch==quote {
+    quote='\0';
+   }
+   current.push(ch);
+   i+=1;
+   continue;
+  }
+  match ch {
+   '\n' | '\r' | '`' | '>' | '<' | '{' | '}' | '(' | ')' => return None,
+   '$' => {
+    if matches!(chars.get(i+1), Some(&'(') | Some(&'\'')) {
+     return None;
+    }
+    current.push(ch);
+    i+=1;
+   }
+   '\\' => {
+    #[cfg(not(windows))]
+    {
+     return None;
+    }
+    #[cfg(windows)]
+    {
+     match chars.get(i+1) {
+      None => return None,
+      Some(&nxt) if matches!(nxt, '\'' | '"' | ';' | '|' | '&' | '<' | '>' | '$' | '`' | '(' | ')' | '{' | '}' | '-' | '\\') || nxt.is_whitespace() => return None,
+      _ => { current.push(ch); i+=1; }
+     }
+    }
+   }
+   '"' | '\'' => { quote=ch; current.push(ch); i+=1; }
+   ';' => {
+    let seg=current.trim().to_string();
+    if !seg.is_empty() { segments.push(seg); }
+    current.clear();
+    i+=1;
+   }
+   '|' => {
+    let seg=current.trim().to_string();
+    if seg.is_empty() { return None; }
+    segments.push(seg);
+    current.clear();
+    i+=if chars.get(i+1)==Some(&'|') { 2 } else { 1 };
+   }
+   '&' => {
+    if chars.get(i+1)==Some(&'&') {
+     let seg=current.trim().to_string();
+     if seg.is_empty() { return None; }
+     segments.push(seg);
+     current.clear();
+     i+=2;
+    } else {
+     return None;
+    }
+   }
+   _ => { current.push(ch); i+=1; }
+  }
+ }
+ if quote!='\0' { return None; }
+ let seg=current.trim().to_string();
+ if !seg.is_empty() { segments.push(seg); }
+ if segments.is_empty() { None } else { Some(segments) }
+}
+
+fn split_shell_tokens(segment:&str)->Option<Vec<String>> {
+ let mut tokens=Vec::new();
+ let mut cur=String::new();
+ let mut quote:char='\0';
+ for ch in segment.chars() {
+  if quote!='\0' {
+   if ch==quote {
+    quote='\0';
+    continue;
+   }
+   cur.push(ch);
+   continue;
+  }
+  if ch=='"' || ch=='\'' { quote=ch; continue; }
+  if ch.is_whitespace() {
+   if !cur.is_empty() { tokens.push(std::mem::take(&mut cur)); }
+  } else {
+   cur.push(ch);
+  }
+ }
+ if quote!='\0' { return None; }
+ if !cur.is_empty() { tokens.push(cur); }
+ Some(tokens)
+}
+
+fn has_short_flag(token:&str, flag:char)->bool {
+ token.starts_with('-') && !token.starts_with("--") && token.len()>1 && token[1..].contains(flag)
+}
+
+fn matches_long_opt_prefix(token:&str, full:&str)->bool {
+ let name=token.split_once('=').map(|(k,_)|k).unwrap_or(token);
+ name.starts_with("--") && name.len()>=3 && full.starts_with(name)
+}
+
+fn workspace_command_read_only(a:&Json)->bool {
+ let command=text(a,"command");
+ let trimmed=command.trim();
+ if trimmed.is_empty() { return false; }
+ let Some(segments)=split_shell_segments_readonly(trimmed) else { return false; };
+ for seg in segments {
+  let Some(tokens)=split_shell_tokens(&seg) else { return false; };
+  if tokens.is_empty() { return false; }
+  if tokens[0].contains('=') && !tokens[0].starts_with('-') { return false; }
+  if tokens[1..].iter().any(|t| (t.starts_with('-') || t.starts_with('/')) && t.contains('\\')) {
+   return false;
+  }
+  if tokens[0].contains('\\') {
+   #[cfg(not(windows))]
+   {
+    return false;
+   }
+   #[cfg(windows)]
+   {
+    let b=tokens[0].as_bytes();
+    let is_win_path=(b.len()>=3 && b[0].is_ascii_alphabetic() && b[1]==b':' && b[2]==b'\\')
+     || tokens[0].starts_with(".\\") || tokens[0].starts_with("..\\");
+    if !is_win_path { return false; }
+   }
+  }
+  let head_raw={
+   #[cfg(windows)]
+   { tokens[0].rsplit(['/','\\']).next().unwrap_or(&tokens[0]) }
+   #[cfg(not(windows))]
+   { tokens[0].rsplit('/').next().unwrap_or(&tokens[0]) }
+  };
+  let head=head_raw.to_ascii_lowercase();
+  let head=head.strip_suffix(".exe").unwrap_or(&head);
+  let rest=&tokens[1..];
+  let ok=match head {
+   "ls"|"dir"|"pwd"|"cat"|"type"|"head"|"tail"|"wc"|"grep"|"which"|"where"
+   |"file"|"stat"|"readelf"|"objdump"|"nm"|"strings"|"ldd"|"sha256sum"|"md5sum"
+   |"hexdump"|"od"|"cut"|"tr"|"diff"|"cmp"
+   |"echo"|"uname"|"whoami"|"id"|"hostname"|"date"|"du"|"df"
+   |"get-childitem"|"get-content"|"select-string"|"get-filehash"|"get-item"|"test-path" => true,
+   "certutil" => {
+    rest.len()>=2 && rest.len()<=3
+     && (rest[0].eq_ignore_ascii_case("-hashfile") || rest[0].eq_ignore_ascii_case("/hashfile"))
+     && !rest[1..].iter().any(|t| t.starts_with('-') || t.starts_with('/'))
+   }
+   "sort" => !rest.iter().any(|t| {
+    let l=t.to_ascii_lowercase();
+    has_short_flag(&l,'o') || matches_long_opt_prefix(&l,"--output") || matches_long_opt_prefix(&l,"--compress-program")
+   }),
+   "tree" => !rest.iter().any(|t| {
+    let l=t.to_ascii_lowercase();
+    has_short_flag(&l,'o') || matches_long_opt_prefix(&l,"--output")
+   }),
+   "rg" => !rest.iter().any(|t| {
+    let l=t.to_ascii_lowercase();
+    matches_long_opt_prefix(&l,"--pre") || matches_long_opt_prefix(&l,"--pre-glob")
+   }),
+   "dumpbin" => !rest.iter().any(|t| {
+    let l=t.to_ascii_lowercase();
+    l.starts_with("/out:") || l.starts_with("-out:")
+   }),
+   "find" => !rest.iter().any(|t| {
+    let l=t.to_ascii_lowercase();
+    matches!(l.as_str(),"-exec"|"-execdir"|"-ok"|"-okdir"|"-delete"|"-fls"|"-fprint"|"-fprint0"|"-fprintf")
+     || l.starts_with("-exec") || l.starts_with("-ok") || l.starts_with("-fprint")
+   }),
+   "git" => {
+    let mut sub_idx=0usize;
+    while sub_idx<rest.len() {
+     let t=&rest[sub_idx];
+     if t=="-C" { sub_idx+=2; }
+     else if matches!(t.as_str(),"--no-pager"|"--no-optional-locks"|"--literal-pathspecs") { sub_idx+=1; }
+     else if t.starts_with('-') { return false; }
+     else { break; }
+    }
+    let Some(sub)=rest.get(sub_idx).map(|s| s.to_ascii_lowercase()) else { return false; };
+    let sub_args=&rest[sub_idx+1..];
+    match sub.as_str() {
+     "status"|"log"|"diff"|"show"|"rev-parse"|"ls-files"|"blame"|"describe"|"shortlog" => {
+      !sub_args.iter().any(|t| {
+       let l=t.to_ascii_lowercase();
+       matches_long_opt_prefix(&l,"--output") || l=="--ext-diff"
+      })
+     }
+     "grep" => {
+      !sub_args.iter().any(|t| {
+       let l=t.to_ascii_lowercase();
+       has_short_flag(t,'O') || matches_long_opt_prefix(&l,"--open-files-in-pager") || matches_long_opt_prefix(&l,"--output")
+      })
+     }
+     "branch"|"tag" => sub_args.iter().all(|t| {
+      let opt=t.split_once('=').map(|(k,_)|k).unwrap_or(t.as_str());
+      matches!(opt,
+       "-a"|"--all"|"-r"|"--remotes"|"-v"|"-vv"|"--verbose"|"-l"|"--list"
+       |"--show-current"|"--merged"|"--no-merged"|"--contains"|"--no-contains"
+       |"--sort"|"--format"|"--abbrev"|"--no-abbrev"|"--color"|"--no-color"
+       |"--column"|"--no-column"|"-n"
+      )
+     }),
+     _ => false,
+    }
+   }
+   _ => false,
+  };
+  if !ok { return false; }
+ }
+ true
+}
+
 pub(super) fn phone_folder_tool(tool:&str)->bool{matches!(tool,"phone_stat"|"phone_search"|"phone_create"|"phone_create_file"|"phone_write"|"phone_update"|"phone_mkdir"|"phone_create_folder"|"phone_rename"|"phone_move"|"phone_copy")}
 fn target_match(prefix:&str,value:&str)->bool{
  if prefix.is_empty(){return true;}if value.is_empty(){return false;}
@@ -118,7 +345,7 @@ pub(crate) fn check(st:&Json,t:&str,a:&Json,model_origin:bool)->Result<()>{
  version(st,false)?;
  permissions::check(st,t)?;
  risk_guard::gate(st,t,a)?;
-  if model_origin&&normalize_role_binding_read(&text(&active(st),"role"),&text(&active(st),"sub_role")).0=="auditor"&&!readonly(t,a)&&t!="model"{return Err("This subagent has a user-configured auditor role; this operation is not read-only".into());}
+  if model_origin&&normalize_role_binding_read(&text(&active(st),"role"),&text(&active(st),"sub_role")).0=="auditor"&&!readonly(t,a)&&t!="model"{return Err("This subagent has a user-configured auditor role; this operation is not read-only. Use read-only tools (read, list, search, rea, or read-only run_shell_command) and return your findings or proposed changes to the parent orchestrator so a builder lane can apply writes.".into());}
  if ["inspect","compare"].contains(&t)&&text(a,"content")=="complete_digest"{for k in if t=="compare"{vec!["path","other"]}else{vec!["path"]}{check(st,"read",&obj(vec![("path",get(a,k).clone())]),model_origin)?;}} if t=="reconstruct"{let source=reconstruction::web_authority(st,a,model_origin)?;if source!=Null{check(st,&text(&source,"tool"),get(&source,"args"),model_origin)?;}else{check(st,"read",&obj(vec![("path",get(a,"path").clone())]),model_origin)?;}check(st,"write",&obj(vec![("path",get(a,"output").clone())]),model_origin)?;}let(d,r)=decision(st,t,a);if d=="deny"{return Err(format!("Harness rule {} denies {t}: {}",text(&r,"id"),text(&r,"text")));}if t=="web_read"&&get(a,"capture")!=&Null{check(st,"capture",get(a,"capture"),model_origin)?;}if matches!(t,"device_shell_connect"|"device_shell_pair"){harness::device_shell_host_args(st,t,a)?;}Ok(())
 }
 pub(super) fn permits_hosted_search(st:&Json,endpoint:&str)->bool{

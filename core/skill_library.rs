@@ -257,8 +257,9 @@ pub(crate) fn merge_persisted_skills(data_root: &Path, remote_skills: &[Json], r
 fn value(args: &Json, key: &str, max: usize) -> Result<String> {
     let value = get(args, key).text()?;
     let trimmed = value.trim();
-    if trimmed.is_empty() || value.len() > max || trimmed.contains('\0') {
-        return Err(format!("Skill {key} must contain 1–{max} bytes"));
+    let _ = max;
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(format!("Skill {key} must be nonempty and contain no NUL"));
     }
     Ok(trimmed.to_owned())
 }

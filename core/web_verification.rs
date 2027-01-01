@@ -78,6 +78,10 @@ pub(super) fn suspend(st: &mut Json, owner: &Json, blocked: bool) -> bool {
     if !enabled(st)
         || boolean(owner, "verification_retried")
         || !web_operation::current_owner(st, owner)
+        || !array(st, "delegation_stack").is_empty()
+        || boolean(st, "parallel_lane")
+        || permissions::yolo(st)
+        || permissions::mode(st) == "yolo"
     {
         return false;
     }
