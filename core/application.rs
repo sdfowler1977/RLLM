@@ -6135,9 +6135,11 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     | "export_cancel" | "export_review" | "export_resume" | "export_discard_review" | "export_discard"
                     | "export_staged" | "export_started" | "export_done" | "export_failed" | "export_discarded" | "export_stage_failed"
                     | "chat" | "history" | "workspace" | "settings" | "config" | "navigation" | "diagnostics"
+                    | "link_home" | "link_share" | "link_codes" | "link_devices" | "link_add"
                     | "cloud_result" | "cloud_text_result" | "cloud_release_result" | "cloud_disconnect" | "cloud_failure" | "cloud_cancel" | "workspace_access_save" | "workspace_projects" | "workspace_storage" | "workspace_setup" | "workspace_permissions" | "workspace_locations" | "phone_locations" | "network_locations"                     | "document_providers" | "workspace_programs" | "workspace_research" | "workspace_snapshots" | "workspace_files" | "cloud_setup"
                     | "phone_access" | "phone_access_status" | "apps_view" | "apps_result" | "apps_disable"
-                    | "server_monitor" | "chat_models" | "agent_settings" | "storage_settings" | "instruction_settings" | "connections" | "services" | "observability"
+                    | "server_monitor" | "chat_models" | "agent_settings" | "storage_settings" | "instruction_settings" | "connections" | "connection_choose" | "connection_current" | "connection_tools" | "connection_oauth" | "connection_builtin" | "services" | "observability"
+                    | "capabilities" | "web_browser" | "appearance" | "permissions" | "resources_edit" | "instructions" | "investigation_preferences" | "default_main_agent" | "agents" | "routing" | "skills" | "tools" | "mcp_client_menu" | "mcp_client_connections" | "service_connections" | "web_settings" | "approval_rules"
                     | "parallel_result" | "send"
                 ) && !workspace::retired_provider_route(action)
             ) && !(app_observation::controls(action) && get(&st,"apps_expected")!=&Null)
