@@ -46,23 +46,9 @@ fn safe_service_config_json(cfg: &Json) -> (String, bool) {
         return (default_service_config().string(), false);
     }
     let masked = services::redacted(cfg);
-    let sanitized = sanitize_service_json(&masked);
-    (sanitized.string(), false)
+    (masked.string(), false)
 }
 
-fn sanitize_service_json(value: &Json) -> Json {
-    match value {
-        Obj(fields) => {
-            let mut out = JsonObject::new();
-            for (k, v) in fields.0.iter() {
-                out.insert(k.clone(), sanitize_service_json(v));
-            }
-            Obj(out)
-        }
-        Arr(items) => Arr(items.iter().map(sanitize_service_json).collect()),
-        other => other.clone(),
-    }
-}
 
 fn mcp_label(cfg: &Json) -> String {
     let ep = text(cfg, "endpoint");

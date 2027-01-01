@@ -2,7 +2,6 @@
 //! captures, wallpaper, and read-only app observations.
 use super::*;
 
-const MAX_LIST: usize = 500;
 const MAX_FIELD_BYTES: usize = 64 * 1024;
 const APPS_PAGE_SIZE: usize = 20;
 

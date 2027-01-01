@@ -629,9 +629,14 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
                 put(st, "link_suggestion", s(&text(inputs, "link_suggestion")));
             }
             if action == "link_codes" && REMOTE_COMMAND.with(|flag| flag.get()) {
-                let host = get(st, "task_host").clone();
+                let host = get(st, "task_host");
+                let delivery = obj(vec![
+                    ("key", s(&text(host, "key"))),
+                    ("tail", s(&text(host, "tail"))),
+                    ("lan_ip", s(&text(host, "lan_ip"))),
+                ]);
                 put(st, "dialog", Null);
-                put(st, "remote_pairing_delivery", host);
+                put(st, "remote_pairing_delivery", delivery);
             } else {
                 put(st, "dialog", s(action));
             }
@@ -779,7 +784,7 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             return Ok(obj(vec![("kind", s("link_apply"))]));
         }
         "link_applied" => {
-            if !matches!(text(st, "dialog").as_str(), "link_devices" | "link_device_code" | "link_device_edit") {
+            if !REMOTE_COMMAND.with(|flag| flag.get()) && !matches!(text(st, "dialog").as_str(), "link_devices" | "link_device_code" | "link_device_edit") {
                 put(st, "dialog", s("link_share"));
             }
             put(st, "form_dialog", Null);

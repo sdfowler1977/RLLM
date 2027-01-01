@@ -4193,7 +4193,27 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
         let mut cursor = reply;
         while let Some(start) = cursor.find("<function=") {
             let tail = &cursor[start..];
-            let next = tail[("<function=".len())..].find("<function=").map(|i| i + "<function=".len()).unwrap_or(tail.len());
+            let close = tail.find("</function>").map(|i| i + "</function>".len());
+            let mut next = tail.len();
+            let mut search = "<function=".len();
+            while let Some(rel) = tail[search..].find("<function=") {
+                let at = search + rel;
+                if close.is_some_and(|end| at < end) {
+                    search = at + "<function=".len();
+                    continue;
+                }
+                let boundary = at == 0 || tail[..at].ends_with('\n') || tail[..at].trim_end().ends_with("</function>");
+                if boundary {
+                    next = at;
+                    break;
+                }
+                search = at + "<function=".len();
+            }
+            if let Some(end) = close {
+                if end < next {
+                    next = end;
+                }
+            }
             blocks.push(tail[..next].trim());
             if next >= tail.len() { break; }
             cursor = &tail[next..];
@@ -4234,6 +4254,11 @@ fn parse_queen_markup_block(block: &str) -> Option<Result<Vec<Json>>> {
     let body = block.trim();
     let body = body.strip_prefix("<tool_call>").unwrap_or(body).trim();
     let body = body.strip_suffix("</tool_call>").unwrap_or(body).trim();
+    let body = if let Some(end) = body.rfind("</function>") {
+        body[..end + "</function>".len()].trim()
+    } else {
+        body
+    };
     if body.starts_with("<function=computer_") {
         let after = &body["<function=".len()..];
         return Some(parse_computer_tool_calls(after));

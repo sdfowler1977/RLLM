@@ -489,6 +489,7 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                     let permit = text(&res, "commit_permit");
                     if !permit.is_empty() && !boolean(&res, "error") {
                         put(&mut rc, "commit_permit", s(&permit));
+                        put(&mut rc, "commit_permit_at", Num(now_seconds().to_string()));
                         let expires = match get(&res, "expires_in_seconds") { Num(n) => n.clone(), other => other.text().unwrap_or("").to_string() };
                         let shown = if expires.is_empty() {
                             format!("Commit permit: {permit}")
@@ -503,9 +504,17 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                     if pairing != &Null {
                         let key = text(pairing, "key");
                         if !key.is_empty() {
+                            let mut codes = Vec::new();
+                            for field in ["tail", "lan_ip"] {
+                                let ip = text(pairing, field);
+                                if !ip.is_empty() {
+                                    codes.push(format!("{ip}@{key}"));
+                                }
+                            }
+                            let shown = if codes.is_empty() { key } else { codes.join(" ") };
                             let note = text(&rc, "note");
                             put(&mut rc, "note", s(&format!("{note}
-Pairing key: {key}")));
+Pairing code: {shown}")));
                         }
                     }
                     put(&mut rc, "error", Bool(boolean(&res, "error")));
@@ -545,6 +554,7 @@ Pairing key: {key}")));
                     let permit = text(&res, "commit_permit");
                     if !permit.is_empty() && !boolean(&res, "error") {
                         put(&mut rc, "commit_permit", s(&permit));
+                        put(&mut rc, "commit_permit_at", Num(now_seconds().to_string()));
                         let expires = match get(&res, "expires_in_seconds") { Num(n) => n.clone(), other => other.text().unwrap_or("").to_string() };
                         let shown = if expires.is_empty() {
                             format!("Commit permit: {permit}")
@@ -559,9 +569,17 @@ Pairing key: {key}")));
                     if pairing != &Null {
                         let key = text(pairing, "key");
                         if !key.is_empty() {
+                            let mut codes = Vec::new();
+                            for field in ["tail", "lan_ip"] {
+                                let ip = text(pairing, field);
+                                if !ip.is_empty() {
+                                    codes.push(format!("{ip}@{key}"));
+                                }
+                            }
+                            let shown = if codes.is_empty() { key } else { codes.join(" ") };
                             let note = text(&rc, "note");
                             put(&mut rc, "note", s(&format!("{note}
-Pairing key: {key}")));
+Pairing code: {shown}")));
                         }
                     }
                     put(&mut rc, "error", Bool(boolean(&res, "error")));
@@ -629,15 +647,22 @@ Pairing key: {key}")));
         "download" => {
             let mut dl = get(&rc, "download").clone();
             let path = text(&dl, "path");
-            let mut bytes = network::unbase64(&text(&dl, "bytes_b64")).unwrap_or_default();
+            let mut spool = text(&dl, "spool");
+            if spool.is_empty() {
+                spool = std::env::temp_dir().join(format!("rllm-remote-download-{}", rand_token(8)?)).to_string_lossy().into_owned();
+                put(&mut dl, "spool", s(&spool));
+            }
             if let Ok(chunk) = network::unbase64(&text(&info, "data")) {
-                bytes.extend_from_slice(&chunk);
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&spool).map_err(|e| format!("Download spool: {e}"))?;
+                file.write_all(&chunk).map_err(|e| format!("Download spool: {e}"))?;
             }
             let done = boolean(&info, "done");
-            let offset = bytes.len();
-            put(&mut dl, "bytes_b64", s(&network::b64(&bytes)));
+            let offset = std::fs::metadata(&spool).map(|m| m.len() as usize).unwrap_or(0);
             put(&mut dl, "offset", Num(offset.to_string()));
             if done {
+                let bytes = std::fs::read(&spool).unwrap_or_default();
+                let _ = std::fs::remove_file(&spool);
                 let name = path.rsplit(['/', '\\']).next().unwrap_or("download.bin").to_string();
                 put(&mut rc, "download", Null);
                 put(&mut rc, "note", s(&format!("Downloaded {name} ({offset} bytes)")));
@@ -674,9 +699,23 @@ fn next_upload_chunk(st: &mut Json) -> Result<Json> {
     let name = text(up, "name");
     let total = number(up, "total");
     let offset = number(up, "offset");
-    let all = network::unbase64(&text(up, "data_b64"))?;
-    let end = (offset + UPLOAD_CHUNK).min(all.len());
-    let chunk = &all[offset..end];
+    let spool = text(up, "spool");
+    let chunk;
+    let owned;
+    if !spool.is_empty() {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&spool).map_err(|e| format!("Upload spool: {e}"))?;
+        file.seek(SeekFrom::Start(offset as u64)).map_err(|e| format!("Upload spool: {e}"))?;
+        let mut buf = vec![0u8; UPLOAD_CHUNK];
+        let n = file.read(&mut buf).map_err(|e| format!("Upload spool: {e}"))?;
+        buf.truncate(n);
+        owned = buf;
+        chunk = owned.as_slice();
+    } else {
+        owned = network::unbase64(&text(up, "data_b64"))?;
+        let end = (offset + UPLOAD_CHUNK).min(owned.len());
+        chunk = &owned[offset..end];
+    }
     send_rc(
         st,
         "upload",
@@ -825,6 +864,8 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
             return begin_hello(st);
         }
         if matches!(action, "rc_exit" | "link_remote_exit") {
+            put(&mut rc, "commit_permit", Null);
+            put(&mut rc, "commit_permit_at", Null);
             put(&mut rc, "active", Bool(false));
             put(st, "rc", rc);
             return Ok(Null);
@@ -1003,14 +1044,30 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
             }
         }
         "rc_pick_result" => {
+            let picked_path = text(inputs, "path");
             let data_b64 = text(inputs, "data_base64");
-            let raw = network::unbase64(&data_b64)?;
+            let raw = if !picked_path.is_empty() {
+                std::fs::read(&picked_path).map_err(|e| format!("Could not read file: {e}"))?
+            } else {
+                network::unbase64(&data_b64)?
+            };
             if raw.is_empty() {
                 return Err("Selected file is empty".into());
             }
+            let data_b64 = if data_b64.is_empty() { network::b64(&raw) } else { data_b64 };
             let name = text(inputs, "name");
             let cmd = text(inputs, "cmd");
             let key = text(inputs, "key");
+            if cmd == "connections.import" {
+                let mut params = get(get(&rc, "view"), "form_values").clone();
+                if !matches!(params, Obj(_)) {
+                    params = obj(vec![]);
+                }
+                put(&mut params, "document", s(&data_b64));
+                put(&mut rc, "note", s("Importing the selected connections document…"));
+                put(st, "rc", rc);
+                return send_rc(st, "invoke", vec![("id", s("connections.import")), ("params", params)], true);
+            }
             let up_id = rand_token(12)?;
             let params = get(get(&rc, "view"), "form_values").clone();
             put(
@@ -1021,7 +1078,8 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
                     ("name", s(if name.is_empty() { "upload.bin" } else { &name })),
                     ("total", Num(raw.len().to_string())),
                     ("offset", Num("0".into())),
-                    ("data_b64", s(&data_b64)),
+                    ("spool", s(&picked_path)),
+                    ("data_b64", s(if picked_path.is_empty() { &data_b64 } else { "" })),
                     ("cmd", s(&cmd)),
                     ("key", s(&key)),
                     ("params", params),
@@ -1044,6 +1102,8 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
             let hosts = array(st, "linked_hosts");
             let peer = hosts.get(i).cloned().ok_or("Host not found")?;
             put(st, "link_peer", peer);
+            put(&mut rc, "commit_permit", Null);
+            put(&mut rc, "commit_permit_at", Null);
             put(&mut rc, "host_index", Num(i.to_string()));
             put(&mut rc, "screen", s("chat"));
             put(&mut rc, "snapshot", obj(vec![]));
@@ -1351,7 +1411,12 @@ pub(crate) fn ui(st: &Json, mut local: Json) -> Json {
     put(&mut local, "busy", Bool(boolean(st, "busy") || boolean(&rc, "running") || boolean(&rc, "queued")));
 
     let note = text(&rc, "note");
-    let permit = text(&rc, "commit_permit");
+    let issued = number(&rc, "commit_permit_at");
+    let permit = if issued > 0 && now_seconds().saturating_sub(issued as i64) >= 120 {
+        String::new()
+    } else {
+        text(&rc, "commit_permit")
+    };
     let note = if permit.is_empty() || note.contains(&permit) {
         note
     } else if note.is_empty() {

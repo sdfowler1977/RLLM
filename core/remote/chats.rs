@@ -1,7 +1,6 @@
 //! Remote control area: conversations, history, trash, branching, import/export, and question journals.
 use super::*;
 
-const MAX_ITEMS: usize = 500;
 const MAX_TEXT: usize = 64 * 1024;
 // Conversation backup imports have no artificial 5 MiB cap.
 
@@ -1128,6 +1127,11 @@ fn screen(sc: &Screen) -> Json {
                 ),
                 ("Planned questions", text(&item, "questions")),
                 ("Requirements", text(&item, "requirements")),
+                ("Answer", text(&item, "answer")),
+                ("Notes", get(&item, "notes").string()),
+                ("Evidence", get(&item, "evidence").string()),
+                ("Checks", get(&item, "checks").string()),
+                ("Assessments", get(&item, "assessments").string()),
             ];
             let mut actions = Vec::new();
             if !id.is_empty() {

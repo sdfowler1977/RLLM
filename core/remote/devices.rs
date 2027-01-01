@@ -709,7 +709,9 @@ fn screen(sc: &Screen) -> Json {
             ];
             let mut actions = Vec::new();
             if !id.is_empty() {
-                actions.push(form_button("Edit device scope", "devices.edit_device", &[("id", &id)]));
+                let scope = text(&dev, "scope");
+                let areas = areas_list.join(",");
+                actions.push(form_button("Edit device scope", "devices.edit_device", &[("id", &id), ("scope", &scope), ("areas", &areas)]));
                 actions.push(call("Revoke device", "devices.revoke_device", &[("id", &id)]));
             }
             card(if name.is_empty() { "Paired device" } else { &name }, &details, actions)

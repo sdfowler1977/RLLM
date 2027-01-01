@@ -3270,13 +3270,14 @@ public final class Activity extends android.app.Activity {
                 workers.execute(()->{
                     try(InputStream in=getContentResolver().openInputStream(doc)){
                         if(in==null)throw new IOException("Could not open selected file");
-                        ByteArrayOutputStream out=new ByteArrayOutputStream();
-                        byte[] buf=new byte[16384];int n;int total=0;
-                        while((n=in.read(buf))>0){total+=n;out.write(buf,0,n);}
                         String name=doc.getLastPathSegment();if(name==null||name.isEmpty())name="upload.bin";
                         if(name.contains("/"))name=name.substring(name.lastIndexOf('/')+1);
-                        String b64=android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP);
-                        JSONObject payload=new JSONObject().put("cmd",cmd).put("key",key).put("name",name).put("data_base64",b64);
+                        File staged=File.createTempFile("rllm-rc-", ".bin", getCacheDir());
+                        try(FileOutputStream out=new FileOutputStream(staged)){
+                            byte[] buf=new byte[16384];int n;
+                            while((n=in.read(buf))>0){out.write(buf,0,n);}
+                        }
+                        JSONObject payload=new JSONObject().put("cmd",cmd).put("key",key).put("name",name).put("path",staged.getAbsolutePath());
                         runOnUiThread(()->{if(!closed)dispatch("rc_pick_result",payload);});
                     }catch(Exception ex){
                         runOnUiThread(()->{if(!closed)Toast.makeText(Activity.this,"Upload failed: "+safe(ex),Toast.LENGTH_LONG).show();});

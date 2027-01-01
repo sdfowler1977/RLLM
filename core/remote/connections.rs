@@ -333,7 +333,11 @@ fn plan_read_server_version(st: &Json, params: &Json) -> Result<Vec<Step>> {
 fn plan_oauth_save(st: &Json, params: &Json) -> Result<Vec<Step>> {
     let index = parse_profile_index(st, params, "index")?;
     let mut steps = select_steps_if_needed(st, index);
-    steps.push(bare("oauth_settings"));
+    if text(st, "oauth_target") == "storage" && param_text(params, "index").is_empty() {
+        steps.push(bare("storage_oauth_settings"));
+    } else {
+        steps.push(bare("oauth_settings"));
+    }
     let mut o = obj(vec![]);
     for key in [
         "authorization_endpoint",
@@ -364,7 +368,11 @@ fn plan_oauth_for_profile(st: &Json, params: &Json, action: &str) -> Result<Vec<
     } else if array(st, "profiles").is_empty() {
         return Err("Add a connection first".into());
     }
-    steps.push(bare("oauth_settings"));
+    if text(st, "oauth_target") == "storage" && raw.is_empty() {
+        steps.push(bare("storage_oauth_settings"));
+    } else {
+        steps.push(bare("oauth_settings"));
+    }
     steps.push(bare(action));
     Ok(steps)
 }
@@ -417,8 +425,20 @@ fn plan_aicore_warmup(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
     Ok(vec![bare("aicore_warmup")])
 }
 
-fn plan_import(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
-    Ok(vec![bare("connections_import")])
+const IMPORT_PARAMS: &[Param] = &[
+    Param { key: "document", label: "Connection document (base64)", kind: Kind::Text, required: false },
+    Param { key: "key", label: "Connection document key", kind: Kind::Secret, required: false },
+];
+
+fn plan_import(_st: &Json, params: &Json) -> Result<Vec<Step>> {
+    let document = text(params, "document");
+    if document.trim().is_empty() {
+        return Ok(vec![bare("connections_import")]);
+    }
+    Ok(vec![step("connection_import_result", obj(vec![
+        ("document", s(&document)),
+        ("key", s(&text(params, "key"))),
+    ]))])
 }
 
 fn plan_export(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
@@ -705,7 +725,7 @@ const COMMANDS: &[Command] = &[
         id: "connections.import",
         title: "Import connections on host",
         scope: Scope::Admin,
-        params: &[],
+        params: IMPORT_PARAMS,
         plan: plan_import,
         covers: &["connections_import"],
     },
@@ -1133,7 +1153,8 @@ fn screen(sc: &Screen) -> Json {
     rows.push(form_button("Add connection", "connections.create", &[]));
     rows.push(view("Models and routing", "connections", "routing", ""));
     rows.push(view("AICore (On-Device)", "connections", "aicore", ""));
-    rows.push(call("Import connections on host", "connections.import", &[]));
+    rows.push(form_button("Import connections", "connections.import", &[]));
+    rows.push(call("Choose connections file", "rc_pick:connections.import:document", &[]));
     rows.push(call("Export connections from host", "connections.export", &[]));
     if boolean(oauth, "grok_available") {
         rows.push(call("Sign in to Grok", "connections.oauth_grok", &[]));

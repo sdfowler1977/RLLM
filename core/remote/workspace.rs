@@ -239,6 +239,16 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
         None
     };
 
+    let remote_export = text(st, "remote_export_file");
+    if !remote_export.is_empty() {
+        let p = Path::new(&remote_export);
+        if p.is_absolute() && p.is_file() && p.parent().is_some_and(|parent| parent.file_name().is_some_and(|name| name == "remote-exports")) {
+            if let Some(base) = p.parent() {
+                push_download_in(&mut out, &mut seen, base, p, None, "export");
+            }
+        }
+    }
+
     // 1. Staged or completed export with a real host path.
     let exp = get(st, "export_pending");
     if *exp != Null {

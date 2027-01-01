@@ -3,7 +3,6 @@
 
 use super::*;
 
-const MAX_RECENT_DIAGNOSTICS: usize = 32;
 
 fn theme_options(_st: &Json) -> Vec<(String, String)> {
     vec![

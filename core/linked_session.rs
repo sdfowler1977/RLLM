@@ -553,10 +553,11 @@ fn upload(d: &mut Desktop, req: &Json, peer: &Peer, info: &mut Json) -> Result<(
 
 fn download(d: &Desktop, req: &Json, peer: &Peer, info: &mut Json) -> Result<()> {
     need(peer, api::Scope::Read, "Downloading files")?;
-    if !peer.allows_area("workspace") {
+    let path = text(req, "path");
+    let remote_export = Path::new(&path).parent().is_some_and(|parent| parent.file_name().is_some_and(|name| name == "remote-exports"));
+    if !remote_export && !peer.allows_area("workspace") {
         return Err("Downloading files requires the workspace area".into());
     }
-    let path = text(req, "path");
     let (_, size) = d
         .downloads
         .iter()
@@ -1018,8 +1019,10 @@ fn run_call(
                 put(state, "remote_commit_permit", Null);
             }
             let delivery = get(state, "remote_pairing_delivery").clone();
+            if delivery != Null && call.id == "devices.show_codes" && call.peer.scope == api::Scope::Admin && !boolean(&r, "error") {
+                put(&mut r, "pairing", delivery.clone());
+            }
             if delivery != Null {
-                put(&mut r, "pairing", delivery);
                 put(state, "remote_pairing_delivery", Null);
             }
             put(&mut r, "ok", Bool(true));

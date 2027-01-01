@@ -4213,8 +4213,8 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                 inputs=obj(vec![]);
             }
             "rc_file_pick" if picker() => match choose_file("Choose file to upload to host", Files::Attachment) {
-                Ok(Some(path)) => match std::fs::read(&path).map_err(|e| format!("Could not read file: {e}")) {
-                    Ok(bytes) => {
+                Ok(Some(path)) => match std::fs::metadata(&path).map_err(|e| format!("Could not read file: {e}")) {
+                    Ok(_) => {
                         let name = Path::new(&path)
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
@@ -4224,7 +4224,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                             ("cmd", get(&effect, "cmd").clone()),
                             ("key", get(&effect, "key").clone()),
                             ("name", s(&name)),
-                            ("data_base64", s(&network::b64(&bytes))),
+                            ("path", s(&path)),
                         ]);
                     }
                     Err(error) => {
@@ -4520,11 +4520,8 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                 if application::task_link::REMOTE_COMMAND.with(|flag| flag.get()) {
                     let staged = (|| -> Result<PathBuf> {
                         let (name, bytes) = export_load(&text(&effect, "ticket"))?;
-                        let root = text(state, "approval_root");
-                        if root.is_empty() {
-                            return Err("No workspace is available to stage the remote export".into());
-                        }
-                        let dir = Path::new(&root).join("remote-exports");
+                        let (store, _) = export_store()?;
+                        let dir = store.parent().unwrap_or(store.as_path()).join("remote-exports");
                         std::fs::create_dir_all(&dir).map_err(|error| format!("Could not stage remote export: {error}"))?;
                         let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
                         let path = dir.join(if safe.is_empty() { "export.bin".to_string() } else { safe });
@@ -4533,14 +4530,10 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                     })();
                     match staged {
                         Ok(path) => {
-                            let mut pending = get(state, "export_pending").clone();
-                            if matches!(pending, Obj(_)) {
-                                put(&mut pending, "path", s(&path.to_string_lossy()));
-                                put(state, "export_pending", pending);
-                            }
+                            put(state, "remote_export_file", s(&path.to_string_lossy()));
                             put(state, "notice", s(&format!("Export staged for remote download at {}", path.display())));
-                            action = "resume".into();
-                            inputs = obj(vec![]);
+                            action = "export_done".into();
+                            inputs = obj(vec![("ticket", ticket.clone())]);
                         }
                         Err(error) => {
                             action = "export_failed".into();
