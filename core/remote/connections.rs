@@ -243,7 +243,7 @@ fn plan_test(st: &Json, params: &Json) -> Result<Vec<Step>> {
     if !raw.is_empty() {
         let index = parse_profile_index(st, params, "index")?;
         steps.extend(select_steps_if_needed(st, index));
-    } else if array(st, "profiles").is_empty() {
+    } else if text(st, "oauth_target") != "storage" && array(st, "profiles").is_empty() {
         return Err("Add a connection first".into());
     }
     steps.push(bare("connection_test"));
@@ -331,8 +331,13 @@ fn plan_read_server_version(st: &Json, params: &Json) -> Result<Vec<Step>> {
 }
 
 fn plan_oauth_save(st: &Json, params: &Json) -> Result<Vec<Step>> {
-    let index = parse_profile_index(st, params, "index")?;
-    let mut steps = select_steps_if_needed(st, index);
+    let storage = text(st, "oauth_target") == "storage" && param_text(params, "index").is_empty();
+    let mut steps = if storage {
+        Vec::new()
+    } else {
+        let index = parse_profile_index(st, params, "index")?;
+        select_steps_if_needed(st, index)
+    };
     if text(st, "oauth_target") == "storage" && param_text(params, "index").is_empty() {
         steps.push(bare("storage_oauth_settings"));
     } else {
@@ -426,18 +431,20 @@ fn plan_aicore_warmup(_st: &Json, _params: &Json) -> Result<Vec<Step>> {
 }
 
 const IMPORT_PARAMS: &[Param] = &[
-    Param { key: "document", label: "Connection document (base64)", kind: Kind::Text, required: false },
-    Param { key: "key", label: "Connection document key", kind: Kind::Secret, required: false },
+    Param { key: "document", label: "connections file", kind: Kind::File, required: false },
 ];
 
 fn plan_import(_st: &Json, params: &Json) -> Result<Vec<Step>> {
     let document = text(params, "document");
     if document.trim().is_empty() {
+        if crate::application::task_link::REMOTE_COMMAND.with(|flag| flag.get()) {
+            return Err("Choose a connections file on this device first".into());
+        }
         return Ok(vec![bare("connections_import")]);
     }
+    let bytes = std::fs::read(&document).map_err(|e| format!("Could not read the uploaded connections file: {e}"))?;
     Ok(vec![step("connection_import_result", obj(vec![
-        ("document", s(&document)),
-        ("key", s(&text(params, "key"))),
+        ("document", s(&network::b64(&bytes))),
     ]))])
 }
 
@@ -465,7 +472,7 @@ const CREATE_PARAMS: &[Param] = &[
 ];
 
 const UPDATE_PARAMS: &[Param] = &[
-    Param { key: "index", label: "Connection", kind: Kind::Choice(profile_options), required: true },
+    Param { key: "index", label: "Connection", kind: Kind::Choice(profile_options), required: false },
     Param { key: "protocol", label: "API type", kind: Kind::Choice(protocol_options), required: false },
     Param { key: "name", label: "Connection name", kind: Kind::Text, required: false },
     Param { key: "endpoint", label: "API URL", kind: Kind::Text, required: false },
@@ -1154,8 +1161,7 @@ fn screen(sc: &Screen) -> Json {
     rows.push(view("Models and routing", "connections", "routing", ""));
     rows.push(view("AICore (On-Device)", "connections", "aicore", ""));
     rows.push(form_button("Import connections", "connections.import", &[]));
-    rows.push(call("Choose connections file", "rc_pick:connections.import:document", &[]));
-    rows.push(call("Export connections from host", "connections.export", &[]));
+        rows.push(call("Export connections from host", "connections.export", &[]));
     if boolean(oauth, "grok_available") {
         rows.push(call("Sign in to Grok", "connections.oauth_grok", &[]));
     }

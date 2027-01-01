@@ -555,7 +555,16 @@ fn download(d: &Desktop, req: &Json, peer: &Peer, info: &mut Json) -> Result<()>
     need(peer, api::Scope::Read, "Downloading files")?;
     let path = text(req, "path");
     let remote_export = Path::new(&path).parent().is_some_and(|parent| parent.file_name().is_some_and(|name| name == "remote-exports"));
-    if !remote_export && !peer.allows_area("workspace") {
+    if remote_export {
+        let owner = d.downloads.iter().find(|(p, _)| *p == path);
+        if owner.is_none() {
+            return Err("That file is not offered for download".into());
+        }
+        let recorded = std::fs::read_to_string(format!("{path}.owner")).unwrap_or_default();
+        if recorded.trim() != peer.device {
+            return Err("That export belongs to another paired device".into());
+        }
+    } else if !peer.allows_area("workspace") {
         return Err("Downloading files requires the workspace area".into());
     }
     let (_, size) = d
@@ -1004,6 +1013,7 @@ fn run_call(
     }
     link::REMOTE_COMMAND.with(|flag| flag.set(true));
     let _remote_guard = RemoteGuard;
+    put(state, "remote_command_device", s(&call.peer.device));
     let outcome = api::invoke(state, call.peer.scope, &call.id, &call.params, &mut |st, action, inputs| {
         let ui = advance_inner(st, root, action, inputs, shown)?;
         last = ui.clone();
@@ -1018,8 +1028,12 @@ fn run_call(
                 put(&mut r, "expires_in_seconds", get(&permit, "expires_in_seconds").clone());
                 put(state, "remote_commit_permit", Null);
             }
+            let staged = text(state, "remote_export_file");
+            if !staged.is_empty() {
+                put(&mut r, "remote_export_file", s(&staged));
+            }
             let delivery = get(state, "remote_pairing_delivery").clone();
-            if delivery != Null && call.id == "devices.show_codes" && call.peer.scope == api::Scope::Admin && !boolean(&r, "error") {
+            if delivery != Null && (call.id == "devices.show_codes" || call.id == "devices.pair_device") && call.peer.scope == api::Scope::Admin && !boolean(&r, "error") {
                 put(&mut r, "pairing", delivery.clone());
             }
             if delivery != Null {

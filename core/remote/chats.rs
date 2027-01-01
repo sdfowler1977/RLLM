@@ -1127,7 +1127,7 @@ fn screen(sc: &Screen) -> Json {
                 ),
                 ("Planned questions", text(&item, "questions")),
                 ("Requirements", text(&item, "requirements")),
-                ("Answer", text(&item, "answer")),
+                ("Answer", { let answer = get(&item, "answer"); let shown = text(answer, "text"); if shown.is_empty() { text(&item, "answer") } else { shown } }),
                 ("Notes", get(&item, "notes").string()),
                 ("Evidence", get(&item, "evidence").string()),
                 ("Checks", get(&item, "checks").string()),

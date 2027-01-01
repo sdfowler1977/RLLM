@@ -486,6 +486,10 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
             if res != Null {
                 if boolean(&res, "ok") {
                     let notice = text(&res, "notice");
+                    let staged = text(&res, "remote_export_file");
+                    if !staged.is_empty() {
+                        put(&mut rc, "remote_export_file", s(&staged));
+                    }
                     let permit = text(&res, "commit_permit");
                     if !permit.is_empty() && !boolean(&res, "error") {
                         put(&mut rc, "commit_permit", s(&permit));
@@ -551,6 +555,10 @@ Pairing code: {shown}")));
             if res != Null {
                 if boolean(&res, "ok") {
                     let notice = text(&res, "notice");
+                    let staged = text(&res, "remote_export_file");
+                    if !staged.is_empty() {
+                        put(&mut rc, "remote_export_file", s(&staged));
+                    }
                     let permit = text(&res, "commit_permit");
                     if !permit.is_empty() && !boolean(&res, "error") {
                         put(&mut rc, "commit_permit", s(&permit));
@@ -632,6 +640,13 @@ Pairing code: {shown}")));
                     params = obj(vec![]);
                 }
                 put(&mut params, &key, s(&upload_id));
+                let spool = text(&up, "spool");
+                if Path::new(&spool).file_name().is_some_and(|name| {
+                    let name = name.to_string_lossy();
+                    name.starts_with("rllm-rc-") || name.starts_with("rllm-rc-upload-")
+                }) {
+                    let _ = std::fs::remove_file(&spool);
+                }
                 put(&mut rc, "upload", Null);
                 put(&mut rc, "note", s("File uploaded; running command…"));
                 put(st, "rc", rc);
@@ -709,6 +724,9 @@ fn next_upload_chunk(st: &mut Json) -> Result<Json> {
         let mut buf = vec![0u8; UPLOAD_CHUNK];
         let n = file.read(&mut buf).map_err(|e| format!("Upload spool: {e}"))?;
         buf.truncate(n);
+        if n == 0 && offset < total {
+            return Err("The selected upload changed before it finished".into());
+        }
         owned = buf;
         chunk = owned.as_slice();
     } else {
@@ -875,6 +893,8 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
 
     match action {
         "rc_exit" | "link_remote_exit" => {
+            put(&mut rc, "commit_permit", Null);
+            put(&mut rc, "commit_permit_at", Null);
             put(&mut rc, "active", Bool(false));
             put(&mut rc, "pending_id", Null);
             put(st, "rc", rc);
@@ -1046,28 +1066,22 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
         "rc_pick_result" => {
             let picked_path = text(inputs, "path");
             let data_b64 = text(inputs, "data_base64");
-            let raw = if !picked_path.is_empty() {
-                std::fs::read(&picked_path).map_err(|e| format!("Could not read file: {e}"))?
+            let mut picked_path = picked_path;
+            let size = if !picked_path.is_empty() {
+                std::fs::metadata(&picked_path).map_err(|e| format!("Could not read file: {e}"))?.len() as usize
             } else {
-                network::unbase64(&data_b64)?
+                let raw = network::unbase64(&data_b64)?;
+                let spool = std::env::temp_dir().join(format!("rllm-rc-upload-{}", rand_token(8)?));
+                std::fs::write(&spool, &raw).map_err(|e| format!("Could not stage upload: {e}"))?;
+                picked_path = spool.to_string_lossy().into_owned();
+                raw.len()
             };
-            if raw.is_empty() {
+            if size == 0 {
                 return Err("Selected file is empty".into());
             }
-            let data_b64 = if data_b64.is_empty() { network::b64(&raw) } else { data_b64 };
             let name = text(inputs, "name");
             let cmd = text(inputs, "cmd");
             let key = text(inputs, "key");
-            if cmd == "connections.import" {
-                let mut params = get(get(&rc, "view"), "form_values").clone();
-                if !matches!(params, Obj(_)) {
-                    params = obj(vec![]);
-                }
-                put(&mut params, "document", s(&data_b64));
-                put(&mut rc, "note", s("Importing the selected connections document…"));
-                put(st, "rc", rc);
-                return send_rc(st, "invoke", vec![("id", s("connections.import")), ("params", params)], true);
-            }
             let up_id = rand_token(12)?;
             let params = get(get(&rc, "view"), "form_values").clone();
             put(
@@ -1076,7 +1090,7 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
                 obj(vec![
                     ("id", s(&up_id)),
                     ("name", s(if name.is_empty() { "upload.bin" } else { &name })),
-                    ("total", Num(raw.len().to_string())),
+                    ("total", Num(size.to_string())),
                     ("offset", Num("0".into())),
                     ("spool", s(&picked_path)),
                     ("data_b64", s(if picked_path.is_empty() { &data_b64 } else { "" })),
@@ -1330,6 +1344,10 @@ fn areas_modal(rc: &Json) -> Json {
         };
         buttons.push(button(&format!("{} · {extra}", area.title), &format!("rc_area:{}", area.id)));
     }
+    let staged = text(rc, "remote_export_file");
+    if !staged.is_empty() {
+        buttons.push(button("Download staged export", &format!("rc_download:{}", api::encode(&staged))));
+    }
     buttons.push(button("Back to chat", "rc_chat"));
     api::pills("Host controls (all areas)", buttons)
 }
@@ -1417,7 +1435,10 @@ pub(crate) fn ui(st: &Json, mut local: Json) -> Json {
     } else {
         text(&rc, "commit_permit")
     };
-    let note = if permit.is_empty() || note.contains(&permit) {
+    let expired = issued > 0 && now_seconds().saturating_sub(issued as i64) >= 120;
+    let note = if expired {
+        note.lines().filter(|line| !line.starts_with("Commit permit:")).collect::<Vec<_>>().join("\n")
+    } else if permit.is_empty() || note.contains(&permit) {
         note
     } else if note.is_empty() {
         format!("Commit permit: {permit}")

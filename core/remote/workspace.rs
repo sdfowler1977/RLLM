@@ -2698,6 +2698,10 @@ fn screen_setup(sc: &Screen) -> Json {
             "workspace.storage_oauth",
             &[],
         ),
+        form_button("Save storage authorization", "connections.oauth_save", &[]),
+        call("Sign in to storage with browser", "connections.oauth_sign_in", &[]),
+        call("Sign in to storage with device code", "connections.oauth_device_start", &[]),
+        call("Refresh storage authorization", "connections.oauth_refresh", &[]),
     ];
     card("Storage setup", &details, actions)
 }

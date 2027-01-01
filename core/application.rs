@@ -4168,6 +4168,38 @@ fn function_call_text_proposals(reply: &str) -> Option<Vec<Json>> {
 }
 
 
+
+fn markup_outside_json(text: &str, needle: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    while i < bytes.len() {
+        if depth == 0 && !in_string && text[i..].starts_with(needle) {
+            return Some(i);
+        }
+        let c = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if c == b'\\' {
+                escape = true;
+            } else if c == b'"' {
+                in_string = false;
+            }
+        } else if c == b'"' && depth > 0 {
+            in_string = true;
+        } else if c == b'{' {
+            depth += 1;
+        } else if c == b'}' && depth > 0 {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
     if !(reply.contains("<function=args>")
         || reply.contains("<function=arguments>")
@@ -4193,17 +4225,17 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
         let mut cursor = reply;
         while let Some(start) = cursor.find("<function=") {
             let tail = &cursor[start..];
-            let close = tail.find("</function>").map(|i| i + "</function>".len());
+            let close = markup_outside_json(tail, "</function>").map(|i| i + "</function>".len());
             let mut next = tail.len();
             let mut search = "<function=".len();
-            while let Some(rel) = tail[search..].find("<function=") {
+            while search < tail.len() {
+                let Some(rel) = markup_outside_json(&tail[search..], "<function=") else { break; };
                 let at = search + rel;
                 if close.is_some_and(|end| at < end) {
                     search = at + "<function=".len();
                     continue;
                 }
-                let boundary = at == 0 || tail[..at].ends_with('\n') || tail[..at].trim_end().ends_with("</function>");
-                if boundary {
+                if close.is_none() || at >= close.unwrap_or(0) {
                     next = at;
                     break;
                 }
@@ -4232,10 +4264,20 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
                 calls.push(task_text_call("tool_request", Err(reason)));
             }
             None => {
-                let wrapped = if block.trim_start().starts_with("<tool_call>") {
-                    block.to_string()
+                let trimmed_block = if let Some(end) = markup_outside_json(block, "</function>") {
+                    let after = block[end + "</function>".len()..].trim().trim_end_matches("</tool_call>").trim();
+                    if after.is_empty() || !after.contains('<') {
+                        &block[..end + "</function>".len()]
+                    } else {
+                        block
+                    }
                 } else {
-                    format!("<tool_call>{}</tool_call>", block.trim())
+                    block
+                };
+                let wrapped = if trimmed_block.trim_start().starts_with("<tool_call>") {
+                    trimmed_block.to_string()
+                } else {
+                    format!("<tool_call>{}</tool_call>", trimmed_block.trim())
                 };
                 if let Some((name, fields)) = function_tag_proposal(&wrapped) {
                     saw = true;
@@ -4254,8 +4296,13 @@ fn parse_queen_markup_block(block: &str) -> Option<Result<Vec<Json>>> {
     let body = block.trim();
     let body = body.strip_prefix("<tool_call>").unwrap_or(body).trim();
     let body = body.strip_suffix("</tool_call>").unwrap_or(body).trim();
-    let body = if let Some(end) = body.rfind("</function>") {
-        body[..end + "</function>".len()].trim()
+    let body = if let Some(end) = markup_outside_json(body, "</function>") {
+        let after = body[end + "</function>".len()..].trim();
+        if after.is_empty() || !after.contains('<') {
+            body[..end + "</function>".len()].trim()
+        } else {
+            body
+        }
     } else {
         body
     };

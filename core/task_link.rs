@@ -720,8 +720,12 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             put(st, "task_host", host);
             put(st, "link_device_new", device.clone());
             if REMOTE_COMMAND.with(|flag| flag.get()) {
+                let host_now = get(st, "task_host");
+                let mut delivery = device.clone();
+                put(&mut delivery, "tail", s(&text(host_now, "tail")));
+                put(&mut delivery, "lan_ip", s(&text(host_now, "lan_ip")));
                 put(st, "dialog", Null);
-                put(st, "remote_pairing_delivery", device);
+                put(st, "remote_pairing_delivery", delivery);
             } else {
                 put(st, "dialog", s("link_device_code"));
             }
@@ -733,6 +737,7 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             put(st, "dialog", s("link_device_edit"));
         }
         "link_device_save" if !cfg!(target_os = "android") => {
+            let areas_supplied = get(inputs, "link_device_areas") != &Null;
             let id = text(st, "link_device_edit_id");
             let mut host = get(st, "task_host").clone();
             let mut devices = array(&host, "devices");
@@ -755,7 +760,9 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             for d in &mut devices {
                 if text(d, "id") == id {
                     put(d, "scope", s(scope.name()));
-                    put(d, "areas", Arr(areas.clone()));
+                    if areas_supplied {
+                        put(d, "areas", Arr(areas.clone()));
+                    }
                     found = true;
                     break;
                 }

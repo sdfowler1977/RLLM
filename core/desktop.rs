@@ -4531,6 +4531,8 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                     match staged {
                         Ok(path) => {
                             put(state, "remote_export_file", s(&path.to_string_lossy()));
+                            let owner = text(state, "remote_command_device");
+                            let _ = std::fs::write(format!("{}.owner", path.display()), owner);
                             put(state, "notice", s(&format!("Export staged for remote download at {}", path.display())));
                             action = "export_done".into();
                             inputs = obj(vec![("ticket", ticket.clone())]);
