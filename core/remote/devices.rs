@@ -175,7 +175,7 @@ fn plan_peer_send(st: &Json, params: &Json) -> Result<Vec<Step>> {
     };
     let mut steps = Vec::new();
     if !matches!(text(st, "dialog").as_str(), "link_view" | "link_settings") {
-        steps.push(bare("link_view"));
+        steps.push(bare("link_open_view"));
     }
     steps.push(step(action, obj(vec![("link_message", s(&message))])));
     Ok(steps)

@@ -62,6 +62,11 @@ pub(super) fn apply(state: &mut Json) {
         }
     }
     if listening {
+        let devices = match get(get(state, "task_host"), "devices") {
+            Arr(list) => list.clone(),
+            _ => Vec::new(),
+        };
+        session::refresh_device_peers(&devices);
         session::retain_devices(&keep_ids);
     } else {
         session::reset();

@@ -477,6 +477,9 @@ static EXPERIMENT_CREATE_PARAMS: &[Param] = &[
     Param { key: "left_path_hex", label: "left: exact path hex", kind: Kind::Text, required: false },
     Param { key: "right_snapshot", label: "right: snapshot index", kind: Kind::Text, required: false },
     Param { key: "right_path_hex", label: "right: exact path hex", kind: Kind::Text, required: false },
+    Param { key: "url", label: "Page URL for web_read", kind: Kind::Text, required: false },
+    Param { key: "query", label: "Query for web_search", kind: Kind::Text, required: false },
+    Param { key: "web_args", label: "Web options JSON", kind: Kind::Multiline, required: false },
 ];
 
 static EXPERIMENT_RUN_PARAMS: &[Param] = &[

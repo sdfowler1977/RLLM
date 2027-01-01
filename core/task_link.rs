@@ -674,15 +674,18 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             let scope_raw = text(inputs, "link_device_scope");
             let scope = if scope_raw.trim().is_empty() {
                 super::remote_api::Scope::Admin
-            } else {
+            } else if ["read", "approve", "operate", "configure", "admin"].contains(&scope_raw.trim()) {
                 super::remote_api::Scope::parse(scope_raw.trim())
+            } else {
+                return Err("Access scope must be read, approve, operate, configure, or admin".into());
             };
-            let areas: Vec<Json> = text(inputs, "link_device_areas")
-                .split(',')
-                .map(|a| a.trim())
-                .filter(|a| !a.is_empty() && super::remote_api::areas().iter().any(|ar| ar.id == *a))
-                .map(s)
-                .collect();
+            let mut areas = Vec::new();
+            for area in text(inputs, "link_device_areas").split(',').map(|a| a.trim()).filter(|a| !a.is_empty()) {
+                if !super::remote_api::areas().iter().any(|ar| ar.id == area) {
+                    return Err(format!("Unknown remote area {area}"));
+                }
+                areas.push(s(area));
+            }
             let mut devices = array(&host, "devices");
             if devices.len() >= 16 {
                 return Err("Maximum 16 paired devices. Revoke one first.".into());
@@ -780,6 +783,12 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             put(st, "linked_link_message", Null);
             put(st, "link_peer", peer);
             return request(st, "status");
+        }
+        "link_open_view" => {
+            if *get(st, "link_peer") == Null {
+                return Err("Select a linked desktop first".into());
+            }
+            put(st, "dialog", s("link_view"));
         }
         "link_send" | "link_new" | "link_open" | "link_approve" | "link_reject" => {
             return request(st, &action[5..])

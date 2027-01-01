@@ -5647,7 +5647,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 put(&mut st,"busy",Bool(true));effect=next;return Ok(());
             }
         }
-        if action=="self_commit_review"{let mut request=inputs.clone();put(&mut request,"root",s(&effective_root));effect=self_build::orchestrator_commit_permit(&st,&request)?;return Ok(());}
+        if action=="self_commit_review"{let mut request=inputs.clone();put(&mut request,"root",s(&effective_root));let mut permit=self_build::orchestrator_commit_permit(&st,&request)?;put(&mut st,"remote_commit_permit",permit.clone());put(&mut permit,"kind",s("commit_permit"));effect=permit;return Ok(());}
         if get(&st,"media_expected")!=&Null&&!media_callback&&!matches!(action,"media_record_stop"|"voice_stop"|"voice_suspend"|"cancel"|"resume"|"capture"|"viewport"|"status"|"phone_access_status"){return Err("Finish or cancel the current media capture first".into());}
         if voice::handles(action){effect=voice::event(&mut st,action,inputs)?;return Ok(());}
         if jobs::handles(action){effect=jobs::event(&mut st,action)?;return Ok(());}

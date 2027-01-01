@@ -110,6 +110,7 @@ struct Desktop {
     audit_pending: Vec<Json>,
     uploads: Vec<Upload>,
     last_publish: Option<std::time::Instant>,
+    executing_request: String,
 }
 
 impl Default for Desktop {
@@ -137,6 +138,7 @@ impl Default for Desktop {
             audit_pending: Vec::new(),
             uploads: Vec::new(),
             last_publish: None,
+            executing_request: String::new(),
         }
     }
 }
@@ -196,6 +198,27 @@ pub(super) fn revoke_device(device: &str) {
 }
 
 /// Revokes any active sessions whose device is no longer in keep_ids.
+pub(super) fn refresh_device_peers(devices: &[Json]) {
+    let mut d = desk();
+    d.sessions.retain(|s| {
+        s.peer.device == "shared" || devices.iter().any(|dev| text(dev, "id") == s.peer.device)
+    });
+    for sess in &mut d.sessions {
+        if sess.peer.device == "shared" {
+            continue;
+        }
+        if let Some(dev) = devices.iter().find(|dev| text(dev, "id") == sess.peer.device) {
+            let areas = match get(dev, "areas") {
+                Arr(list) => list.iter().filter_map(|v| v.text().ok().map(|t| t.to_string())).collect(),
+                _ => Vec::new(),
+            };
+            sess.peer.scope = api::Scope::parse(&text(dev, "scope"));
+            sess.peer.areas = areas;
+            sess.peer.name = text(dev, "name");
+        }
+    }
+}
+
 pub(super) fn retain_devices(keep_ids: &[String]) {
     let stale: Vec<String> = desk()
         .sessions
@@ -703,7 +726,10 @@ fn rc(
                 let request = text(req, "request");
                 match d.results.iter().find(|(r, _)| *r == request) {
                     Some((_, result)) => put(&mut info, "result", result.clone()),
-                    None => put(&mut info, "pending", Bool(d.job.as_ref().is_some_and(|j| j.call.as_ref().is_some_and(|c| c.request == request)))),
+                    None => put(&mut info, "pending", Bool(
+                        d.executing_request == request
+                            || d.job.as_ref().is_some_and(|j| j.call.as_ref().is_some_and(|c| c.request == request))
+                    )),
                 }
             }
             "task" => {
@@ -979,6 +1005,12 @@ fn run_call(
     let (result, summary) = match outcome {
         Ok(done) => {
             let mut r = done;
+            let permit = get(state, "remote_commit_permit").clone();
+            if permit != Null {
+                put(&mut r, "commit_permit", get(&permit, "commit_permit").clone());
+                put(&mut r, "expires_in_seconds", get(&permit, "expires_in_seconds").clone());
+                put(state, "remote_commit_permit", Null);
+            }
             put(&mut r, "ok", Bool(true));
             let summary = if boolean(&r, "error") { format!("error: {}", text(&r, "notice")) } else { "ok".to_string() };
             (r, summary)
@@ -1010,7 +1042,10 @@ pub(crate) fn run(
 ) -> Result<Json> {
     let mut job = desk().job.take().ok_or("No linked action queued")?;
     if let Some(call) = job.call.take() {
-        return run_call(state, root, call, shown);
+        desk().executing_request = call.request.clone();
+        let out = run_call(state, root, call, shown);
+        desk().executing_request.clear();
+        return out;
     }
     if job.target != text(state, "active")
         || job.decision != *get(state, "pending")

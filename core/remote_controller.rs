@@ -505,7 +505,7 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                 if !req_id.is_empty() {
                     put(&mut rc, "pending_result_req", s(&req_id));
                     put(st, "rc", rc);
-                    return Ok(Some(send_rc(st, "result", vec![("request", s(&req_id))], true)?));
+                    return Ok(Some(send_rc(st, "result", vec![("request", s(&req_id)), ("wait", Bool(true))], true)?));
                 }
             }
             put(st, "rc", rc);
@@ -1425,6 +1425,8 @@ pub(crate) fn ui(st: &Json, mut local: Json) -> Json {
     };
     let mut active_modal = active_modal;
     let form_values = get(view, "form_values").clone();
+    let overlay_ok = matches!(screen.as_str(), "area" | "form");
+    if overlay_ok {
     if let Obj(fields) = &form_values {
         if let Arr(modal_fields) = get(&active_modal, "fields") {
             let mut next = modal_fields.clone();
@@ -1436,11 +1438,15 @@ pub(crate) fn ui(st: &Json, mut local: Json) -> Json {
                         Bool(b) => b.to_string(),
                         _ => continue,
                     };
+                    if text(field, "kind") == "readonly" {
+                        continue;
+                    }
                     put(field, "value", s(&shown));
                 }
             }
             put(&mut active_modal, "fields", Arr(next));
         }
+    }
     }
     put(&mut local, "modal", active_modal);
     local

@@ -4196,6 +4196,9 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
             continue;
         }
         match text(&effect, "kind").as_str() {
+            "commit_permit" => {
+                return Ok(application::linked_ui(state));
+            }
             "link_apply" => {
                 task_host::apply(state);
                 action="link_applied".into();
