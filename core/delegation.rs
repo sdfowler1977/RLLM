@@ -185,11 +185,11 @@ fn lane_state(st:&Json,batch:&Json,index:usize)->Result<Json>{
  put(&mut state,"consult_batch",batch.clone());put(&mut state,"task_run",get(&lane,"run").clone());put(&mut state,"delegation_stack",get(&lane,"stack").clone());
  put(&mut state,"request_index",get(&lane,"connection").clone());put(&mut state,"model_expected",get(&lane,"ticket").clone());put(&mut state,"model_route_seat_id",get(&lane,"route_seat_id").clone());put(&mut state,"request_model",get(&lane,"model").clone());put(&mut state,"request_protocol",get(&lane,"protocol").clone());put(&mut state,"request_agent_name",get(&lane,"request_agent_name").clone());
  put(&mut state,"request_record",get(&lane,"request_record").clone());put(&mut state,"harness_failed_connections",get(&lane,"failed_connections").clone());put(&mut state,"request_chat",get(batch,"chat").clone());put(&mut state,"request_hosted_search",Bool(false));put(&mut state,"request_hosted_mode",Bool(false));put(&mut state,"request_native_task_tools",Bool(false));put(&mut state,"web_answer_only",Bool(false));put(&mut state,"parallel_lane",Bool(true));put(&mut state,"parallel_lane_index",Num(index.to_string()));put(&mut state,"parallel_reservations",Arr(vec![]));put(&mut state,"consult_plain",Bool(false));
- let request_profile=array(&state,"profiles").get(number(&lane,"connection")).cloned().unwrap_or(Null);put(&mut state,"format_request_profile",request_profile);put(&mut state,"format_request_agent",get(&lane,"agent").clone());put(&mut state,"pending",Null);put(&mut state,"dialog",Null);put(&mut state,"agent_pending",Bool(false));put(&mut state,"agent_running",Bool(true));put(&mut state,"busy",Bool(false));
+ let request_profile=array(&state,"profiles").get(number(&lane,"connection")).cloned().unwrap_or(Null);put(&mut state,"format_request_profile",request_profile);put(&mut state,"format_request_agent",get(&lane,"agent").clone());put(&mut state,"pending",Null);put(&mut state,"dialog",Null);put(&mut state,"agent_pending",Bool(false));put(&mut state,"agent_running",Bool(true));put(&mut state,"busy",Bool(false));put(&mut state,"continuation_guard",get(&lane,"continuation_guard").clone());put(&mut state,"tool_progress_seq",get(&lane,"tool_progress_seq").clone());
  Ok(state)
 }
 fn save_lane_state(batch:&mut Json,index:usize,state:&Json,status:&str){
- let mut lanes=array(batch,"lanes");if let Some(lane)=lanes.get_mut(index){put(lane,"run",get(state,"task_run").clone());put(lane,"stack",get(state,"delegation_stack").clone());put(lane,"connection",get(state,"request_index").clone());put(lane,"ticket",get(state,"model_expected").clone());put(lane,"route_seat_id",get(state,"model_route_seat_id").clone());put(lane,"model",get(state,"request_model").clone());put(lane,"protocol",get(state,"request_protocol").clone());put(lane,"request_record",get(state,"request_record").clone());put(lane,"failed_connections",get(state,"harness_failed_connections").clone());put(lane,"request_agent_name",get(state,"request_agent_name").clone());put(lane,"status",s(status));}put(batch,"lanes",Arr(lanes));
+ let mut lanes=array(batch,"lanes");if let Some(lane)=lanes.get_mut(index){put(lane,"run",get(state,"task_run").clone());put(lane,"stack",get(state,"delegation_stack").clone());put(lane,"connection",get(state,"request_index").clone());put(lane,"ticket",get(state,"model_expected").clone());put(lane,"route_seat_id",get(state,"model_route_seat_id").clone());put(lane,"model",get(state,"request_model").clone());put(lane,"protocol",get(state,"request_protocol").clone());put(lane,"request_record",get(state,"request_record").clone());put(lane,"failed_connections",get(state,"harness_failed_connections").clone());put(lane,"request_agent_name",get(state,"request_agent_name").clone());put(lane,"continuation_guard",get(state,"continuation_guard").clone());put(lane,"tool_progress_seq",get(state,"tool_progress_seq").clone());put(lane,"status",s(status));}put(batch,"lanes",Arr(lanes));
 }
 fn lane_label(lane:&Json)->String{let name=text(get(lane,"agent"),"name");let model=text(lane,"model");if name.is_empty(){model}else if model.is_empty(){name}else{format!("{name} ({model})")}}
 fn release_lane_seat(st:&mut Json,lane:&mut Json){
@@ -260,6 +260,20 @@ fn resume_parallel(st:&mut Json)->Result<Json>{
   if !calls.is_empty(){let mut calls=calls.into_iter();let first=calls.next().unwrap();retain_proposal_batch(&mut state,calls.collect());reply=first.string();}
   if reply.len()>131072{let detail="Executor reply exceeded the saved lane response allowance";let mut state=lane_state(st,&batch,index)?;let mut frames=array(&state,"delegation_stack");if let Some(frame)=frames.last_mut(){put(frame,"parallel_batch",get(&batch,"id").clone());put(frame,"parallel_lane",Num(index.to_string()));}put(&mut state,"delegation_stack",Arr(frames));let effect=settle(&mut state,&format!("Child request result: failed. {detail}."),"failed")?;*st=state;return Ok(effect.unwrap_or(Null));}
   let inputs=obj(vec![("purpose",s("model")),("model_ticket",get(&lane,"ticket").clone()),("sent",Bool(true))]);harness::finish_attempt(&mut state,&inputs,"success");put(&mut state,"model_expected",Null);release_model_route_seat(&mut state);
+  let is_tool_proposal = parse(reply.trim()).is_ok_and(|proposed| get(&proposed, "tool") != &Null);
+  if !is_tool_proposal {
+   if let Some(maybe_effect) = super::maybe_continue_prose_reply(&mut state, &reply)? {
+    if let Some(next_effect) = maybe_effect {
+     let mut current = get(&state, "consult_batch").clone();
+     save_lane_state(&mut current, index, &state, "active");
+     put(&mut state, "consult_batch", current);
+     *st = state;
+     return Ok(next_effect);
+    }
+    *st = state;
+    return Ok(Null);
+   }
+  }
   match harness::model_reply(&mut state,&reply){
    Ok(effect)=>{if get(&state,"pending")!=&Null{let mut current=get(&state,"consult_batch").clone();save_lane_state(&mut current,index,&state,"active");put(&mut state,"consult_batch",current);*st=state;return Ok(effect.unwrap_or(Null));}*st=state;return Ok(effect.unwrap_or(Null));}
    Err(reason)=>{let mut frames=array(&state,"delegation_stack");if let Some(frame)=frames.last_mut(){put(frame,"parallel_batch",get(&batch,"id").clone());put(frame,"parallel_lane",Num(index.to_string()));}put(&mut state,"delegation_stack",Arr(frames));put(&mut state,"pending",Null);put(&mut state,"dialog",Null);put(&mut state,"agent_pending",Bool(false));let effect=settle(&mut state,&format!("Child request result: failed. Reason: {reason}."),"failed")?;*st=state;return Ok(effect.unwrap_or(Null));}

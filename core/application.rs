@@ -4026,40 +4026,75 @@ fn normalized_reply_signature(reply: &str) -> String {
         .join(" ")
 }
 
-/// Real no-progress detector (never a max-turn cap): returns true only when
-/// the model repeats the same normalized non-progress reply 3 times in a row
-/// with zero tool progress (steps unchanged).
-fn record_no_progress(st: &mut Json, kind: &str, reply: &str) -> bool {
+/// Advance tool_progress_seq ONLY when a real tool executes or completes.
+/// Unlike st["steps"], rejected_before_start errors do NOT advance this counter.
+pub(super) fn mark_tool_progress(st: &mut Json) {
+    let seq = number(st, "tool_progress_seq").saturating_add(1);
+    put(st, "tool_progress_seq", Num(seq.to_string()));
+    put(st, "continuation_guard", Null);
+    put(st, DESKTOP_TASK_UNFINISHED, Null);
+}
+
+/// Real no-progress detector (never a max-turn cap): returns true when the model
+/// repeats the same normalized non-progress reply 3 times in a row with zero tool
+/// progress (tool_progress_seq unchanged), or stalls 5 consecutive times with zero tool progress.
+pub(super) fn record_no_progress(st: &mut Json, kind: &str, reply: &str) -> bool {
     let sig = format!("{kind}:{}", normalized_reply_signature(reply));
-    let steps = number(st, "steps");
+    let seq = number(st, "tool_progress_seq");
     let prev = get(st, "continuation_guard").clone();
-    let same = text(&prev, "signature") == sig && number(&prev, "steps") == steps;
-    let repeats = if same { number(&prev, "repeats") + 1 } else { 1 };
+    let same_seq = prev != Null && number(&prev, "seq") == seq;
+    let same_sig = same_seq && text(&prev, "signature") == sig;
+    let repeats = if same_sig { number(&prev, "repeats") + 1 } else { 1 };
+    let zero_progress_streak = if same_seq { number(&prev, "streak") + 1 } else { 1 };
     put(
         st,
         "continuation_guard",
         obj(vec![
             ("signature", s(&sig)),
-            ("steps", Num(steps.to_string())),
+            ("seq", Num(seq.to_string())),
             ("repeats", Num(repeats.to_string())),
+            ("streak", Num(zero_progress_streak.to_string())),
         ]),
     );
-    repeats >= 3
+    repeats >= 3 || zero_progress_streak >= 5
 }
 
-fn clear_continuation_guard(st: &mut Json) {
+pub(super) fn clear_continuation_guard(st: &mut Json) {
     put(st, "continuation_guard", Null);
+    put(st, DESKTOP_TASK_UNFINISHED, Null);
 }
 
-fn clear_pending_question(st: &mut Json) {
+pub(super) fn clear_pending_question(st: &mut Json) {
+    put(st, DESKTOP_TASK_UNFINISHED, Null);
     let mut current = chat(st);
     let changed = get(&current, "pending_user_question") != &Null
-        || !text(&current, "resume_task_context").is_empty();
+        || !text(&current, "resume_task_context").is_empty()
+        || !text(&current, "active_original_task").is_empty();
     if changed {
         put(&mut current, "pending_user_question", Null);
         put(&mut current, "resume_task_context", Null);
+        put(&mut current, "active_original_task", Null);
         replace_chat(st, current);
     }
+}
+
+/// Settle a no-progress stop cleanly without deadlocking delegated/parallel children or task_run.
+pub(super) fn settle_no_progress(st: &mut Json) -> Result<Option<Json>> {
+    put(st, "continuation_guard", Null);
+    if get(st, "task_run") != &Null {
+        if !array(st, "delegation_stack").is_empty() {
+            return delegation::failure(st, NO_PROGRESS_STOP_NOTICE);
+        }
+        harness::reset_task(st);
+    }
+    put(st, "agent_running", Bool(false));
+    put(st, "agent_pending", Bool(false));
+    put(st, "busy", Bool(false));
+    put(st, "model_expected", Null);
+    put(st, "hosted_request", Null);
+    put(st, DESKTOP_TASK_UNFINISHED, s(NO_PROGRESS_STOP_NOTICE));
+    put(st, "notice", s(NO_PROGRESS_STOP_NOTICE));
+    Ok(None)
 }
 
 fn original_user_task_text(st: &Json) -> String {
@@ -4090,62 +4125,97 @@ fn original_user_task_text(st: &Json) -> String {
     String::new()
 }
 
-/// True when a reply truly requires information only the user can provide.
-pub(super) fn needs_user_only_input(reply: &str) -> bool {
-    let lower = task_visible_reply(reply).to_lowercase().replace('\u{2019}', "'");
-    let user_only_markers = [
-        "password",
-        "passphrase",
-        "api key",
-        "api_key",
-        "secret key",
-        "access token",
-        "bearer token",
-        "credentials",
-        "2fa",
-        "two-factor",
-        "two factor",
-        "otp",
-        "verification code",
-        "one-time code",
-        "sign in",
-        "log in",
-        "login",
-        "account email",
-        "your email",
-        "your phone number",
-        "credit card",
-        "billing",
-        "payment method",
-        "private key",
-        "ssh key",
-        "license key",
-        "product key",
-        "which account",
-        "your username",
-        "your token",
-        "your secret",
-        "cannot proceed without your",
-        "only you can provide",
-        "which recipient",
-        "who should i send",
-        "confirm before deleting",
-        "confirm before purchasing",
-    ];
-    user_only_markers.iter().any(|m| lower.contains(m))
+fn strip_code_and_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("\u{60}\u{60}\u{60}") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        for word in line.split_whitespace() {
+            let lw = word.to_ascii_lowercase();
+            if lw.starts_with("http://") || lw.starts_with("https://") || word.contains("?;") || word.contains("?:") || word.contains("?.") || word.contains("?)") {
+                continue;
+            }
+            out.push_str(word);
+            out.push(' ');
+        }
+        out.push('\n');
+    }
+    out
 }
 
-/// True when the reply ends by asking the user a question instead of delivering
-/// a completed result (excluding polite sign-off offers after a finished answer).
+/// True when a reply truly asks the user for information ONLY the user can provide.
+pub(super) fn needs_user_only_input(reply: &str) -> bool {
+    let cleaned = strip_code_and_urls(task_visible_reply(reply));
+    let lower = cleaned.to_lowercase().replace('\u{2019}', "'");
+    let direct_user_only = [
+        "your password",
+        "your passphrase",
+        "your api key",
+        "your api_key",
+        "your secret",
+        "your access token",
+        "your bearer token",
+        "your token",
+        "your credentials",
+        "your 2fa",
+        "your two-factor",
+        "your otp",
+        "your verification code",
+        "your one-time code",
+        "your login",
+        "your username",
+        "your email",
+        "your phone number",
+        "your credit card",
+        "your payment",
+        "your private key",
+        "your ssh key",
+        "your license key",
+        "your product key",
+        "which account",
+        "which recipient",
+        "who should i send",
+        "cannot proceed without your",
+        "only you can provide",
+        "confirm before deleting",
+        "confirm before purchasing",
+        "confirm before sending",
+        "please sign in",
+        "please log in",
+    ];
+    if direct_user_only.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    let ask_verbs = ["provide the ", "provide a ", "enter the ", "enter a ", "share the ", "give me the ", "what is the ", "need the "];
+    let secret_nouns = ["password", "passphrase", "api key", "secret key", "access token", "bearer token", "credentials", "2fa", "otp", "verification code", "private key", "license key"];
+    ask_verbs.iter().any(|v| {
+        lower.match_indices(v).any(|(pos, _)| {
+            let window = &lower[pos + v.len()..lower.len().min(pos + v.len() + 48)];
+            secret_nouns.iter().any(|n| window.contains(n))
+        })
+    })
+}
+
+/// True when the reply ends by asking the user a clarifying question instead of
+/// delivering a completed result (ignoring code `?` operators, URL query strings,
+/// and polite sign-off offers).
 pub(super) fn asks_clarifying_question(reply: &str) -> bool {
     if task_marked_complete(reply) {
         return false;
     }
-    let visible = task_visible_reply(reply).trim();
-    if visible.is_empty() {
+    let cleaned = strip_code_and_urls(task_visible_reply(reply));
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let tail_lines: Vec<&str> = visible
+    let tail_lines: Vec<&str> = trimmed
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -4170,9 +4240,7 @@ pub(super) fn asks_clarifying_question(reply: &str) -> bool {
     if courtesy.iter().any(|c| lower.contains(c)) {
         return false;
     }
-    if lower.contains('?') {
-        return true;
-    }
+    let ends_with_question = lower.trim_end_matches(['"', '\'', ')', '*', '_']).ends_with('?');
     let clarifier_phrases = [
         "would you like me to",
         "do you want me to",
@@ -4197,10 +4265,10 @@ pub(super) fn asks_clarifying_question(reply: &str) -> bool {
         "let me know which",
         "waiting for your",
     ];
-    clarifier_phrases.iter().any(|p| lower.contains(p))
+    ends_with_question || clarifier_phrases.iter().any(|p| lower.contains(p))
 }
 
-fn continue_stalled_reply(
+pub(super) fn continue_stalled_reply(
     st: &mut Json,
     reply: &str,
     kind: &str,
@@ -4220,14 +4288,7 @@ fn continue_stalled_reply(
         append(st, "assistant", reply)?;
     }
     if record_no_progress(st, kind, reply) {
-        put(st, "agent_running", Bool(false));
-        put(st, "agent_pending", Bool(false));
-        put(st, "busy", Bool(false));
-        put(st, "model_expected", Null);
-        put(st, "hosted_request", Null);
-        put(st, DESKTOP_TASK_UNFINISHED, s(NO_PROGRESS_STOP_NOTICE));
-        put(st, "notice", s(NO_PROGRESS_STOP_NOTICE));
-        return Ok(None);
+        return settle_no_progress(st);
     }
     let index = if get(st, "task_run") != &Null && get(get(st, "task_run"), "connection") != &Null {
         number(get(st, "task_run"), "connection")
@@ -4236,16 +4297,59 @@ fn continue_stalled_reply(
     };
     put(st, "agent_running", Bool(true));
     if get(st, "task_run") != &Null {
-        if let Some(effect) = harness::task_tool_result_at(st, feedback, Some(index))? {
-            put(st, "notice", s(notice));
-            return Ok(Some(effect));
-        }
-        return Ok(None);
+        let mut run = get(st, "task_run").clone();
+        let mut trail = array(&run, "tool_trail");
+        trail.push(obj(vec![("role", s("user")), ("content", s(feedback))]));
+        put(&mut run, "tool_trail", Arr(trail));
+        put(st, "task_run", run);
+        let effect = model_effect_at(st, index)?;
+        put(st, "notice", s(notice));
+        return Ok(Some(effect));
     }
     append(st, "user", feedback)?;
     let effect = request_operation_feedback(st, index)?;
     put(st, "notice", s(notice));
     Ok(Some(effect))
+}
+
+pub(super) fn maybe_continue_prose_reply(st: &mut Json, reply: &str) -> Result<Option<Option<Json>>> {
+    if !can_continue_task(st) || task_marked_complete(reply) {
+        return Ok(None);
+    }
+    if tool_format::incomplete_tool_attempt(reply) {
+        let next = continue_stalled_reply(
+            st,
+            reply,
+            "incomplete_tool",
+            "Tool proposal is incomplete (empty or unfinished JSON fence). Return one complete bare JSON object with tool and args, then continue until the goal is verified.",
+            "Continuing after incomplete tool proposal",
+        )?;
+        return Ok(Some(next));
+    }
+    if task_narration(reply) {
+        let next = continue_stalled_reply(
+            st,
+            reply,
+            "narration",
+            TASK_NARRATION_FEEDBACK,
+            "Continuing the task from the model's progress update",
+        )?;
+        return Ok(Some(next));
+    }
+    if permissions::yolo(st)
+        && asks_clarifying_question(reply)
+        && !needs_user_only_input(reply)
+    {
+        let next = continue_stalled_reply(
+            st,
+            reply,
+            "yolo_clarify",
+            YOLO_CLARIFY_FEEDBACK,
+            "YOLO mode: picking a sensible default and continuing the task",
+        )?;
+        return Ok(Some(next));
+    }
+    Ok(None)
 }
 
 fn text_prefix(text: &str, max: usize) -> &str {
@@ -4359,7 +4463,7 @@ pub(super) fn task_narration(reply: &str) -> bool {
 }
 
 fn stage_model_proposal(st: &mut Json, mut proposed: Json, raw: &str) -> Result<Json> {
-    clear_continuation_guard(st);
+    mark_tool_progress(st);
     if text(&proposed, "tool") == "delegate" { delegation::unreviewed(&mut proposed); }
     if let Some(reason) = proposed.get("task_text_error").ok().and_then(|value| value.text().ok()) {
         return proposal_failure(st, &proposed, reason, raw);
@@ -5251,7 +5355,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         if action=="profile_delete_list"{put(&mut st,"dialog",s("profile_delete_list"));return Ok(());}
         if let Some(raw)=action.strip_prefix("profile_delete_review:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}put(&mut st,"profile_delete_index",Num(i.to_string()));put(&mut st,"dialog",s("profile_delete_review"));return Ok(());}
         if let Some(raw)=action.strip_prefix("profile_delete:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if text(&st,"dialog")!="profile_delete_review"||number(&st,"profile_delete_index")!=i{return Err("Confirm deletion from the connection list first".into());}if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}remove_profile(&mut st,i)?;return Ok(());}
-        if matches!(action,"new"|"send"|"loop_due"|"retry"|"regenerate"|"branch_accept"|"conversation_accept"){put(&mut st,"harness_failed_connections",Null);}
+        if matches!(action,"new"|"send"|"loop_due"|"retry"|"regenerate"|"resume"|"branch_accept"|"conversation_accept") || action.starts_with("history:") {put(&mut st,"harness_failed_connections",Null);clear_continuation_guard(&mut st);}
         match action {
             "continue_operation_feedback" => {
                 if !CALLER_DRIVES_APPROVAL.with(std::cell::Cell::get) {
@@ -5525,27 +5629,36 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 let has_images=!images.is_empty();
                 clear_continuation_guard(&mut next);
                 let pending_q = get(&chat(&next), "pending_user_question").clone();
+                let resumed_original = if pending_q != Null && !text(&pending_q, "original_task").is_empty() {
+                    Some(text(&pending_q, "original_task"))
+                } else {
+                    None
+                };
                 append(&mut next, "user", &draft)?;
                 let mut current=chat(&next);let mut messages=array(&current,"messages");
                 if let Some(message)=messages.last_mut(){put(message,"attachments",Arr(images));}
                 put(&mut current,"messages",Arr(messages));put(&mut current,"draft_attachments",Arr(vec![]));
-                if pending_q != Null && !text(&pending_q, "original_task").is_empty() {
-                    let orig = text(&pending_q, "original_task");
-                    let asked = text(&pending_q, "question");
+                if let Some(ref orig) = resumed_original {
+                    let bounded_orig: String = orig.chars().take(4096).collect();
                     put(&mut current, "pending_user_question", Null);
-                    put(&mut current, "active_original_task", s(&orig));
+                    put(&mut current, "active_original_task", s(&bounded_orig));
                     put(&mut current, "resume_task_context", s(&format!(
-                        "The user just answered your clarifying question ({asked}). Incorporate their answer and automatically resume and complete the original task without asking the user to restate it or type continue. Original task:\n{orig}"
+                        "The user just answered your clarifying question in the latest user message. Incorporate their answer and automatically resume and complete the original user task below without asking the user to restate it or type continue.\nOriginal user task:\n{bounded_orig}"
                     )));
                 } else {
                     put(&mut current, "pending_user_question", Null);
                     put(&mut current, "resume_task_context", Null);
-                    put(&mut current, "active_original_task", s(draft.trim()));
+                    let bounded_draft: String = draft.trim().chars().take(4096).collect();
+                    put(&mut current, "active_original_task", s(&bounded_draft));
                 }
                 if text(&current,"title").is_empty(){put(&mut current,"title",s("Image conversation"));}
                 replace_chat(&mut next,current);
                 harness_rules::capture_user(&mut next,false)?;
-                answer_mode::capture(&mut next,&draft,inputs,has_images);
+                let mode_text = match &resumed_original {
+                    Some(orig) => format!("{orig}\n{draft}"),
+                    None => draft.clone(),
+                };
+                answer_mode::capture(&mut next,&mode_text,inputs,has_images);
                 if matches!(answer_mode::current(&next),answer_mode::Mode::Direct|answer_mode::Mode::Lookup){inquiry::finish_lightweight_turn(&mut next);}
                 else{inquiry::begin(&mut next,&draft);}
                 put(&mut next, "draft", s(""));
@@ -6595,14 +6708,20 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         if !valid_tool_reply && tool_format::proposal_phase(&st) && malformed_tool_request(&reply) {
                             append(&mut st, "assistant", &reply)?;
                             harness::finish_attempt(&mut st, inputs, "error");
-                            let owner = st.clone();
                             put(&mut st, "stream_text", Null);
+                            if record_no_progress(&mut st, "malformed_tool", &reply) {
+                                if let Some(next_effect) = settle_no_progress(&mut st)? {
+                                    effect = next_effect;
+                                }
+                                return Ok(());
+                            }
+                            let owner = st.clone();
                             effect = operation_failure_followup(&mut st, &owner, "tool_request",
                                 "Tool proposal is malformed JSON. Use a complete JSON object and escape quotes inside string arguments.",
                                 "rejected_before_start")?;
                             return Ok(());
                         }
-                        if !valid_tool_reply && (tool_format::incomplete_tool_attempt(&reply) || ((tool_format::proposal_phase(&st) || boolean(&st, "agent_running") || boolean(&st, "web_answer_only") || !array(&st, "delegation_stack").is_empty()) && tool_format::user_punt_reply(&reply))) {
+                        if !valid_tool_reply && (tool_format::incomplete_tool_attempt(&reply) || ((tool_format::proposal_phase(&st) || boolean(&st, "agent_running") || boolean(&st, "web_answer_only") || !array(&st, "delegation_stack").is_empty()) && tool_format::user_punt_reply(&reply) && !needs_user_only_input(&reply))) {
                             if get(&st, "task_run") != &Null {
                                 let mut run = get(&st, "task_run").clone();
                                 let mut trail = array(&run, "tool_trail");
@@ -6617,13 +6736,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             harness::finish_attempt(&mut st, inputs, "error");
                             put(&mut st, "stream_text", Null);
                             if record_no_progress(&mut st, "incomplete_tool", &reply) {
-                                put(&mut st, "agent_running", Bool(false));
-                                put(&mut st, "agent_pending", Bool(false));
-                                put(&mut st, "busy", Bool(false));
-                                put(&mut st, "model_expected", Null);
-                                put(&mut st, "hosted_request", Null);
-                                put(&mut st, DESKTOP_TASK_UNFINISHED, s(NO_PROGRESS_STOP_NOTICE));
-                                put(&mut st, "notice", s(NO_PROGRESS_STOP_NOTICE));
+                                if let Some(next_effect) = settle_no_progress(&mut st)? {
+                                    effect = next_effect;
+                                }
                                 return Ok(());
                             }
                             let owner = st.clone();
@@ -6750,30 +6865,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             put(&mut st, "notice", s("Continuing the phone task."));
                             return Ok(());
                         }
-                        if can_continue_task(&st) && prose_reply && !task_marked_complete(&reply) {
-                            if task_narration(&reply) {
-                                if let Some(next_effect) = continue_stalled_reply(
-                                    &mut st,
-                                    &reply,
-                                    "narration",
-                                    TASK_NARRATION_FEEDBACK,
-                                    "Continuing the task from the model's progress update",
-                                )? {
-                                    effect = next_effect;
-                                }
-                                return Ok(());
-                            }
-                            if permissions::yolo(&st)
-                                && asks_clarifying_question(&reply)
-                                && !needs_user_only_input(&reply)
-                            {
-                                if let Some(next_effect) = continue_stalled_reply(
-                                    &mut st,
-                                    &reply,
-                                    "yolo_clarify",
-                                    YOLO_CLARIFY_FEEDBACK,
-                                    "YOLO mode: picking a sensible default and continuing the task",
-                                )? {
+                        if prose_reply {
+                            if let Some(maybe_effect) = maybe_continue_prose_reply(&mut st, &reply)? {
+                                if let Some(next_effect) = maybe_effect {
                                     effect = next_effect;
                                 }
                                 return Ok(());
@@ -11915,6 +12009,103 @@ mod harness_fixes_tests {
         assert_eq!(get(&chat(&st_after_cancel), "pending_user_question"), &Null);
         assert_eq!(get(&st_after_cancel, "continuation_guard"), &Null);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn finish_task_incomplete_tool_no_progress_stops_after_3_repeats() {
+        let dir = temp_ws("finish-task-incomp-stop");
+        let st_init = desktop_chat_state(&dir, "json", "yolo", "list,read,write");
+        let send = dispatch(st_init, &dir, "send", obj(vec![("draft", s("Write out.txt"))]));
+        let mut st = get(&send, "state").clone();
+        let mut eff = get(&send, "effect").clone();
+
+        let bad = "\u{60}\u{60}\u{60}json\n[ , ]\n\u{60}\u{60}\u{60}";
+        for attempt in 1..=3 {
+            let r = dispatch(st, &dir, "network_result", obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", get(&eff, "model_ticket").clone()),
+                ("data", s(&http_json_response(&openai_reply(bad)))),
+            ]));
+            st = get(&r, "state").clone();
+            eff = get(&r, "effect").clone();
+            if attempt < 3 {
+                assert_eq!(text(&eff, "purpose"), "model", "attempt {attempt} should retry");
+            } else {
+                assert_eq!(eff, Null, "3rd identical incomplete_tool stall must stop cleanly (no infinite loop)");
+                assert!(!boolean(&st, "busy"));
+                assert_eq!(get(&st, "task_run"), &Null);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_task_question_classifiers_avoid_false_positives_and_respect_user_only_input() {
+        // Code ? operator and URL query string must NOT trigger clarifying question.
+        assert!(!asks_clarifying_question("Fixed the parser using `let x = parse()?;` and verified https://example.com/?q=1."));
+        assert!(!asks_clarifying_question("All done! Let me know if you need anything else?"));
+        // Bare topic words like "login" or "billing" in a self-decidable question must NOT look user-only.
+        let self_decidable_login = "Should I structure the login page using flexbox or CSS grid?";
+        assert!(asks_clarifying_question(self_decidable_login));
+        assert!(!needs_user_only_input(self_decidable_login));
+        // Genuine user-only requests MUST be recognized even when phrasing overlaps user_punt_reply.
+        let real_secret_q = "Please provide the API key so I can deploy.";
+        assert!(asks_clarifying_question(real_secret_q));
+        assert!(needs_user_only_input(real_secret_q));
+    }
+
+    #[test]
+    fn finish_task_delegated_child_no_progress_settles_to_parent_without_deadlock() {
+        let dir = temp_ws("finish-task-del-noprog");
+        let mut st = desktop_chat_state(&dir, "json", "yolo", "delegate,list,read,write");
+        let mut profiles = array(&st, "profiles");
+        let mut child_p = profiles[0].clone();
+        put(&mut child_p, "name", s("Child"));
+        profiles.push(child_p);
+        put(&mut st, "profiles", Arr(profiles));
+        let mut agents = array(&st, "agents");
+        put(&mut agents[0], "subagents", Arr(vec![Num("1".into())]));
+        agents.push(obj(vec![
+            ("name", s("Worker")),
+            ("model", s("1")),
+            ("models", Arr(vec![s("1")])),
+            ("tools", s("list,read,write")),
+            ("instructions", s("Do delegated work.")),
+        ]));
+        put(&mut st, "agents", Arr(agents));
+
+        let send = dispatch(st, &dir, "send", obj(vec![("draft", s("Delegate work"))]));
+        let mut st = get(&send, "state").clone();
+        let mut eff = get(&send, "effect").clone();
+
+        let del_call = "{\"tool\":\"delegate\",\"args\":{\"agent\":1,\"task\":\"Run task\"}}";
+        let r_del = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff, "model_ticket").clone()),
+            ("data", s(&http_json_response(&openai_reply(del_call)))),
+        ]));
+        st = get(&r_del, "state").clone();
+        eff = get(&r_del, "effect").clone();
+
+        for attempt in 1..=3 {
+            let r = dispatch(st, &dir, "network_result", obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", get(&eff, "model_ticket").clone()),
+                ("child_ticket", get(&eff, "child_ticket").clone()),
+                ("data", s(&http_json_response(&openai_reply("Now let me check the file.")))),
+            ]));
+            st = get(&r, "state").clone();
+            eff = get(&r, "effect").clone();
+            if attempt < 3 {
+                assert_ne!(get(&st, "task_run"), &Null, "child continues on attempt {attempt}");
+            } else {
+                assert_eq!(get(&st, "task_run"), &Null, "child no-progress must unwind task_run cleanly to parent");
+                assert!(array(&st, "delegation_stack").is_empty(), "delegation_stack must be popped cleanly");
+                assert_eq!(text(&eff, "purpose"), "model", "parent must resume after child no-progress failure");
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
