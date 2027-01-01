@@ -86,6 +86,11 @@ pub(super) fn append(st:&mut Json,args:&Json,model_origin:Option<(&str,&str)>)->
  put(st,KEY,current);Ok(record.id)
 }
 
+pub(super) fn remote_visible(st:&Json,v:&Json)->bool{
+ if harness_rules::check(st,"hypotheses",&obj(vec![("id",Null)]),false).is_err(){return false;}
+ let Ok(r)=revision(v) else {return false;};
+ get(v,"workspace")==get(st,"approval_root")&&get(v,"workspace_identity")==get(st,"approval_root_identity")&&!r.citations.iter().any(|c|evidence(st,c,false).is_err())
+}
 pub(super) fn query(st:&Json,id:Option<u64>,model:bool)->Result<Json>{
  harness_rules::check(st,"hypotheses",&obj(vec![("id",id.map(|n|Num(n.to_string())).unwrap_or(Null))]),model)?;
  let records=store(st)?;let raw=array(get(st,KEY),"items");let mut items=vec![];let mut unavailable=0;

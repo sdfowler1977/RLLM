@@ -21,6 +21,7 @@ fn rows(st:&Json)->Result<Vec<Json>>{
  let Arr(items)=v else{return Err("Legacy retained observations have an unsupported representation; existing data retained".into());};
  if items.len()>MAX_ROWS||v.string().len()>MAX_BYTES{return Err("Legacy retained observations exceed their original bounds; existing data retained".into());}let mut ids=std::collections::BTreeSet::new();for row in items{if shape(row)&&!ids.insert(text(row,"id")){return Err("Legacy retained observations contain ambiguous duplicate identities; existing data retained".into());}}Ok(items.clone())
 }
+pub(super) fn remote_visible(st:&Json,r:&Json)->bool{accessible(st,r,false)}
 fn accessible(st:&Json,r:&Json,model:bool)->bool{
  if !shape(r){return false;}let source=get(r,"source");let workspace=get(source,"workspace");
  let identity=format!("{}:{}",get(workspace,"dev").string(),get(workspace,"ino").string());

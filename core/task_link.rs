@@ -819,6 +819,20 @@ pub(super) fn action(st: &mut Json, action: &str, inputs: &Json) -> Result<Json>
             put(st, "link_chat", s(&id));
             return request(st, "status");
         }
+        _ if action.starts_with("link_forget_peer:") => {
+            let i = action["link_forget_peer:".len()..]
+                .parse::<usize>()
+                .map_err(|_| "Invalid desktop")?;
+            let peer = hosts(st).get(i).cloned().ok_or("Desktop no longer saved")?;
+            let mut list = hosts(st);
+            list.retain(|p| p != &peer);
+            put(st, "linked_hosts", Arr(list));
+            if get(st, "link_peer") == &peer {
+                put(st, "link_peer", Null);
+                put(st, "link_info", Null);
+            }
+            put(st, "dialog", s("link_home"));
+        }
         "link_forget" => {
             reset_view(st);
             put(st, "link_remote", Null);

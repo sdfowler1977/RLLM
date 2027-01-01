@@ -201,7 +201,7 @@ pub(super) fn retain_devices(keep_ids: &[String]) {
         .sessions
         .iter()
         .map(|s| s.peer.device.clone())
-        .filter(|id| id != "master" && !keep_ids.iter().any(|k| k == id))
+        .filter(|id| id != "shared" && !keep_ids.iter().any(|k| k == id))
         .collect();
     for id in stale {
         revoke_device(&id);
@@ -396,8 +396,11 @@ fn fresh(d: &mut Desktop, req: &Json) -> Result<()> {
 
 /// One part of a large body. A new `key` means the content moved on and the
 /// controller must start again from offset 0.
-fn part(d: &mut Desktop, key: &str, body: String, req: &Json, info: &mut Json) {
+fn part(d: &mut Desktop, peer_tag: &str, key: &str, body: String, req: &Json, info: &mut Json) {
+    let scoped_key = format!("{peer_tag}:{key}");
+    let key = scoped_key.as_str();
     let want = text(req, "key");
+    let want = if want.starts_with(&format!("{peer_tag}:")) { want } else { String::new() };
     let mut offset = number(req, "offset").max(0) as usize;
     let body = if want == key || want.is_empty() {
         if !d.served.iter().any(|(k, _)| k == key) {
@@ -527,8 +530,8 @@ fn upload(d: &mut Desktop, req: &Json, peer: &Peer, info: &mut Json) -> Result<(
 
 fn download(d: &Desktop, req: &Json, peer: &Peer, info: &mut Json) -> Result<()> {
     need(peer, api::Scope::Read, "Downloading files")?;
-    if !peer.allows_area("workspace") && !peer.allows_area("chats") && !peer.allows_area("media") && !peer.allows_area("investigation") {
-        return Err("Downloading files is outside this device's allowed areas".into());
+    if !peer.allows_area("workspace") {
+        return Err("Downloading files requires the workspace area".into());
     }
     let path = text(req, "path");
     let (_, size) = d
@@ -648,7 +651,8 @@ fn rc(
                     let body = parsed.string();
                     (format!("c{}{}", d.catalog_rev, api::digest(&peer.areas.join(","))), body)
                 };
-                part(d, &key, body, req, &mut info);
+                let peer_tag = api::digest(&peer.areas.join(","));
+                part(d, &peer_tag, &key, body, req, &mut info);
             }
             "snapshot" => {
                 let known = get(req, "known");
@@ -661,7 +665,8 @@ fn rc(
                 };
                 let body = api::delta(&allowed_snap, known).string();
                 let key = format!("s{}{}{}", d.snapshot_rev, api::digest(&known.string()), api::digest(&peer.areas.join(",")));
-                part(d, &key, body, req, &mut info);
+                let peer_tag = api::digest(&peer.areas.join(","));
+                part(d, &peer_tag, &key, body, req, &mut info);
             }
             "invoke" => {
                 let id = text(req, "id");

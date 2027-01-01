@@ -473,6 +473,10 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                     ("summary", s("Your remote host completed its task.")),
                 ])));
             }
+            let pending_req = text(get(st, "rc"), "pending_result_req");
+            if !pending_req.is_empty() {
+                return Ok(Some(send_rc(st, "result", vec![("request", s(&pending_req))], true)?));
+            }
             if running || queued {
                 return Ok(Some(begin_snapshot(st, true)?));
             }
@@ -518,9 +522,16 @@ pub(crate) fn callback(st: &mut Json, inputs: &Json, failed: bool) -> Result<Opt
                     put(&mut rc, "note", s(&text(&res, "error")));
                     put(&mut rc, "error", Bool(true));
                 }
+                if text(&rc, "screen") == "form" && !boolean(&rc, "error") {
+                    let area = text(get(&rc, "view"), "area");
+                    put(&mut rc, "screen", s(if area.is_empty() { "chat" } else { "area" }));
+                }
                 put(&mut rc, "pending_result_req", Null);
                 put(st, "rc", rc);
                 return Ok(Some(begin_snapshot(st, false)?));
+            }
+            if !boolean(&info, "pending") {
+                put(&mut rc, "pending_result_req", Null);
             }
             put(st, "rc", rc);
             return Ok(Some(begin_snapshot(st, false)?));
@@ -644,6 +655,8 @@ pub(crate) fn intercept(st: &mut Json, action: &str, inputs: &Json) -> Option<Re
     if action == "rc_pair_cancel" {
         let mut rc = rc_state(st);
         put(&mut rc, "pending_pair", Null);
+        put(&mut rc, "active", Bool(false));
+        put(&mut rc, "screen", s("home"));
         put(st, "rc", rc);
         return Some(Ok(Null));
     }
@@ -689,13 +702,14 @@ fn handle_pair_link(st: &mut Json, inputs: &Json) -> Result<Json> {
     let (ip, _key_str, opt_name) = parse_pair_code(&code)?;
     let name = opt_name.unwrap_or_else(|| format!("Host {ip}"));
     let mut rc = rc_state(st);
+    let existing = array(st, "linked_hosts").iter().any(|h| text(h, "ip") == ip);
     if cfg!(target_os = "android") && boolean(&rc, "lock_enabled") && !boolean(&rc, "unlocked") {
+        put(&mut rc, "active", Bool(true));
         put(&mut rc, "locked", Bool(true));
-        put(&mut rc, "pending_pair", obj(vec![("code", s(&code)), ("ip", s(&ip)), ("name", s(&name))]));
+        put(&mut rc, "pending_pair", obj(vec![("code", s(&code)), ("ip", s(&ip)), ("name", s(&name)), ("replaces", Bool(existing))]));
         put(st, "rc", rc);
         return Ok(obj(vec![("kind", s("remote_unlock"))]));
     }
-    let existing = array(st, "linked_hosts").iter().any(|h| text(h, "ip") == ip);
     put(&mut rc, "pending_pair", obj(vec![
         ("code", s(&code)),
         ("ip", s(&ip)),
@@ -747,6 +761,11 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
         if action == "rc_unlocked" {
             put(&mut rc, "locked", Bool(false));
             put(&mut rc, "unlocked", Bool(true));
+            if get(&rc, "pending_pair") != &Null {
+                put(&mut rc, "screen", s("pair_confirm"));
+                put(st, "rc", rc);
+                return Ok(Null);
+            }
             put(st, "rc", rc);
             return begin_hello(st);
         }
@@ -800,6 +819,9 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
             send_rc(st, "audit", vec![], true)
         }
         "rc_refresh" | "link_remote_refresh" => {
+            if !text(&rc, "pending_id").is_empty() {
+                return Ok(Null);
+            }
             if get(&rc, "session") == &Null {
                 begin_hello(st)
             } else {
@@ -848,17 +870,15 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
                         put(&mut v, "record", s(""));
                         let cur_page = text(&v, "page");
                         let list_page = match cur_page.as_str() {
-                            "file" => "files",
-                            "drive" => "drives",
-                            "revision" => "revisions",
-                            "artifact" => "artifacts",
-                            "mcp" => "mcp_list",
-                            "monitor" => "monitors",
-                            "gateway" => "gateways",
-                            "home" => "homes",
-                            "service" => "services",
-                            "traffic" => "traffic_list",
-                            "image" => "images",
+                            "project" => "projects",
+                            "download" => "downloads",
+                            "remote_entry" => "drive",
+                            "job" => "jobs",
+                            "svc_host" | "svc_route" => "svc",
+                            "mcp_tool" => "mcp_tools",
+                            "mcp_history_item" => "mcp_media",
+                            "monitor_req" => "local_monitor",
+                            "traffic_host" | "traffic_exchange" => "traffic",
                             _ => "",
                         };
                         if !list_page.is_empty() {
@@ -1360,6 +1380,26 @@ pub(crate) fn ui(st: &Json, mut local: Json) -> Json {
             } else {
                 areas_modal(&rc)
             }
+        }
+        "pair_confirm" => {
+            let pp = get(&rc, "pending_pair");
+            let pname = text(pp, "name");
+            let pip = text(pp, "ip");
+            let replaces = boolean(pp, "replaces");
+            let warn = if replaces {
+                format!("Pair with {pname} ({pip})? This will replace your existing saved host at {pip}.")
+            } else {
+                format!("Pair with {pname} ({pip})?")
+            };
+            obj(vec![
+                ("title", s("Confirm Host Pairing")),
+                ("subtitle", s(&warn)),
+                ("rows", Arr(vec![
+                    button("Confirm & Pair", "rc_pair_confirm"),
+                    button("Cancel", "rc_pair_cancel"),
+                ])),
+                ("back", s("rc_pair_cancel")),
+            ])
         }
         "form" => {
             let cmd = text(view, "form_cmd");

@@ -687,7 +687,8 @@ fn project(st: &Json) -> Json {
     let total_agents = all_agents.len();
     let mut agents = Vec::new();
     for (i, a) in all_agents.iter().enumerate().take(MAX_LIST_ITEMS) {
-        let (inst, inst_trunc) = bounded_str(&text(a, "instructions"));
+        let inst = text(a, "instructions");
+        let inst_trunc = false;
         let models_raw = super::super::harness::agent_models(a);
         let models: Vec<Json> = models_raw
             .iter()
@@ -748,7 +749,8 @@ fn project(st: &Json) -> Json {
     let total_skills = all_skills.len();
     let mut custom_skills = Vec::new();
     for (i, sk) in all_skills.iter().enumerate().take(MAX_LIST_ITEMS) {
-        let (inst, trunc) = bounded_str(&text(sk, "instructions"));
+        let inst = text(sk, "instructions");
+        let trunc = false;
         let mut entry = obj(vec![
             ("index", Num(i.to_string())),
             ("name", s(&text(sk, "name"))),
@@ -794,7 +796,8 @@ fn project(st: &Json) -> Json {
         let k = text(&current_chat, "agent_mode");
         if k.is_empty() { "profile".into() } else { k }
     };
-    let (global_inst, global_inst_trunc) = bounded_str(&text(st, "instructions"));
+    let global_inst = text(st, "instructions");
+    let global_inst_trunc = false;
 
     let mut out = obj(vec![
         ("agents", Arr(agents)),

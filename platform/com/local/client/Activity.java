@@ -3710,7 +3710,7 @@ public final class Activity extends android.app.Activity {
      * frames on Android. All QR detection, alignment, Reed-Solomon decoding, and
      * URI parsing execute in pure Rust (`core/qr.rs`, `core/remote_controller.rs`).
      */
-    private Runnable activeQrCloser;
+    private volatile Runnable activeQrCloser;
     private void stopRemoteQrCapture(){
         Runnable c=activeQrCloser;
         activeQrCloser=null;
@@ -3784,6 +3784,7 @@ public final class Activity extends android.app.Activity {
             },camHandler);
             mgr.openCamera(chosen,new android.hardware.camera2.CameraDevice.StateCallback(){
                 @Override public void onOpened(android.hardware.camera2.CameraDevice camera){
+                    if(done.get()){try{camera.close();}catch(Throwable ignored){}return;}
                     opened[0]=camera;
                     try{
                         final android.hardware.camera2.CaptureRequest.Builder req=camera.createCaptureRequest(android.hardware.camera2.CameraDevice.TEMPLATE_PREVIEW);
@@ -3806,11 +3807,10 @@ public final class Activity extends android.app.Activity {
         }
     }
 
-    @Override protected void onPause(){PackageInstall.pause(this);ratePaused=true;if(activeAiCoreHandle!=0&&!activeAiCorePhoneTask)try{dispatch("cancel");}catch(Throwable ignored){cancelAiCore();}boolean background=state!=null&&VoiceSession.owns(this,state.optString("voice_consent"));if(state!=null&&state.optBoolean("voice_open")&&!background&&!media.permissionPending())dispatch("voice_suspend");media.pause(background);JSONObject rcObj=state==null?null:state.optJSONObject("rc");if(rcObj!=null&&rcObj.optBoolean("active")){TurnService.startRemoteWatch(()->runOnUiThread(()->{if(!closed)try{dispatch("rc_refresh");}catch(Throwable ignored){}}));}preserveInputs();flushPendingSave();uiStale=true;super.onPause();}
+    @Override protected void onPause(){stopRemoteQrCapture();PackageInstall.pause(this);ratePaused=true;if(activeAiCoreHandle!=0&&!activeAiCorePhoneTask)try{dispatch("cancel");}catch(Throwable ignored){cancelAiCore();}boolean background=state!=null&&VoiceSession.owns(this,state.optString("voice_consent"));if(state!=null&&state.optBoolean("voice_open")&&!background&&!media.permissionPending())dispatch("voice_suspend");media.pause(background);JSONObject rcObj=state==null?null:state.optJSONObject("rc");if(rcObj!=null&&rcObj.optBoolean("active")){TurnService.startRemoteWatch(()->runOnUiThread(()->{if(!closed)try{dispatch("rc_refresh");}catch(Throwable ignored){}}));}preserveInputs();flushPendingSave();uiStale=true;super.onPause();}
     @Override protected void onStop(){flushPendingSave();super.onStop();}
     @Override protected void onResume(){TurnService.stopRemoteWatch();boolean skipRootRefresh=skipNextDeviceRootResumeRefresh;skipNextDeviceRootResumeRefresh=false;ratePaused=false;media.resume();super.onResume();selfUpdate.resumed();if(state!=null&&!closed&&state.optBoolean("verification_launched"))dispatch("verification_return");if(!loopArmed){loopArmed=true;rateHandler.postDelayed(loopTick,15000);}if(state!=null&&!closed){if(state.optString("model_expected").isEmpty()){sendDispatchInFlight=false;turnActive=false;cancelSendWatchdog();}if(!skipRootRefresh)refreshDeviceRoot();deliverPendingAnnouncement();announcePendingProtectionLoss();dispatch("phone_access_status");refreshRateClock();openRequestedConversation();}}
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){super.onConfigurationChanged(configuration);viewportWidth=0;viewportHeight=0;queueViewport();}
-    @Override protected void onPause(){stopRemoteQrCapture();super.onPause();}
     @Override protected void onDestroy(){stopRemoteQrCapture();TurnService.stopRemoteWatch();flushPendingSave();pairingReply.close();cancelSendWatchdog();releasePlatformBack();VoiceSession.release(this);TurnService.detach(this);media.close();cancelAiCore();closed=true;pageDeadline.clear();resolution.close();try{JSONObject expected=state==null?null:state.optJSONObject("web_expected");if(expected!=null&&!expected.optString("capture_token").isEmpty())Core.call(new JSONObject().put("op","capture_document_cancel").put("ticket",expected.getString("capture_token")));}catch(Exception ignored){}try{if(state!=null){Core.call(new JSONObject().put("op","stream_owner_cancel").put("owner",state.optString("mcp_client_expected")));}}catch(Exception ignored){}try{if(state!=null&&state.has("mcp_client_resume_token")&&!state.isNull("mcp_client_resume_token"))Core.call(new JSONObject().put("op","stream_resume_close").put("token",state.get("mcp_client_resume_token")));}catch(Exception ignored){}cleanupWorkers.shutdownNow();for(Socket socket:cleanupConnections)try{socket.close();}catch(IOException ignored){}rateHandler.removeCallbacksAndMessages(null);stopExecution();generation++;cancelDocuments();for(Socket socket:activeConnections)try{socket.close();}catch(IOException ignored){}try{Core.call(new JSONObject().put("op","cancel_tool"));}catch(Throwable ignored){}deadlines.shutdownNow();workers.shutdownNow();super.onDestroy();}
 
     /** Scroll view that restores a saved offset after layout and does not jump to the first field while that restore is in progress. */

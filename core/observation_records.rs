@@ -85,6 +85,7 @@ pub(super) fn validate(args:&Json)->Result<()>{
  if ["node","path_hex","children"].iter().filter(|k|get(args,k)!=&Null).count()>1{return Err("Choose a node, exact path or parent children filter".into());}
  if !text(args,"id").is_empty()&&(!text(args,"query").is_empty()||(!typed&&number(args,"offset")!=0)){return Err("Choose an exact record ID or a paged query".into());}Ok(())
 }
+pub(super) fn remote_visible(st:&Json,r:&Json)->bool{accessible(st,r,false)}
 fn accessible(st:&Json,r:&Json,model:bool)->bool{
  if !valid(r)||get(r,"workspace")!=get(st,"approval_root")||get(r,"workspace_identity")!=get(st,"approval_root_identity")||get(r,"policy")!=&access_binding(st,&text(r,"tool"),get(r,"args")){return false;}
  let source=obj(vec![("tool",get(r,"tool").clone()),("args",get(r,"args").clone())]);

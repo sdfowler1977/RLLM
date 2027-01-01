@@ -47,7 +47,7 @@ fn safe_service_config_json(cfg: &Json) -> (String, bool) {
     }
     let masked = services::redacted(cfg);
     let sanitized = sanitize_service_json(&masked);
-    bounded_text(&sanitized.string(), MAX_TEXT)
+    (sanitized.string(), false)
 }
 
 fn sanitize_service_json(value: &Json) -> Json {

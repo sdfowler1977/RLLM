@@ -187,7 +187,7 @@ fn scan_produced_dir(
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
     for (_, p, name) in entries {
         let kind = classify_rllm_file(&name);
-        push_download(out, seen, &p, Some(&name), kind);
+        push_download_in(out, seen, &canon_dir, &p, Some(&name), kind);
         if out.len() >= MAX_DOWNLOADS {
             break;
         }
@@ -211,9 +211,10 @@ fn push_artifact_record(
     let rel = text(record, "path");
     if let Some(full) = safe_relative_join(root, &rel) {
         let name = text(record, "name");
-        push_download(
+        push_download_in(
             out,
             seen,
+            root,
             &full,
             if name.is_empty() { None } else { Some(&name) },
             "artifact",
@@ -276,14 +277,14 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
                     } else {
                         "artifact"
                     };
-                    push_download(&mut out, &mut seen, &full, Some(&target), kind);
+                    push_download_in(&mut out, &mut seen, Path::new(&tree), &full, Some(&target), kind);
                 }
             }
         }
         if let Some(root) = &root_dir {
             let src = text(pt, "source");
             if let Some(full) = safe_relative_join(root, &src) {
-                push_download(&mut out, &mut seen, &full, None, "artifact");
+                push_download_in(&mut out, &mut seen, root, &full, None, "artifact");
             }
         }
     }
@@ -297,7 +298,7 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
                 } else {
                     "artifact"
                 };
-                push_download(&mut out, &mut seen, &full, None, kind);
+                push_download_in(&mut out, &mut seen, root, &full, None, kind);
             }
         }
     }
@@ -309,7 +310,7 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
         let rel = text(ps, "path");
         if is_native_dir(&tree) {
             if let Some(full) = safe_relative_join(Path::new(&tree), &rel) {
-                push_download(&mut out, &mut seen, &full, None, "export");
+                push_download_in(&mut out, &mut seen, Path::new(&tree), &full, None, "export");
             }
         }
     }
@@ -346,7 +347,7 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
             }
         } else if matches!(
             dialog.as_str(),
-            "file_reader" | "file_editor" | "investigation" | "revision"
+            "reader" | "editor" | "investigation" | "revision"
         ) {
             if let Some(root) = &root_dir {
                 if let Some(full) = safe_relative_join(root, &edit_path) {
@@ -370,7 +371,7 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
                 let rel = text(rev, key);
                 if let Some(full) = safe_relative_join(pdir, &rel) {
                     let kind = if key == "backup" { "artifact" } else { "file" };
-                    push_download(&mut out, &mut seen, &full, None, kind);
+                    push_download_in(&mut out, &mut seen, pdir, &full, None, kind);
                 }
             }
         }
@@ -384,7 +385,10 @@ fn collect_downloads(st: &Json) -> Vec<Json> {
         scan_produced_dir(&mut out, &mut seen, root, &["RLLM__", "rllm-snapshot-"]);
         let revisions = root.join("revisions");
         if revisions.is_dir() {
-            scan_produced_dir(&mut out, &mut seen, &revisions, &["RLLM__"]);
+            let inside = std::fs::canonicalize(root).ok().zip(std::fs::canonicalize(&revisions).ok()).is_some_and(|(base, dir)| dir.starts_with(&base));
+            if inside {
+                scan_produced_dir(&mut out, &mut seen, &revisions, &["RLLM__"]);
+            }
         }
     }
 
@@ -933,7 +937,7 @@ fn plan_attach_device_file(st: &Json, p: &Json) -> Result<Vec<Step>> {
             allowed_bases.push(c);
         }
     }
-    let phone_root = text(st, "phone_root");
+    let phone_root = text(st, "phone_uri");
     if !phone_root.is_empty() {
         if let Ok(c) = std::fs::canonicalize(&phone_root) {
             allowed_bases.push(c);
@@ -1029,12 +1033,15 @@ fn plan_save_drive(st: &Json, p: &Json) -> Result<Vec<Step>> {
             put(&mut inputs, key, s(&param_text(p, key)));
         }
     }
+    let url_changed = url.trim() != text(existing, "url").trim();
     if boolean(p, "clear_password") {
         put(&mut inputs, "password", s(""));
     } else {
         let pw = param_text(p, "password");
         if !pw.is_empty() {
             put(&mut inputs, "password", s(&pw));
+        } else if url_changed {
+            put(&mut inputs, "password", s(""));
         }
     }
     if boolean(p, "clear_key") {
@@ -1043,6 +1050,8 @@ fn plan_save_drive(st: &Json, p: &Json) -> Result<Vec<Step>> {
         let key = param_text(p, "key");
         if !key.is_empty() {
             put(&mut inputs, "key", s(&key));
+        } else if url_changed {
+            put(&mut inputs, "key", s(""));
         }
     }
     if get(p, "access") != &Null {
@@ -1736,7 +1745,9 @@ fn project_drive(st: &Json) -> Json {
         ],
     );
     let url = text(d, "url");
-    put(&mut out, "url_summary", s(&super::super::endpoint_summary(&url)));
+    let url_summary = super::super::endpoint_summary(&url);
+    put(&mut out, "url", s(&url_summary));
+    put(&mut out, "url_summary", s(&url_summary));
     let tokens = get(d, "oauth_tokens");
     let oauth_signed_in = !text(tokens, "access_token").is_empty();
     put(&mut out, "oauth_signed_in", Bool(oauth_signed_in));
@@ -1785,7 +1796,8 @@ fn project_editor(st: &Json) -> Json {
         ]);
     }
     let e = get(st, "edit");
-    let (content, truncated) = bound_text(&text(e, "content"));
+    let content = text(e, "content");
+    let truncated = false;
     obj(vec![
         ("dialog", s(&dialog)),
         ("path", s(&text(e, "path"))),
@@ -3703,7 +3715,7 @@ mod tests {
             ]),
         );
 
-        put(&mut st, "dialog", s("file_reader"));
+        put(&mut st, "dialog", s("reader"));
         let proj = project(&st);
         let serialized = proj.string();
         assert!(!serialized.contains(secret), "projection leaked a secret!");

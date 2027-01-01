@@ -374,31 +374,23 @@ pub(crate) fn invoke(
         return Err(format!("{}: nothing to do", c.title));
     }
     let mut ran = Vec::new();
-    let mut last_effect = Null;
     for Step { action, inputs } in steps {
         if task_link::remote_host_only(&action) && granted < Scope::Admin {
             return Err(format!("{} is limited to administrator devices", c.title));
         }
-        let eff = run(st, &action, inputs)?;
-        if eff != Null {
-            last_effect = eff;
-        }
+        run(st, &action, inputs)?;
         ran.push(s(&action));
         if boolean(st, "notice_error") {
             break;
         }
     }
-    let mut res = vec![
+    Ok(obj(vec![
         ("command", s(c.id)),
         ("area", s(area.id)),
         ("steps", Arr(ran)),
         ("notice", s(&text(st, "notice"))),
         ("error", Bool(boolean(st, "notice_error"))),
-    ];
-    if last_effect != Null {
-        res.push(("effect", redact(&last_effect)));
-    }
-    Ok(obj(res))
+    ]))
 }
 
 // ------------------------------------------------------ projection helpers

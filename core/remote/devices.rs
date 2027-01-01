@@ -145,10 +145,7 @@ fn plan_peer_forget(st: &Json, params: &Json) -> Result<Vec<Step>> {
             .cloned()
             .ok_or("Desktop no longer saved")?;
         if get(st, "link_peer") != &target {
-            return Ok(vec![
-                bare(&format!("link_peer:{i}")),
-                bare("link_forget"),
-            ]);
+            return Ok(vec![bare(&format!("link_forget_peer:{i}"))]);
         }
     }
     Ok(vec![bare("link_forget")])

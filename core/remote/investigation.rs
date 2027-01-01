@@ -25,6 +25,9 @@ fn bound_text(value: &str) -> (String, bool) {
 fn all_record_entries(st: &Json) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     for r in array(get(st, "investigation_records"), "items") {
+        if !super::super::observation_records::remote_visible(st, &r) {
+            continue;
+        }
         let id = text(&r, "id");
         if id.is_empty() {
             continue;
@@ -42,6 +45,9 @@ fn all_record_entries(st: &Json) -> Vec<(String, String, bool)> {
         out.push((id, label, false));
     }
     for r in array(st, "observations") {
+        if !super::super::observation_store::remote_visible(st, &r) {
+            continue;
+        }
         let id = text(&r, "id");
         if id.is_empty() {
             continue;
@@ -63,7 +69,7 @@ fn record_id_options(st: &Json) -> Vec<(String, String)> {
 fn graph_record_id_options(st: &Json) -> Vec<(String, String)> {
     array(get(st, "investigation_records"), "items")
         .into_iter()
-        .filter(|r| !array(r, "snapshots").is_empty())
+        .filter(|r| !array(r, "snapshots").is_empty() && super::super::observation_records::remote_visible(st, r))
         .take(MAX_LIST)
         .map(|r| {
             let id = text(&r, "id");
@@ -82,6 +88,7 @@ fn graph_record_id_options(st: &Json) -> Vec<(String, String)> {
 fn claim_id_options(st: &Json) -> Vec<(String, String)> {
     array(get(st, "investigation_claims"), "items")
         .into_iter()
+        .filter(|r| super::super::claim_records::remote_visible(st, r))
         .rev()
         .take(MAX_LIST)
         .map(|r| {
@@ -95,6 +102,7 @@ fn claim_id_options(st: &Json) -> Vec<(String, String)> {
 fn experiment_id_options(st: &Json) -> Vec<(String, String)> {
     array(get(st, "investigation_experiments"), "items")
         .into_iter()
+        .filter(|r| super::super::experiment_records::remote_visible(st, r))
         .rev()
         .take(MAX_LIST)
         .map(|r| {
@@ -669,6 +677,9 @@ fn project(st: &Json) -> Json {
 
     let mut records = Vec::new();
     for r in raw_current.iter().rev() {
+        if !super::super::observation_records::remote_visible(st, r) {
+            continue;
+        }
         if records.len() >= MAX_LIST {
             break;
         }
@@ -695,6 +706,9 @@ fn project(st: &Json) -> Json {
         records.push(item);
     }
     for r in raw_legacy.iter().rev() {
+        if !super::super::observation_store::remote_visible(st, r) {
+            continue;
+        }
         if records.len() >= MAX_LIST {
             break;
         }
@@ -723,6 +737,7 @@ fn project(st: &Json) -> Json {
     let raw_claims = array(get(st, "investigation_claims"), "items");
     let claims: Vec<Json> = raw_claims
         .iter()
+        .filter(|c| super::super::claim_records::remote_visible(st, c))
         .rev()
         .take(MAX_LIST)
         .map(|c| {
@@ -748,6 +763,7 @@ fn project(st: &Json) -> Json {
     let raw_experiments = array(get(st, "investigation_experiments"), "items");
     let experiments: Vec<Json> = raw_experiments
         .iter()
+        .filter(|e| super::super::experiment_records::remote_visible(st, e))
         .rev()
         .take(MAX_LIST)
         .map(|e| {
@@ -795,9 +811,9 @@ fn project(st: &Json) -> Json {
         ("guidance", guidance),
         ("records_total", Num(records_total.to_string())),
         ("records", Arr(records)),
-        ("claims_total", Num(raw_claims.len().to_string())),
+        ("claims_total", Num(claims.len().to_string())),
         ("claims", Arr(claims)),
-        ("experiments_total", Num(raw_experiments.len().to_string())),
+        ("experiments_total", Num(experiments.len().to_string())),
         ("experiments", Arr(experiments)),
         ("active_record", s(&text(st, "investigation_record_id"))),
         ("graph_query", redact(get(st, "investigation_graph_query"))),
