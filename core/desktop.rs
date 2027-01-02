@@ -4376,7 +4376,11 @@ impl BusyNav {
         if at_chat {
             self.overlay.clear();
             if let Some(live) = self.worker_ui.clone() {
-                next_ui = live;
+                if text(&live, "page") == "chat" && get(&live, "modal") == &Null {
+                    next_ui = live;
+                } else {
+                    sync_live_ui_fields(&mut next_ui, &live);
+                }
             }
             append_pending_local_steers(&mut next_ui, &text(base_state, "active"));
             return Ok(Some(next_ui));
@@ -10034,6 +10038,21 @@ fn desktop_sidebar_busy_nav_survives_streaming_and_reconciles_finish() {
         "Operation status",
         "worker modal must take precedence on finish"
     );
+
+    // If worker_ui was emitted on a non-chat page (e.g. a workspace operation),
+    // clicking Chat must still navigate to Chat and not snap back to workspace.
+    let mut non_chat_worker_state = busy_state.clone();
+    put(&mut non_chat_worker_state, "page", s("workspace"));
+    put(&mut non_chat_worker_state, "notice", s("Syncing workspace…"));
+    let non_chat_worker_ui = application::ui(&non_chat_worker_state);
+    current_ui = nav.merge_shown(non_chat_worker_ui, &current_ui, &chat_id);
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "chat", obj(vec![]))
+        .expect("busy chat from non-chat worker")
+        .expect("chat UI");
+    assert_eq!(text(&current_ui, "page"), "chat", "Chat click must not be overridden by non-chat worker_ui");
+    assert_eq!(get(&current_ui, "modal"), &Null);
+    assert_eq!(text(&current_ui, "visible_status"), "Syncing workspace…");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

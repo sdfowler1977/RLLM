@@ -1520,6 +1520,8 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
                 }
             } else if page == "chat" && focused != app.draft && !app.fields.iter().any(|(_, hwnd, _)| *hwnd == focused) {
                 SetFocus(app.draft);
+            } else if page != "chat" && focused != app.frame {
+                SetFocus(app.frame);
             }
         }
     }
@@ -1695,6 +1697,7 @@ fn finish() {
                 let active_id = text(&app.state, "active");
                 let pending = super::pending_local_steers(&active_id);
                 super::clear_local_steers();
+                adopt(app, super::application::ui(&app.state), true);
                 if !pending.is_empty() {
                     let mut combined = pending.join("\n");
                     let existing = window_text(app.draft);
@@ -1706,7 +1709,6 @@ fn finish() {
                     app.synced_draft = combined;
                     app.draft_lines = draft_lines(app);
                 }
-                app.ui = super::application::ui(&app.state);
                 toast(app, &error);
                 place(app);
                 invalidate(app.frame);
