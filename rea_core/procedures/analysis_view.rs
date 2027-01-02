@@ -15466,7 +15466,8 @@ fn env_v8_transition_wall_minutes(year: i32, when: &EnvV8SystemTime) -> Option<i
 }
 
 fn env_v8_local_bias_minutes(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> i32 {
-    let info = unsafe { std::mem::zeroed::<EnvV8TimeZone>() };
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut info = unsafe { std::mem::zeroed::<EnvV8TimeZone>() };
     #[cfg(windows)]
     {
         let ok = if (0..=u16::MAX as i32).contains(&year) {

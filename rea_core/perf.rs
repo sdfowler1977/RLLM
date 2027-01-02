@@ -667,6 +667,7 @@ impl EventFd {
 impl Drop for EventFd {
     fn drop(&mut self) {
         if self.0 >= 0 {
+            #[cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little"))]
             unsafe { libc_close(self.0) };
             self.0 = -1;
         }

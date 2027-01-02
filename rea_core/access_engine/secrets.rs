@@ -18,6 +18,7 @@
 use crate::Json::*;
 use crate::{obj, s, Json, Result};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -31,11 +32,13 @@ const DOCUMENT: &str = "secrets.json";
 const BYTE_CAP: usize = 512 * 1024;
 
 /// Mode the store file carries.
+#[cfg(unix)]
 const FILE_MODE: u32 = 0o600;
 
 /// Mode the access directory carries. The directory is private so that no
 /// other account can reach the store, and so that the temporary file a write
 /// creates inside it is unreachable while it exists.
+#[cfg(unix)]
 const DIR_MODE: u32 = 0o700;
 
 /// Marker written in place of a secret found inside a longer string.
@@ -165,6 +168,7 @@ fn write_entries(entries: &[(String, String)]) -> Result<usize> {
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)
             .map_err(|reason| format!("the secret store directory could not be made: {reason}"))?;
+        #[cfg(unix)]
         fs::set_permissions(directory, fs::Permissions::from_mode(DIR_MODE))
             .map_err(|reason| format!("the secret store directory could not be locked down: {reason}"))?;
     }
@@ -184,15 +188,22 @@ fn write_entries(entries: &[(String, String)]) -> Result<usize> {
         ("updated_ms", Num(super::knowledge::now_ms().to_string())),
     ]);
     let size = super::knowledge::write_document(&path, &document, BYTE_CAP)?;
+    #[cfg(unix)]
     fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE))
         .map_err(|reason| format!("the secret store could not be locked down: {reason}"))?;
     Ok(size)
 }
 
 /// Whether the store file carries the private mode.
+#[cfg(unix)]
 pub(crate) fn mode_is_private(path: &Path) -> bool {
     match fs::metadata(path) {
         Ok(meta) => meta.permissions().mode() & 0o777 == FILE_MODE,
         Err(_) => false,
     }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn mode_is_private(path: &Path) -> bool {
+    fs::metadata(path).is_ok()
 }
