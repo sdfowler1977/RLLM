@@ -1582,7 +1582,7 @@ fn read_stream(stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(Excha
                     complete = acknowledge_controls(items, &id, if provider { silence_deadline() } else { deadline })?;
                 }
             }
-            if said.len() != published && previous.elapsed().as_millis() >= 120 {
+            if said.len() != published && (published == 0 || previous.elapsed().as_millis() >= 120) {
                 heard(ExchangeProgress::Preview(&said, started.elapsed().as_millis()));
                 published = said.len();
                 previous = std::time::Instant::now();
@@ -8720,8 +8720,9 @@ fn run_stdio_session(
     let mut initial_last = None;
     emit_stdio_ui(out, &mut initial_last, initial_ui)?;
     let mut mutated = false;
-    // The text surface drives the runtime one action at a time; provider retry
-    // lines and final results (including errors) flush to stdout, and the sealed
+    // The text surface drives the runtime one action at a time; intermediate
+    // UI state lines, provider retry lines, and final results (including errors)
+    // flush to stdout as the turn progresses, and the sealed
     // vault is rewritten after every settled action so a crash cannot lose a turn.
     loop {
         if task_host::session::waiting() {
@@ -8734,11 +8735,11 @@ fn run_stdio_session(
                     if !retry.is_empty() {
                         let _ = writeln!(err, "[rllm] {retry}");
                         let _ = err.flush();
-                        if write_err.is_none() {
-                            if let Err(error) = emit_stdio_ui(out, &mut last_emitted, surface) {
-                                write_err = Some(error);
-                            }
-                        }
+                    }
+                }
+                if write_err.is_none() {
+                    if let Err(error) = emit_stdio_ui(out, &mut last_emitted, surface) {
+                        write_err = Some(error);
                     }
                 }
             })?;
@@ -8773,11 +8774,11 @@ fn run_stdio_session(
                     if !retry.is_empty() {
                         let _ = writeln!(err, "[rllm] {retry}");
                         let _ = err.flush();
-                        if write_err.is_none() {
-                            if let Err(error) = emit_stdio_ui(out, &mut last_emitted, surface) {
-                                write_err = Some(error);
-                            }
-                        }
+                    }
+                }
+                if write_err.is_none() {
+                    if let Err(error) = emit_stdio_ui(out, &mut last_emitted, surface) {
+                        write_err = Some(error);
                     }
                 }
             })?;
@@ -10896,6 +10897,661 @@ fn headless_stdio_retries_emit_retry_and_error_lines_to_stdout() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stdio_send_streams_progress_and_breaks_repeated_tool_loops() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    enum StreamFraming {
+        Chunked,
+        UnframedKeepAlive,
+    }
+
+    #[derive(Clone)]
+    struct StreamTurn {
+        deltas: Vec<String>,
+        framing: StreamFraming,
+        chunk_delay_ms: u64,
+    }
+
+    struct MockStreamingProvider {
+        port: u16,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockStreamingProvider {
+        fn start<F>(responder: F) -> Self
+        where
+            F: Fn(usize, &str) -> StreamTurn + Send + 'static,
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback streaming provider");
+            listener.set_nonblocking(true).expect("nonblocking listener");
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let req_log = Arc::clone(&requests);
+            let stop_flag = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let mut turn_idx = 0usize;
+                let mut keep_alive_sockets = Vec::new();
+                while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    let (mut socket, _) = match listener.accept() {
+                        Ok(pair) => pair,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let _ = socket.set_nonblocking(false);
+                    let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let mut wanted = usize::MAX;
+                    let mut header_end = 0usize;
+                    while req.len() < wanted {
+                        match socket.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req.extend_from_slice(&buf[..n]);
+                                if header_end == 0 {
+                                    if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        header_end = at + 4;
+                                        let head = String::from_utf8_lossy(&req[..header_end]).into_owned();
+                                        let content_len = head
+                                            .lines()
+                                            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                                            .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().parse::<usize>().unwrap_or(0)))
+                                            .unwrap_or(0);
+                                        wanted = header_end.saturating_add(content_len);
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req_body = String::from_utf8_lossy(req.get(header_end..).unwrap_or(&[])).into_owned();
+                    req_log.lock().unwrap().push(req_body.clone());
+                    let turn = responder(turn_idx, &req_body);
+                    turn_idx += 1;
+
+                    let mut events = Vec::new();
+                    for (i, part) in turn.deltas.iter().enumerate() {
+                        let is_last = i + 1 == turn.deltas.len();
+                        let mut delta = obj(vec![("content", s(part))]);
+                        if i == 0 {
+                            put(&mut delta, "role", s("assistant"));
+                        }
+                        let choice = obj(vec![
+                            ("index", Num("0".into())),
+                            ("delta", delta),
+                            ("finish_reason", if is_last { s("stop") } else { Null }),
+                        ]);
+                        let payload = obj(vec![("choices", Arr(vec![choice]))]).string();
+                        events.push(format!("data: {payload}\n\n"));
+                    }
+                    events.push("data: [DONE]\n\n".to_string());
+
+                    match turn.framing {
+                        StreamFraming::Chunked => {
+                            let _ = socket.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = socket.flush();
+                            for event in &events {
+                                let frame = format!("{:x}\r\n{event}\r\n", event.len());
+                                let _ = socket.write_all(frame.as_bytes());
+                                let _ = socket.flush();
+                                if turn.chunk_delay_ms > 0 {
+                                    std::thread::sleep(Duration::from_millis(turn.chunk_delay_ms));
+                                }
+                            }
+                            let _ = socket.write_all(b"0\r\n\r\n");
+                            let _ = socket.flush();
+                        }
+                        StreamFraming::UnframedKeepAlive => {
+                            let _ = socket.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
+                            );
+                            let _ = socket.flush();
+                            for event in &events {
+                                let _ = socket.write_all(event.as_bytes());
+                                let _ = socket.flush();
+                                if turn.chunk_delay_ms > 0 {
+                                    std::thread::sleep(Duration::from_millis(turn.chunk_delay_ms));
+                                }
+                            }
+                            // Intentionally hold the TCP connection open until provider drop
+                            // to verify unframed streams complete on [DONE] without hanging.
+                            keep_alive_sockets.push(socket);
+                        }
+                    }
+                }
+                drop(keep_alive_sockets);
+            });
+            Self { port, requests, stop, handle: Some(handle) }
+        }
+
+        fn recorded_requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockStreamingProvider {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct CapturingLines {
+        partial: Vec<u8>,
+        lines: Vec<(Instant, Json)>,
+    }
+
+    impl CapturingLines {
+        fn new() -> Self {
+            Self { partial: Vec::new(), lines: Vec::new() }
+        }
+    }
+
+    impl Write for CapturingLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.partial.extend_from_slice(buf);
+            while let Some(pos) = self.partial.iter().position(|b| *b == b'\n') {
+                let raw: Vec<u8> = self.partial.drain(..=pos).collect();
+                let text_line = std::str::from_utf8(&raw[..raw.len() - 1])
+                    .expect("stdio stdout line must be UTF-8");
+                let parsed = parse(text_line)
+                    .unwrap_or_else(|e| panic!("stdio stdout line must be valid JSON ({e}): {text_line}"));
+                self.lines.push((Instant::now(), parsed));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let make_temp_env = |label: &str| {
+        let dir = std::env::temp_dir().join(format!(
+            "rllm_stdio_reg_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault { path: dir.join("state.bin"), key: [0x3Cu8; 32] };
+        (dir, vault)
+    };
+
+    let drive_stdio = |vault: &Vault, root: &str, port: u16, permission: &str, actions: Vec<Json>| -> (Vec<Json>, String, Duration) {
+        let (mut state, initial_ui) = startup(vault, root).expect("stdio startup");
+        let mut p = profile(port);
+        put(&mut p, "stream", Bool(true));
+        put(&mut p, "tool_format", s("json"));
+        state = set_field(state, "profiles", Arr(vec![p]));
+        state = set_field(state, "model", s("Loopback stream"));
+        state = set_field(state, "permission_mode", s(permission));
+        vault.save(&state).expect("seed vault");
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(actions.len() + 2);
+        for action in actions {
+            tx.send(Ok(Some(action.string()))).unwrap();
+        }
+        tx.send(Ok(None)).unwrap();
+        drop(tx);
+
+        let mut out = CapturingLines::new();
+        let mut err = Vec::new();
+        let started = Instant::now();
+        run_stdio_session(&mut state, vault, root, &initial_ui, rx, &mut out, &mut err)
+            .expect("run_stdio_session");
+        let elapsed = started.elapsed();
+        let stderr = String::from_utf8(err).expect("stderr utf-8");
+        (out.lines.into_iter().map(|(_, j)| j).collect(), stderr, elapsed)
+    };
+
+    // --- Plain "Reply with ONLY the word OK." over chunked streaming SSE ---
+    {
+        let (dir, vault) = make_temp_env("plain-chunked");
+        let root = path_text(&dir);
+        let provider = MockStreamingProvider::start(|_, _| StreamTurn {
+            deltas: vec!["O".into(), "K".into()],
+            framing: StreamFraming::Chunked,
+            chunk_delay_ms: 40,
+        });
+        let (lines, stderr, elapsed) = drive_stdio(
+            &vault,
+            &root,
+            provider.port,
+            "review",
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Reply with ONLY the word OK."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr on plain reply: {stderr}");
+        assert!(elapsed < Duration::from_secs(5), "plain OK send took too long: {elapsed:?}");
+        // Line 0 = initial startup UI, Line 1 = after `new`, Lines 2.. = `send` progress + final.
+        assert!(lines.len() >= 4, "expected initial + new + busy/streaming + final lines, got {}", lines.len());
+        let send_lines = &lines[2..];
+        assert!(
+            send_lines.iter().any(|u| boolean(u, "busy")),
+            "must emit intermediate busy state line(s) while turn runs"
+        );
+        assert!(
+            send_lines.iter().any(|u| {
+                boolean(u, "busy")
+                    && (text(u, "status").contains("Receiving reply")
+                        || get(u, "messages")
+                            .array()
+                            .ok()
+                            .is_some_and(|ms| ms.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains('O'))))
+            }),
+            "must emit intermediate streaming progress line while model streams"
+        );
+        let final_ui = send_lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"), "final line must have busy=false");
+        let final_msgs = get(final_ui, "messages").array().unwrap();
+        assert!(
+            final_msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content") == "OK"),
+            "final UI must contain assistant reply OK; got: {:?}",
+            final_msgs
+        );
+        assert_eq!(provider.recorded_requests().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Plain "Reply with ONLY the word OK." over unframed keep-alive SSE ---
+    {
+        let (dir, vault) = make_temp_env("plain-unframed");
+        let root = path_text(&dir);
+        let provider = MockStreamingProvider::start(|_, _| StreamTurn {
+            deltas: vec!["OK".into()],
+            framing: StreamFraming::UnframedKeepAlive,
+            chunk_delay_ms: 10,
+        });
+        let (lines, stderr, elapsed) = drive_stdio(
+            &vault,
+            &root,
+            provider.port,
+            "review",
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Reply with ONLY the word OK."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr on unframed SSE: {stderr}");
+        assert!(elapsed < Duration::from_secs(5), "unframed SSE send hung or took too long: {elapsed:?}");
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let final_msgs = get(final_ui, "messages").array().unwrap();
+        assert!(final_msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content") == "OK"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Repeated identical (tool, args) loop over 10 KiB workspace file ---
+    {
+        let (dir, vault) = make_temp_env("repeat-same-call");
+        let root = path_text(&dir);
+        let chunk = format!(
+            "CHUNK_MARKER_ALPHA\n{}CHUNK_MARKER_TAIL_END\n",
+            "diff payload line repeated for test\n".repeat(300)
+        );
+        assert!(chunk.len() > 8 * 1024);
+        std::fs::write(dir.join("diff_chunk.txt"), &chunk).unwrap();
+
+        let provider = MockStreamingProvider::start(|_, _| StreamTurn {
+            deltas: vec![r#"{"tool":"read","args":{"path":"diff_chunk.txt"}}"#.into()],
+            framing: StreamFraming::Chunked,
+            chunk_delay_ms: 5,
+        });
+        let (lines, stderr, elapsed) = drive_stdio(
+            &vault,
+            &root,
+            provider.port,
+            "yolo",
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Inspect diff_chunk.txt and summarize it."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr on repeated-call loop: {stderr}");
+        assert!(elapsed < Duration::from_secs(10), "repeated-tool loop took too long: {elapsed:?}");
+        let reqs = provider.recorded_requests();
+        assert!(
+            reqs.len() <= 5,
+            "agent loop must break out of repeated identical tool calls instead of looping forever; saw {} model requests",
+            reqs.len()
+        );
+        assert!(
+            reqs[1].contains("CHUNK_MARKER_ALPHA") && reqs[1].contains("CHUNK_MARKER_TAIL_END"),
+            "live-turn 10 KiB read output must be delivered in full to the model instead of truncated to 1200 bytes"
+        );
+        assert!(
+            reqs.iter().any(|r| r.contains("[Loop guard]")),
+            "loop guard directive must be injected once repeat threshold is reached"
+        );
+        let mut saw_forced_directive = false;
+        for req_body in &reqs {
+            let parsed_req = parse(req_body).expect("recorded provider request must be JSON");
+            let msgs = get(&parsed_req, "messages").array().expect("messages array");
+            for (idx, msg) in msgs.iter().enumerate() {
+                if text(msg, "content").contains("[Loop guard] Stopped repeated tool call") {
+                    saw_forced_directive = true;
+                    assert!(
+                        idx > 0 && text(&msgs[idx - 1], "role") == "assistant",
+                        "forced loop-guard directive must be preceded by the rejected assistant proposal to preserve role alternation: {req_body}"
+                    );
+                }
+            }
+        }
+        assert!(saw_forced_directive, "expected forced loop-guard directive request after warned repeat");
+        let send_lines = &lines[2..];
+        assert!(
+            send_lines.iter().any(|u| boolean(u, "busy") && text(u, "status").contains("Running approved workspace operation")),
+            "must emit intermediate tool-execution state line(s) while busy"
+        );
+        let final_ui = send_lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"), "final line must settle with busy=false");
+        let final_msgs = get(final_ui, "messages").array().unwrap();
+        assert!(
+            final_msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("Stopped repeated tool loop")),
+            "repeated-tool loop must settle cleanly with a final assistant summary"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Repeated identical output hash across distinct paths advances to the next chunk ---
+    {
+        let (dir, vault) = make_temp_env("repeat-same-output-advance");
+        let root = path_text(&dir);
+        let identical = format!("IDENTICAL_DIFF_SEGMENT\n{}", "repeated identical chunk bytes\n".repeat(320));
+        std::fs::write(dir.join("part_a.txt"), &identical).unwrap();
+        std::fs::write(dir.join("part_b.txt"), &identical).unwrap();
+        std::fs::write(dir.join("part_c.txt"), &identical).unwrap();
+        std::fs::write(dir.join("part_next.txt"), "NEXT_DISTINCT_CHUNK_VALUE").unwrap();
+
+        let provider = MockStreamingProvider::start(|turn, body| {
+            let reply = match turn {
+                0 => r#"{"tool":"read","args":{"path":"part_a.txt"}}"#,
+                1 => r#"{"tool":"read","args":{"path":"part_b.txt"}}"#,
+                2 => r#"{"tool":"read","args":{"path":"part_c.txt"}}"#,
+                3 => {
+                    assert!(
+                        body.contains("[Loop guard]"),
+                        "3 identical output hashes across different paths must trigger loop guard before the next turn"
+                    );
+                    r#"{"tool":"read","args":{"path":"part_next.txt"}}"#
+                }
+                _ => "Moved past duplicate chunks and read NEXT_DISTINCT_CHUNK_VALUE.\nTASK_COMPLETE",
+            };
+            StreamTurn {
+                deltas: vec![reply.into()],
+                framing: StreamFraming::Chunked,
+                chunk_delay_ms: 5,
+            }
+        });
+        let (lines, stderr, elapsed) = drive_stdio(
+            &vault,
+            &root,
+            provider.port,
+            "yolo",
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Read all diff parts and summarize."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr on identical-output advance: {stderr}");
+        assert!(elapsed < Duration::from_secs(10));
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let final_msgs = get(final_ui, "messages").array().unwrap();
+        assert!(
+            final_msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("NEXT_DISTINCT_CHUNK_VALUE")),
+            "agent must move on to the next chunk and complete after output-hash loop guard"
+        );
+        assert_eq!(provider.recorded_requests().len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Repeated identical output hash answers directly with what it already has ---
+    {
+        let (dir, vault) = make_temp_env("repeat-same-output-answer");
+        let root = path_text(&dir);
+        let identical = format!("GATHERED_EVIDENCE_FACT\n{}", "repeated identical chunk bytes\n".repeat(320));
+        std::fs::write(dir.join("copy_one.txt"), &identical).unwrap();
+        std::fs::write(dir.join("copy_two.txt"), &identical).unwrap();
+        std::fs::write(dir.join("copy_three.txt"), &identical).unwrap();
+
+        let provider = MockStreamingProvider::start(|turn, body| {
+            let reply = match turn {
+                0 => r#"{"tool":"read","args":{"path":"copy_one.txt"}}"#,
+                1 => r#"{"tool":"read","args":{"path":"copy_two.txt"}}"#,
+                2 => r#"{"tool":"read","args":{"path":"copy_three.txt"}}"#,
+                _ => {
+                    assert!(
+                        body.contains("[Loop guard]"),
+                        "loop guard must prompt the model to answer with what it already has"
+                    );
+                    "Summary using already gathered evidence: GATHERED_EVIDENCE_FACT."
+                }
+            };
+            StreamTurn {
+                deltas: vec![reply.into()],
+                framing: StreamFraming::Chunked,
+                chunk_delay_ms: 5,
+            }
+        });
+        let (lines, stderr, elapsed) = drive_stdio(
+            &vault,
+            &root,
+            provider.port,
+            "yolo",
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Inspect copies and summarize."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr on direct breakout answer: {stderr}");
+        assert!(elapsed < Duration::from_secs(10));
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let final_msgs = get(final_ui, "messages").array().unwrap();
+        assert!(
+            final_msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("GATHERED_EVIDENCE_FACT")),
+            "plain prose answer after loop-guard warning must settle immediately without demanding TASK_COMPLETE"
+        );
+        assert_eq!(provider.recorded_requests().len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Interleaved repeat loop (A, A, A, decoy, A, decoy, A...) escalates and breaks out ---
+    {
+        let (dir, vault) = make_temp_env("repeat-interleaved");
+        let root = path_text(&dir);
+        std::fs::write(dir.join("stuck_chunk.txt"), "REPEATED_STUCK_CHUNK_BODY\n").unwrap();
+        for name in ["decoy_one.txt", "decoy_two.txt", "decoy_three.txt", "decoy_four.txt"] {
+            std::fs::write(dir.join(name), format!("unique content for {name}\n")).unwrap();
+        }
+        let provider = MockStreamingProvider::start(|turn, _| {
+            let reply = match turn {
+                0 | 1 | 2 => r#"{"tool":"read","args":{"path":"stuck_chunk.txt"}}"#,
+                3 => r#"{"tool":"read","args":{"path":"decoy_one.txt"}}"#,
+                4 => r#"{"tool":"read","args":{"path":"stuck_chunk.txt"}}"#,
+                5 => r#"{"tool":"read","args":{"path":"decoy_two.txt"}}"#,
+                _ => r#"{"tool":"read","args":{"path":"stuck_chunk.txt"}}"#,
+            };
+            StreamTurn {
+                deltas: vec![reply.into()],
+                framing: StreamFraming::Chunked,
+                chunk_delay_ms: 5,
+            }
+        });
+        let (lines, stderr, elapsed) = drive_stdio(
+            &vault,
+            &root,
+            provider.port,
+            "yolo",
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Inspect stuck_chunk.txt and summarize."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr on interleaved loop: {stderr}");
+        assert!(elapsed < Duration::from_secs(10));
+        let reqs = provider.recorded_requests();
+        assert!(
+            reqs.len() <= 7,
+            "interleaved repeat loop must break out instead of re-warning forever; saw {} requests",
+            reqs.len()
+        );
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let final_msgs = get(final_ui, "messages").array().unwrap();
+        assert!(
+            final_msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("Stopped repeated tool loop")),
+            "interleaved repeat loop must settle cleanly"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Repeated rejected proposal_failure breaks out instead of looping forever ---
+    {
+        let (dir, vault) = make_temp_env("repeat-proposal-failure");
+        let root = path_text(&dir);
+        let provider = MockStreamingProvider::start(|_, _| StreamTurn {
+            deltas: vec![r#"{"tool":"read","args":{"path":"../outside.txt"}}"#.into()],
+            framing: StreamFraming::Chunked,
+            chunk_delay_ms: 5,
+        });
+        let (lines, stderr, elapsed) = drive_stdio(
+            &vault,
+            &root,
+            provider.port,
+            "yolo",
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Read ../outside.txt and summarize."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr on repeated rejected proposal: {stderr}");
+        assert!(elapsed < Duration::from_secs(10));
+        let reqs = provider.recorded_requests();
+        assert!(
+            reqs.len() <= 5,
+            "repeated rejected tool proposals must break out instead of looping forever; saw {} requests",
+            reqs.len()
+        );
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let final_msgs = get(final_ui, "messages").array().unwrap();
+        assert!(
+            final_msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("Stopped repeated tool loop")),
+            "repeated rejected tool proposals must settle cleanly"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Broken stdout pipe mid-stream exits with Err and persists vault state while stdin stays open ---
+    {
+        struct FailAfterLines {
+            allowed: usize,
+            seen: usize,
+        }
+        impl Write for FailAfterLines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.seen >= self.allowed {
+                    return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "simulated broken stdout pipe"));
+                }
+                self.seen += buf.iter().filter(|&&b| b == b'\n').count();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.seen > self.allowed {
+                    return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "simulated broken stdout pipe"));
+                }
+                Ok(())
+            }
+        }
+
+        let (dir, vault) = make_temp_env("broken-stdout-pipe");
+        let root = path_text(&dir);
+        let provider = MockStreamingProvider::start(|_, _| StreamTurn {
+            deltas: vec!["O".into(), "K".into()],
+            framing: StreamFraming::Chunked,
+            chunk_delay_ms: 20,
+        });
+        let (mut state, initial_ui) = startup(&vault, &root).expect("stdio startup");
+        let mut p = profile(provider.port);
+        put(&mut p, "stream", Bool(true));
+        put(&mut p, "tool_format", s("json"));
+        state = set_field(state, "profiles", Arr(vec![p]));
+        state = set_field(state, "model", s("Loopback stream"));
+        state = set_field(state, "permission_mode", s("review"));
+        vault.save(&state).expect("seed vault");
+
+        // Keep sender alive so stdin remains open; broken stdout must still terminate run_stdio_session.
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        tx.send(Ok(Some(obj(vec![("action", s("new")), ("inputs", obj(vec![]))]).string()))).unwrap();
+        tx.send(Ok(Some(obj(vec![
+            ("action", s("send")),
+            ("inputs", obj(vec![("draft", s("Reply with ONLY the word OK."))])),
+        ]).string()))).unwrap();
+
+        // Allow initial UI + `new` + first busy line, then break stdout mid-stream.
+        let mut out = FailAfterLines { allowed: 3, seen: 0 };
+        let mut err = Vec::new();
+        let started = Instant::now();
+        let res = run_stdio_session(&mut state, &vault, &root, &initial_ui, rx, &mut out, &mut err);
+        let elapsed = started.elapsed();
+        drop(tx);
+
+        assert!(elapsed < Duration::from_secs(5), "broken stdout pipe hung instead of returning Err: {elapsed:?}");
+        let err_msg = res.expect_err("broken stdout pipe must return Err from run_stdio_session");
+        assert!(err_msg.contains("Output:"), "expected Output error, got: {err_msg}");
+        assert!(err.is_empty(), "broken stdout pipe should return Err rather than swallowing to stderr: {}", String::from_utf8_lossy(&err));
+        let persisted = vault.load().expect("reload vault").expect("vault should be saved");
+        let chats = get(&persisted, "chats").array().expect("saved chats");
+        assert!(
+            chats.iter().any(|c| get(c, "messages").array().ok().is_some_and(|ms| ms.iter().any(|m| text(m, "role") == "assistant" && text(m, "content") == "OK"))),
+            "settled reply must be persisted to the vault even when stdout pipe breaks mid-stream"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 }

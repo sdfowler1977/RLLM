@@ -201,7 +201,15 @@ pub(super) fn retrieve_into_prompt(st: &Json, messages: &mut Vec<Json>) {
 }
 
 pub(super) fn project_offloads(messages: &mut [Json]) {
-    for message in messages {
+    // Keep the current live turn's freshly returned tool results in full so the
+    // model can inspect what it just requested without re-reading scratch files
+    // in a loop. Earlier offloaded results still compact to excerpt + path.
+    let live_start = messages
+        .iter()
+        .rposition(|message| text(message, "role") == "assistant")
+        .map(|index| index + 1)
+        .unwrap_or_else(|| messages.len().saturating_sub(1));
+    for message in &mut messages[..live_start] {
         let Some(path) = offload_path(message) else { continue };
         let content = text(message, "content");
         if content.contains("Full output saved at") {

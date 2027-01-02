@@ -767,9 +767,10 @@ impl Transfer {
     fn framed(&self) -> bool {
         if !self.headers {return false;}
         if self.mcp&&!self.control_pending.is_empty(){return false;}
-        // A correlated SSE reply can end an unframed persistent stream. A
-        // declared HTTP body must finish before any terminal result is adopted.
-        if self.mcp&&self.terminal.is_some()&&!self.chunked&&self.expected.is_none()&&!self.close_delimited{return true;}
+        // A correlated SSE reply or provider stream terminal marker can end an
+        // unframed persistent stream. A declared HTTP body must finish before
+        // any terminal result is adopted.
+        if self.terminal.is_some()&&!self.chunked&&self.expected.is_none()&&(!self.mcp||!self.close_delimited){return true;}
         if self.chunked {self.trailers_complete}
         else {self.expected.map(|end|self.raw.len()>=end).unwrap_or(false)}
     }
