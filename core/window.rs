@@ -45,6 +45,7 @@ const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP: u32 = 0x8000;
 const WM_SHOWN: u32 = WM_APP + 1;
 const WM_STARTUP: u32 = WM_APP + 2;
+const WM_FOCUS_INSTANCE: u32 = WM_APP + 3;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_CHILD: u32 = 0x4000_0000;
@@ -154,6 +155,9 @@ unsafe extern "system" {
     fn GetWindowTextW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
     fn MoveWindow(hwnd: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn BringWindowToTop(hwnd: isize) -> i32;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, instance: isize, param: *mut u8) -> isize;
     fn DestroyWindow(hwnd: isize) -> i32;
@@ -1843,6 +1847,24 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             }
             return 0;
         }
+        WM_FOCUS_INSTANCE => {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, 9);
+                } else {
+                    ShowWindow(hwnd, 5);
+                }
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            }
+            with_app(|app| {
+                if app.draft != 0 {
+                    unsafe { SetFocus(app.draft); }
+                }
+            });
+            invalidate(hwnd);
+            return 0;
+        }
         WM_ERASEBKGND => return 1,
         WM_SIZE => {
             if wparam != 1 {
@@ -2636,6 +2658,14 @@ fn session(frame: isize, state: Json, ui: Json, vault: Vault, root: String) -> A
         place(&mut app);
     }
     app
+}
+
+/// Request that the running Windows GUI window restore and take foreground focus.
+pub fn request_focus() {
+    let frame = FRAME.load(Ordering::Relaxed);
+    if frame != 0 {
+        unsafe { PostMessageW(frame, WM_FOCUS_INSTANCE, 0, 0); }
+    }
 }
 
 pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)> + Send + 'static) -> Result<()> {

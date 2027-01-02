@@ -121,11 +121,29 @@ fn plan_save_resources(st: &Json, params: &Json) -> Result<Vec<Step>> {
     } else {
         boolean(current, "fallback")
     };
+    let turn_step_budget = if get(params, "turn_step_budget") != &Null {
+        number(params, "turn_step_budget")
+    } else {
+        crate::turn_budget::configured_step_budget(st)
+    };
+    let turn_time_budget_seconds = if get(params, "turn_time_budget_seconds") != &Null {
+        number(params, "turn_time_budget_seconds") as u64
+    } else {
+        crate::turn_budget::configured_time_budget_secs(st)
+    };
+    let stream_stall_seconds = if get(params, "stream_stall_seconds") != &Null {
+        number(params, "stream_stall_seconds") as u64
+    } else {
+        crate::turn_budget::configured_stream_stall_secs(st)
+    };
     let inputs = obj(vec![
         ("performance", Bool(performance)),
         ("percent", s(&percent.to_string())),
         ("local", Bool(local)),
         ("fallback", Bool(fallback)),
+        ("turn_step_budget", s(&turn_step_budget.to_string())),
+        ("turn_time_budget_seconds", s(&turn_time_budget_seconds.to_string())),
+        ("stream_stall_seconds", s(&stream_stall_seconds.to_string())),
     ]);
     Ok(vec![bare("resources_edit"), step("resources_save", inputs)])
 }
@@ -163,6 +181,9 @@ const RESOURCES_PARAMS: &[Param] = &[
     Param { key: "percent", label: "Performance memory limit (%)", kind: Kind::Number(50, 95), required: false },
     Param { key: "local", label: "Pause remote model requests (local-only mode)", kind: Kind::Check, required: false },
     Param { key: "fallback", label: "Use next compatible profile on pre-send failure", kind: Kind::Check, required: false },
+    Param { key: "turn_step_budget", label: "Per-turn tool-step budget (0 = unlimited)", kind: Kind::Number(0, 10000), required: false },
+    Param { key: "turn_time_budget_seconds", label: "Per-turn time budget in seconds (0 = unlimited)", kind: Kind::Number(0, 86400), required: false },
+    Param { key: "stream_stall_seconds", label: "Model stream stall timeout in seconds", kind: Kind::Number(1, 3600), required: false },
 ];
 
 const COMMANDS: &[Command] = &[

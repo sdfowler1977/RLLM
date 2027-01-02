@@ -180,16 +180,57 @@ impl Server {
     }
 }
 
+fn take_budget_cli_flags(raw_args: &[String]) -> Result<Vec<String>> {
+    let mut rest = Vec::with_capacity(raw_args.len());
+    let mut step_budget = None;
+    let mut time_budget_secs = None;
+    let mut stream_stall_secs = None;
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        if matches!(flag, "--turn-step-budget" | "--turn-time-budget" | "--stream-stall-timeout") {
+            let value = match inline {
+                Some(v) if !v.is_empty() => v,
+                Some(_) => return Err(format!("{flag} needs a value")),
+                None => {
+                    let Some(next) = raw_args.get(i + 1) else {
+                        return Err(format!("{flag} needs a value"));
+                    };
+                    i += 1;
+                    next.as_str()
+                }
+            };
+            match flag {
+                "--turn-step-budget" => step_budget = Some(crate::turn_budget::parse_step_budget(value)?),
+                "--turn-time-budget" => time_budget_secs = Some(crate::turn_budget::parse_time_budget_secs(value)?),
+                "--stream-stall-timeout" => stream_stall_secs = Some(crate::turn_budget::parse_stream_stall_secs(value)?),
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        rest.push(arg.clone());
+        i += 1;
+    }
+    crate::turn_budget::set_cli_overrides(step_budget, time_budget_secs, stream_stall_secs);
+    Ok(rest)
+}
+
 pub fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("RLLM --jsonl [--turn-step-budget N] [--turn-time-budget SEC] [--stream-stall-timeout SEC]\nRLLM --mcp --root DIRECTORY\nRLLM --acp --root DIRECTORY\nRLLM --a2a --root DIRECTORY --token-file PRIVATE_FILE [--port PORT]\nJSON-lines uses the shared C-ABI operation envelope. MCP, ACP and A2A expose local read-only inspect/compare. EOF ends stdio; SIGINT/SIGTERM stops A2A.");
+        return Ok(());
+    }
+    let args = take_budget_cli_flags(&raw_args)?;
     if let [mode, flag, root] = args.as_slice() {
         if mode == "--acp" && flag == "--root" { return super::acp::run(root); }
     }
     if args.first().is_some_and(|v|v=="--a2a"){return super::http::run(&args[1..]);}
-    if args == ["--help"] {
-        println!("RLLM --jsonl\nRLLM --mcp --root DIRECTORY\nRLLM --acp --root DIRECTORY\nRLLM --a2a --root DIRECTORY --token-file PRIVATE_FILE [--port PORT]\nJSON-lines uses the shared C-ABI operation envelope. MCP, ACP and A2A expose local read-only inspect/compare. EOF ends stdio; SIGINT/SIGTERM stops A2A.");
-        return Ok(());
-    }
     let mut server = match args.as_slice() {
         [] => None,
         [mode] if mode == "--jsonl" => None,

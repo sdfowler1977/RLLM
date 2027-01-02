@@ -1699,11 +1699,12 @@ fn dispatch_rea(st:&mut Json,reply:&str)->Result<Option<Json>>{
  put(st,"agent_pending",Bool(false));
  put(st,"busy",Bool(false));
  put(st,"active_tool",Null);
+ put(st,"active_tool_args",Null);
  put(st,"pending",Null);
  put(st,"dialog",Null);
  super::mark_tool_progress(st);
  put(st,"steps",Num((number(st,"steps")+1).to_string()));
- Ok(Some(completed_tool(st,&output)?))
+ Ok(Some(super::completed_tool_with_origin(st,&output,None,None,None,Some(("rea",get(&p,"args"))))?))
 }
 pub(super) fn model_reply(st:&mut Json,reply:&str)->Result<Option<Json>>{
  if let Some(effect)=dispatch_rea(st,reply)?{return Ok(Some(effect));}

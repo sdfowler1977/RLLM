@@ -2220,6 +2220,13 @@ pub fn save(title: &str, name: &str) -> Result<Option<String>> {
     request(title, PickKind::Save, name)
 }
 
+static FOCUS_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Request that the running Linux GUI window raise and take focus.
+pub fn request_focus() {
+    FOCUS_REQUESTED.store(true, Ordering::Release);
+}
+
 pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)> + Send + 'static) -> Result<()> {
     show_shell()?;
     let mut surface = SHELL.lock().map_err(|_| "The desktop session is unavailable".to_string())?
@@ -2232,6 +2239,9 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
         let _ = send.send(result);
     }).map_err(|error| format!("The desktop session could not start: {error}"))?;
     let (state, ui, vault) = loop {
+        if FOCUS_REQUESTED.swap(false, Ordering::AcqRel) {
+            surface.focus();
+        }
         if surface.poll().contains(&Event::Close) {
             return Ok(());
         }
@@ -2306,6 +2316,10 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
     }
     let mut running = true;
     while running {
+        if FOCUS_REQUESTED.swap(false, Ordering::AcqRel) {
+            surface.focus();
+            app.dirty = true;
+        }
         for event in surface.poll() {
             match event {
                 Event::Close => running = false,

@@ -72,6 +72,9 @@ struct Transfer {
     call_input: String,
     call_block: Option<usize>,
     activity: u64,
+    reasoning_bytes: usize,
+    reasoning_pending: String,
+    tool_bytes: usize,
 }
 impl Transfer {
     fn progressed(&mut self) { self.activity = self.activity.saturating_add(1); }
@@ -134,6 +137,7 @@ impl Transfer {
                 if block_kind=="server_tool_use" {return Err("Provider-hosted tool blocks require their configured hosted workflow".into());}
                 if block_kind=="tool_use" {
                     self.open_call=Some(block.clone());self.call_input.clear();self.call_block=Some(index);
+                    self.tool_bytes = self.tool_bytes.saturating_add(block.string().len().max(1));
                     self.progressed();
                 }
                 let text=block_kind=="text";
@@ -155,10 +159,17 @@ impl Transfer {
                     let fragment=field(delta,"partial_json")?;
                     self.call_input.try_reserve(fragment.len()).map_err(|_| STREAM_MEMORY)?;
                     self.call_input.push_str(fragment);
-                    if !fragment.is_empty() { self.progressed(); }
+                    if !fragment.is_empty() {
+                        self.tool_bytes = self.tool_bytes.saturating_add(fragment.len());
+                        self.progressed();
+                    }
                 }
                 else if is_text && ["thinking_delta","signature_delta"].contains(&kind) {return Err("Non-text delta does not belong to a text block".into());}
-                else if kind=="thinking_delta" && delta.get("thinking").ok().and_then(|t|t.text().ok()).is_some_and(|t|!t.is_empty()) { self.progressed(); }
+                else if kind=="thinking_delta" {
+                    if let Some(t) = delta.get("thinking").ok().and_then(|t|t.text().ok()).filter(|t|!t.is_empty()) {
+                        self.append_reasoning_text(t)?;
+                    }
+                }
                 // Other typed deltas are not promoted to generated text or tools.
             },
             "content_block_stop" => {
@@ -245,10 +256,15 @@ impl Transfer {
                 self.content_parts=self.content_parts.checked_add(parts.len()).ok_or("Content part count overflow")?;
                 if self.content_parts>4096 {return Err("Content reply exceeds 4096 parts".into());}
                 for part in parts {
-                    if part.get("thought")==Ok(&Bool(true)) && part.get("text").ok().and_then(|t|t.text().ok()).is_some_and(|t|!t.is_empty()) { self.progressed(); }
+                    if part.get("thought")==Ok(&Bool(true)) {
+                        if let Some(t) = part.get("text").ok().and_then(|t|t.text().ok()).filter(|t|!t.is_empty()) {
+                            self.append_reasoning_text(t)?;
+                        }
+                    }
                     if let Some(text)=content_part(part)? {self.append(text)?;}
-                    if part.get("functionCall").is_ok() {
+                    if let Ok(call) = part.get("functionCall") {
                         self.flush_content_text()?;
+                        self.tool_bytes = self.tool_bytes.saturating_add(call.string().len().max(1));
                         self.native_calls.push(part.clone());
                         self.progressed();
                     }
@@ -362,10 +378,20 @@ impl Transfer {
         self.text.try_reserve(content.len()).map_err(|_| STREAM_MEMORY)?;
         self.text.push_str(content); Ok(())
     }
+    fn append_reasoning_text(&mut self, content: &str) -> Result<()> {
+        if content.is_empty() {
+            return Ok(());
+        }
+        self.reasoning_bytes = self.reasoning_bytes.saturating_add(content.len());
+        self.reasoning_pending.try_reserve(content.len()).map_err(|_| STREAM_MEMORY)?;
+        self.reasoning_pending.push_str(content);
+        self.progressed();
+        Ok(())
+    }
     fn append_thought(&mut self, content: &str) -> Result<()> {
         let size = self.thought_text.len().checked_add(content.len()).ok_or("AICore thought size overflow")?;
         if size > 512 * 1024 { return Err("AICore thought process exceeds the 512 KiB response limit".into()); }
-        if !content.is_empty() { self.progressed(); }
+        self.append_reasoning_text(content)?;
         self.thought_text.try_reserve(content.len()).map_err(|_| STREAM_MEMORY)?;
         self.thought_text.push_str(content); Ok(())
     }
@@ -433,16 +459,24 @@ impl Transfer {
                     if thought != &Null { self.append_thought(thought.text()?)?; }
                 }
             } else {
-                // Reasoning models (for example Strata/Queen) stream their thinking as
-                // reasoning_content or reasoning before any answer text. That is model
-                // output: it counts as progress so the host's no-output timer restarts,
-                // while the reasoning itself stays out of the visible reply.
-                if chat_reasoning_progress(delta) { self.progressed(); }
+                // Reasoning models stream thinking in reasoning_content or
+                // reasoning fields before any visible answer text. That counts
+                // as active progress so the stall timer resets and status
+                // updates can report streamed reasoning bytes while keeping
+                // thinking out of the visible reply.
+                let reasoning = append_chat_reasoning(delta, &mut self.reasoning_pending)?;
+                if reasoning > 0 {
+                    self.reasoning_bytes = self.reasoning_bytes.saturating_add(reasoning);
+                    self.progressed();
+                }
             }
             if let Ok(content) = delta.get("content") {if content != &Null {self.append(content.text()?)?;}}
             if delta.get("function_call").is_ok_and(|call| call != &Null){return Err(super::provider_calls::rejected("Legacy streamed function_call is not a supported proposal".into()));}
             if let Ok(calls)=delta.get("tool_calls"){
-                if self.call_fragments.append(calls)? { self.progressed(); }
+                if self.call_fragments.append(calls)? {
+                    self.tool_bytes = self.tool_bytes.saturating_add(calls.string().len().max(1));
+                    self.progressed();
+                }
             }
             if let Ok(reason) = choice.get("finish_reason") {if reason != &Null {self.set_finish_reason(reason.text()?);}}
         }
@@ -519,11 +553,18 @@ impl Transfer {
                 self.append(content)?;
             }
             if let Ok(calls)=message.get("tool_calls") {if calls!=&Null {for call in calls.array()? {
+                self.tool_bytes = self.tool_bytes.saturating_add(call.string().len().max(1));
                 self.native_calls.push(call.clone());
                 self.progressed();
             }}}
             // Local thinking models stream reasoning on the message before content.
-            if !self.aicore && chat_reasoning_progress(message) { self.progressed(); }
+            if !self.aicore {
+                let reasoning = append_chat_reasoning(message, &mut self.reasoning_pending)?;
+                if reasoning > 0 {
+                    self.reasoning_bytes = self.reasoning_bytes.saturating_add(reasoning);
+                    self.progressed();
+                }
+            }
         }
         match record.get("done") {
             Ok(Bool(true)) => self.terminal = Some(record),
@@ -767,9 +808,10 @@ impl Transfer {
     fn framed(&self) -> bool {
         if !self.headers {return false;}
         if self.mcp&&!self.control_pending.is_empty(){return false;}
-        // A correlated SSE reply can end an unframed persistent stream. A
-        // declared HTTP body must finish before any terminal result is adopted.
-        if self.mcp&&self.terminal.is_some()&&!self.chunked&&self.expected.is_none()&&!self.close_delimited{return true;}
+        // A correlated SSE reply or provider stream terminal marker can end an
+        // unframed persistent stream. A declared HTTP body must finish before
+        // any terminal result is adopted.
+        if self.terminal.is_some()&&!self.chunked&&self.expected.is_none()&&(!self.mcp||!self.close_delimited){return true;}
         if self.chunked {self.trailers_complete}
         else {self.expected.map(|end|self.raw.len()>=end).unwrap_or(false)}
     }
@@ -855,7 +897,7 @@ impl Transfer {
     }
 }
 
-const NAMESPACE_MARK: &str = "]<]minimax[>[";
+pub(super) const NAMESPACE_MARK: &str = "]<]minimax[>[";
 
 fn provider_completion_data(header: &str, body: &str) -> Result<String> {
     let mut wire = String::new();
@@ -1049,7 +1091,7 @@ pub(super) fn namespaced_tool_calls(text: &str) -> (String, Vec<Json>) {
     let mut cursor = 0;
     while let Some((start, open_end)) = find_wrapped(text, cursor, "tool_call", false) {
         if range_covers(&code_ranges, start) {
-            cursor = open_end.max(start + 1);
+            cursor = open_end.max(next_char_offset(text, start));
             continue;
         }
         if let Some((close_start, close_end)) = find_wrapped(text, open_end, "tool_call", true) {
@@ -1126,6 +1168,24 @@ fn range_covers(ranges: &[(usize, usize)], index: usize) -> bool {
     ranges.iter().any(|(start, end)| index >= *start && index < *end)
 }
 
+fn next_char_offset(text: &str, pos: usize) -> usize {
+    if pos >= text.len() {
+        return text.len();
+    }
+    if !text.is_char_boundary(pos) {
+        let mut next = pos + 1;
+        while next < text.len() && !text.is_char_boundary(next) {
+            next += 1;
+        }
+        return next;
+    }
+    text[pos..]
+        .chars()
+        .next()
+        .map(|ch| pos + ch.len_utf8())
+        .unwrap_or(text.len())
+}
+
 fn stream_starts_with_tool_tag(rest: &str) -> bool {
     let t = rest.trim_start();
     t.starts_with("<tool_call>")
@@ -1190,8 +1250,10 @@ fn stream_markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
             let line_end = bytes[i..].iter().position(|&b| b == b'\n').map(|p| i + p).unwrap_or(bytes.len());
             let mut q = i + n;
             let mut closed = None;
+            let mut aborted = false;
             while q < line_end {
                 if stream_starts_with_tool_tag(&text[q..line_end]) {
+                    aborted = true;
                     break;
                 }
                 if bytes[q] == b'{' {
@@ -1201,6 +1263,7 @@ fn stream_markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
                             // but abort if prose backtick appears before an unquoted JSON tool call.
                             let between = &text[i + n..q];
                             if !between.trim().is_empty() {
+                                aborted = true;
                                 break;
                             }
                         }
@@ -1214,7 +1277,29 @@ fn stream_markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
                         break;
                     }
                 } else {
-                    q += 1;
+                    q = next_char_offset(text, q).min(line_end);
+                }
+            }
+            if closed.is_none()
+                && !aborted
+                && text.get(i + n..).is_some_and(|rest| rest.trim_start().starts_with(['{', '[', '<']))
+            {
+                let mut m = line_end;
+                let max_end = (i + n + 4096).min(bytes.len());
+                while m < max_end {
+                    if bytes[m] == b'\n' && m + 1 < bytes.len() && bytes[m + 1] == b'\n' {
+                        break;
+                    }
+                    if bytes[m] == b'`' {
+                        let r = m;
+                        while m < bytes.len() && bytes[m] == b'`' { m += 1; }
+                        if m - r == n {
+                            closed = Some(m);
+                            break;
+                        }
+                    } else {
+                        m = next_char_offset(text, m);
+                    }
                 }
             }
             if let Some(end) = closed {
@@ -1225,7 +1310,7 @@ fn stream_markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
             i += n;
             continue;
         }
-        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i = next_char_offset(text, i);
     }
     spans
 }
@@ -1234,17 +1319,23 @@ fn invoke_spans(text: &str) -> Vec<(Json, usize, usize)> {
     let mut out = Vec::new();
     let mut cursor = 0;
     while let Some(at) = find_invoke(text, cursor) {
+        let skip = if text.get(at..).is_some_and(|rest| rest.starts_with(NAMESPACE_MARK)) {
+            NAMESPACE_MARK.len()
+        } else {
+            0
+        };
+        let min_next = (at + skip + "<invoke".len()).min(text.len());
         if let Some((name, value, end)) = take_element(text, at, 0) {
             if name == "invoke" {
                 if let Some(tool) = open_attribute(text, at, "name") {
                     if let Some(call) = invoke_call(&tool, &value) { out.push((call, at, end)); }
                 }
             }
-            cursor = end.max(at + 1);
+            cursor = end.max(min_next);
         } else {
-            cursor = at + "<invoke".len();
+            cursor = min_next;
         }
-        if cursor > text.len() { break; }
+        if cursor >= text.len() { break; }
     }
     out
 }
@@ -1256,7 +1347,7 @@ fn json_call_spans(text: &str) -> Vec<(Json, usize, usize)> {
     let mut index = 0;
     while index < text.len() {
         if let Some(&(_, span_end)) = code_ranges.iter().find(|&&(s, e)| index >= s && index < e) {
-            index = span_end.max(index + 1);
+            index = span_end.max(next_char_offset(text, index));
             continue;
         }
         if bytes[index] == b'{' {
@@ -1268,7 +1359,7 @@ fn json_call_spans(text: &str) -> Vec<(Json, usize, usize)> {
                 }
             }
         }
-        index += text[index..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        index = next_char_offset(text, index);
     }
     out
 }
@@ -1365,7 +1456,7 @@ fn tag_boundary(text: &str, pos: usize) -> bool {
 }
 
 fn take_element(text: &str, pos: usize, depth: usize) -> Option<(String, Json, usize)> {
-    if depth > 16 || pos >= text.len() { return None; }
+    if depth > 16 || pos >= text.len() || !text.is_char_boundary(pos) { return None; }
     let lt = if text[pos..].starts_with(NAMESPACE_MARK) {
         let next = pos + NAMESPACE_MARK.len();
         if !text[next..].starts_with('<') || text[next..].starts_with("</") { return None; }
@@ -1424,6 +1515,7 @@ fn parse_sequence(text: &str, depth: usize) -> Option<Vec<(String, Json)>> {
 }
 
 fn open_attribute(text: &str, pos: usize, key: &str) -> Option<String> {
+    if pos >= text.len() || !text.is_char_boundary(pos) { return None; }
     let lt = if text[pos..].starts_with(NAMESPACE_MARK) { pos + NAMESPACE_MARK.len() } else { pos };
     let gt = text[lt..].find('>')?;
     attribute(&text[lt..lt + gt + 1], key)
@@ -1526,18 +1618,45 @@ fn excise(text: &str, ranges: &[(usize, usize)]) -> String {
     out
 }
 
-/// Whether a chat-completions delta carries non-empty reasoning. Strings count
-/// when non-empty; reasoning_details arrays count when any entry carries text.
-fn chat_reasoning_progress(delta: &Json) -> bool {
-    fn nonempty(value: &Json) -> bool {
+/// Append non-empty reasoning fields carried on a chat or local stream delta
+/// into `out` and return the number of UTF-8 bytes appended.
+fn append_chat_reasoning(delta: &Json, out: &mut String) -> Result<usize> {
+    fn collect(value: &Json, out: &mut String) -> Result<usize> {
         match value {
-            Str(text) => !text.is_empty(),
-            Arr(items) => items.iter().any(nonempty),
-            Obj(_) => ["text", "summary", "data"].iter().any(|key| value.get(*key).ok().is_some_and(nonempty)),
-            _ => false,
+            Str(text) => {
+                if text.is_empty() {
+                    return Ok(0);
+                }
+                out.try_reserve(text.len()).map_err(|_| STREAM_MEMORY)?;
+                out.push_str(text);
+                Ok(text.len())
+            }
+            Arr(items) => {
+                let mut total = 0usize;
+                for item in items {
+                    total = total.saturating_add(collect(item, out)?);
+                }
+                Ok(total)
+            }
+            Obj(_) => {
+                let mut total = 0usize;
+                for key in ["text", "summary", "data"] {
+                    if let Ok(inner) = value.get(key) {
+                        total = total.saturating_add(collect(inner, out)?);
+                    }
+                }
+                Ok(total)
+            }
+            _ => Ok(0),
         }
     }
-    ["reasoning_content", "reasoning", "reasoning_details", "thinking", "thought"].iter().any(|key| delta.get(*key).ok().is_some_and(nonempty))
+    let mut total = 0usize;
+    for key in ["reasoning_content", "reasoning", "reasoning_details", "thinking", "thought"] {
+        if let Ok(inner) = delta.get(key) {
+            total = total.saturating_add(collect(inner, out)?);
+        }
+    }
+    Ok(total)
 }
 
 fn content_part(part:&Json)->Result<Option<&str>> {
@@ -1828,12 +1947,31 @@ chat:protocol!="local",mcp:protocol=="mcp"||protocol=="mcp_server",messages:prot
                 };
                 return Ok(obj(vec![("delta",s("")),("complete",Bool(false)),("error",s(&error)),("cleanup",cleanup),("observation",observation),("active",Bool(transfer.activity!=prior_activity))]));
             }
-            let mut fields=vec![("delta",s(&transfer.text[previous..])),("complete",Bool(false)),("error",s(&error)),("active",Bool(transfer.activity!=prior_activity))];
+            let reasoning_delta = std::mem::take(&mut transfer.reasoning_pending);
+            let mut fields=vec![
+                ("delta",s(&transfer.text[previous..])),
+                ("complete",Bool(false)),
+                ("error",s(&error)),
+                ("active",Bool(transfer.activity!=prior_activity)),
+                ("reasoning_bytes",Num(transfer.reasoning_bytes.to_string())),
+                ("reasoning_delta",Str(reasoning_delta)),
+                ("tool_bytes",Num(transfer.tool_bytes.to_string())),
+            ];
             if transfer.aicore { fields.push(("thought_delta",s(&transfer.thought_text[previous_thought..]))); }
             return Ok(obj(fields));
         }
         let controls=std::mem::take(&mut transfer.controls);
-        let mut fields=vec![("delta",s(&transfer.text[previous..])),("complete",Bool(transfer.framed())),("controls",Arr(controls)),("observation",transfer.server_observation()),("active",Bool(transfer.activity!=prior_activity))];
+        let reasoning_delta = std::mem::take(&mut transfer.reasoning_pending);
+        let mut fields=vec![
+            ("delta",s(&transfer.text[previous..])),
+            ("complete",Bool(transfer.framed())),
+            ("controls",Arr(controls)),
+            ("observation",transfer.server_observation()),
+            ("active",Bool(transfer.activity!=prior_activity)),
+            ("reasoning_bytes",Num(transfer.reasoning_bytes.to_string())),
+            ("reasoning_delta",Str(reasoning_delta)),
+            ("tool_bytes",Num(transfer.tool_bytes.to_string())),
+        ];
         if transfer.aicore { fields.push(("thought_delta",s(&transfer.thought_text[previous_thought..]))); }
         Ok(obj(fields))
     })();

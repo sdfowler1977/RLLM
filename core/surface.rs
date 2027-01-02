@@ -193,6 +193,7 @@ extern "C" {
     ) -> c_int;
     fn XSelectInput(display: *mut c_void, window: c_ulong, mask: c_long) -> c_int;
     fn XMapWindow(display: *mut c_void, window: c_ulong) -> c_int;
+    fn XMapRaised(display: *mut c_void, window: c_ulong) -> c_int;
     fn XCreateGC(display: *mut c_void, window: c_ulong, mask: c_ulong, values: *mut c_void) -> *mut c_void;
     fn XFreeGC(display: *mut c_void, gc: *mut c_void) -> c_int;
     fn XCreateImage(
@@ -758,6 +759,18 @@ impl Surface {
     pub fn minimize(&self) {
         unsafe {
             XIconifyWindow(self.display, self.window, XDefaultScreen(self.display));
+            XFlush(self.display);
+        }
+    }
+
+    /// Raise and request input focus for an already-open window.
+    pub fn focus(&self) {
+        unsafe {
+            XMapRaised(self.display, self.window);
+            let active = XInternAtom(self.display, c"_NET_ACTIVE_WINDOW".as_ptr(), 0);
+            if active != 0 {
+                self.client_message(active, [1, 0, 0, 0, 0]);
+            }
             XFlush(self.display);
         }
     }

@@ -127,7 +127,7 @@ fn inline_fence_slice(line: &str) -> Option<(&str, &str)> {
             i += n;
             continue;
         }
-        i += 1;
+        i += line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
     None
 }
@@ -269,7 +269,10 @@ fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
         return None;
     }
     for i in 0..=hb.len() - nb.len() {
-        if hb[i..i + nb.len()].iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b) {
+        if haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + nb.len())
+            && hb[i..i + nb.len()].iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
             return Some(i);
         }
     }
@@ -706,7 +709,7 @@ fn find_xml_tool_start(text: &str) -> Option<usize> {
         if b[i] == b'<' && xml_tool_open_tag(&text[i..]).is_some() {
             return Some(i);
         }
-        i += 1;
+        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
     None
 }
