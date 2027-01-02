@@ -324,17 +324,20 @@ fn parse_target(url: &str) -> Option<Target> {
     Some(Target { host: host.to_string(), port, path: path.to_string() })
 }
 
-fn request_once(target: &Target) -> Option<Response> {
-    const RESPONSE_LIMIT: usize = 256 * 1024 * 1024;
+fn request_once(target: &Target, timeout: Duration) -> Option<Response> {
+    const RESPONSE_LIMIT: usize = 512 * 1024 * 1024;
+    let deadline = std::time::Instant::now() + timeout;
     let address = (target.host.as_str(), target.port)
         .to_socket_addrs()
         .ok()?
         .next()?;
     let stream = TcpStream::connect_timeout(&address, Duration::from_secs(15)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(15))).ok();
     let mut link = tls_client::Client::open(stream, &target.host).map_err(|error| {
         eprintln!("RLLM: HTTPS connection to {} failed: {error}", target.host);
     }).ok()?;
+    link.set_read_deadline(Some(deadline));
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RLLM-update\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
         target.path, target.host
@@ -342,6 +345,10 @@ fn request_once(target: &Target) -> Option<Response> {
     link.write(request.as_bytes()).ok()?;
     let mut raw = Vec::new();
     let read = (&mut link).take(RESPONSE_LIMIT as u64 + 1).read_to_end(&mut raw);
+    if std::time::Instant::now() >= deadline {
+        eprintln!("RLLM: download from {} timed out", target.host);
+        return None;
+    }
     if raw.len() > RESPONSE_LIMIT {
         return None;
     }
@@ -376,11 +383,16 @@ fn request_once(target: &Target) -> Option<Response> {
     Some(Response { status, location, body })
 }
 
-fn https_get(url: &str) -> Option<Response> {
+fn https_get(url: &str, timeout: Duration) -> Option<Response> {
+    let deadline = std::time::Instant::now() + timeout;
     let mut current = url.to_string();
     for _ in 0..6 {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
         let target = parse_target(&current)?;
-        let response = request_once(&target)?;
+        let response = request_once(&target, remaining)?;
         match response.status {
             301 | 302 | 307 | 308 => match &response.location {
                 Some(next) => {
@@ -438,7 +450,10 @@ fn write_install_file(path: &Path, bytes: &[u8], kind: InstallFile) -> Result<()
 }
 
 fn update() -> i32 {
-    let release = match https_get("https://api.github.com/repos/sdfowler1977/RLLM/releases?per_page=30") {
+    let release = match https_get(
+        "https://api.github.com/repos/sdfowler1977/RLLM/releases?per_page=30",
+        Duration::from_secs(60),
+    ) {
         Some(response) if response.status == 200 => response.body,
         Some(response) => fail(format!("release feed returned status {}", response.status)),
         None => fail("could not reach the GitHub releases feed".into()),
@@ -489,7 +504,7 @@ fn update() -> i32 {
     // A stalled download must not keep this process holding the lock.
     let _ = lock.unlock();
     println!("Downloading {wanted} from {tag} ...");
-    let response = match https_get(&download) {
+    let response = match https_get(&download, Duration::from_secs(600)) {
         Some(response) if response.status == 200 => response,
         Some(response) => fail(format!("download returned status {}", response.status)),
         None => fail("download failed".into()),

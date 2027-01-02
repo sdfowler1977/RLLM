@@ -1,0 +1,226 @@
+name: CI Build and Test
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-desktop:
+    name: Linux Desktop Build and Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux x86_64 and aarch64 X11 cross-build dependencies
+        run: |
+          sudo dpkg --add-architecture arm64
+          for f in /etc/apt/sources.list.d/*.list; do
+            [ -f "$f" ] || continue
+            sudo sed -i -E '/arch=/! s|^deb \[|deb [arch=amd64 |g; /arch=/! s|^deb (http)|deb [arch=amd64] \1|g' "$f"
+          done
+          for f in /etc/apt/sources.list.d/*.sources; do
+            [ -f "$f" ] || continue
+            if ! grep -q '^Architectures:' "$f"; then
+              sudo sed -i '/^Suites:/a Architectures: amd64' "$f"
+            fi
+          done
+          cat <<'EOF' | sudo tee /etc/apt/sources.list.d/arm64-ports.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            libx11-dev:arm64
+
+      - name: Install pinned Rust toolchain
+        run: |
+          RUSTC_VER=$(jq -r '.rustc_version' docs/TOOLCHAIN.json)
+          rustup toolchain install "$RUSTC_VER" --profile minimal
+          rustup default "$RUSTC_VER"
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          echo "CLIENT_RUST=$(rustc --print sysroot)" >> "$GITHUB_ENV"
+
+      - name: Build and test native packaging and release verification tools
+        run: |
+          bash tools/build-tools.sh "$RUNNER_TEMP/rllm-tools"
+          LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
+            "$CLIENT_RUST/bin/rustc" --test --edition=2021 tools/release_verify.rs -o "$RUNNER_TEMP/release_verify_tests"
+          "$RUNNER_TEMP/release_verify_tests"
+
+      - name: Verify launcher drift gate and build Linux launchers
+        run: |
+          diff -q core/tls_client.rs launcher/tls_client.rs
+          LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
+            RUSTC="$CLIENT_RUST/bin/rustc" HOME="$RUNNER_TEMP/launcher-home" sh launcher/build.sh
+          LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
+            "$CLIENT_RUST/bin/rustc" --edition=2021 -O --target aarch64-unknown-linux-gnu \
+            -C linker=aarch64-linux-gnu-gcc launcher/main.rs -o "$RUNNER_TEMP/RLLM-Launcher-linux-aarch64"
+
+      - name: Build Linux desktop (x86_64 and aarch64)
+        env:
+          RLLM_DESKTOP_OUT: ${{ runner.temp }}/desktop-out
+          RLLM_LINUX_LINK_LIBS: ${{ runner.temp }}/linklibs
+        run: |
+          mkdir -p "$RLLM_LINUX_LINK_LIBS/aarch64"
+          cp -a /usr/lib/aarch64-linux-gnu/libX11.so* /usr/lib/aarch64-linux-gnu/libxcb.so* \
+            /usr/lib/aarch64-linux-gnu/libXau.so* /usr/lib/aarch64-linux-gnu/libXdmcp.so* \
+            /usr/lib/aarch64-linux-gnu/libbsd.so* /usr/lib/aarch64-linux-gnu/libmd.so* \
+            "$RLLM_LINUX_LINK_LIBS/aarch64/" 2>/dev/null || true
+          bash desktop.sh
+          "$RLLM_DESKTOP_OUT/RLLM-Desktop" --tls-self-check
+
+      - name: Run --check in an empty directory (must pass 31/31 and leave cwd clean)
+        run: |
+          EMPTY_DIR="$RUNNER_TEMP/check-empty-cwd"
+          mkdir -p "$EMPTY_DIR"
+          (cd "$EMPTY_DIR" && "$RUNNER_TEMP/desktop-out/RLLM-Desktop" --check >"$RUNNER_TEMP/check.stdout" 2>"$RUNNER_TEMP/check.stderr")
+          cat "$RUNNER_TEMP/check.stdout"
+          grep -Fq "desktop self-test: 31 checks passed" "$RUNNER_TEMP/check.stdout"
+          if [ -s "$RUNNER_TEMP/check.stderr" ]; then
+            echo "Unexpected stderr from --check:" >&2
+            cat "$RUNNER_TEMP/check.stderr" >&2
+            exit 1
+          fi
+          if [ -n "$(ls -A "$EMPTY_DIR")" ]; then
+            echo "--check polluted empty working directory:" >&2
+            ls -la "$EMPTY_DIR" >&2
+            exit 1
+          fi
+
+      - name: Compile and run full desktop and console test suites
+        run: |
+          REA_RLIB="$RUNNER_TEMP/desktop-out/linux/x86_64/librea_native.rlib"
+          LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
+            "$CLIENT_RUST/bin/rustc" --test --edition=2021 --crate-name client \
+            -C opt-level=0 -C codegen-units=16 -C linker-features=-lld \
+            --extern rea_native="$REA_RLIB" core/desktop.rs -o "$RUNNER_TEMP/desktop_tests"
+          LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
+            "$CLIENT_RUST/bin/rustc" --test --edition=2021 --crate-name client \
+            -C opt-level=0 -C codegen-units=16 -C linker-features=-lld \
+            --extern rea_native="$REA_RLIB" core/console.rs -o "$RUNNER_TEMP/console_tests"
+          "$RUNNER_TEMP/desktop_tests" --test-threads=1
+          "$RUNNER_TEMP/console_tests" --test-threads=1
+
+  windows-desktop:
+    name: Windows Desktop Build and Test
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $ver = (Get-Content docs/TOOLCHAIN.json | ConvertFrom-Json).rustc_version
+          rustup toolchain install $ver --profile minimal
+          rustup default $ver
+          rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc i686-pc-windows-msvc
+
+      - name: Build Windows desktop binaries and installers (ARM64, x64, x86)
+        shell: cmd
+        env:
+          RLLM_DESKTOP_OUT: ${{ runner.temp }}\desktop-out
+          RLLM_SKIP_LINUX: "1"
+        run: call desktop.cmd
+
+      - name: Run Windows --check in an empty directory (must pass 31/31 and leave cwd clean)
+        shell: pwsh
+        run: |
+          $emptyDir = Join-Path $env:RUNNER_TEMP "check-empty-cwd"
+          New-Item -ItemType Directory -Force -Path $emptyDir | Out-Null
+          $bin = Join-Path $env:RUNNER_TEMP "desktop-out\x64\RLLM-Desktop.exe"
+          $stdout = Join-Path $env:RUNNER_TEMP "check.stdout"
+          $stderr = Join-Path $env:RUNNER_TEMP "check.stderr"
+          $proc = Start-Process -FilePath $bin -ArgumentList "--check" -WorkingDirectory $emptyDir -Wait -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          Get-Content $stdout
+          if ($proc.ExitCode -ne 0) { throw "Windows --check exited with $($proc.ExitCode)" }
+          if (-not (Select-String -Path $stdout -SimpleMatch "desktop self-test: 31 checks passed")) {
+            throw "Windows --check did not report 31 checks passed"
+          }
+          if ((Get-Item $stderr).Length -gt 0) {
+            Get-Content $stderr
+            throw "Unexpected stderr from Windows --check"
+          }
+          $leftover = Get-ChildItem -Force -Path $emptyDir
+          if ($leftover.Count -gt 0) {
+            throw "Windows --check polluted empty cwd: $($leftover.Name -join ', ')"
+          }
+
+      - name: Compile and run Windows desktop and console test suites
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "desktop-out"
+          $rlib = Join-Path $out "x64\librea_native.rlib"
+          $desktopTests = Join-Path $env:RUNNER_TEMP "desktop_tests.exe"
+          $consoleTests = Join-Path $env:RUNNER_TEMP "console_tests.exe"
+          rustc --test --edition=2021 --crate-name client -C opt-level=0 -C codegen-units=16 --extern rea_native=$rlib core/desktop.rs -o $desktopTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --test --edition=2021 --crate-name client -C opt-level=0 -C codegen-units=16 --extern rea_native=$rlib core/console.rs -o $consoleTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $desktopTests --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $consoleTests --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  android-lab:
+    name: Android Lab APK Build and Alignment Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install pinned Rust and Android SDK/NDK components
+        run: |
+          RUSTC_VER=$(jq -r '.rustc_version' docs/TOOLCHAIN.json)
+          rustup toolchain install "$RUSTC_VER" --profile minimal
+          rustup default "$RUSTC_VER"
+          rustup target add x86_64-unknown-linux-gnu aarch64-linux-android x86_64-linux-android
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          set +o pipefail
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          set -o pipefail
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" >/dev/null
+          echo "CLIENT_RUST=$(rustc --print sysroot)" >> "$GITHUB_ENV"
+          echo "CLIENT_JDK=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "CLIENT_ANDROID=$SDK_ROOT/platforms/android-35" >> "$GITHUB_ENV"
+          echo "CLIENT_TOOLS=$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_ENV"
+          echo "CLIENT_NDK=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Build Android Lab APK (unsigned CI compile, ELF symbol, and 16 KiB alignment check)
+        run: |
+          OUT_ROOT="$RUNNER_TEMP/android-out"
+          bash tools/build-tools.sh "$OUT_ROOT/tools"
+          NEXT_CODE=$("$OUT_ROOT/tools/apk" --next-version-code --package com.local.client.lab)
+          CLIENT_OUTPUT_ROOT="$OUT_ROOT" \
+          CLIENT_VARIANT=lab \
+          CLIENT_UNSIGNED=1 \
+          CLIENT_SKIP_BASELINE_ADVANCE=1 \
+          CLIENT_VERSION_CODE="$NEXT_CODE" \
+          bash package.sh
