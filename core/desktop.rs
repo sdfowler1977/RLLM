@@ -1120,6 +1120,15 @@ fn provider_request_deadline(effect: &Json) -> Option<Instant> {
     }
 }
 
+fn provider_reasoning_budget(effect: &Json) -> Option<Duration> {
+    let configured = number(effect, "reasoning_budget_ms");
+    if configured > 0 {
+        Some(Duration::from_millis((configured as u64).max(1_000)))
+    } else {
+        None
+    }
+}
+
 fn effective_deadline(stall_deadline: Instant, request_deadline: Option<Instant>) -> Instant {
     match request_deadline {
         Some(limit) => stall_deadline.min(limit),
@@ -1235,6 +1244,13 @@ fn exchange(
         if failure.message == turn_budget::TURN_TIME_BUDGET_REACHED {
             progress(ExchangeProgress::Status(
                 "Per-turn time budget reached while waiting for model; requesting final answer.".into(),
+            ));
+            failure.attempts = attempt;
+            return Err(failure);
+        }
+        if failure.message == turn_budget::TURN_REASONING_BUDGET_REACHED {
+            progress(ExchangeProgress::Status(
+                "Extended reasoning reached single-step budget without output; requesting concise final answer.".into(),
             ));
             failure.attempts = attempt;
             return Err(failure);
@@ -1446,7 +1462,12 @@ fn converse<S: Read + Write>(
         let response = read_provider_response(&mut reader, effect, heard, &guard, stall_timeout, request_deadline);
         guard.disarm();
         if response.is_err() && guard.expired() {
-            if request_deadline.is_some_and(|until| Instant::now() >= until) {
+            if response.as_ref().is_err_and(|f| {
+                f.message == turn_budget::TURN_TIME_BUDGET_REACHED
+                    || f.message == turn_budget::TURN_REASONING_BUDGET_REACHED
+            }) {
+                response
+            } else if request_deadline.is_some_and(|until| Instant::now() >= until) {
                 Err(ExchangeFailure::permanent(turn_budget::TURN_TIME_BUDGET_REACHED))
             } else {
                 Err(ExchangeFailure::transient(RESPONSE_SILENCE))
@@ -1835,6 +1856,7 @@ fn read_stream(
     }
     let id = core_call(opening)?;
     let limit = (!provider).then(|| stream_response_budget(effect));
+    let reasoning_budget = if provider { provider_reasoning_budget(effect) } else { None };
     let heartbeat = provider_heartbeat_interval(stall_timeout);
     let status_interval = heartbeat.min(Duration::from_secs(1));
     let non_provider_deadline = request_deadline.unwrap_or_else(silence_deadline);
@@ -1845,18 +1867,23 @@ fn read_stream(
         let mut published_tool = 0usize;
         let mut last_reasoning_bytes = 0usize;
         let mut last_tool_bytes = 0usize;
+        let mut reasoning_only_deadline: Option<Instant> = None;
         let mut previous = std::time::Instant::now();
         let mut last_status = std::time::Instant::now();
         let mut total = 0usize;
         let mut chunk = [0u8; 8192];
         let mut ended = false;
         loop {
+            let effective_turn_deadline = match (request_deadline, reasoning_only_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let read = if provider {
-                wait_until_with_heartbeat(
+                match wait_until_with_heartbeat(
                     stream,
                     &mut chunk,
                     Some(stall_deadline),
-                    request_deadline,
+                    effective_turn_deadline,
                     Some(heartbeat),
                     &mut || {
                         let note = if !said.is_empty() {
@@ -1886,11 +1913,36 @@ fn read_stream(
                         heard(ExchangeProgress::Status(note));
                         last_status = Instant::now();
                     },
-                )?
+                ) {
+                    Ok(n) => n,
+                    Err(err)
+                        if err == turn_budget::TURN_TIME_BUDGET_REACHED
+                            && request_deadline.map_or(true, |until| Instant::now() < until)
+                            && reasoning_only_deadline.is_some_and(|until| Instant::now() >= until) =>
+                    {
+                        return Err(turn_budget::TURN_REASONING_BUDGET_REACHED.into());
+                    }
+                    Err(err) => return Err(err),
+                }
             } else {
                 wait_until(stream, &mut chunk, Some(non_provider_deadline))?
             };
             if read == 0 {
+                if provider {
+                    let now = Instant::now();
+                    if request_deadline.is_some_and(|until| now >= until) {
+                        return Err(turn_budget::TURN_TIME_BUDGET_REACHED.into());
+                    }
+                    if said.is_empty()
+                        && last_tool_bytes == 0
+                        && reasoning_only_deadline.is_some_and(|until| now >= until)
+                    {
+                        return Err(turn_budget::TURN_REASONING_BUDGET_REACHED.into());
+                    }
+                    if now >= stall_deadline {
+                        return Err(RESPONSE_SILENCE.into());
+                    }
+                }
                 ended = true;
                 break;
             }
@@ -1911,6 +1963,17 @@ fn read_stream(
             let tool_bytes = number(&part, "tool_bytes").max(0) as usize;
             last_reasoning_bytes = reasoning_bytes;
             last_tool_bytes = tool_bytes;
+            if provider {
+                if !said.is_empty() || tool_bytes > 0 {
+                    reasoning_only_deadline = None;
+                } else if reasoning_bytes > 0 && reasoning_only_deadline.is_none() {
+                    reasoning_only_deadline = reasoning_budget.map(|dur| Instant::now() + dur);
+                }
+            }
+            let next_turn_deadline = match (request_deadline, reasoning_only_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             // Comments and provider keepalive events carry bytes but no model
             // progress. Only text, reasoning, a tool fragment, completion, or
             // a control moves the idle stall deadline.
@@ -1919,7 +1982,7 @@ fn read_stream(
             if provider && active_progress {
                 stall_deadline = Instant::now() + stall_timeout;
                 if let Some(g) = guard {
-                    g.set_reading_deadline(effective_deadline(stall_deadline, request_deadline));
+                    g.set_reading_deadline(effective_deadline(stall_deadline, next_turn_deadline));
                 }
             }
             // A server request inside the stream is answered on its own connection.
@@ -1928,7 +1991,7 @@ fn read_stream(
             if let Arr(items) = get(&part, "controls") {
                 if !items.is_empty() {
                     let ctrl_deadline = if provider {
-                        effective_deadline(stall_deadline, request_deadline)
+                        effective_deadline(stall_deadline, next_turn_deadline)
                     } else {
                         non_provider_deadline
                     };
@@ -1974,6 +2037,9 @@ fn read_stream(
                 let now = Instant::now();
                 if request_deadline.is_some_and(|until| now >= until) {
                     return Err(turn_budget::TURN_TIME_BUDGET_REACHED.into());
+                }
+                if said.is_empty() && tool_bytes == 0 && reasoning_only_deadline.is_some_and(|until| now >= until) {
+                    return Err(turn_budget::TURN_REASONING_BUDGET_REACHED.into());
                 }
                 if now >= stall_deadline {
                     return Err(RESPONSE_SILENCE.into());
@@ -12952,6 +13018,236 @@ fn stdio_reread_budget_and_stall_regression() {
         assert!(!boolean(final_ui, "busy"));
         let msgs = get(final_ui, "messages").array().unwrap();
         assert!(msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("BOUNDARY_MARKER_32_BYTES_EXACT!!")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 12. Streamed final answer with inline backticks + multi-byte UTF-8 in pieces ---
+    {
+        let (dir, vault) = make_env("utf8-backtick-stream");
+        let root = path_text(&dir);
+        let padding = "Audit note: checked `src/moveset.rs` — bounds ok → verified ‘alpha’ and “beta”.\n".repeat(38);
+        let expected_final = format!(
+            "{padding}Final summary: `src/moveset.rs` — PASS → `src/combat.rs — PASS (日本語チェック) ✅\nDouble span ``guard—path`` and trailing `— ok.\nVERDICT_UTF8_DIRECT_OK"
+        );
+        assert!(expected_final.len() > 2900, "test payload must span past byte 2832");
+        let pieces: Vec<String> = expected_final
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(37)
+            .map(|c| c.iter().collect::<String>())
+            .collect();
+        let pieces_for_mock = pieces.clone();
+        let provider = ConcurrentMockProvider::start(move |_, _| MockTurn::Stream {
+            reasoning_deltas: Vec::new(),
+            deltas: pieces_for_mock.clone(),
+            chunk_delay_ms: 4,
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Provide the formatted UTF-8 audit summary."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(10), "direct UTF-8 stream took too long: {elapsed:?}");
+        assert!(
+            lines.iter().any(|u| boolean(u, "busy") && get(u, "messages").array().ok().is_some_and(|ms| ms.iter().any(|m| boolean(m, "streaming") && text(m, "content").contains("Audit note:")))),
+            "must stream intermediate busy preview lines while receiving UTF-8 backtick pieces"
+        );
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"), "direct UTF-8 backtick stream must settle busy=false");
+        let msgs = get(final_ui, "messages").array().unwrap();
+        let assistant = msgs
+            .iter()
+            .rev()
+            .find(|m| text(m, "role") == "assistant")
+            .expect("expected final assistant message");
+        assert_eq!(
+            text(assistant, "content"),
+            expected_final,
+            "complete multi-byte UTF-8 inline-backtick final answer must be preserved intact"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 13. Forced final answer after time budget with inline backticks + multi-byte UTF-8 in pieces ---
+    {
+        let (dir, vault) = make_env("utf8-backtick-forced-time");
+        let root = path_text(&dir);
+        std::fs::write(dir.join("patch.diff"), "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n").unwrap();
+        let padding = "Checked `src/lib.rs` — PASS → ‘clean’ and “bounded”.\n".repeat(52);
+        let expected_forced = format!(
+            "{padding}Forced verdict: `src/lib.rs` — PASS; unclosed `— 日本語テスト → ✅\nFORCED_UTF8_VERDICT_COMPLETE"
+        );
+        assert!(expected_forced.len() > 2900, "forced payload must span past byte 2832");
+        let pieces: Vec<String> = expected_forced
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(41)
+            .map(|c| c.iter().collect::<String>())
+            .collect();
+        let pieces_for_mock = pieces.clone();
+
+        let provider = ConcurrentMockProvider::start(move |turn, body| {
+            if turn == 0 {
+                MockTurn::Stream {
+                    reasoning_deltas: Vec::new(),
+                    deltas: vec![r#"{"tool":"read","args":{"path":"patch.diff","offset":0,"limit":4096}}"#.into()],
+                    chunk_delay_ms: 5,
+                }
+            } else if turn == 1 {
+                // Hold past the 1s turn time budget while sending reasoning deltas so
+                // TURN_TIME_BUDGET_REACHED triggers the forced final-answer step.
+                MockTurn::Stream {
+                    reasoning_deltas: vec!["reviewing hunk… ".repeat(8); 25],
+                    deltas: Vec::new(),
+                    chunk_delay_ms: 120,
+                }
+            } else {
+                assert!(
+                    body.contains("[Turn budget]") && body.contains("Keep internal reasoning minimal"),
+                    "forced final-answer request must instruct concise finalization after time budget"
+                );
+                MockTurn::Stream {
+                    reasoning_deltas: Vec::new(),
+                    deltas: pieces_for_mock.clone(),
+                    chunk_delay_ms: 4,
+                }
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![
+                        ("turn_time_budget_seconds", s("1")),
+                        ("stream_stall_seconds", s("10")),
+                    ])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Audit patch.diff and return a verdict."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(10), "forced UTF-8 audit took too long: {elapsed:?}");
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"), "forced UTF-8 final answer must settle busy=false");
+        let msgs = get(final_ui, "messages").array().unwrap();
+        let assistant = msgs
+            .iter()
+            .rev()
+            .find(|m| text(m, "role") == "assistant")
+            .expect("expected forced final assistant message");
+        assert_eq!(
+            text(assistant, "content"),
+            expected_forced,
+            "forced final answer after time budget must preserve full multi-byte UTF-8 inline-backtick text"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 14. Continuous reasoning-only stream after reading diff triggers early concise finalization ---
+    {
+        let (dir, vault) = make_env("early-reasoning-finalize");
+        let root = path_text(&dir);
+        std::fs::write(dir.join("audit.diff"), "diff --git a/src/audit.rs b/src/audit.rs\n+pub fn verify() -> bool { true }\n").unwrap();
+        let expected_verdict = "Verdict: `src/audit.rs` — PASS → concise review complete.\nOVERALL_EARLY_VERDICT_PASS";
+        let pieces: Vec<String> = expected_verdict
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(19)
+            .map(|c| c.iter().collect::<String>())
+            .collect();
+        let pieces_for_mock = pieces.clone();
+
+        let provider = ConcurrentMockProvider::start(move |turn, body| {
+            if turn == 0 {
+                MockTurn::Stream {
+                    reasoning_deltas: Vec::new(),
+                    deltas: vec![r#"{"tool":"read","args":{"path":"audit.diff","offset":0,"limit":4096}}"#.into()],
+                    chunk_delay_ms: 5,
+                }
+            } else if turn == 1 {
+                assert!(
+                    body.contains("Efficiency (") || body.contains("Turn budget pacing ("),
+                    "post-tool request must carry turn-budget efficiency pacing guidance"
+                );
+                // Stream continuous reasoning-only chunks for 10s (longer than the 9s
+                // turn budget) with zero visible text and zero tool calls. The single-step
+                // reasoning reserve (~9s/3 = 3s) must cut it off early and trigger concise finalization.
+                MockTurn::Stream {
+                    reasoning_deltas: vec!["deeply re-checking every line… ".repeat(12); 80],
+                    deltas: Vec::new(),
+                    chunk_delay_ms: 150,
+                }
+            } else {
+                assert!(
+                    body.contains("single-step reasoning budget") && body.contains("Keep internal reasoning minimal"),
+                    "forced finalization after reasoning-only spiral must cite the single-step reasoning budget"
+                );
+                MockTurn::Stream {
+                    reasoning_deltas: Vec::new(),
+                    deltas: pieces_for_mock.clone(),
+                    chunk_delay_ms: 5,
+                }
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![
+                        ("turn_time_budget_seconds", s("9")),
+                        ("stream_stall_seconds", s("8")),
+                    ])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Audit audit.diff and return PASS or FAIL."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(
+            elapsed < Duration::from_secs(7),
+            "continuous reasoning spiral must finalize well before the 9s turn budget; elapsed={elapsed:?}"
+        );
+        assert!(
+            lines.iter().any(|u| boolean(u, "busy") && text(u, "status").contains("Model reasoning")),
+            "must emit visible Model reasoning progress lines while reasoning streams"
+        );
+        assert!(
+            lines.iter().any(|u| boolean(u, "busy") && text(u, "status").contains("Reasoning budget reached without output")),
+            "must emit visible reasoning-budget transition status line to --stdio"
+        );
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"), "early reasoning finalization must settle busy=false");
+        let msgs = get(final_ui, "messages").array().unwrap();
+        let assistant = msgs
+            .iter()
+            .rev()
+            .find(|m| text(m, "role") == "assistant")
+            .expect("expected early concise final assistant message");
+        assert_eq!(text(assistant, "content"), expected_verdict);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

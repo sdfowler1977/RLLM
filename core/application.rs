@@ -2301,9 +2301,9 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
                 repeat_watch::breakout_reason(st)
             };
             if reason.is_empty() {
-                prompt.push_str("\nTool execution is paused for this turn. Answer the user directly in plain text right now using the information already gathered in this conversation. Do not output any tool calls or tool-call JSON.");
+                prompt.push_str("\nTool execution is paused for this turn. Keep internal reasoning minimal and write your concise, direct final answer right now in plain text using the information already gathered in this conversation. Do not output any tool calls or tool-call JSON.");
             } else {
-                prompt.push_str(&format!("\nTool execution is paused for this turn ({reason}). Answer the user directly in plain text right now using the information already gathered in this conversation. Do not output any tool calls or tool-call JSON."));
+                prompt.push_str(&format!("\nTool execution is paused for this turn ({reason}). Keep internal reasoning minimal and write your concise, direct final answer right now in plain text using the information already gathered in this conversation. Do not output any tool calls or tool-call JSON."));
             }
             put(system, "content", s(&prompt));
         }
@@ -2325,6 +2325,10 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
             }
             if permissions::yolo(st) {
                 prompt.push_str("\nYOLO mode is active: never stop to ask a clarifying question you can reasonably decide yourself. Pick a sensible default, state it in one line, and continue executing the task to completion. Stop to ask the user only when you truly cannot proceed without user-only information (such as credentials, passwords, API keys, secrets, 2FA codes, account logins, or an external target/personal choice with no safe default).");
+            }
+            if let Some(pacing) = super::turn_budget::prompt_pacing_note(st) {
+                prompt.push('\n');
+                prompt.push_str(&pacing);
             }
             if repeat_watch::warned(st) {
                 prompt.push_str("\nLoop guard notice: do not repeat the previous identical tool call or reread the same identical content. Advance to the next distinct chunk or step, or answer now with what you already have.");
@@ -2592,9 +2596,10 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     if desktop_task && tool_format::proposal_phase(st) { put(&mut effect, "desktop_task_text", Bool(true)); }
     put(&mut effect,"stream",Bool(streaming));
     put(&mut effect,"stream_protocol",s(&protocol));
-    let (stall_ms, deadline_ms) = super::turn_budget::provider_deadlines(st, force_plain_answer);
+    let (stall_ms, deadline_ms, reasoning_budget_ms) = super::turn_budget::provider_deadlines(st, force_plain_answer);
     put(&mut effect, "stream_stall_ms", Num(stall_ms.to_string()));
     put(&mut effect, "provider_deadline_ms", Num(deadline_ms.to_string()));
+    put(&mut effect, "reasoning_budget_ms", Num(reasoning_budget_ms.to_string()));
     put(st, "request_streaming", Bool(streaming));
     put(st,"stream_text",Null);
     put(st, "request_index", Num(index.to_string()));
@@ -5429,7 +5434,7 @@ fn scan_markdown_and_tool_regions(text: &str) -> (Vec<(usize, usize)>, Vec<(usiz
             let mut found = None;
             let mut aborted = false;
             while q < line_end {
-                if q > i + n && !text[i + n..q].trim().is_empty() && text.is_char_boundary(q) {
+                if q > i + n && text.is_char_boundary(q) && !text[i + n..q].trim().is_empty() {
                     if let Some(open) = is_top_level_tool_tag_at(text, q) {
                         if protected_tool_block_end(text, q, open, false).is_some() {
                             aborted = true;
@@ -5457,7 +5462,7 @@ fn scan_markdown_and_tool_regions(text: &str) -> (Vec<(usize, usize)>, Vec<(usiz
                         break;
                     }
                 } else {
-                    q += 1;
+                    q += text[q..line_end].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
                 }
             }
             // Also mask multi-line inline code spans that immediately wrap a JSON/XML example
@@ -5482,7 +5487,7 @@ fn scan_markdown_and_tool_regions(text: &str) -> (Vec<(usize, usize)>, Vec<(usiz
                             break;
                         }
                     } else {
-                        m += 1;
+                        m += text[m..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
                     }
                 }
             }
@@ -5494,7 +5499,7 @@ fn scan_markdown_and_tool_regions(text: &str) -> (Vec<(usize, usize)>, Vec<(usiz
             i = start + n;
             continue;
         }
-        i += 1;
+        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
     (spans, tool_regions)
 }
@@ -5632,7 +5637,7 @@ fn embedded_json_tool_calls(reply: &str) -> Option<Vec<Json>> {
                 }
             }
         }
-        i += 1;
+        i += reply[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
     if out.is_empty() { None } else { Some(out) }
 }
@@ -5761,7 +5766,7 @@ fn markup_outside_json(text: &str, needle: &str) -> Option<usize> {
                 i += "</parameter>".len();
                 continue;
             }
-            i += 1;
+            i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
             continue;
         }
         if depth == 0 && !in_string && text.is_char_boundary(i) {
@@ -5790,7 +5795,7 @@ fn markup_outside_json(text: &str, needle: &str) -> Option<usize> {
         } else if c == b'}' && depth > 0 {
             depth -= 1;
         }
-        i += 1;
+        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
     None
 }
@@ -8470,7 +8475,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     }
                 }
                 if text(inputs,"purpose")=="model"{if let Some(next)=aicore_capability_fallback(&mut st,&callback_original,inputs,&text(inputs,"error"))?{effect=next;return Ok(());}}
-                if text(inputs,"purpose")=="model"{let error=text(inputs,"error");if error!=super::turn_budget::TURN_TIME_BUDGET_REACHED {if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}}}
+                if text(inputs,"purpose")=="model"{let error=text(inputs,"error");if error!=super::turn_budget::TURN_TIME_BUDGET_REACHED && error!=super::turn_budget::TURN_REASONING_BUDGET_REACHED {if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}}}
                 if text(inputs, "purpose") == "model" && interrupted_phone_transport(&text(inputs, "error"))
                     && get(&st, "pending") == &Null && harness::can_request_operations(&st)
                     && answer_mode::take_phone_reply_recovery(&mut st)
@@ -8538,14 +8543,21 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 if text(inputs,"purpose")=="model" {
                     let raw_error = text(inputs, "error");
-                    if raw_error == super::turn_budget::TURN_TIME_BUDGET_REACHED && !repeat_watch::forcing_answer(&st) {
+                    let budget_cut = raw_error == super::turn_budget::TURN_TIME_BUDGET_REACHED
+                        || raw_error == super::turn_budget::TURN_REASONING_BUDGET_REACHED;
+                    if budget_cut && !repeat_watch::forcing_answer(&st) {
+                        let reasoning_cut = raw_error == super::turn_budget::TURN_REASONING_BUDGET_REACHED;
                         harness::finish_attempt(&mut st, inputs, "stopped");
                         put(&mut st, "stream_text", Null);
                         put(&mut st, "model_expected", Null);
                         put(&mut st, "hosted_request", Null);
                         retain_proposal_batch(&mut st, Vec::new());
-                        let reason = super::turn_budget::exhausted_reason(&st)
-                            .unwrap_or_else(|| super::turn_budget::TURN_TIME_BUDGET_REACHED.to_string());
+                        let reason = if reasoning_cut {
+                            super::turn_budget::TURN_REASONING_BUDGET_REACHED.to_string()
+                        } else {
+                            super::turn_budget::exhausted_reason(&st)
+                                .unwrap_or_else(|| super::turn_budget::TURN_TIME_BUDGET_REACHED.to_string())
+                        };
                         super::turn_budget::mark_forced(&mut st, &reason);
                         repeat_watch::escalate_force_answer(&mut st, &reason);
                         let index = if get(&st, "task_run") != &Null && get(get(&st, "task_run"), "connection") != &Null {
@@ -8554,14 +8566,19 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             number(&st, "request_index")
                         };
                         let directive = format!(
-                            "[Turn budget] {reason} Tool execution is paused for your next reply. Provide your concise final answer now in plain text using the information already gathered."
+                            "[Turn budget] {reason} Tool execution is paused for your next reply. Keep internal reasoning minimal and immediately provide your concise final answer in plain text using the information already gathered."
                         );
+                        let placeholder = if reasoning_cut {
+                            "(Previous response reached the single-step reasoning budget without visible output.)"
+                        } else {
+                            "(Previous response reached the turn time budget.)"
+                        };
                         put(&mut st, "agent_running", Bool(true));
                         if get(&st, "task_run") != &Null {
                             let mut run = get(&st, "task_run").clone();
                             let mut trail = array(&run, "tool_trail");
                             if trail.last().is_some_and(|m| text(m, "role") != "assistant") {
-                                trail.push(obj(vec![("role", s("assistant")), ("content", s("(Previous response reached the turn time budget.)"))]));
+                                trail.push(obj(vec![("role", s("assistant")), ("content", s(placeholder))]));
                             }
                             trail.push(obj(vec![("role", s("user")), ("content", s(&directive))]));
                             put(&mut run, "tool_trail", Arr(trail));
@@ -8569,12 +8586,20 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         } else {
                             let msgs = array(&chat(&st), "messages");
                             if msgs.last().is_some_and(|m| text(m, "role") != "assistant") {
-                                append(&mut st, "assistant", "(Previous response reached the turn time budget.)")?;
+                                append(&mut st, "assistant", placeholder)?;
                             }
                             append_operation_result(&mut st, &directive)?;
                         }
                         effect = model_effect_at(&mut st, index)?;
-                        put(&mut st, "notice", s("Turn time budget reached; requesting final answer with gathered context"));
+                        put(
+                            &mut st,
+                            "notice",
+                            s(if reasoning_cut {
+                                "Reasoning budget reached without output; requesting concise final answer"
+                            } else {
+                                "Turn time budget reached; requesting final answer with gathered context"
+                            }),
+                        );
                         return Ok(());
                     }
                     if repeat_watch::forcing_answer(&st) {
@@ -18378,9 +18403,51 @@ read
         let exhausted = super::turn_budget::record_step(&mut st_budget)
             .expect("step 2 of 2 must exhaust per-turn step budget");
         assert!(exhausted.contains("2/2"), "unexpected budget reason: {exhausted}");
-        let (stall_ms, deadline_ms) = super::turn_budget::provider_deadlines(&st_budget, false);
+        let (stall_ms, deadline_ms, reasoning_ms) = super::turn_budget::provider_deadlines(&st_budget, false);
         assert_eq!(stall_ms, 30_000);
         assert!(deadline_ms > 0 && deadline_ms <= 120_000);
+        assert!(reasoning_ms > 0 && reasoning_ms <= 40_000, "reasoning budget after tools must be bounded to time_limit/3, got {reasoning_ms}");
+        let (_, forced_deadline_ms, forced_reasoning_ms) = super::turn_budget::provider_deadlines(&st_budget, true);
+        assert!(forced_deadline_ms >= 30_000);
+        assert_eq!(forced_reasoning_ms, 0, "forced final-answer step must not impose early reasoning-only cutoff");
+        let pacing = super::turn_budget::prompt_pacing_note(&st_budget).expect("pacing note expected with active budget");
+        assert!(pacing.contains("Turn budget pacing") || pacing.contains("Efficiency"));
+
+        // 9. Multi-byte UTF-8 characters adjacent to inline backticks never panic in stream,
+        //    application markdown/tool-call scanners, or UI sanitization.
+        let utf8_traps = [
+            "Audit result: `src/moveset.rs` — PASS → checked ‘alpha’ and “beta” — ok",
+            "Unclosed inline backtick before em-dash: `src/combat.rs — PASS (日本語テスト) ✅",
+            "Double backticks ``foo—bar→baz`` and unclosed ``— trailing `—` and `{\"note\":\"—\"}`",
+            "File `src/a.rs` — PASS\nFile `src/b.rs` — FAIL: missing `check—guard` before `{\"tool\":\"read\",\"args\":{\"path\":\"x\"}}`",
+        ];
+        for sample in utf8_traps {
+            let (clean, calls) = super::stream::namespaced_tool_calls(sample);
+            assert!(calls.is_empty(), "prose audit sample must not extract bogus calls: {sample}");
+            assert!(!clean.is_empty());
+            assert!(super::task_text_calls(sample).is_none(), "single-line backtick example must not trigger tool call: {sample}");
+            let _ = super::strip_fences_and_inline_code(sample);
+            let sanitized_live = super::tool_format::sanitize_assistant_ui(sample, true, false);
+            let sanitized_done = super::tool_format::sanitize_assistant_ui(sample, false, false);
+            assert!(!sanitized_live.is_empty() && !sanitized_done.is_empty());
+        }
+        let multiline_backtick_utf8 = "Note `guard—path` before `{\n\"tool\":\"read\",\n\"args\":{\"path\":\"x—y\"}\n}` — done";
+        assert!(
+            super::task_text_calls(multiline_backtick_utf8).is_none(),
+            "multi-line inline backtick with UTF-8 must be masked without panicking"
+        );
+        let (_, ml_calls) = super::stream::namespaced_tool_calls(multiline_backtick_utf8);
+        assert!(
+            ml_calls.is_empty(),
+            "stream scanner must also mask multi-line inline-backtick JSON examples"
+        );
+        let _ = super::tool_format::sanitize_assistant_ui(multiline_backtick_utf8, false, false);
+        let unclosed_namespaced_invoke = format!("Note about unclosed: {}<invoke unclosed — end", super::stream::NAMESPACE_MARK);
+        let (unclosed_clean, unclosed_calls) = super::stream::namespaced_tool_calls(&unclosed_namespaced_invoke);
+        assert!(
+            unclosed_calls.is_empty() && unclosed_clean.contains("unclosed"),
+            "unclosed namespaced invoke prose must terminate immediately without extracting calls"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

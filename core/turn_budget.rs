@@ -32,13 +32,15 @@ fn put(target: &mut Json, key: &str, value: Json) {
 
 pub(crate) const DEFAULT_STEP_BUDGET: usize = 24;
 pub(crate) const MAX_STEP_BUDGET: usize = 10_000;
-pub(crate) const DEFAULT_TIME_BUDGET_SECS: u64 = 300;
+pub(crate) const DEFAULT_TIME_BUDGET_SECS: u64 = 180;
 pub(crate) const MAX_TIME_BUDGET_SECS: u64 = 86_400;
 pub(crate) const DEFAULT_STREAM_STALL_SECS: u64 = 90;
 pub(crate) const MAX_STREAM_STALL_SECS: u64 = 3_600;
 
 pub(crate) const TURN_TIME_BUDGET_REACHED: &str =
     "Per-turn time budget reached while waiting for model response";
+pub(crate) const TURN_REASONING_BUDGET_REACHED: &str =
+    "Extended internal reasoning reached the single-step reasoning budget without producing an answer or tool call";
 
 const STATE_KEY: &str = "turn_budget";
 const UNSET: u64 = u64::MAX;
@@ -248,11 +250,61 @@ pub(crate) fn record_step(st: &mut Json) -> Option<String> {
     exhausted_reason(st)
 }
 
-/// Compute `(stream_stall_ms, provider_deadline_ms)` for the next model HTTP
-/// request so the transport stall timeout and overall provider deadline stay
-/// consistent with the active per-turn time budget.
-/// `provider_deadline_ms == 0` means no overall per-turn time cap is active.
-pub(crate) fn provider_deadlines(st: &Json, forcing_answer: bool) -> (u64, u64) {
+/// Concise-finalization and turn-budget pacing guidance injected into the system
+/// prompt on active tool turns when a finite budget is configured.
+pub(crate) fn prompt_pacing_note(st: &Json) -> Option<String> {
+    let budget = get(st, STATE_KEY);
+    if !matches!(budget, Obj(_)) || boolean(budget, "forced") {
+        return None;
+    }
+    let steps = read_u64_field(budget, "steps").unwrap_or(0);
+    let step_limit = read_u64_field(budget, "step_limit").unwrap_or(0);
+    let time_limit_ms = read_u64_field(budget, "time_limit_ms").unwrap_or(0);
+    if step_limit == 0 && time_limit_ms == 0 {
+        return None;
+    }
+    if steps == 0 {
+        return Some(
+            "Work efficiently within the turn budget: gather only the evidence needed, avoid rereading already-covered file ranges, keep internal reasoning brief, and write your concise final verdict as soon as you have enough information.".to_string(),
+        );
+    }
+    let mut parts = Vec::new();
+    if step_limit > 0 {
+        let rem_steps = step_limit.saturating_sub(steps);
+        parts.push(format!("{rem_steps} of {step_limit} tool steps"));
+    }
+    let mut half_elapsed = step_limit > 0 && steps.saturating_mul(2) >= step_limit;
+    if time_limit_ms > 0 {
+        let started_ms = read_u64_field(budget, "started_ms").unwrap_or_else(now_ms);
+        let elapsed_ms = now_ms().saturating_sub(started_ms);
+        let rem_ms = time_limit_ms.saturating_sub(elapsed_ms);
+        if rem_ms.saturating_mul(2) <= time_limit_ms {
+            half_elapsed = true;
+        }
+        parts.push(format!(
+            "{}s of {}s remaining",
+            rem_ms.saturating_add(999) / 1000,
+            (time_limit_ms / 1000).max(1),
+        ));
+    }
+    let budget_summary = parts.join(", ");
+    if half_elapsed {
+        Some(format!(
+            "Turn budget pacing ({budget_summary}): you have already gathered tool evidence and passed half the budget. Keep internal reasoning very brief and emit your concise final verdict directly now unless one essential unread piece is still missing."
+        ))
+    } else {
+        Some(format!(
+            "Efficiency ({budget_summary}): once you have read the requested files or diff, keep internal reasoning brief and write your concise final answer directly without rereading covered ranges or exhaustively re-checking settled details."
+        ))
+    }
+}
+
+/// Compute `(stream_stall_ms, provider_deadline_ms, reasoning_budget_ms)` for
+/// the next model HTTP request so the transport stall timeout, overall turn
+/// deadline, and single-step reasoning-only reserve stay consistent with the
+/// active configurable per-turn time budget.
+/// `provider_deadline_ms == 0` and `reasoning_budget_ms == 0` mean unlimited.
+pub(crate) fn provider_deadlines(st: &Json, forcing_answer: bool) -> (u64, u64, u64) {
     let budget = get(st, STATE_KEY);
     let stall_ms = read_u64_field(budget, "stall_timeout_ms")
         .unwrap_or_else(|| configured_stream_stall_secs(st).saturating_mul(1000))
@@ -260,21 +312,35 @@ pub(crate) fn provider_deadlines(st: &Json, forcing_answer: bool) -> (u64, u64) 
     let time_limit_ms = read_u64_field(budget, "time_limit_ms")
         .unwrap_or_else(|| configured_time_budget_secs(st).saturating_mul(1000));
     if time_limit_ms == 0 {
-        return (stall_ms, 0);
+        return (stall_ms, 0, 0);
     }
     let started_ms = read_u64_field(budget, "started_ms").unwrap_or_else(now_ms);
     let elapsed_ms = now_ms().saturating_sub(started_ms);
     let remaining_ms = time_limit_ms.saturating_sub(elapsed_ms);
     if !forcing_answer {
         let deadline_ms = remaining_ms.max(1_000);
-        return (stall_ms, deadline_ms);
+        let steps = read_u64_field(budget, "steps").unwrap_or(0);
+        // Bound a single continuous reasoning-only burst (zero visible text and
+        // zero tool-call output) proportionally to the configured turn time
+        // budget so a read-only audit cannot spend the entire turn ruminating
+        // without output. Scaling turn_time_budget_seconds scales this budget;
+        // setting turn_time_budget_seconds=0 disables it completely.
+        let divisor = if steps > 0 { 3 } else { 2 };
+        let reasoning_ms = (time_limit_ms / divisor)
+            .max(2_000.min(time_limit_ms))
+            .min(deadline_ms);
+        return (stall_ms, deadline_ms, reasoning_ms);
     }
     // Give the forced final-answer step a bounded window so the model can emit
     // its concise plain-text verdict even if the tool-turn time budget just hit 0.
     let reserve_cap = time_limit_ms.max(3_000).min(120_000);
-    let reserve_ms = stall_ms.min(reserve_cap).max(2_000);
+    let reserve_ms = if time_limit_ms >= 60_000 {
+        stall_ms.max(reserve_cap).min(120_000)
+    } else {
+        stall_ms.min(reserve_cap).max(2_000)
+    };
     let deadline_ms = remaining_ms.max(reserve_ms);
-    (stall_ms, deadline_ms)
+    (stall_ms, deadline_ms, 0)
 }
 
 /// Apply CLI-provided budget overrides directly onto `state["resources"]` at startup

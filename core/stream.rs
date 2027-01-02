@@ -891,7 +891,7 @@ impl Transfer {
     }
 }
 
-const NAMESPACE_MARK: &str = "]<]minimax[>[";
+pub(super) const NAMESPACE_MARK: &str = "]<]minimax[>[";
 
 fn provider_completion_data(header: &str, body: &str) -> Result<String> {
     let mut wire = String::new();
@@ -1085,7 +1085,7 @@ pub(super) fn namespaced_tool_calls(text: &str) -> (String, Vec<Json>) {
     let mut cursor = 0;
     while let Some((start, open_end)) = find_wrapped(text, cursor, "tool_call", false) {
         if range_covers(&code_ranges, start) {
-            cursor = open_end.max(start + 1);
+            cursor = open_end.max(next_char_offset(text, start));
             continue;
         }
         if let Some((close_start, close_end)) = find_wrapped(text, open_end, "tool_call", true) {
@@ -1162,6 +1162,24 @@ fn range_covers(ranges: &[(usize, usize)], index: usize) -> bool {
     ranges.iter().any(|(start, end)| index >= *start && index < *end)
 }
 
+fn next_char_offset(text: &str, pos: usize) -> usize {
+    if pos >= text.len() {
+        return text.len();
+    }
+    if !text.is_char_boundary(pos) {
+        let mut next = pos + 1;
+        while next < text.len() && !text.is_char_boundary(next) {
+            next += 1;
+        }
+        return next;
+    }
+    text[pos..]
+        .chars()
+        .next()
+        .map(|ch| pos + ch.len_utf8())
+        .unwrap_or(text.len())
+}
+
 fn stream_starts_with_tool_tag(rest: &str) -> bool {
     let t = rest.trim_start();
     t.starts_with("<tool_call>")
@@ -1226,8 +1244,10 @@ fn stream_markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
             let line_end = bytes[i..].iter().position(|&b| b == b'\n').map(|p| i + p).unwrap_or(bytes.len());
             let mut q = i + n;
             let mut closed = None;
+            let mut aborted = false;
             while q < line_end {
                 if stream_starts_with_tool_tag(&text[q..line_end]) {
+                    aborted = true;
                     break;
                 }
                 if bytes[q] == b'{' {
@@ -1237,6 +1257,7 @@ fn stream_markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
                             // but abort if prose backtick appears before an unquoted JSON tool call.
                             let between = &text[i + n..q];
                             if !between.trim().is_empty() {
+                                aborted = true;
                                 break;
                             }
                         }
@@ -1250,7 +1271,29 @@ fn stream_markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
                         break;
                     }
                 } else {
-                    q += 1;
+                    q = next_char_offset(text, q).min(line_end);
+                }
+            }
+            if closed.is_none()
+                && !aborted
+                && text.get(i + n..).is_some_and(|rest| rest.trim_start().starts_with(['{', '[', '<']))
+            {
+                let mut m = line_end;
+                let max_end = (i + n + 4096).min(bytes.len());
+                while m < max_end {
+                    if bytes[m] == b'\n' && m + 1 < bytes.len() && bytes[m + 1] == b'\n' {
+                        break;
+                    }
+                    if bytes[m] == b'`' {
+                        let r = m;
+                        while m < bytes.len() && bytes[m] == b'`' { m += 1; }
+                        if m - r == n {
+                            closed = Some(m);
+                            break;
+                        }
+                    } else {
+                        m = next_char_offset(text, m);
+                    }
                 }
             }
             if let Some(end) = closed {
@@ -1261,7 +1304,7 @@ fn stream_markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
             i += n;
             continue;
         }
-        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i = next_char_offset(text, i);
     }
     spans
 }
@@ -1270,17 +1313,23 @@ fn invoke_spans(text: &str) -> Vec<(Json, usize, usize)> {
     let mut out = Vec::new();
     let mut cursor = 0;
     while let Some(at) = find_invoke(text, cursor) {
+        let skip = if text.get(at..).is_some_and(|rest| rest.starts_with(NAMESPACE_MARK)) {
+            NAMESPACE_MARK.len()
+        } else {
+            0
+        };
+        let min_next = (at + skip + "<invoke".len()).min(text.len());
         if let Some((name, value, end)) = take_element(text, at, 0) {
             if name == "invoke" {
                 if let Some(tool) = open_attribute(text, at, "name") {
                     if let Some(call) = invoke_call(&tool, &value) { out.push((call, at, end)); }
                 }
             }
-            cursor = end.max(at + 1);
+            cursor = end.max(min_next);
         } else {
-            cursor = at + "<invoke".len();
+            cursor = min_next;
         }
-        if cursor > text.len() { break; }
+        if cursor >= text.len() { break; }
     }
     out
 }
@@ -1292,7 +1341,7 @@ fn json_call_spans(text: &str) -> Vec<(Json, usize, usize)> {
     let mut index = 0;
     while index < text.len() {
         if let Some(&(_, span_end)) = code_ranges.iter().find(|&&(s, e)| index >= s && index < e) {
-            index = span_end.max(index + 1);
+            index = span_end.max(next_char_offset(text, index));
             continue;
         }
         if bytes[index] == b'{' {
@@ -1304,7 +1353,7 @@ fn json_call_spans(text: &str) -> Vec<(Json, usize, usize)> {
                 }
             }
         }
-        index += text[index..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        index = next_char_offset(text, index);
     }
     out
 }
@@ -1401,7 +1450,7 @@ fn tag_boundary(text: &str, pos: usize) -> bool {
 }
 
 fn take_element(text: &str, pos: usize, depth: usize) -> Option<(String, Json, usize)> {
-    if depth > 16 || pos >= text.len() { return None; }
+    if depth > 16 || pos >= text.len() || !text.is_char_boundary(pos) { return None; }
     let lt = if text[pos..].starts_with(NAMESPACE_MARK) {
         let next = pos + NAMESPACE_MARK.len();
         if !text[next..].starts_with('<') || text[next..].starts_with("</") { return None; }
@@ -1460,6 +1509,7 @@ fn parse_sequence(text: &str, depth: usize) -> Option<Vec<(String, Json)>> {
 }
 
 fn open_attribute(text: &str, pos: usize, key: &str) -> Option<String> {
+    if pos >= text.len() || !text.is_char_boundary(pos) { return None; }
     let lt = if text[pos..].starts_with(NAMESPACE_MARK) { pos + NAMESPACE_MARK.len() } else { pos };
     let gt = text[lt..].find('>')?;
     attribute(&text[lt..lt + gt + 1], key)
