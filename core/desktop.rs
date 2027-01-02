@@ -4997,7 +4997,20 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
             // and field kinds for window::arrange rather than rebuilding menus.
             return fields.remove("ui").ok_or_else(|| "Missing ui".into());
         }
-        shown(reply.get("ui")?);
+        if let Ok(ui_val) = reply.get("ui") {
+            let notice = text(ui_val, "visible_status");
+            if text(&effect, "kind") == "network"
+                && text(&effect, "purpose") == "model"
+                && (notice.contains("Retrying attempt ")
+                    || notice.contains("Retrying the same schedule tier"))
+            {
+                let mut display = ui_val.clone();
+                put(&mut display, "provider_retry", s(&notice));
+                shown(&display);
+            } else {
+                shown(ui_val);
+            }
+        }
         if get(state,"task_host")!=&Null {task_host::session::publish(state,reply.get("ui")?);}
         if action!="cancel" && !task.step(state,&effect) {
             action="cancel".into();
@@ -9128,71 +9141,164 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
             std::thread::sleep(Duration::from_millis(120));
         }
     }
-    if !write_stdout_line(&ui.string())? {
+    let limit = host_byte_budget().min(isize::MAX as u64) as usize;
+    let (sender, reader) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        loop {
+            let line = next_line_bounded(&mut input, limit);
+            let done = !matches!(&line, Ok(Some(_)));
+            if sender.send(line).is_err() || done {
+                break;
+            }
+        }
+    });
+    let mut out = std::io::stdout();
+    let mut err = std::io::stderr();
+    run_stdio_session(&mut state, &vault, &root, &ui, reader, &mut out, &mut err)
+}
+
+fn emit_stdio_ui(writer: &mut impl Write, last_emitted: &mut Option<String>, ui: &Json) -> Result<bool> {
+    let line = ui.string();
+    if last_emitted.as_deref() == Some(line.as_str()) {
+        return Ok(true);
+    }
+    let mut framed = String::with_capacity(line.len() + 1);
+    framed.push_str(&line);
+    framed.push('\n');
+    match writer.write_all(framed.as_bytes()).and_then(|_| writer.flush()) {
+        Ok(()) => {
+            *last_emitted = Some(line);
+            Ok(true)
+        }
+        Err(error) if is_pipe_closed(&error) => Ok(false),
+        Err(error) => Err(format!("Output: {error}")),
+    }
+}
+
+fn stdio_error_ui(error: &str) -> Json {
+    obj(vec![
+        ("busy", Bool(false)),
+        ("notice_error", Bool(true)),
+        ("error", s(error)),
+        ("status", s(error)),
+        ("visible_status", s(error)),
+    ])
+}
+
+fn run_stdio_session(
+    state: &mut Json,
+    vault: &Vault,
+    root: &str,
+    initial_ui: &Json,
+    reader: std::sync::mpsc::Receiver<Result<Option<String>>>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<()> {
+    let mut initial_last = None;
+    if !emit_stdio_ui(out, &mut initial_last, initial_ui)? {
         return Ok(());
     }
     let mut mutated = false;
-    // The text surface drives the runtime one action at a time; the sealed
-    // vault is rewritten after every settled action so a crash cannot lose a turn.
-    let limit = host_byte_budget().min(isize::MAX as u64) as usize;
-    let (sender,reader)=std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move ||{
-        let stdin=std::io::stdin();
-        let mut input=stdin.lock();
-        loop{
-            let line=next_line_bounded(&mut input,limit);
-            let done=!matches!(&line,Ok(Some(_)));
-            if sender.send(line).is_err() || done{break;}
-        }
-    });
+    // The text surface drives the runtime one action at a time; provider retry
+    // lines and final results (including errors) flush to stdout, closed peer
+    // pipes end the session cleanly, and the sealed vault is rewritten after
+    // every settled action so a crash cannot lose a turn.
     loop {
-        if task_host::session::waiting(){
+        if task_host::session::waiting() {
             set_cancel_flag(false);
-            let draft=text(&state,"draft");
-            advance(&mut state,&root,"__linked",obj(vec![("draft",s(&draft))]))?;
-            vault.save(&state)?;
+            let draft = text(state, "draft");
+            let mut last_emitted = None;
+            let mut write_err: Option<String> = None;
+            let mut pipe_closed = false;
+            let ui = advance_shown(state, root, "__linked", obj(vec![("draft", s(&draft))]), &mut |surface| {
+                if let Ok(retry) = surface.get("provider_retry").and_then(Json::text) {
+                    if !retry.is_empty() {
+                        let _ = writeln!(err, "[rllm] {retry}");
+                        let _ = err.flush();
+                        if write_err.is_none() && !pipe_closed {
+                            match emit_stdio_ui(out, &mut last_emitted, surface) {
+                                Ok(true) => {}
+                                Ok(false) => pipe_closed = true,
+                                Err(error) => write_err = Some(error),
+                            }
+                        }
+                    }
+                }
+            })?;
+            vault.save(state)?;
             mutated = false;
+            if let Some(error) = write_err {
+                return Err(error);
+            }
+            if pipe_closed || !emit_stdio_ui(out, &mut last_emitted, &ui)? {
+                break;
+            }
         }
-        let line=match reader.recv_timeout(Duration::from_millis(120)){
-            Ok(Ok(Some(line)))=>line,
-            Ok(Err(e))=>return Err(e),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>continue,
-            _=>break
+        let line = match reader.recv_timeout(Duration::from_millis(120)) {
+            Ok(Ok(Some(line))) => line,
+            Ok(Err(e)) => return Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            _ => break,
         };
         if clean_stdio_line(&line).is_empty() {
             continue;
         }
+        let mut last_emitted: Option<String> = None;
+        let mut write_err: Option<String> = None;
+        let mut pipe_closed = false;
         let outcome = (|| -> Result<Json> {
             let request = parse_stdio_request(&line)?;
             let action = field(&request, "action")?.to_string();
             if action == "native_file" {
-                let tool_root = conversation_workspace_root(&state, &root);
+                let tool_root = conversation_workspace_root(state, root);
                 return device_folder_tool(get(&request, "inputs"), &tool_root).map(|value| s(&value));
             }
             set_cancel_flag(false);
-            let ui = advance_shown(&mut state, &root, &action, get(&request, "inputs").clone(), &mut |surface| {
+            let ui = advance_shown(state, root, &action, get(&request, "inputs").clone(), &mut |surface| {
                 if let Ok(retry) = surface.get("provider_retry").and_then(Json::text) {
                     if !retry.is_empty() {
-                        write_stderr_line(&format!("[rllm] {retry}"));
+                        let _ = writeln!(err, "[rllm] {retry}");
+                        let _ = err.flush();
+                        if write_err.is_none() && !pipe_closed {
+                            match emit_stdio_ui(out, &mut last_emitted, surface) {
+                                Ok(true) => {}
+                                Ok(false) => pipe_closed = true,
+                                Err(error) => write_err = Some(error),
+                            }
+                        }
                     }
                 }
             })?;
             mutated = true;
-            vault.save(&state)?;
+            vault.save(state)?;
             mutated = false;
             Ok(ui)
         })();
+        if let Some(write_error) = write_err {
+            return Err(write_error);
+        }
+        if pipe_closed {
+            break;
+        }
         match outcome {
             Ok(ui) => {
-                if !write_stdout_line(&ui.string())? {
+                if !emit_stdio_ui(out, &mut last_emitted, &ui)? {
                     break;
                 }
             }
-            Err(error) => write_stderr_line(&error),
+            Err(error) => {
+                let _ = writeln!(err, "{error}");
+                let _ = err.flush();
+                if !emit_stdio_ui(out, &mut last_emitted, &stdio_error_ui(&error))? {
+                    break;
+                }
+            }
         }
     }
     if mutated {
-        vault.save(&state)?;
+        vault.save(state)?;
     }
     Ok(())
 }
@@ -11547,6 +11653,23 @@ fn e8_pipe_closed_os_error_232_and_headless_gui_mode() {
     let mut buffered = io::BufReader::new(Pipe232Reader);
     assert_eq!(next_line_bounded(&mut buffered, 4096).unwrap(), None);
 
+    // 5. run_stdio_session must also treat closed stdout pipe (os error 232) as clean EOF.
+    let (_tx, rx) = std::sync::mpsc::sync_channel::<Result<Option<String>>>(1);
+    let mut err_buf = Vec::new();
+    let stdio_res = run_stdio_session(
+        &mut state,
+        &vault,
+        &root,
+        &obj(vec![("page", s("chat"))]),
+        rx,
+        &mut Pipe232Writer,
+        &mut err_buf,
+    );
+    assert!(
+        stdio_res.is_ok(),
+        "stdio session must treat closed stdout pipe (os error 232) as clean EOF, got: {stdio_res:?}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -11867,6 +11990,129 @@ fn issue20_desktop_install_large_download_success_failure_cancel_and_prep_only()
     assert!(
         avail.iter().any(|op| op == workspace_command::TOOL),
         "desktop preparation-only followup must offer run_shell_command: {avail:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn headless_stdio_retries_emit_retry_and_error_lines_to_stdout() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!(
+        "rllm-stdio-retries-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = path_text(&dir);
+    let vault = Vault { path: dir.join("state.bin"), key: [0x5Au8; 32] };
+
+    // Real loopback peer that returns HTTP 503 on all 3 provider attempts.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback peer");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept retry attempt");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"error":{"message":"backend unavailable"}}"#;
+            let reply = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    // Seed a saved vault with a local connection pointing at the failing loopback peer.
+    let state = obj(vec![
+        ("version", Num("1".into())),
+        ("connection_revision", Num("1".into())),
+        ("page", s("chat")),
+        ("theme", s("dark")),
+        ("capability_mode", s("assisted")),
+        ("permission_mode", s("yolo")),
+        ("selected", Num("0".into())),
+        ("profiles", Arr(vec![obj(vec![
+            ("name", s("MedGemma NPU")),
+            ("protocol", s("chat")),
+            ("model", s("medgemma-npu")),
+            ("endpoint", s(&format!("http://127.0.0.1:{port}/v1/chat/completions"))),
+            ("key", s("")),
+            ("tool_format", s("json")),
+            ("agent_role", s("both")),
+            ("streams", Num("1".into())),
+            ("plain", Bool(true)),
+        ])])),
+        ("chats", Arr(vec![])),
+    ]);
+    vault.save(&state).unwrap();
+    let (mut state, initial_ui) = startup(&vault, &root).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    tx.send(Ok(Some(r#"{"action":"new","inputs":{}}"#.to_string()))).unwrap();
+    tx.send(Ok(Some(
+        r#"{"action":"send","inputs":{"draft":"Reply with ONLY the word OK."}}"#.to_string(),
+    )))
+    .unwrap();
+    tx.send(Ok(Some("{not valid json".to_string()))).unwrap();
+    tx.send(Ok(None)).unwrap();
+    drop(tx);
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    run_stdio_session(&mut state, &vault, &root, &initial_ui, rx, &mut stdout_buf, &mut stderr_buf)
+        .expect("stdio session must finish cleanly");
+    server.join().expect("loopback retry server thread");
+
+    let stdout_text = String::from_utf8(stdout_buf).expect("stdout must be UTF-8");
+    let lines: Vec<Json> = stdout_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| parse(line).unwrap_or_else(|e| panic!("invalid JSON on stdout ({e}): {line}")))
+        .collect();
+
+    assert!(
+        lines.iter().any(|item| text(item, "provider_retry").contains("Provider attempt 1 of 3 failed")),
+        "stdout must receive provider retry attempt 1 line; got {} lines: {:?}",
+        lines.len(),
+        lines.iter().map(|l| (text(l, "provider_retry"), text(l, "visible_status"), boolean(l, "busy"))).collect::<Vec<_>>()
+    );
+    assert!(
+        lines.iter().any(|item| text(item, "provider_retry").contains("Provider attempt 2 of 3 failed")),
+        "stdout must receive provider retry attempt 2 line; got {} lines",
+        lines.len()
+    );
+    let final_send = lines
+        .iter()
+        .find(|item| {
+            !boolean(item, "busy")
+                && text(item, "visible_status").contains("Provider request failed after 3 attempts")
+        })
+        .unwrap_or_else(|| panic!("stdout must receive final error result after 3 attempts; got: {stdout_text}"));
+    assert!(
+        boolean(final_send, "notice_error") && text(final_send, "error").contains("Provider request failed after 3 attempts"),
+        "final stdio error result must carry notice_error=true and error text; got: {}",
+        final_send.string()
+    );
+    let final_msgs = get(final_send, "messages").array().cloned().unwrap_or_default();
+    assert!(
+        final_msgs.iter().any(|m| boolean(m, "error") && text(m, "content").contains("Provider request failed after 3 attempts")),
+        "final stdio error result must also include the conversation error bubble; got: {final_msgs:?}"
+    );
+
+    // Invalid JSON request must also emit a JSON error line to stdout instead of going silent.
+    let parse_err = lines.last().expect("trailing error line");
+    assert!(
+        !text(parse_err, "error").is_empty(),
+        "command errors must emit an error JSON line to stdout instead of going silent; last line: {}",
+        parse_err.string()
     );
 
     let _ = std::fs::remove_dir_all(&dir);

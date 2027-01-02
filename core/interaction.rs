@@ -11,7 +11,7 @@ pub(super) fn select_agent(st:&mut Json,index:usize)->Result<()> {
     if locked(st){return Err("Finish or cancel the current task or tool review first".into());}
     let chosen=array(st,"agents").get(index).cloned().ok_or("Agent profile not found")?;
     let bound=harness::agent_role_connection(st,&chosen,"primary");
-    if bound.is_none()&&harness::agent_models(&chosen).iter().any(|model|model.text().ok().is_some_and(|raw|raw!="primary")){return Err("This profile's LLM list is sub-agent only, so it cannot be the main chat agent".into());}
+    if bound.is_none()&&harness::agent_overrides_chat_connection(st,&chosen)&&harness::agent_models(&chosen).iter().any(|model|model.text().ok().is_some_and(|raw|raw!="primary")){return Err("This profile's LLM list is sub-agent only, so it cannot be the main chat agent".into());}
     // Freeze older conversations at their previous global default once.
     let previous=number(st,"agent_selected");let mut chats=array(st,"chats");
     for c in &mut chats {if get(c,"agent_profile")==&Null{put(c,"agent_profile",Num(previous.to_string()));}}
@@ -91,7 +91,7 @@ pub(super) fn event(st:&mut Json,a:&str,inputs:&Json)->Result<Json>{
             put(st,"history_empty_intentional",Bool(remaining.is_empty()));
             trash.push(c);put(st,"trash",Arr(trash));put(st,"chats",Arr(remaining));
             put(st,"page",s("history"));put(st,"dialog",Null);put(st,"chat_target",Null);
-            put(st,"request_chat",Null);put(st,"request_model",Null);
+            put(st,"request_chat",Null);put(st,"request_model",Null);put(st,"request_connection_label",Null);put(st,"request_routed_from",Null);put(st,"request_route_reason",Null);
             put(st,"history_status",s("Conversation moved to Trash. You can restore it from Trash."));put(st,"notice",s(""));
         },
         "chat_restore"=>{if text(st,"dialog")!="trash_options"{return Err("Choose a trashed conversation first".into());}let c=target(st,true)?;if array(st,"chats").len()>=200{return Err("History is full".into());}let id=text(&c,"id");if array(st,"chats").iter().any(|v|text(v,"id")==id){return Err("Conversation identity already exists".into());}if chat(st)==Null{put(st,"active",s(&id));put(st,"draft",s(&text(&c,"draft")));}replace_chat(st,c);put(st,"history_empty_intentional",Bool(false));put(st,"trash",Arr(array(st,"trash").into_iter().filter(|c|text(c,"id")!=id).collect()));put(st,"dialog",s("trash"));},
@@ -108,7 +108,7 @@ pub(super) fn appearance(st:&Json)->Json {if get(st,"appearance_preview")!=&Null
 pub(super) fn theme(st:&Json)->String {if get(st,"appearance_preview")!=&Null{text(st,"preview_theme")}else{text(st,"theme")}}
 pub(super) fn palette(st:&Json)->Json{let mut p=super::super::layout::palette(theme(st)=="dark");let c=appearance(st);for k in ["accent","ink","surface"]{let v=text(&c,k);if v.len()==7&&v.starts_with('#')&&v.as_bytes()[1..].iter().all(|b|b.is_ascii_hexdigit()){put(&mut p,k,s(&v));if k=="ink"{put(&mut p,"muted",s(&v));}if k=="surface"{for key in ["card","glass"]{put(&mut p,key,s(&format!("#E6{}",&v[1..])));}}}}p}
 pub(super) fn modal_for(st:&Json)->Json {match text(st,"dialog").as_str(){
-    "chat_agents"=>{let mut b=vec![button("Create agent profile","agent_new")];for(i,a)in array(st,"agents").iter().enumerate(){let bound=harness::agent_role_connection(st,a,"primary");if bound.is_none(){continue;}if let Some(bound)=bound{if !harness::answers_chat(st,bound){continue;}}let mark=if i==agent_index(st){"Selected · "}else{""};b.push(button(&format!("{mark}{}",text(a,"name")),&format!("chat_agent:{i}")));}menu("Main agent",b)},
+    "chat_agents"=>{let mut b=vec![button("Create agent profile","agent_new")];for(i,a)in array(st,"agents").iter().enumerate(){let bound=if harness::agent_overrides_chat_connection(st,a){harness::agent_role_connection(st,a,"primary")}else{harness::chat_connection(st).or_else(||harness::agent_role_connection(st,a,"primary"))};if bound.is_none(){continue;}if let Some(bound)=bound{if !harness::answers_chat(st,bound){continue;}}let mark=if i==agent_index(st){"Selected · "}else{""};b.push(button(&format!("{mark}{}",text(a,"name")),&format!("chat_agent:{i}")));}menu("Main agent",b)},
     "trash"=>{let mut b=vec![];if !array(st,"trash").is_empty(){b.push(button("Empty Trash…","trash_empty_review"));}for c in array(st,"trash"){b.push(button(&text(&c,"title"),&format!("trash_options:{}",text(&c,"id"))));}menu("Trash",b)},
     "trash_empty_review"=>{let items=array(st,"trash_review");modal("Empty Trash permanently?",vec![field_ui("items","These conversations and their messages will be permanently deleted",&items.iter().map(|c|format!("{} · {} messages",text(c,"title"),number(c,"messages"))).collect::<Vec<_>>().join("\n"),"readonly")],vec![button(&format!("Permanently delete {} conversations",items.len()),"trash_empty"),button("Keep conversations","trash")])},
     "chat_options"=>menu(&target(st,false).map(|c|text(&c,"title")).unwrap_or("Conversation".into()),vec![button("Open conversation",&format!("history:{}",text(st,"chat_target"))),button("Move to Trash",&scoped("chat_delete_review",&text(st,"chat_target")))]),

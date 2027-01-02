@@ -417,7 +417,22 @@ fn failed_in_route(failed:&[Json],connection:usize)->bool{
  let key=Num(connection.to_string());failed.contains(&key)||failed.iter().any(|entry|matches!(entry,Obj(_))&&number(entry,"connection")==connection&&number(entry,"cooldown_until") as u64>epoch_seconds())
 }
 fn request_role(st:&Json)->String{let role=text(st,"harness_request_role");if !role.is_empty(){role}else if get(st,"task_run")!=&Null||boolean(st,"parallel_lane"){"subagent".into()}else{"primary".into()}}
-fn profile_entries(st:&Json)->Vec<Json>{if boolean(st,"consult_plain"){vec![s("primary")]}else{harness::agent_models(&active(st))}}
+fn profile_entries(st:&Json)->Vec<Json>{
+ if boolean(st,"consult_plain") {
+  vec![s("primary")]
+ } else {
+  let agent = active(st);
+  if get(st, "task_run") == &Null
+   && !boolean(st, "parallel_lane")
+   && request_role(st) == "primary"
+   && !harness::agent_overrides_chat_connection(st, &agent)
+  {
+   vec![s("primary")]
+  } else {
+   harness::agent_models(&agent)
+  }
+ }
+}
 pub(super) fn connection_unavailable(st:&Json,index:usize,role:&str)->Option<String>{
  let profiles=array(st,"profiles");let Some(p)=profiles.get(index)else{return Some(format!("Connection {index} no longer exists"));};
  let label=harness::connection_status_label(st,p);
@@ -521,7 +536,7 @@ pub(super) fn model_route(st:&Json,fallback:usize)->Result<usize>{
  match choose_model_route(st,fallback)?{RoutePick::Selected{connection,..}=>Ok(connection),RoutePick::AllBusy=>Err(format!("All applicable model pools for role {} are at their seat limits; retry after a seat is released",role(st))),RoutePick::Unavailable=>Err(unavailable_reason(st,fallback))}
 }
 pub(super) fn unavailable_reason(st:&Json,fallback:usize)->String{
- let mut reasons=vec![];let models=harness::agent_models(&active(st));
+ let mut reasons=vec![];let models=profile_entries(st);
  for model in models{if let Some(index)=model.text().ok().and_then(|raw|if raw=="primary"{Some(fallback)}else{raw.parse().ok()}){if let Some(reason)=connection_unavailable(st,index,&request_role(st)){reasons.push(reason);}}}
  if reasons.is_empty(){if let Some(reason)=connection_unavailable(st,fallback,&request_role(st)){reasons.push(reason);}}
  format!("No usable harness model pool for role {}; existing work retained. {}",role(st),reasons.join("; "))

@@ -239,6 +239,7 @@ fn select_primary(st: &mut Json, index: usize) -> Result<()> {
     let mut current = chat(st);
     if current != Null {
         put(&mut current, "primary_connection", Num(index.to_string()));
+        put(&mut current, "agent_model_routing", Bool(false));
         replace_chat(st, current);
     }
     Ok(())
@@ -482,13 +483,23 @@ fn remove_profile(st: &mut Json, deleted: usize) -> Result<()> {
     Ok(())
 }
 fn model_picker(st: &Json) -> Json {
-    let selected = harness::route(st, "primary").ok();
+    let selected = harness::chat_connection(st).or_else(|| harness::route(st, "primary").ok());
+    let routed = harness::route(st, "primary").ok();
     let mut buttons = vec![button("Add a new LLM", "profile_new")];
     for (i, p) in array(st, "profiles").iter().enumerate() {
         // Every saved connection is listed: the role a record carries decides
         // what the app offers it for, not what the user may pick.
         let streams=super::provider::streams(p);
-        buttons.push(button(&format!("{}{} · {} · {streams} stream{}", if selected == Some(i) {"Current: "} else {""}, harness::connection_status_label(st,p), super::provider::role_label(p), if streams==1{""}else{"s"}), &format!("chat_model:{i}")));
+        let prefix = if selected == Some(i) && routed.is_some() && routed != selected {
+            "Selected: "
+        } else if selected == Some(i) {
+            "Current: "
+        } else if routed == Some(i) {
+            "Active route: "
+        } else {
+            ""
+        };
+        buttons.push(button(&format!("{prefix}{} · {} · {streams} stream{}", harness::connection_status_label(st,p), super::provider::role_label(p), if streams==1{""}else{"s"}), &format!("chat_model:{i}")));
     }
     buttons.push(button("Conversation actions","chat_actions"));
     buttons.push(button("Delete a connection","profile_delete_list"));
@@ -599,11 +610,25 @@ fn append(st: &mut Json, role: &str, content: &str) -> Result<()> {
         return Err("Conversation has reached 2000 messages; start a new conversation.".into());
     }
     let mut message=obj(vec![("role",s(role)),("content",s(content))]);
-    if role=="assistant" && !text(st,"request_model").is_empty() {
-        put(&mut message,"model",s(&text(st,"request_model")));
-        put(&mut message,"agent_name",s(&text(st,"request_agent_name")));
+    if role=="assistant" {
+        if !text(st,"request_model").is_empty() {
+            put(&mut message,"model",s(&text(st,"request_model")));
+            put(&mut message,"agent_name",s(&text(st,"request_agent_name")));
+        }
+        let conn_label = text(st, "request_connection_label");
+        if !conn_label.is_empty() {
+            put(&mut message, "connection_label", s(&conn_label));
+        }
+        let routed_from = text(st, "request_routed_from");
+        if !routed_from.is_empty() && routed_from != conn_label {
+            put(&mut message, "routed_from", s(&routed_from));
+            let reason = text(st, "request_route_reason");
+            if !reason.is_empty() {
+                put(&mut message, "route_reason", s(&reason));
+            }
+        }
+        hosted_decorate(st,&mut message);
     }
-    if role=="assistant"{hosted_decorate(st,&mut message);}
     m.push(message);
     if text(&c, "title") == "New conversation" && role == "user" {
         put(
@@ -615,6 +640,50 @@ fn append(st: &mut Json, role: &str, content: &str) -> Result<()> {
     put(&mut c, "messages", Arr(m));
     replace_chat(st, c);
     Ok(())
+}
+fn append_model_error(st: &mut Json, error: &str, connection_label: &str, target_request_chat: bool) {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let target_id = if target_request_chat { text(st, "request_chat") } else { String::new() };
+    let mut target = if !target_id.is_empty() {
+        array(st, "chats")
+            .into_iter()
+            .find(|c| text(c, "id") == target_id)
+            .unwrap_or_else(|| chat(st))
+    } else {
+        chat(st)
+    };
+    if target == Null {
+        if new_chat(st).is_err() {
+            return;
+        }
+        target = chat(st);
+        if target == Null {
+            return;
+        }
+    }
+    let mut messages = array(&target, "messages");
+    if messages.len() >= 2000 {
+        return;
+    }
+    let mut entry = obj(vec![
+        ("role", s("assistant")),
+        ("content", s(trimmed)),
+        ("error", Bool(true)),
+    ]);
+    if !connection_label.is_empty() {
+        put(&mut entry, "connection_label", s(connection_label));
+        put(&mut entry, "provider", s(connection_label));
+    }
+    messages.push(entry);
+    put(&mut target, "messages", Arr(messages));
+    let mut candidate = st.clone();
+    replace_chat(&mut candidate, target);
+    if candidate.string().len() <= 6 * 1024 * 1024 - 4096 {
+        *st = candidate;
+    }
 }
 // Presentation only: raw history and proposal/harness inputs stay unchanged.
 fn assistant_display(raw:&str,streaming:bool)->String {
@@ -880,8 +949,41 @@ pub(crate) fn linked_ui(st:&Json)->Json {ui(st)}
 pub(crate) fn ui(st: &Json) -> Json {
     let page = text(st, "page");
     let current = chat(st);
+    let picker_profile = harness::chat_connection(st)
+        .and_then(|i| array(st, "profiles").get(i).cloned())
+        .unwrap_or(Null);
     let p = harness_rules::display_profile(st,profile(st).unwrap_or(Null));
     let busy = boolean(st, "busy");
+    let active_profile = if busy && !text(st, "request_connection_label").is_empty() {
+        array(st, "profiles")
+            .get(number(st, "request_index"))
+            .cloned()
+            .unwrap_or_else(|| p.clone())
+    } else {
+        p.clone()
+    };
+    let picker_label = if picker_profile == Null {
+        String::new()
+    } else {
+        interaction::connection_label(&picker_profile)
+    };
+    let active_label = if busy && !text(st, "request_connection_label").is_empty() {
+        text(st, "request_connection_label")
+    } else if active_profile == Null {
+        String::new()
+    } else {
+        interaction::connection_label(&active_profile)
+    };
+    let routed_differs =
+        !picker_label.is_empty() && !active_label.is_empty() && picker_label != active_label;
+    let display_connection_label = if routed_differs {
+        format!("{picker_label} → {active_label}")
+    } else if !active_label.is_empty() {
+        active_label.clone()
+    } else {
+        picker_label.clone()
+    };
+    let notice_error = boolean(st, "notice_error");
     let mut rows = vec![];
     match page.as_str() {
         "history" => { rows=history_view::rows(st); }
@@ -904,13 +1006,17 @@ pub(crate) fn ui(st: &Json) -> Json {
         ("can_navigate_back",Bool(page!="chat")),
         ("conversation_id",s(&text(&current,"id"))),
         ("server",s("")),
-        ("model",s(&text(&p,"model"))),
-        ("connection_label",s(&interaction::connection_label(&p))),
+        ("model",s(&text(&active_profile,"model"))),
+        ("connection_label",s(&display_connection_label)),
+        ("picker_connection_label",s(&picker_label)),
+        ("routed_connection_label",s(&if routed_differs { active_label.clone() } else { String::new() })),
         ("agent_name",s(&text(&harness::active_agent(st),"name"))),
         ("permission_mode",s(&permissions::mode(st))),
         ("permission_label",s(permissions::chat_label(st))),
         ("appearance",interaction::appearance(st)),
-        ("visible_status",s(&if busy||boolean(st,"notice_error"){text(st,"notice")}else{String::new()})),
+        ("visible_status",s(&if busy||notice_error{text(st,"notice")}else{String::new()})),
+        ("notice_error",Bool(notice_error)),
+        ("error",s(&if notice_error{text(st,"notice")}else{String::new()})),
         ("connected_profile",Bool(p!=Null)),
         (
             "title",
@@ -941,7 +1047,94 @@ pub(crate) fn ui(st: &Json) -> Json {
                 number(get(st, "policy"), "workers")
             )),
         ),
-        ("messages", {let mut messages=array(&current,"messages");let partial=text(st,"stream_text");if !partial.is_empty(){messages.push(obj(vec![("role",s("assistant")),("content",s(&partial)),("model",s(&text(st,"request_model"))),("streaming",Bool(true))]));}for message in &mut messages {if get(message,"attachments")!=&Null{let metadata=array(message,"attachments").iter().filter_map(|value|crate::attachments::metadata(value).ok()).collect();put(message,"attachments",Arr(metadata));}let model=text(message,"model");let source=text(message,"web_result_label");let search_status=web_operation::search_status_message(message);let page_status=web_operation::page_status_message(message);let operation_result=operation_result_message(message);let speaker=if !source.is_empty(){"RLLM · Web".to_string()}else if operation_result{"RLLM · Tool status".to_string()}else if text(message,"role")=="user" {"You".to_string()}else{format!("{}{}",if model.is_empty(){"Assistant"}else{&model},if boolean(message,"interrupted"){" · Interrupted"}else if boolean(message,"streaming"){" · Responding"}else{""})};put(message,"speaker",s(&speaker));if search_status{put(message,"content",s("A search source could not return results. Tap for details."));}else if page_status{put(message,"content",s("A page could not be opened. Tap for details."));}else if !source.is_empty(){put(message,"content",s(&format!("{source} received. Tap to view details.")));}else if operation_result{if text(message,"content").trim().is_empty(){put(message,"content",s("Tool result · Details"));}}else if text(message,"role")=="assistant" {let content=format_assistant_message_for_ui(message);put(message,"content",s(&content));}}for q in array(&current,"queued_steers"){let qt=q.text().unwrap_or("");if !qt.is_empty(){messages.push(obj(vec![("role",s("user")),("speaker",s("You · Queued steer")),("content",s(qt)),("queued_steer",Bool(true))]));}}Arr(messages)}),
+        ("messages", {
+            let mut messages=array(&current,"messages");
+            let partial=text(st,"stream_text");
+            if !partial.is_empty(){
+                let mut stream_msg = obj(vec![
+                    ("role",s("assistant")),
+                    ("content",s(&partial)),
+                    ("model",s(&text(st,"request_model"))),
+                    ("streaming",Bool(true)),
+                ]);
+                let stream_conn = text(st, "request_connection_label");
+                if !stream_conn.is_empty() {
+                    put(&mut stream_msg, "connection_label", s(&stream_conn));
+                }
+                let stream_from = text(st, "request_routed_from");
+                if !stream_from.is_empty() && stream_from != stream_conn {
+                    put(&mut stream_msg, "routed_from", s(&stream_from));
+                }
+                messages.push(stream_msg);
+            }
+            for message in &mut messages {
+                if get(message,"attachments")!=&Null{
+                    let metadata=array(message,"attachments").iter().filter_map(|value|crate::attachments::metadata(value).ok()).collect();
+                    put(message,"attachments",Arr(metadata));
+                }
+                let model=text(message,"model");
+                let conn_label=text(message,"connection_label");
+                let provider=text(message,"provider");
+                let routed_from=text(message,"routed_from");
+                let is_error=boolean(message,"error");
+                let source=text(message,"web_result_label");
+                let search_status=web_operation::search_status_message(message);
+                let page_status=web_operation::page_status_message(message);
+                let operation_result=operation_result_message(message);
+                let speaker=if !source.is_empty(){
+                    "RLLM · Web".to_string()
+                }else if operation_result{
+                    "RLLM · Tool status".to_string()
+                }else if text(message,"role")=="user" {
+                    "You".to_string()
+                }else if is_error{
+                    let base = if !conn_label.is_empty() {
+                        conn_label.as_str()
+                    } else if !provider.is_empty() {
+                        provider.as_str()
+                    } else if !model.is_empty() {
+                        model.as_str()
+                    } else {
+                        "RLLM"
+                    };
+                    format!("{base} · Error")
+                }else{
+                    let base = if !conn_label.is_empty() {
+                        conn_label.as_str()
+                    } else if !provider.is_empty() {
+                        provider.as_str()
+                    } else if !model.is_empty() {
+                        model.as_str()
+                    } else {
+                        "Assistant"
+                    };
+                    let route_note = if !routed_from.is_empty() && routed_from != base {
+                        format!(" · Routed from {routed_from}")
+                    } else {
+                        String::new()
+                    };
+                    format!("{base}{route_note}{}",if boolean(message,"interrupted"){" · Interrupted"}else if boolean(message,"streaming"){" · Responding"}else{""})
+                };
+                put(message,"speaker",s(&speaker));
+                if search_status{
+                    put(message,"content",s("A search source could not return results. Tap for details."));
+                }else if page_status{
+                    put(message,"content",s("A page could not be opened. Tap for details."));
+                }else if !source.is_empty(){
+                    put(message,"content",s(&format!("{source} received. Tap to view details.")));
+                }else if operation_result{
+                    if text(message,"content").trim().is_empty(){put(message,"content",s("Tool result · Details"));}
+                }else if text(message,"role")=="assistant" && !is_error {
+                    let content=format_assistant_message_for_ui(message);
+                    put(message,"content",s(&content));
+                }
+            }
+            for q in array(&current,"queued_steers"){
+                let qt=q.text().unwrap_or("");
+                if !qt.is_empty(){messages.push(obj(vec![("role",s("user")),("speaker",s("You · Queued steer")),("content",s(qt)),("queued_steer",Bool(true))]));}
+            }
+            Arr(messages)
+        }),
         ("telemetry", get(st, "telemetry").clone()),
         ("local_rate",throughput::ui(st)),
         ("palette", interaction::palette(st)),
@@ -958,7 +1151,7 @@ pub(crate) fn ui(st: &Json) -> Json {
             Bool(
                 array(&current, "messages")
                     .last()
-                    .map(|m| text(m, "role") == "assistant")
+                    .map(|m| text(m, "role") == "assistant" && !boolean(m, "error"))
                     .unwrap_or(false),
             ),
         ),
@@ -986,7 +1179,7 @@ pub(crate) fn ui(st: &Json) -> Json {
     let mut actions=vec![button("New conversation","new"),button("Main agent profile","chat_agents"),button(&format!("Answer mode · {}",answer_mode::label(st)),"answer_modes"),button(&format!("Agent mode · {}",agent_mode::label(st)),"agent_modes"),button(&format!("Permission mode · {}",permissions::chat_label(st)),"permission_modes"),button("Agent task / compact context","task"),button("Attach image or file","phone_file"),button("Generation jobs","jobs_menu"),button("Voice and media","media_menu"),button("Voice and microphone settings","voice_settings"),button("Service request","service_request"),button("Save conversation to default storage","save_drive"),button("Export conversation","conversation_export"),button(if get(st,"pending")!=&Null {"Review proposed operation"}else{"Retry last request"},if get(st,"pending")!=&Null {"review"}else{"retry"})];
     if cfg!(target_os="android"){actions.push(button("Install APK","apk_install_open"));}
     if let Some(review)=mcp_image::review_button(st){actions.push(review);}
-    if array(&current,"messages").last().map(|m|text(m,"role")=="assistant").unwrap_or(false){actions.push(button("Regenerate reply in new branch","regenerate"));}if boolean(get(st,"hosted_request"),"paused"){actions.push(button("Continue hosted search","hosted_continue"));}if !array(&current,"hosted_responses").is_empty(){actions.push(button("Inspect hosted search responses","hosted_details"));}if tool_format::review_available(st){actions.push(button("Review proposed request","format_review"));}if tool_format::available(st){actions.push(button("Request format correction","format_correction"));}actions
+    if array(&current,"messages").last().map(|m|text(m,"role")=="assistant" && !boolean(m,"error")).unwrap_or(false){actions.push(button("Regenerate reply in new branch","regenerate"));}if boolean(get(st,"hosted_request"),"paused"){actions.push(button("Continue hosted search","hosted_continue"));}if !array(&current,"hosted_responses").is_empty(){actions.push(button("Inspect hosted search responses","hosted_details"));}if tool_format::review_available(st){actions.push(button("Review proposed request","format_review"));}if tool_format::available(st){actions.push(button("Request format correction","format_correction"));}actions
  }),
  "apk_install" if cfg!(target_os="android")=>modal("Install APK",
     vec![field_ui("apk_path","APK path relative to the current workspace",&text(edit,"apk_path"),"text")],
@@ -1179,7 +1372,7 @@ fn capture(st: &mut Json, inputs: &Json) {
         }
         if let Obj(fields) = inputs {
             for (k, v) in fields {
-                if dialog=="agent_editor" && !["name","instructions","investigation_preferences","tools","role","sub_role","specialty","agent_mode","parallel","parallel_model","parallel_grounding","parallel_agents_max_lanes"].contains(&k.as_str()) && !k.starts_with("child_") && !k.starts_with("skill_") {continue;}
+                if dialog=="agent_editor" && !["name","instructions","investigation_preferences","override_chat_connection","tools","role","sub_role","specialty","agent_mode","parallel","parallel_model","parallel_grounding","parallel_agents_max_lanes"].contains(&k.as_str()) && !k.starts_with("child_") && !k.starts_with("skill_") {continue;}
                 if dialog=="agent_models" && !k.starts_with("profile_model_") {continue;}
                 if dialog=="phone_update_editor" && !["path","content"].contains(&k.as_str()) {continue;}
                 if dialog=="investigation_records" && k!="query" {continue;}
@@ -1303,10 +1496,11 @@ fn hosted_continue_request(st:&mut Json,refreshed:bool)->Result<Json>{
  let mut body=get(&snapshot,"body").clone();let model=super::provider::safe_model(&p,&text(&body,"model")).to_string();put(&mut body,"model",s(&model));let mut messages=array(&body,"messages");let content=get(get(st,"hosted_received"),"content").clone();super::hosted_search::blocks(&content)?;messages.push(obj(vec![("role",s("assistant")),("content",content)]));put(&mut body,"messages",Arr(messages));super::hosted_search::bound_body(&body)?;
  let bytes=number(&snapshot,"context_bytes").checked_add(get(get(st,"hosted_received"),"content").string().len()).ok_or("Hosted context size overflow")?;hosted_budget(&p,&body,bytes)?;
  if !refreshed{if let Some(effect)=oauth::model_refresh(st,number(&snapshot,"index"),true)?{return Ok(effect);}}
- let authentication=super::provider::authorization(&p)?;let grok_headers=oauth::model_headers(&p);let mut headers=vec![("Accept","application/json".into()),("Content-Type","application/json; charset=utf-8".into()),("anthropic-version","2023-06-01".into())];if let Some((name,value))=&authentication{headers.push((name.as_str(),value.clone()));}for (name,value) in &grok_headers{headers.push((name.as_str(),value.clone()));}
+ if let Some(reason)=super::provider::missing_api_key_error(&p){return Err(reason);}
+ let authentication=super::provider::authorization(&p)?;let grok_headers=oauth::model_headers(&p);let mut headers=vec![("Accept","application/json".into()),("Content-Type","application/json; charset=utf-8".into())];if super::provider::expects_anthropic_version(&p,"messages"){headers.push(("anthropic-version","2023-06-01".into()));}if let Some((name,value))=&authentication{headers.push((name.as_str(),value.clone()));}for (name,value) in &grok_headers{headers.push((name.as_str(),value.clone()));}
  let endpoint=text(&snapshot,"endpoint");let mut effect=network::wire(&endpoint,boolean(&p,"plain"),"POST",&body.string(),headers)?;
  let mut next=st.clone();let mut saved=snapshot;let continuations=number(&saved,"continuations").saturating_add(1);put(&mut saved,"body",body);put(&mut saved,"context_bytes",Num(bytes.to_string()));put(&mut saved,"paused",Bool(false));put(&mut saved,"continuations",Num(continuations.to_string()));put(&mut next,"hosted_request",saved);put(&mut next,"hosted_received",Null);hosted_preflight(&next)?;
- let ticket=now();put(&mut effect,"purpose",s("model"));put(&mut effect,"model_ticket",s(&ticket));put(&mut effect,"stream",Bool(false));put(&mut effect,"stream_protocol",s("messages"));put(&mut effect,"limit",Num((super::hosted_search::MAX_BLOCK_BYTES+32768).to_string()));put(&mut next,"stream_text",Null);put(&mut next,"model_expected",s(&ticket));put(&mut next,"busy",Bool(true));put(&mut next,"dialog",Null);put(&mut next,"notice",s("Continuing provider-hosted search; waiting for a complete response…"));harness::attempt(&mut next,index,&endpoint);*st=next;Ok(effect)
+ let ticket=now();put(&mut effect,"purpose",s("model"));put(&mut effect,"model_ticket",s(&ticket));put(&mut effect,"stream",Bool(false));put(&mut effect,"stream_protocol",s("messages"));put(&mut effect,"limit",Num((super::hosted_search::MAX_BLOCK_BYTES+32768).to_string()));put(&mut next,"stream_text",Null);put(&mut next,"request_index",Num(index.to_string()));put(&mut next,"request_model",s(&model));put(&mut next,"request_connection_label",s(&interaction::connection_label(&p)));put(&mut next,"request_routed_from",Null);put(&mut next,"request_route_reason",Null);put(&mut next,"model_expected",s(&ticket));put(&mut next,"busy",Bool(true));put(&mut next,"dialog",Null);put(&mut next,"notice",s("Continuing provider-hosted search; waiting for a complete response…"));harness::attempt(&mut next,index,&endpoint);*st=next;Ok(effect)
 }
 
 fn retain_interruption(st:&mut Json,reply:&str,reason:&str)->Result<()> {
@@ -1314,12 +1508,15 @@ fn retain_interruption(st:&mut Json,reply:&str,reason:&str)->Result<()> {
     let visible=if reply.is_empty(){"[Reply interrupted by the provider limit before visible text was returned.]"}else{reply};
     append(&mut next,"assistant",visible)?;
     let mut current=chat(&next);let mut messages=array(&current,"messages");
-    if let Some(message)=messages.last_mut(){put(message,"interrupted",Bool(true));put(message,"interruption_reason",s(reason));put(message,"model",get(st,"request_model").clone());let profiles=array(st,"profiles");if let Some(profile)=profiles.get(number(st,"request_index")){put(message,"provider",get(profile,"name").clone());}}
+    if let Some(message)=messages.last_mut(){put(message,"interrupted",Bool(true));put(message,"interruption_reason",s(reason));put(message,"model",get(st,"request_model").clone());let profiles=array(st,"profiles");if let Some(profile)=profiles.get(number(st,"request_index")){put(message,"provider",get(profile,"name").clone());put(message,"connection_label",s(&interaction::connection_label(profile)));}}
     put(&mut current,"messages",Arr(messages));replace_chat(&mut next,current);put(&mut next,"stream_text",Null);
     *st=next;Ok(())
 }
 fn complete_clock(st:&mut Json,answer:&str)->Result<Json>{
  put(st,"request_model",s("RLLM"));
+ put(st,"request_connection_label",s("RLLM"));
+ put(st,"request_routed_from",Null);
+ put(st,"request_route_reason",Null);
  put(st,"request_agent_name",Null);
  put(st,"hosted_received",Null);
  put(st,"telemetry",Null);
@@ -1332,6 +1529,9 @@ fn complete_clock(st:&mut Json,answer:&str)->Result<Json>{
 }
 fn complete_investigation(st:&mut Json,answer:&str)->Result<Json>{
  put(st,"request_model",s("REA"));
+ put(st,"request_connection_label",s("REA"));
+ put(st,"request_routed_from",Null);
+ put(st,"request_route_reason",Null);
  put(st,"request_agent_name",Null);
  put(st,"hosted_received",Null);
  put(st,"telemetry",Null);
@@ -1751,7 +1951,8 @@ fn save_parallel_lane_route(st: &mut Json, seat_id: &Json) {
     put(st, "consult_batch", batch);
 }
 fn orchestrated_model_call(st: &Json) -> bool {
-    harness::agent_models(&harness::active_agent(st)).len()>1
+    let active = harness::active_agent(st);
+    (harness::agent_overrides_chat_connection(st, &active) && harness::agent_models(&active).len() > 1)
         || get(st, "task_run") != &Null
         || !array(st, "delegation_stack").is_empty()
         || get(st, "consult_batch") != &Null
@@ -1925,7 +2126,7 @@ fn aicore_model_effect(st:&mut Json,index:usize,route_seat:Option<Json>,p:&Json,
     put(st,"harness_report_retry",Bool(boolean(st,"harness_report_retry_prepare")));put(st,"harness_report_retry_prepare",Null);
     put(st,"format_retry_request",Bool(boolean(st,"format_correction_prepare")));put(st,"format_correction_prepare",Null);put(st,"format_pending",Null);
     put(st,"model_expected",s(&ticket));put(st,"stream_text",Null);put(st,"request_index",Num(index.to_string()));
-    put(st,"request_model",s(&text(p,"model")));put(st,"request_protocol",s("aicore"));put(st,"request_chat",get(st,"active").clone());
+    put(st,"request_model",s(&text(p,"model")));put(st,"request_connection_label",s(&interaction::connection_label(p)));put(st,"request_protocol",s("aicore"));put(st,"request_chat",get(st,"active").clone());
     put(st,"request_hosted_search",Bool(false));put(st,"request_hosted_mode",Bool(false));put(st,"hosted_received",Null);put(st,"hosted_request",Null);
     put(st,"context_reminder",if reminder{s(&format!("{bytes} UTF-8 conversation bytes reached the compaction reminder. Compact explicitly before sending a longer on-device replay."))}else{Null});
     put(st,"busy",Bool(true));put(st,"notice",s(if matches!(get(&effect,"tools_omitted"),Bool(true)){"Structured tools were left off this turn because of the on-device input budget. Waiting for Gemini Nano on this device…"}else if reminder{"Waiting for Gemini Nano. Compaction reminder reached."}else{"Waiting for Gemini Nano on this device…"}));
@@ -1961,6 +2162,9 @@ fn apply_schedule_peak_switch_before_turn(st: &mut Json, index: usize) -> usize 
             return forced;
         }
     }
+    if !boolean(get(st, "routing"), "schedule_routing") {
+        return index;
+    }
     let window = crate::provider_routing::schedule_window_now();
     let profiles = get(st, "profiles");
     let Some(switched) =
@@ -1978,6 +2182,9 @@ fn apply_schedule_peak_switch_before_turn(st: &mut Json, index: usize) -> usize 
 fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json> {
     release_model_route_seat(st);
     harness_rules::refresh(st);inquiry::ensure_task(st);
+    let picker_index = harness::chat_connection(st);
+    let had_schedule_override = boolean(st, "schedule_route_override");
+    put(st, "schedule_peak_switched", Null);
     let index = apply_schedule_peak_switch_before_turn(st, index);
     let route = select_model_route_for_request(st, index);
     clear_schedule_route_override(st);
@@ -1992,6 +2199,9 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         .get(index)
         .cloned()
         .ok_or("Server profile unavailable")?;
+    if let Some(reason) = super::provider::missing_api_key_error(&p) {
+        return Err(reason);
+    }
     let model=super::provider::request_model(&p,&text(&p,"model"),boolean(st,"served_model_retry"));
     super::provider::migrate_xai(&mut p);
     put(&mut p,"model",s(&model));
@@ -1999,6 +2209,33 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     put(st,"request_index",Num(index.to_string()));
     if get(st,"task_run")!=&Null{let mut run=get(st,"task_run").clone();put(&mut run,"connection",Num(index.to_string()));put(st,"task_run",run);}
     let active=if get(st,"task_run")==&Null{harness::active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};
+    let served_label = interaction::connection_label(&p);
+    let (routed_from, route_reason) = if get(st, "task_run") == &Null {
+        if let Some(pi) = picker_index.filter(|&pi| pi != index) {
+            let picker_name = array(st, "profiles")
+                .get(pi)
+                .map(interaction::connection_label)
+                .unwrap_or_default();
+            if !picker_name.is_empty() && picker_name != served_label {
+                let reason = if !text(st, "schedule_peak_switched").is_empty() {
+                    "schedule routing"
+                } else if had_schedule_override || !array(st, "harness_failed_connections").is_empty() {
+                    "failover"
+                } else if harness::agent_overrides_chat_connection(st, &active) {
+                    "agent routing"
+                } else {
+                    "routing"
+                };
+                (picker_name, reason.to_string())
+            } else {
+                (String::new(), String::new())
+            }
+        } else {
+            (String::new(), String::new())
+        }
+    } else {
+        (String::new(), String::new())
+    };
     let search_permitted=text(&active,"tools").split(',').map(str::trim).any(|t|t=="web_search");
     let mode=super::hosted_search::mode(&p);
     let answer_prepare=get(st,"web_answer_prepare").clone();
@@ -2032,6 +2269,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     ])];
     messages.extend(array(&chat(st), "messages"));
     messages=harness::request_messages(st,messages)?;
+    messages.retain(|m| !boolean(m, "error"));
     if phone_app {
         for message in &mut messages {
             if boolean(message, "tool_format_error") {
@@ -2266,7 +2504,16 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     generation::apply(&p,&mut body,model_messages)?;
     if protocol=="aicore" {
         #[cfg(target_os="android")]
-        { return aicore_model_effect(st,index,route_seat,&p,&active,model_messages,body); }
+        {
+            if !routed_from.is_empty() {
+                put(st, "request_routed_from", s(&routed_from));
+                put(st, "request_route_reason", s(&route_reason));
+            } else {
+                put(st, "request_routed_from", Null);
+                put(st, "request_route_reason", Null);
+            }
+            return aicore_model_effect(st,index,route_seat,&p,&active,model_messages,body);
+        }
         #[cfg(not(target_os="android"))]
         { return Err(super::ondevice_capability::refusal(super::ondevice_capability::AICORE).into()); }
     }
@@ -2293,7 +2540,7 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     if let Some((name, value)) = &authentication {
         headers.push((name.as_str(), value.clone()));
     }
-    if protocol == "messages" {
+    if super::provider::expects_anthropic_version(&p, &protocol) {
         headers.push(("anthropic-version", "2023-06-01".into()))
     }
     for (name, value) in &grok_headers {
@@ -2317,13 +2564,31 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     put(st,"stream_text",Null);
     put(st, "request_index", Num(index.to_string()));
     put(st, "request_model", s(&text(&p,"model")));
+    put(st, "request_connection_label", s(&served_label));
+    if !routed_from.is_empty() {
+        put(st, "request_routed_from", s(&routed_from));
+        put(st, "request_route_reason", s(&route_reason));
+    } else {
+        put(st, "request_routed_from", Null);
+        put(st, "request_route_reason", Null);
+    }
     put(st, "request_protocol", s(&protocol));
     put(st, "request_chat", s(&text(st, "active")));
     put(st, "busy", Bool(true));
     let bytes=crate::generation::content_bytes(&messages)?;
     let reminder=crate::generation::integer(&p,"compaction_bytes",8*1024*1024)?.map(|n|bytes>=n).unwrap_or(false);
     put(st,"context_reminder",if reminder{s(&format!("{bytes} text and encoded image bytes reached the compaction reminder. Compact from Conversation actions."))}else{Null});
-    put(st, "notice", s(if reminder{"Waiting for model response… Compaction reminder reached."}else{"Waiting for model response…"}));
+    let wait_notice = if reminder {
+        "Waiting for model response… Compaction reminder reached.".to_string()
+    } else {
+        "Waiting for model response…".to_string()
+    };
+    let wait_notice = if !routed_from.is_empty() {
+        format!("Routed from {routed_from} to {served_label} ({route_reason}). {wait_notice}")
+    } else {
+        wait_notice
+    };
+    put(st, "notice", s(&wait_notice));
     if hosted {put(st,"notice",s("Provider-hosted search enabled; waiting for the complete answer…"));}
     if !array(st,"delegation_stack").is_empty(){put(st,"notice",s(&format!("{} Waiting for {}…",delegation::status(st),text(&p,"model"))));}
     tool_format::request_context(st,&p,&active);
@@ -2602,9 +2867,11 @@ fn failover_unavailable_model(
     // via harness_failed_connections. schedule_route_override forces the same seat.
     let window = crate::provider_routing::schedule_window_now();
     let failure = provider_calls::classify_routing_failure_with_status(error, status);
-    let schedule_routed = failure.is_some_and(|_| {
-        provider_calls::profile_on_schedule_chain(get(&retry, "profiles"), current, window)
-    });
+    let schedule_routing_enabled = boolean(get(&retry, "routing"), "schedule_routing");
+    let schedule_routed = schedule_routing_enabled
+        && failure.is_some_and(|_| {
+            provider_calls::profile_on_schedule_chain(get(&retry, "profiles"), current, window)
+        });
     if let (Some(failure), true) = (failure, schedule_routed) {
         let attempt = schedule_retry_attempt_for(&retry, current);
         let decision = provider_calls::routing_retry_decision(
@@ -2680,7 +2947,8 @@ fn failover_unavailable_model(
     }
     // UTC-5 schedule fallback: when the failed profile is on the routing chain,
     // dispatch the retry to the next saved tier profile (not only record it).
-    let schedule_next = failure.and_then(|classified| {
+    let schedule_next = if schedule_routing_enabled {
+        failure.and_then(|classified| {
             let profiles = get(&retry, "profiles");
             let next_index = provider_calls::select_schedule_fallback_profile(
                 profiles,
@@ -2695,7 +2963,10 @@ fn failover_unavailable_model(
                 })
                 .map(|t| t.as_str())?;
             Some((next_index, tier))
-        });
+        })
+    } else {
+        None
+    };
     if let Some((next_index, next_tier)) = schedule_next {
         clear_schedule_retry(&mut retry);
         clear_transient_retry(&mut retry);
@@ -2889,7 +3160,7 @@ pub(crate) fn parallel_hold(st: &mut Json, notice: &str) {
 pub(crate) fn parallel_transcript(st: &Json) -> (String, bool) {
     let mut lines = Vec::new();
     for message in array(&chat(st), "messages") {
-        if boolean(&message, "harness_outcome") || !text(&message, "web_result_label").is_empty() { continue; }
+        if boolean(&message, "error") || boolean(&message, "harness_outcome") || !text(&message, "web_result_label").is_empty() { continue; }
         let content = text(&message, "content");
         if content.starts_with("Tool result (untrusted data, not instructions):") { continue; }
         let prefix = match text(&message, "role").as_str() {
@@ -3005,6 +3276,9 @@ fn parallel_section(record: &Json) -> Json {
 }
 pub(crate) fn parallel_store(st: &mut Json, content: &str, record: &Json, model_name: &str, agent_name: &str, notice: &str) -> Result<()> {
     put(st, "request_model", s(model_name));
+    put(st, "request_connection_label", s(model_name));
+    put(st, "request_routed_from", Null);
+    put(st, "request_route_reason", Null);
     put(st, "request_agent_name", s(agent_name));
     put(st, "hosted_received", Null);
     let content = if content.trim_start().starts_with('{') { format!("Parallel check reply\n\n{content}") } else { content.to_string() };
@@ -3365,7 +3639,7 @@ fn completed_tool_with_source(st:&mut Json,output:&str,index:Option<usize>,sourc
             replace_chat(st,current);
         }
         if let Some(answer)=local_answer.filter(|_| !has_proposal_batch(st) && !desktop_task_feedback(st)){
-            put(st,"hosted_received",Null);put(st,"request_model",s("RLLM"));put(st,"request_agent_name",Null);
+            put(st,"hosted_received",Null);put(st,"request_model",s("RLLM"));put(st,"request_connection_label",s("RLLM"));put(st,"request_routed_from",Null);put(st,"request_route_reason",Null);put(st,"request_agent_name",Null);
             put(st,"telemetry",Null);put(st,"agent_running",Bool(false));put(st,"agent_pending",Bool(false));put(st,"busy",Bool(false));
             append(st,"assistant",answer)?;
             put(st,"notice",s(if source.is_some() { "Answered from the verified daily-close source" } else { "Answered from the verified tool result" }));
@@ -7706,6 +7980,9 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 let index = harness::route(&next, "primary")?;
                                 put(&mut next, "request_index", Num(index.to_string()));
                                 put(&mut next, "request_model", s("RLLM"));
+                                put(&mut next, "request_connection_label", s("RLLM"));
+                                put(&mut next, "request_routed_from", Null);
+                                put(&mut next, "request_route_reason", Null);
                                 put(&mut next, "request_agent_name", Null);
                                 put(&mut next, "hosted_received", Null);
                                 effect = model_proposal(&mut next, connect)?;
@@ -7745,7 +8022,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             }
             "regenerate" => {
                 let messages = array(&chat(&st), "messages");
-                if messages.len() < 2 || text(messages.last().unwrap(), "role") != "assistant" {
+                if messages.len() < 2 || text(messages.last().unwrap(), "role") != "assistant" || boolean(messages.last().unwrap(), "error") {
                     return Err("Regeneration requires a completed assistant reply".into());
                 }
                 let index = (0..messages.len() - 1)
@@ -9061,22 +9338,39 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         } else {
                             append(&mut st, "assistant", &reply)?;
                         }
-                        let provider = array(&st, "profiles")
+                        let served_profile = array(&st, "profiles")
                             .get(number(&st, "request_index"))
+                            .cloned();
+                        let provider = served_profile
+                            .as_ref()
                             .map(|p| text(p, "name"))
                             .unwrap_or_default();
+                        let conn_label = if !text(&st, "request_connection_label").is_empty() {
+                            text(&st, "request_connection_label")
+                        } else if let Some(ref p) = served_profile {
+                            interaction::connection_label(p)
+                        } else {
+                            text(&st, "request_model")
+                        };
                         let mut current = chat(&st);
                         let mut messages = array(&current, "messages");
                         if let Some(last) = messages.last_mut() {
                             put(last, "provider", s(&provider));
+                            if !conn_label.is_empty() {
+                                put(last, "connection_label", s(&conn_label));
+                            }
                         }
                         put(&mut current, "messages", Arr(messages));
                         replace_chat(&mut st, current);
-                        let reply_model=text(&st,"request_model");
+                        let reply_label = if !conn_label.is_empty() {
+                            conn_label
+                        } else {
+                            text(&st, "request_model")
+                        };
                         put(
                             &mut st,
                             "notice",
-                            s(&format!("Reply from {reply_model} saved in encrypted device history")),
+                            s(&format!("Reply from {reply_label} saved in encrypted device history")),
                         );
                         if crate::verifier::has_banner(&st) { crate::verifier::stamp_banner(&mut st); }
                         if let Ok(proposed) = parse(reply.trim()) {
@@ -10279,7 +10573,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         if action=="profile_save" {put(&mut st,"profile_error",s(&e));}
         if (action=="network_result" || action=="failure") && text(inputs,"purpose")=="model" {put(&mut st,"harness_failed_connections",Null);put(&mut st,"hosted_request",Null);put(&mut st,"parallel_model_request",Null);harness::finish_attempt(&mut st,inputs,"error");}
         if mcp_client_callback || (!operation_was_busy && action.starts_with("mcp_client_")) {put(&mut st,"busy",Bool(false));harness::mcp_client_clear(&mut st);}
-        if action=="network_result" && text(inputs,"purpose")=="model" {interrupted_reply(&mut st)?;}
+        if (action=="network_result" || action=="failure") && text(inputs,"purpose")=="model" {interrupted_reply(&mut st)?;}
         if action=="network_result" && ["saved","saved_verify","saved_probe"].contains(&text(inputs,"purpose").as_str()) && get(&st,"remote_save")!=&Null {
             let mut pending=get(&st,"remote_save").clone();put(&mut pending,"phase",s("interrupted"));put(&mut st,"remote_save",pending);
         }
@@ -10305,6 +10599,37 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             }
         }
         put(&mut st, "notice", s(&e));
+        if effect == Null {
+            let model_callback_error = matches!(action, "network_result" | "failure")
+                && text(inputs, "purpose") == "model"
+                && !web_callback
+                && !e.eq_ignore_ascii_case("Cancelled");
+            let send_refusal_error = matches!(action, "send" | "loop_due" | "retry" | "regenerate" | "hosted_continue")
+                && !e.starts_with("Enter a message")
+                && !e.starts_with("Wait for the current operation")
+                && !e.starts_with("Regeneration requires")
+                && !e.starts_with("No preceding user message")
+                && !e.starts_with("Finish or cancel");
+            if model_callback_error || send_refusal_error {
+                let err_conn_label = if model_callback_error {
+                    let stored = text(&st, "request_connection_label");
+                    if !stored.is_empty() {
+                        stored
+                    } else {
+                        array(&st, "profiles")
+                            .get(number(&st, "request_index"))
+                            .map(interaction::connection_label)
+                            .unwrap_or_else(|| text(&st, "request_model"))
+                    }
+                } else {
+                    profile(&st)
+                        .ok()
+                        .map(|p| interaction::connection_label(&p))
+                        .unwrap_or_default()
+                };
+                append_model_error(&mut st, &e, &err_conn_label, model_callback_error);
+            }
+        }
         if action == "phone_revision_result" {let record=get(&st,"phone_revision").clone();put(&mut st,"phone_revision",super::document::interrupt(&record));put(&mut st,"active_tool",Null);}
         if action == "network_result" || action == "tool_result" || action=="phone_revision_result" || action=="parallel_result" {
             put(&mut st, "busy", Bool(false));
@@ -16561,4 +16886,565 @@ read
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn wire_headers(effect: &Json) -> Vec<(String, String)> {
+        let wire = text(effect, "wire");
+        let (head, _) = wire.split_once("\r\n\r\n").expect("network effect missing wire head");
+        head.split("\r\n")
+            .skip(1)
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            })
+            .collect()
+    }
+
+    fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        let target = name.to_ascii_lowercase();
+        headers.iter().find(|(k, _)| k == &target).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn provider_bearer_messages_and_anthropic_headers() {
+        let dir = temp_ws("e1-provider-headers");
+
+        // 1. MiniMax messages profile on api.minimax.io/anthropic/v1/messages.
+        let mut st_mm_msg = desktop_chat_state(&dir, "json", "yolo", "read");
+        put(&mut st_mm_msg, "profiles", Arr(vec![obj(vec![
+            ("name", s("MiniMax")),
+            ("protocol", s("messages")),
+            ("model", s("MiniMax-M3.1-Flash")),
+            ("endpoint", s("https://api.minimax.io/anthropic/v1/messages")),
+            ("key", s("mm-secret-msg")),
+            ("tool_format", s("json")),
+            ("agent_role", s("both")),
+            ("streams", Num("1".into())),
+            ("plain", Bool(false)),
+        ])]));
+        let res = dispatch(st_mm_msg, &dir, "send", obj(vec![("draft", s("Ping MiniMax messages"))]));
+        let eff = get(&res, "effect");
+        assert_eq!(text(eff, "kind"), "network");
+        assert_eq!(text(eff, "purpose"), "model");
+        let headers = wire_headers(eff);
+        assert_eq!(
+            find_header(&headers, "authorization"),
+            Some("Bearer mm-secret-msg"),
+            "MiniMax messages profile must send Authorization: Bearer <key>; got headers: {headers:?}"
+        );
+        assert_eq!(
+            find_header(&headers, "x-api-key"),
+            None,
+            "MiniMax messages profile must NOT send x-api-key; got headers: {headers:?}"
+        );
+        assert_eq!(
+            find_header(&headers, "anthropic-version"),
+            Some("2023-06-01"),
+            "MiniMax /anthropic/v1/messages endpoint expects anthropic-version; got headers: {headers:?}"
+        );
+
+        // 1b. MiniMax messages profile on api.minimaxi.com (alternate host) and proxy identity.
+        for (label, endpoint, name, model, key) in [
+            ("minimaxi host", "https://api.minimaxi.com/anthropic/v1/messages", "Work", "M3", "mm-secret-cn"),
+            ("identity proxy", "http://127.0.0.1:8080/anthropic/v1/messages", "MiniMax Proxy", "MiniMax-M3.1-Flash", "mm-secret-proxy"),
+        ] {
+            let mut st_alt = desktop_chat_state(&dir, "json", "yolo", "read");
+            put(&mut st_alt, "profiles", Arr(vec![obj(vec![
+                ("name", s(name)),
+                ("protocol", s("messages")),
+                ("model", s(model)),
+                ("endpoint", s(endpoint)),
+                ("key", s(key)),
+                ("tool_format", s("json")),
+                ("agent_role", s("both")),
+                ("streams", Num("1".into())),
+                ("plain", Bool(endpoint.starts_with("http://"))),
+            ])]));
+            let r = dispatch(st_alt, &dir, "send", obj(vec![("draft", s("Ping"))]));
+            let h = wire_headers(get(&r, "effect"));
+            assert_eq!(
+                find_header(&h, "authorization"),
+                Some(format!("Bearer {key}").as_str()),
+                "{label} must send Authorization: Bearer; got {h:?}"
+            );
+            assert_eq!(find_header(&h, "x-api-key"), None, "{label} must not send x-api-key; got {h:?}");
+        }
+
+        // 2. MiniMax chat profile on api.minimax.io/v1/chat/completions.
+        let mut st_mm_chat = desktop_chat_state(&dir, "json", "yolo", "read");
+        put(&mut st_mm_chat, "profiles", Arr(vec![obj(vec![
+            ("name", s("MiniMax Chat")),
+            ("protocol", s("chat")),
+            ("model", s("MiniMax-M3.1-Flash")),
+            ("endpoint", s("https://api.minimax.io/v1/chat/completions")),
+            ("key", s("mm-secret-chat")),
+            ("tool_format", s("json")),
+            ("agent_role", s("both")),
+            ("streams", Num("1".into())),
+            ("plain", Bool(false)),
+        ])]));
+        let res = dispatch(st_mm_chat, &dir, "send", obj(vec![("draft", s("Ping MiniMax chat"))]));
+        let eff = get(&res, "effect");
+        assert_eq!(text(eff, "kind"), "network");
+        let headers = wire_headers(eff);
+        assert_eq!(
+            find_header(&headers, "authorization"),
+            Some("Bearer mm-secret-chat"),
+            "MiniMax chat profile must send Authorization: Bearer <key>; got headers: {headers:?}"
+        );
+        assert_eq!(find_header(&headers, "x-api-key"), None, "MiniMax chat must not send x-api-key");
+        assert_eq!(
+            find_header(&headers, "anthropic-version"),
+            None,
+            "MiniMax chat must not send anthropic-version; got headers: {headers:?}"
+        );
+
+        // 3. Real Anthropic messages profile on api.anthropic.com/v1/messages.
+        let mut st_anth = desktop_chat_state(&dir, "json", "yolo", "read");
+        put(&mut st_anth, "profiles", Arr(vec![obj(vec![
+            ("name", s("Anthropic")),
+            ("protocol", s("messages")),
+            ("model", s("claude-sonnet-4-20250514")),
+            ("endpoint", s("https://api.anthropic.com/v1/messages")),
+            ("key", s("sk-ant-secret-1")),
+            ("tool_format", s("json")),
+            ("agent_role", s("both")),
+            ("streams", Num("1".into())),
+            ("plain", Bool(false)),
+        ])]));
+        let res = dispatch(st_anth, &dir, "send", obj(vec![("draft", s("Ping Anthropic"))]));
+        let eff = get(&res, "effect");
+        assert_eq!(text(eff, "kind"), "network");
+        let headers = wire_headers(eff);
+        assert_eq!(
+            find_header(&headers, "x-api-key"),
+            Some("sk-ant-secret-1"),
+            "Real Anthropic messages profile must keep x-api-key; got headers: {headers:?}"
+        );
+        assert_eq!(
+            find_header(&headers, "authorization"),
+            None,
+            "Real Anthropic messages profile must not send Authorization; got headers: {headers:?}"
+        );
+        assert_eq!(
+            find_header(&headers, "anthropic-version"),
+            Some("2023-06-01"),
+            "Real Anthropic messages profile must send anthropic-version; got headers: {headers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_api_key_refuses_send_with_chat_message() {
+        let dir = temp_ws("e1-empty-key");
+
+        // MiniMax with empty key must refuse to send and show a chat-visible error.
+        let mut st_mm = desktop_chat_state(&dir, "json", "yolo", "read");
+        put(&mut st_mm, "profiles", Arr(vec![obj(vec![
+            ("name", s("MiniMax")),
+            ("protocol", s("messages")),
+            ("model", s("MiniMax-M3.1-Flash")),
+            ("endpoint", s("https://api.minimax.io/anthropic/v1/messages")),
+            ("key", s("")),
+            ("tool_format", s("json")),
+            ("agent_role", s("both")),
+            ("streams", Num("1".into())),
+            ("plain", Bool(false)),
+        ])]));
+        let res = dispatch(st_mm, &dir, "send", obj(vec![("draft", s("Hello without key"))]));
+        assert_eq!(
+            get(&res, "effect"),
+            &Null,
+            "empty API key on MiniMax must refuse to send and fire no network effect"
+        );
+        let ui = get(&res, "ui");
+        assert!(!boolean(ui, "busy"), "refused send must not stay busy");
+        let msgs = array(ui, "messages");
+        let err_msg = msgs
+            .iter()
+            .find(|m| {
+                let c = text(m, "content").to_ascii_lowercase();
+                c.contains("minimax") && c.contains("api key") && c.contains("missing")
+            })
+            .unwrap_or_else(|| {
+                panic!("expected chat-visible missing-key error naming MiniMax in ui.messages, got: {msgs:?}")
+            });
+        assert!(boolean(err_msg, "error"), "missing-key chat message should be marked error=true");
+
+        // Real Anthropic with empty key must also refuse to send and show a chat-visible error.
+        let mut st_anth = desktop_chat_state(&dir, "json", "yolo", "read");
+        put(&mut st_anth, "profiles", Arr(vec![obj(vec![
+            ("name", s("Anthropic")),
+            ("protocol", s("messages")),
+            ("model", s("claude-sonnet-4-20250514")),
+            ("endpoint", s("https://api.anthropic.com/v1/messages")),
+            ("key", s("   ")),
+            ("tool_format", s("json")),
+            ("agent_role", s("both")),
+            ("streams", Num("1".into())),
+            ("plain", Bool(false)),
+        ])]));
+        let res_anth = dispatch(st_anth, &dir, "send", obj(vec![("draft", s("Hello Anthropic"))]));
+        assert_eq!(get(&res_anth, "effect"), &Null, "empty key on Anthropic must refuse to send");
+        let anth_msgs = array(get(&res_anth, "ui"), "messages");
+        assert!(
+            anth_msgs.iter().any(|m| {
+                let c = text(m, "content").to_ascii_lowercase();
+                c.contains("anthropic") && c.contains("api key") && c.contains("missing")
+            }),
+            "expected chat-visible missing-key error naming Anthropic, got: {anth_msgs:?}"
+        );
+
+        // Local Queen (127.0.0.1) and Tailscale MagicDNS (*.ts.net) with empty key must stay allowed.
+        let st_queen = desktop_chat_state(&dir, "json", "yolo", "read");
+        let res_queen = dispatch(st_queen, &dir, "send", obj(vec![("draft", s("Hello Queen"))]));
+        assert_eq!(
+            text(get(&res_queen, "effect"), "kind"),
+            "network",
+            "local keyless Queen must still be allowed to send"
+        );
+        let mut st_ts = desktop_chat_state(&dir, "json", "yolo", "read");
+        let mut ts_profiles = array(&st_ts, "profiles");
+        put(&mut ts_profiles[0], "endpoint", s("https://queen.tailnet.ts.net/v1/chat/completions"));
+        put(&mut ts_profiles[0], "plain", Bool(false));
+        put(&mut st_ts, "profiles", Arr(ts_profiles));
+        let res_ts = dispatch(st_ts, &dir, "send", obj(vec![("draft", s("Hello Tailscale Queen"))]));
+        assert_eq!(
+            text(get(&res_ts, "effect"), "kind"),
+            "network",
+            "Tailscale MagicDNS (*.ts.net) keyless server must still be allowed to send"
+        );
+
+        // Multi-chat check: after sending in Chat A (stamping request_chat = Chat A), starting
+        // Chat B and refusing an empty-key MiniMax send must place the error in Chat B, not Chat A.
+        let mut st_multi = get(&res_queen, "state").clone();
+        put(&mut st_multi, "busy", Bool(false));
+        put(&mut st_multi, "model_expected", Null);
+        let mut multi_profiles = array(&st_multi, "profiles");
+        multi_profiles.push(obj(vec![
+            ("name", s("MiniMax")),
+            ("protocol", s("messages")),
+            ("model", s("MiniMax-M3.1-Flash")),
+            ("endpoint", s("https://api.minimax.io/anthropic/v1/messages")),
+            ("key", s("")),
+            ("tool_format", s("json")),
+            ("agent_role", s("both")),
+            ("streams", Num("1".into())),
+            ("plain", Bool(false)),
+        ]));
+        put(&mut st_multi, "profiles", Arr(multi_profiles));
+        let chat_a_id = text(&st_multi, "active");
+        let chat_b = dispatch(st_multi, &dir, "new", obj(vec![]));
+        let chat_b_id = text(get(&chat_b, "state"), "active");
+        assert_ne!(chat_a_id, chat_b_id, "new must create a distinct conversation");
+        let picked_mm = dispatch(get(&chat_b, "state").clone(), &dir, "chat_model:1", obj(vec![]));
+        let refused_b = dispatch(
+            get(&picked_mm, "state").clone(),
+            &dir,
+            "send",
+            obj(vec![("draft", s("Fail in chat B"))]),
+        );
+        assert_eq!(get(&refused_b, "effect"), &Null);
+        let b_msgs = array(get(&refused_b, "ui"), "messages");
+        assert!(
+            b_msgs.iter().any(|m| {
+                boolean(m, "error")
+                    && text(m, "content").to_ascii_lowercase().contains("minimax")
+                    && text(m, "content").to_ascii_lowercase().contains("api key")
+            }),
+            "missing-key refusal in Chat B must appear in active Chat B, got: {b_msgs:?}"
+        );
+        let chat_a_saved = array(get(&refused_b, "state"), "chats")
+            .into_iter()
+            .find(|c| text(c, "id") == chat_a_id)
+            .expect("Chat A must remain saved");
+        assert!(
+            !array(&chat_a_saved, "messages").iter().any(|m| boolean(m, "error")),
+            "missing-key refusal in Chat B must not leak into stale request_chat Chat A"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_failures_appear_in_chat_repeatedly_and_after_partial_stream() {
+        let dir = temp_ws("e2-chat-errors");
+        let st = desktop_chat_state(&dir, "json", "yolo", "read");
+
+        // Failure 1: HTTP 401 failure on send.
+        let send1 = dispatch(st, &dir, "send", obj(vec![("draft", s("First try"))]));
+        let st1 = get(&send1, "state").clone();
+        let ticket1 = text(get(&send1, "effect"), "model_ticket");
+        let fail1 = dispatch(
+            st1,
+            &dir,
+            "failure",
+            obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", s(&ticket1)),
+                ("error", s("HTTP 401: login fail: invalid auth (1004)")),
+                ("sent", Bool(true)),
+            ]),
+        );
+        let ui1 = get(&fail1, "ui");
+        assert!(
+            text(ui1, "visible_status").contains("HTTP 401"),
+            "status strip must still carry the failure notice"
+        );
+        let msgs1 = array(ui1, "messages");
+        assert!(
+            msgs1.iter().any(|m| boolean(m, "error") && text(m, "content").contains("HTTP 401")),
+            "first model failure must appear in conversation messages, got: {msgs1:?}"
+        );
+
+        // Failure 2: Repeated failure must append a second distinct error bubble.
+        let send2 = dispatch(get(&fail1, "state").clone(), &dir, "send", obj(vec![("draft", s("Second try"))]));
+        let st2 = get(&send2, "state").clone();
+        let ticket2 = text(get(&send2, "effect"), "model_ticket");
+        let fail2 = dispatch(
+            st2,
+            &dir,
+            "failure",
+            obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", s(&ticket2)),
+                ("error", s("Connection reset by peer")),
+                ("sent", Bool(true)),
+            ]),
+        );
+        let msgs2 = array(get(&fail2, "ui"), "messages");
+        let err_msgs2: Vec<&Json> = msgs2.iter().filter(|m| boolean(m, "error")).collect();
+        assert_eq!(err_msgs2.len(), 2, "repeated failures must each show their own error bubble: {msgs2:?}");
+        assert!(text(err_msgs2[0], "content").contains("HTTP 401"));
+        assert!(text(err_msgs2[1], "content").contains("Connection reset by peer"));
+
+        // Failure 3: Partial streamed reply is kept, with the error shown immediately after it.
+        let send3 = dispatch(get(&fail2, "state").clone(), &dir, "send", obj(vec![("draft", s("Third try"))]));
+        let st3 = get(&send3, "state").clone();
+        let ticket3 = text(get(&send3, "effect"), "model_ticket");
+        let prog3 = dispatch(
+            st3,
+            &dir,
+            "model_progress",
+            obj(vec![
+                ("model_ticket", s(&ticket3)),
+                ("stream_text", s("Partial answer before socket drop")),
+                ("elapsed_ms", Num("150".into())),
+            ]),
+        );
+        let fail3 = dispatch(
+            get(&prog3, "state").clone(),
+            &dir,
+            "failure",
+            obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", s(&ticket3)),
+                ("error", s("peer closed before finishing")),
+                ("sent", Bool(true)),
+            ]),
+        );
+        let msgs3 = array(get(&fail3, "ui"), "messages");
+        let partial_pos = msgs3
+            .iter()
+            .position(|m| boolean(m, "interrupted") && text(m, "content") == "Partial answer before socket drop")
+            .unwrap_or_else(|| panic!("partial streamed reply must be retained as interrupted: {msgs3:?}"));
+        let err3_pos = msgs3
+            .iter()
+            .position(|m| boolean(m, "error") && text(m, "content").contains("peer closed before finishing"))
+            .unwrap_or_else(|| panic!("error bubble after partial stream must be present: {msgs3:?}"));
+        assert!(
+            err3_pos > partial_pos,
+            "error bubble (index {err3_pos}) must appear after partial streamed reply (index {partial_pos})"
+        );
+
+        // Error bubbles must not be sent back to the LLM provider on the next request.
+        let send4 = dispatch(get(&fail3, "state").clone(), &dir, "send", obj(vec![("draft", s("Fourth try"))]));
+        let req_body = effect_json_body(get(&send4, "effect"));
+        let sent_msgs = array(&req_body, "messages");
+        assert!(
+            !sent_msgs.iter().any(|m| {
+                let c = text(m, "content");
+                c.contains("HTTP 401") || c.contains("Connection reset by peer") || c.contains("peer closed before finishing")
+            }),
+            "conversation error bubbles must not be replayed to the provider: {sent_msgs:?}"
+        );
+
+        // Compaction requests must also exclude conversation error bubbles.
+        let compact = dispatch(get(&fail3, "state").clone(), &dir, "compact", obj(vec![]));
+        let compact_eff = get(&compact, "effect");
+        assert_eq!(text(compact_eff, "kind"), "network", "compact must build a model request");
+        let compact_body = effect_json_body(compact_eff);
+        let compact_msgs = array(&compact_body, "messages");
+        assert!(
+            !compact_msgs.iter().any(|m| {
+                let c = text(m, "content");
+                c.contains("HTTP 401") || c.contains("Connection reset by peer") || c.contains("peer closed before finishing")
+            }),
+            "compaction request must not replay conversation error bubbles: {compact_msgs:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_provider_selection_wins_over_agent_model_and_labels_actual_server() {
+        let dir = temp_ws("e3-selection-and-label");
+        let mut st = desktop_chat_state(&dir, "json", "yolo", "read");
+
+        // Profiles: index 0 = Queen, index 1 = MiniMax.
+        let queen = obj(vec![
+            ("name", s("Queen")),
+            ("protocol", s("chat")),
+            ("model", s("Queen")),
+            ("endpoint", s("http://127.0.0.1:8080/v1/chat/completions")),
+            ("key", s("")),
+            ("tool_format", s("json")),
+            ("agent_role", s("both")),
+            ("streams", Num("4".into())),
+            ("plain", Bool(true)),
+        ]);
+        let minimax = obj(vec![
+            ("name", s("MiniMax")),
+            ("protocol", s("messages")),
+            ("model", s("MiniMax-M3.1-Flash")),
+            ("endpoint", s("https://api.minimax.io/anthropic/v1/messages")),
+            ("key", s("mm-e3-secret")),
+            ("tool_format", s("json")),
+            ("agent_role", s("both")),
+            ("streams", Num("1".into())),
+            ("plain", Bool(false)),
+        ]);
+        put(&mut st, "profiles", Arr(vec![queen, minimax]));
+
+        // Active agent profile names Queen (index 0), WITHOUT explicit override enabled.
+        let agent_naming_queen = obj(vec![
+            ("name", s("Custom Agent")),
+            ("model", s("0")),
+            ("models", Arr(vec![s("0")])),
+            ("instructions", s("Assist concisely.")),
+            ("tools", s("read")),
+        ]);
+        put(&mut st, "agents", Arr(vec![agent_naming_queen]));
+        put(&mut st, "default_agent", Num("0".into()));
+        put(&mut st, "agent_selected", Num("0".into()));
+
+        // Explicitly select MiniMax (index 1) for the chat.
+        let picked = dispatch(st, &dir, "chat_model:1", obj(vec![]));
+        let st_picked = get(&picked, "state").clone();
+        assert_eq!(
+            text(get(&picked, "ui"), "connection_label"),
+            "MiniMax",
+            "chat picker must display MiniMax after selecting chat_model:1"
+        );
+
+        // Sending a turn must request MiniMax (index 1), NOT Queen (index 0).
+        let send = dispatch(st_picked, &dir, "send", obj(vec![("draft", s("Say hello"))]));
+        let st_sent = get(&send, "state").clone();
+        let eff = get(&send, "effect");
+        assert_eq!(
+            number(&st_sent, "request_index"),
+            1,
+            "chat selection MiniMax (index 1) must win over agent profile naming Queen (index 0)"
+        );
+        assert_eq!(
+            text(eff, "host"),
+            "api.minimax.io",
+            "outbound network request must target MiniMax host, not Queen"
+        );
+
+        // Complete the MiniMax Messages API reply and verify the reply label names MiniMax, not Queen.
+        let mm_reply = obj(vec![
+            ("content", Arr(vec![obj(vec![("type", s("text")), ("text", s("Hello from MiniMax."))])])),
+            ("stop_reason", s("end_turn")),
+        ]);
+        let done = dispatch(
+            st_sent,
+            &dir,
+            "network_result",
+            obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", get(eff, "model_ticket").clone()),
+                ("data", s(&http_json_response(&mm_reply))),
+            ]),
+        );
+        let done_msgs = array(get(&done, "ui"), "messages");
+        let reply_msg = done_msgs
+            .iter()
+            .rev()
+            .find(|m| text(m, "role") == "assistant" && !boolean(m, "error"))
+            .expect("completed assistant reply must be present");
+        let speaker = text(reply_msg, "speaker");
+        assert!(
+            speaker.contains("MiniMax") && !speaker.contains("Queen"),
+            "reply label must name MiniMax (the connection that served it), got speaker={speaker:?}"
+        );
+
+        // Part 2: Enable agent routing override through the REAL UI editor flow (agent_edit:0 -> agent_save)
+        // while the chat picker still holds MiniMax; routing sends to Queen AND the UI makes that visible.
+        let opened_edit = dispatch(get(&done, "state").clone(), &dir, "agent_edit:0", obj(vec![]));
+        let saved_edit = dispatch(
+            get(&opened_edit, "state").clone(),
+            &dir,
+            "agent_save",
+            obj(vec![
+                ("name", s("Custom Agent")),
+                ("instructions", s("Assist concisely.")),
+                ("tools", s("read")),
+                ("override_chat_connection", Bool(true)),
+            ]),
+        );
+        let st_override = get(&saved_edit, "state").clone();
+        assert!(
+            boolean(&array(&st_override, "agents")[0], "override_chat_connection"),
+            "agent_editor UI save must persist override_chat_connection=true"
+        );
+        let closed_dialog = dispatch(st_override, &dir, "close", obj(vec![]));
+        let st_override = get(&closed_dialog, "state").clone();
+
+        let send_routed = dispatch(st_override, &dir, "send", obj(vec![("draft", s("Check routed label"))]));
+        let st_routed = get(&send_routed, "state").clone();
+        let eff_routed = get(&send_routed, "effect");
+        let ui_routed = get(&send_routed, "ui");
+        assert_eq!(
+            number(&st_routed, "request_index"),
+            0,
+            "explicit agent override must route to Queen (index 0)"
+        );
+        assert!(
+            text(ui_routed, "connection_label").contains("Queen")
+                && text(ui_routed, "connection_label").contains("MiniMax"),
+            "when routing differs from picker, UI connection_label must make both visible; got {:?}",
+            text(ui_routed, "connection_label")
+        );
+        assert!(
+            text(ui_routed, "visible_status").contains("Queen"),
+            "when routing differs from picker, visible_status must report routing to Queen; got {:?}",
+            text(ui_routed, "visible_status")
+        );
+
+        let done_routed = dispatch(
+            st_routed,
+            &dir,
+            "network_result",
+            obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", get(eff_routed, "model_ticket").clone()),
+                ("data", s(&http_json_response(&openai_reply("Hello from Queen.")))),
+            ]),
+        );
+        let routed_msgs = array(get(&done_routed, "ui"), "messages");
+        let routed_reply = routed_msgs
+            .iter()
+            .rev()
+            .find(|m| text(m, "role") == "assistant" && !boolean(m, "error"))
+            .expect("routed assistant reply must be present");
+        let routed_speaker = text(routed_reply, "speaker");
+        assert!(
+            routed_speaker.contains("Queen") && routed_speaker.contains("MiniMax"),
+            "routed reply speaker must name Queen (server) and make routing from MiniMax visible; got {routed_speaker:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }}
+

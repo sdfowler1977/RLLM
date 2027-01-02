@@ -896,14 +896,18 @@ fn chat(pen: &mut Pen, view: &View, scene: &mut Scene, panel: [i32; 4], column: 
         let area = [cx, y, wide, *block];
         if pen.visible(area) {
             let user = text(message, "role") == "user";
+            let is_error = boolean(message, "error");
             if user {
                 pen.panel(area, 12, pal.card);
+            } else if is_error {
+                pen.fill(area, 12, pal.card);
+                pen.edge(area, 12, pal.error);
             }
-            if !boolean(message, "streaming") && !boolean(message, "queued_steer") {
+            if !boolean(message, "streaming") && !boolean(message, "queued_steer") && !is_error {
                 pen.hit(area, &format!("branch:{index}"), 12, true);
             }
-            let speaker = caption(&text(message, "speaker"), if user { "You" } else { "Assistant" });
-            pen.text([cx + pad, y + pen.d(10), inner, role], LABEL, if user { pal.muted } else { pal.accent }, &speaker, 0);
+            let speaker = caption(&text(message, "speaker"), if user { "You" } else if is_error { "Error" } else { "Assistant" });
+            pen.text([cx + pad, y + pen.d(10), inner, role], LABEL, if user { pal.muted } else if is_error { pal.error } else { pal.accent }, &speaker, 0);
             pen.text([cx + pad, y + pen.d(14) + role, inner, *body], BODY, pal.ink, shown, WRAP);
             let mut below = y + pen.d(14) + role + body;
             for image in elements(message, "attachments") {
