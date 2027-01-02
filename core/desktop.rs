@@ -4196,6 +4196,229 @@ pub(crate) fn clear_local_steers() {
     }
 }
 
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+pub(crate) fn append_pending_local_steers(ui: &mut Json, chat_id: &str) {
+    let pending = pending_local_steers(chat_id);
+    if pending.is_empty() {
+        return;
+    }
+    let mut messages = match get(ui, "messages") {
+        Arr(values) => values.clone(),
+        _ => Vec::new(),
+    };
+    for msg in pending {
+        messages.push(obj(vec![
+            ("role", s("user")),
+            ("speaker", s("You · Queued steer")),
+            ("content", s(&msg)),
+            ("queued_steer", Bool(true)),
+        ]));
+    }
+    put(ui, "messages", Arr(messages));
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+const BUSY_VIEW_KEYS: &[&str] = &[
+    "page",
+    "dialog",
+    "workspace_stack",
+    "update_status",
+    "link_suggestion",
+    "link_device_new",
+    "branch_index",
+    "branch_source",
+    "monitor_window",
+    "monitor_model",
+    "monitor_request",
+    "server_monitor_panel",
+    "appearance_preview",
+    "chat_target",
+];
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+const BUSY_LIVE_UI_KEYS: &[&str] = &[
+    "messages",
+    "visible_status",
+    "status",
+    "detail",
+    "config_status",
+    "compact_status",
+    "local_rate",
+    "telemetry",
+    "busy",
+    "pending",
+    "service_artifacts",
+    "voice_status",
+    "capture_active",
+    "auto_compact_active",
+    "compacted_count",
+];
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+fn is_busy_view_action(name: &str) -> bool {
+    matches!(
+        name,
+        "chat" | "history" | "workspace" | "settings" | "config" | "agent_settings"
+            | "link_home" | "link_share" | "link_codes" | "link_devices" | "link_add"
+            | "back" | "close" | "navigation" | "status" | "configuration" | "diagnostics"
+            | "server_monitor" | "chat_models" | "storage_settings" | "instruction_settings"
+            | "connections" | "connection_choose" | "connection_current" | "connection_tools"
+            | "connection_oauth" | "connection_builtin" | "services" | "observability"
+            | "capabilities" | "web_browser" | "appearance" | "permissions"
+            | "resources_edit" | "instructions" | "investigation_preferences"
+            | "default_main_agent" | "agents" | "routing" | "skills" | "tools"
+            | "mcp_client_menu" | "mcp_client_connections" | "service_connections"
+            | "web_settings" | "approval_rules"
+            | "workspace_projects" | "workspace_storage" | "workspace_setup"
+            | "workspace_permissions" | "workspace_locations" | "phone_locations"
+            | "network_locations" | "document_providers" | "workspace_programs"
+            | "workspace_research" | "workspace_snapshots" | "workspace_files"
+            | "phone_access" | "apps_view"
+    ) || name.starts_with("branch:")
+        || name.starts_with("monitor:")
+        || name.starts_with("server_monitor_panel:")
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+fn sync_live_ui_fields(target: &mut Json, source: &Json) {
+    for key in BUSY_LIVE_UI_KEYS {
+        let value = get(source, key);
+        if value != &Null || *key == "voice_status" {
+            put(target, key, value.clone());
+        }
+    }
+    let modal = get(target, "modal");
+    if text(modal, "title") == "Operation status" {
+        let live_status = text(target, "status");
+        if !live_status.is_empty() {
+            let mut next_modal = modal.clone();
+            if let Arr(mut fields) = get(&next_modal, "fields").clone() {
+                for field in &mut fields {
+                    if text(field, "key") == "notice" {
+                        put(field, "value", s(&live_status));
+                    }
+                }
+                put(&mut next_modal, "fields", Arr(fields));
+                put(target, "modal", next_modal);
+            }
+        }
+    }
+}
+
+/// Tracks view-only sidebar and modal navigation while a worker thread owns a
+/// busy turn, keeping background streaming updates alive without yanking the
+/// user back to Chat.
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+#[derive(Default)]
+pub(crate) struct BusyNav {
+    overlay: Vec<(&'static str, Json)>,
+    worker_ui: Option<Json>,
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+impl BusyNav {
+    pub(crate) fn reset(&mut self) {
+        self.overlay.clear();
+        self.worker_ui = None;
+    }
+
+    pub(crate) fn apply_action(
+        &mut self,
+        base_state: &Json,
+        current_ui: &Json,
+        root: &str,
+        action: &str,
+        mut inputs: Json,
+    ) -> Result<Option<Json>> {
+        let (name, extra) = match action.split_once('#') {
+            Some((name, extra)) => (name, extra),
+            None => (action, ""),
+        };
+        if !is_busy_view_action(name) {
+            return Ok(None);
+        }
+        if inputs == Null {
+            inputs = obj(vec![]);
+        }
+        for pair in extra.split('&') {
+            if let Some((key, value)) = pair.split_once('=') {
+                put(
+                    &mut inputs,
+                    key,
+                    if value.parse::<i64>().is_ok() { Num(value.to_string()) } else { s(value) },
+                );
+            }
+        }
+        if matches!(name, "settings" | "config") {
+            put(&mut inputs, "release_update_status", s(&desktop_update::status()));
+        }
+        if name == "link_share" {
+            put(&mut inputs, "link_suggestion", s(&task_host::suggest()));
+        }
+        let mut trial = base_state.clone();
+        for (key, value) in &self.overlay {
+            put(&mut trial, key, value.clone());
+        }
+        put(&mut trial, "busy", Bool(true));
+        let reply = core_event(&trial, root, name, &inputs)?;
+        if get(&reply, "effect") != &Null {
+            return Ok(None);
+        }
+        let next_state = get(&reply, "state");
+        let mut next_ui = get(&reply, "ui").clone();
+        let at_chat = text(next_state, "page") == "chat"
+            && get(next_state, "dialog") == &Null
+            && matches!(get(next_state, "workspace_stack"), Null | Arr(_))
+            && match get(next_state, "workspace_stack") {
+                Arr(stack) => stack.is_empty(),
+                _ => true,
+            };
+        if at_chat {
+            self.overlay.clear();
+            if let Some(live) = self.worker_ui.clone() {
+                if text(&live, "page") == "chat" && get(&live, "modal") == &Null {
+                    next_ui = live;
+                } else {
+                    sync_live_ui_fields(&mut next_ui, &live);
+                }
+            }
+            append_pending_local_steers(&mut next_ui, &text(base_state, "active"));
+            return Ok(Some(next_ui));
+        }
+        self.overlay.clear();
+        for &key in BUSY_VIEW_KEYS {
+            self.overlay.push((key, get(next_state, key).clone()));
+        }
+        let live_source = self.worker_ui.as_ref().unwrap_or(current_ui);
+        sync_live_ui_fields(&mut next_ui, live_source);
+        Ok(Some(next_ui))
+    }
+
+    pub(crate) fn merge_shown(&mut self, worker_ui: Json, current_ui: &Json, chat_id: &str) -> Json {
+        self.worker_ui = Some(worker_ui.clone());
+        if self.overlay.is_empty() {
+            let mut ui = worker_ui;
+            append_pending_local_steers(&mut ui, chat_id);
+            return ui;
+        }
+        let mut merged = current_ui.clone();
+        sync_live_ui_fields(&mut merged, &worker_ui);
+        merged
+    }
+
+    pub(crate) fn reconcile_finished(&mut self, finished_state: &mut Json, finished_ui: &mut Json) {
+        let overlay = std::mem::take(&mut self.overlay);
+        self.worker_ui = None;
+        if overlay.is_empty() || get(finished_ui, "modal") != &Null {
+            return;
+        }
+        for (key, value) in overlay {
+            put(finished_state, key, value);
+        }
+        *finished_ui = application::ui(finished_state);
+    }
+}
+
 /// Drive one user action to rest, executing each effect the core returns.
 fn advance(state: &mut Json, root: &str, action: &str, inputs: Json) -> Result<Json> {
     advance_shown(state, root, action, inputs, &mut |_| {})
@@ -9479,6 +9702,359 @@ fn round12_steer_failure_resume_and_commit_permit_callback() {
     assert_eq!(pending_local_steers("c1"), vec!["first hop steer".to_string()]);
     commit_inflight_local_steers();
     clear_local_steers();
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+struct TestRuler;
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+impl window::arrange::Ruler for TestRuler {
+    fn height(&mut self, font: usize, value: &str, width: i32) -> i32 {
+        let line = self.line(font);
+        let chars_per_line = (width / 8).max(1) as usize;
+        let lines = value
+            .lines()
+            .map(|l| (l.chars().count().max(1) + chars_per_line - 1) / chars_per_line)
+            .sum::<usize>()
+            .max(1);
+        lines as i32 * line
+    }
+
+    fn width(&mut self, _font: usize, value: &str) -> i32 {
+        value.chars().count() as i32 * 8
+    }
+
+    fn line(&self, font: usize) -> i32 {
+        window::arrange::FACES.get(font).map(|(size, _)| *size + 4).unwrap_or(18)
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+fn scene_hit_at(scene: &window::arrange::Scene, x: i32, y: i32) -> Option<String> {
+    scene.hits.iter().rev().find_map(|hit| {
+        let inside = x >= hit.area[0] && y >= hit.area[1] && x < hit.area[0] + hit.area[2] && y < hit.area[1] + hit.area[3];
+        let shown = hit.clip.map_or(true, |clip| x >= clip[0] && y >= clip[1] && x < clip[2] && y < clip[3]);
+        (inside && shown && !hit.action.is_empty()).then(|| hit.action.clone())
+    })
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+#[test]
+fn desktop_sidebar_buttons_hit_test_and_dispatch_idle_and_busy() {
+    let dir = std::env::temp_dir().join(format!("rllm-sidebar-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let root = dir.to_string_lossy().to_string();
+
+    let mut state = Null;
+    let initial_ui = advance(&mut state, &root, "resume", Null).expect("resume");
+
+    let compose_ui = |ui: &Json, working: bool| {
+        let mut ruler = TestRuler;
+        let view = window::arrange::View {
+            ui,
+            profile_form: false,
+            width: 1280,
+            height: 800,
+            dpi: 96,
+            scroll: 0,
+            stick: true,
+            modal_scroll: 0,
+            page_at: 0,
+            draft_lines: 1,
+            working,
+            menu: false,
+            note: "",
+        };
+        window::arrange::compose(&view, &mut ruler)
+    };
+
+    let expected_tabs = ["chat", "history", "workspace", "link_home", "config", "agent_settings"];
+    let scene_idle = compose_ui(&initial_ui, false);
+    for tab in expected_tabs {
+        let hit = scene_idle
+            .hits
+            .iter()
+            .find(|h| h.action == tab)
+            .unwrap_or_else(|| panic!("sidebar tab {tab} missing from idle scene hits"));
+        let cx = hit.area[0] + hit.area[2] / 2;
+        let cy = hit.area[1] + hit.area[3] / 2;
+        assert_eq!(
+            scene_hit_at(&scene_idle, cx, cy).as_deref(),
+            Some(tab),
+            "clicking center of sidebar tab {tab} when idle must resolve to {tab}"
+        );
+    }
+
+    // Idle dispatch: every sidebar button responds cleanly.
+    let ui_history = advance(&mut state, &root, "history", obj(vec![])).expect("idle history");
+    assert_eq!(text(&ui_history, "page"), "history");
+    assert_eq!(get(&ui_history, "modal"), &Null);
+
+    let ui_workspace = advance(&mut state, &root, "workspace", obj(vec![])).expect("idle workspace");
+    assert_eq!(text(&ui_workspace, "page"), "workspace");
+    assert_eq!(get(&ui_workspace, "modal"), &Null);
+
+    let ui_remote = advance(&mut state, &root, "link_home", obj(vec![])).expect("idle link_home");
+    assert_ne!(get(&ui_remote, "modal"), &Null, "idle Remote must open a modal");
+    let remote_title = text(get(&ui_remote, "modal"), "title");
+    assert!(!remote_title.is_empty(), "Remote modal must have a title");
+
+    let _ = advance(&mut state, &root, "close", obj(vec![])).expect("idle close remote");
+
+    let ui_config = advance(&mut state, &root, "config", obj(vec![])).expect("idle config");
+    assert_eq!(text(get(&ui_config, "modal"), "title"), "App settings");
+
+    let _ = advance(&mut state, &root, "close", obj(vec![])).expect("idle close config");
+
+    let ui_agent = advance(&mut state, &root, "agent_settings", obj(vec![])).expect("idle agent_settings");
+    assert_eq!(text(get(&ui_agent, "modal"), "title"), "Agent settings");
+
+    let ui_chat = advance(&mut state, &root, "chat", obj(vec![])).expect("idle chat");
+    assert_eq!(text(&ui_chat, "page"), "chat");
+    assert_eq!(get(&ui_chat, "modal"), &Null);
+
+    // Busy dispatch: simulate an active model/task turn where app.busy == true.
+    let mut busy_state = state.clone();
+    put(&mut busy_state, "busy", Bool(true));
+    put(&mut busy_state, "agent_running", Bool(true));
+    put(&mut busy_state, "task_run", obj(vec![("goal", s("multi-step task"))]));
+    put(&mut busy_state, "notice", s("Receiving reply…"));
+    let busy_ui = application::ui(&busy_state);
+
+    let scene_busy = compose_ui(&busy_ui, true);
+    for tab in expected_tabs {
+        let hit = scene_busy
+            .hits
+            .iter()
+            .find(|h| h.action == tab)
+            .unwrap_or_else(|| panic!("sidebar tab {tab} missing from busy scene hits"));
+        let cx = hit.area[0] + hit.area[2] / 2;
+        let cy = hit.area[1] + hit.area[3] / 2;
+        assert_eq!(
+            scene_hit_at(&scene_busy, cx, cy).as_deref(),
+            Some(tab),
+            "clicking center of sidebar tab {tab} when busy must resolve to {tab}"
+        );
+    }
+
+    let mut nav = BusyNav::default();
+    let mut current_ui = busy_ui;
+
+    // History while busy
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "history", obj(vec![]))
+        .expect("busy history")
+        .expect("busy history must produce UI");
+    assert_eq!(text(&current_ui, "page"), "history");
+    assert_eq!(get(&current_ui, "modal"), &Null);
+
+    // Workspace while busy + read-only section card clickable in scene
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "workspace", obj(vec![]))
+        .expect("busy workspace")
+        .expect("busy workspace must produce UI");
+    assert_eq!(text(&current_ui, "page"), "workspace");
+    let ws_scene = compose_ui(&current_ui, true);
+    assert!(
+        ws_scene.hits.iter().any(|h| h.action == "workspace_projects"),
+        "Workspace read-only sections must remain clickable while busy"
+    );
+
+    // Remote (link_home) -> Share this desktop (link_share) -> Close while busy
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "link_home", obj(vec![]))
+        .expect("busy link_home")
+        .expect("busy link_home must produce UI");
+    assert_eq!(text(get(&current_ui, "modal"), "title"), remote_title);
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "link_share", obj(vec![]))
+        .expect("busy link_share")
+        .expect("busy link_share must produce UI");
+    assert_eq!(text(get(&current_ui, "modal"), "title"), "Share this desktop");
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "close", obj(vec![]))
+        .expect("busy close remote")
+        .expect("busy close remote must produce UI");
+    assert_eq!(get(&current_ui, "modal"), &Null);
+
+    // App settings (config) -> LLM connections -> Close while busy
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "config", obj(vec![]))
+        .expect("busy config")
+        .expect("busy config must produce UI");
+    assert_eq!(text(get(&current_ui, "modal"), "title"), "App settings");
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "connections", obj(vec![]))
+        .expect("busy connections")
+        .expect("busy connections must produce UI");
+    assert_ne!(get(&current_ui, "modal"), &Null);
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "close", obj(vec![]))
+        .expect("busy close connections")
+        .expect("busy close connections must produce UI");
+    assert_eq!(get(&current_ui, "modal"), &Null);
+
+    // Agent settings -> Agent profiles -> Close while busy
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "agent_settings", obj(vec![]))
+        .expect("busy agent_settings")
+        .expect("busy agent_settings must produce UI");
+    assert_eq!(text(get(&current_ui, "modal"), "title"), "Agent settings");
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "agents", obj(vec![]))
+        .expect("busy agents")
+        .expect("busy agents must produce UI");
+    assert_ne!(get(&current_ui, "modal"), &Null);
+
+    // Mutating actions must NOT bypass busy protection.
+    assert!(
+        nav.apply_action(&busy_state, &current_ui, &root, "toggle_auto_updates", obj(vec![]))
+            .expect("busy mutating check")
+            .is_none(),
+        "mutating actions must not run locally via BusyNav"
+    );
+    assert!(
+        nav.apply_action(&busy_state, &current_ui, &root, "new", obj(vec![]))
+            .expect("busy new chat check")
+            .is_none(),
+        "new chat must not run locally via BusyNav"
+    );
+
+    // Chat button returns cleanly to chat.
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "chat", obj(vec![]))
+        .expect("busy chat")
+        .expect("busy chat must produce UI");
+    assert_eq!(text(&current_ui, "page"), "chat");
+    assert_eq!(get(&current_ui, "modal"), &Null);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+#[test]
+fn desktop_sidebar_busy_nav_survives_streaming_and_reconciles_finish() {
+    let dir = std::env::temp_dir().join(format!("rllm-sidebar-stream-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let root = dir.to_string_lossy().to_string();
+
+    let mut base_state = Null;
+    let _ = advance(&mut base_state, &root, "resume", Null).expect("resume");
+    let chat_id = text(&base_state, "active");
+
+    let mut busy_state = base_state.clone();
+    put(&mut busy_state, "busy", Bool(true));
+    put(&mut busy_state, "notice", s("Thinking…"));
+    let mut current_ui = application::ui(&busy_state);
+
+    let mut nav = BusyNav::default();
+
+    // User opens App settings while Queen is streaming.
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "config", obj(vec![]))
+        .expect("busy config")
+        .expect("config UI");
+    assert_eq!(text(get(&current_ui, "modal"), "title"), "App settings");
+
+    // Worker publishes a streaming update on Chat.
+    let mut worker_state = busy_state.clone();
+    put(&mut worker_state, "stream_text", s("Working through step 3..."));
+    put(&mut worker_state, "notice", s("Receiving reply…"));
+    let worker_ui = application::ui(&worker_state);
+
+    current_ui = nav.merge_shown(worker_ui, &current_ui, &chat_id);
+    assert_eq!(
+        text(get(&current_ui, "modal"), "title"),
+        "App settings",
+        "streaming WM_SHOWN update must NOT close App settings modal"
+    );
+    assert_eq!(text(&current_ui, "visible_status"), "Receiving reply…");
+
+    // Queue a local steer, then click Chat: must show live streamed reply + queued steer.
+    clear_local_steers();
+    push_local_steer(&chat_id, "keep going");
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "chat", obj(vec![]))
+        .expect("busy return to chat")
+        .expect("chat UI");
+    assert_eq!(text(&current_ui, "page"), "chat");
+    assert_eq!(get(&current_ui, "modal"), &Null);
+    let msgs = match get(&current_ui, "messages") {
+        Arr(list) => list.clone(),
+        _ => Vec::new(),
+    };
+    assert!(
+        msgs.iter().any(|m| text(m, "content").contains("Working through step 3...")),
+        "returning to Chat must show the latest streamed assistant text"
+    );
+    assert!(
+        msgs.iter().any(|m| text(m, "content") == "keep going" && boolean(m, "queued_steer")),
+        "returning to Chat must preserve queued local steers"
+    );
+    clear_local_steers();
+
+    // User switches to History while busy, and the worker finishes normally.
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "history", obj(vec![]))
+        .expect("busy history")
+        .expect("history UI");
+    assert_eq!(text(&current_ui, "page"), "history");
+
+    let mut finished_state = base_state.clone();
+    put(&mut finished_state, "busy", Bool(false));
+    put(&mut finished_state, "notice", s("Ready"));
+    let mut chats = match get(&finished_state, "chats") {
+        Arr(list) => list.clone(),
+        _ => Vec::new(),
+    };
+    if let Some(chat) = chats.first_mut() {
+        put(chat, "messages", Arr(vec![obj(vec![("role", s("assistant")), ("content", s("All done."))])]));
+    }
+    put(&mut finished_state, "chats", Arr(chats));
+    let mut finished_ui = application::ui(&finished_state);
+
+    nav.reconcile_finished(&mut finished_state, &mut finished_ui);
+    assert_eq!(text(&finished_ui, "page"), "history", "finishing normally must keep user on History");
+    assert!(!boolean(&finished_ui, "busy"), "finished UI must no longer be busy");
+    assert!(
+        text(&finished_state, "chats").is_empty() && finished_state.string().contains("All done."),
+        "worker reply must be preserved in finished_state"
+    );
+
+    // If the worker finishes with an approval modal, reconcile_finished must surface it.
+    let _ = nav
+        .apply_action(&busy_state, &current_ui, &root, "workspace", obj(vec![]))
+        .expect("busy workspace")
+        .expect("workspace UI");
+    let mut approval_state = base_state.clone();
+    put(&mut approval_state, "dialog", s("status"));
+    let mut approval_ui = application::ui(&approval_state);
+    assert_eq!(text(get(&approval_ui, "modal"), "title"), "Operation status");
+    nav.reconcile_finished(&mut approval_state, &mut approval_ui);
+    assert_eq!(
+        text(get(&approval_ui, "modal"), "title"),
+        "Operation status",
+        "worker modal must take precedence on finish"
+    );
+
+    // If worker_ui was emitted on a non-chat page (e.g. a workspace operation),
+    // clicking Chat must still navigate to Chat and not snap back to workspace.
+    let mut non_chat_worker_state = busy_state.clone();
+    put(&mut non_chat_worker_state, "page", s("workspace"));
+    put(&mut non_chat_worker_state, "notice", s("Syncing workspace…"));
+    let non_chat_worker_ui = application::ui(&non_chat_worker_state);
+    current_ui = nav.merge_shown(non_chat_worker_ui, &current_ui, &chat_id);
+    current_ui = nav
+        .apply_action(&busy_state, &current_ui, &root, "chat", obj(vec![]))
+        .expect("busy chat from non-chat worker")
+        .expect("chat UI");
+    assert_eq!(text(&current_ui, "page"), "chat", "Chat click must not be overridden by non-chat worker_ui");
+    assert_eq!(get(&current_ui, "modal"), &Null);
+    assert_eq!(text(&current_ui, "visible_status"), "Syncing workspace…");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 }
