@@ -975,7 +975,7 @@ fn wait_for_workshop_ready(
         check_stop(poll_count, &last_status_label)?;
         let status = match transport.call_tool(
             "workshop_status",
-            &obj(vec![("session_id", s(session_id))]),
+            &obj(vec![("run_id", s(session_id))]),
         ) {
             Ok(status) => status,
             Err(err) if is_workshop_wait_stop(&err.to_string()) => {

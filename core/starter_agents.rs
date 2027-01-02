@@ -1,9 +1,9 @@
 //! Product-owned profiles installed once without changing existing bindings.
 use super::*;
 
-const READ: &str = "list,read,search,inspect,compare,observations,web_search,web_read";
-const BUILD: &str = "list,read,search,inspect,compare,observations,write,script_check,web_search,web_read";
-const UI_BUILD: &str = "list,read,search,inspect,compare,observations,write,capture,script_check,web_search,web_read";
+const READ: &str = "list,read,search,inspect,compare,observations,web_search,web_read,rea,resolve,campaign";
+const BUILD: &str = "list,read,search,inspect,compare,observations,write,script_check,web_search,web_read,rea,resolve,campaign,workshop_bridge,runtime_loop";
+const UI_BUILD: &str = "list,read,search,inspect,compare,observations,write,capture,script_check,web_search,web_read,rea,resolve,campaign,workshop_bridge,runtime_loop";
 const UI_GUIDANCE: &str = include_str!("agent_profiles/ui-contract.md");
 
 struct Profile {

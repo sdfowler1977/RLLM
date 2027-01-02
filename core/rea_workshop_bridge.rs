@@ -341,26 +341,46 @@ fn remember_session(data_root: &Path, session_id: &str, goal: &str) -> Result<()
 }
 
 fn extract_session_id(result: &Json) -> String {
-    let direct = text(result, "rea_session_id");
-    if !direct.is_empty() {
-        return direct.to_string();
-    }
-    let alt = text(result, "session_id");
-    if !alt.is_empty() {
-        return alt.to_string();
+    for key in ["rea_session_id", "session_id", "run_id"] {
+        let direct = text(result, key);
+        if !direct.is_empty() {
+            return direct.to_string();
+        }
     }
     let nested = tool_content_text(result);
     if let Ok(parsed) = parse(&nested) {
-        let id = text(&parsed, "rea_session_id");
-        if !id.is_empty() {
-            return id.to_string();
-        }
-        let id = text(&parsed, "session_id");
-        if !id.is_empty() {
-            return id.to_string();
+        for key in ["rea_session_id", "session_id", "run_id"] {
+            let id = text(&parsed, key);
+            if !id.is_empty() {
+                return id.to_string();
+            }
         }
     }
     String::new()
+}
+
+fn sanitize_class_slug(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '_' {
+            slug.push(c);
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_alphanumeric() {
+        "device-class".to_string()
+    } else {
+        trimmed
+    }
 }
 
 /// List existing REA workshop blueprints for a device class / protocol hint.
@@ -369,10 +389,18 @@ pub fn lookup_blueprint(
     device_class: &str,
     protocol_hint: &str,
 ) -> Result<Json> {
-    let args = obj(vec![
-        ("device_class", s(device_class)),
-        ("protocol_hint", s(protocol_hint)),
-    ]);
+    let query = match (device_class.trim(), protocol_hint.trim()) {
+        ("", "") => String::new(),
+        (dc, "") => dc.to_string(),
+        ("", ph) => ph.to_string(),
+        (dc, ph) if dc.eq_ignore_ascii_case(ph) => dc.to_string(),
+        (dc, _) => dc.to_string(),
+    };
+    let args = if query.is_empty() {
+        obj(vec![])
+    } else {
+        obj(vec![("query", s(&query))])
+    };
     transport.call_tool("workshop_list_blueprints", &args)
 }
 
@@ -383,42 +411,36 @@ pub fn start_or_resume(
     session_id_opt: Option<&str>,
     subject_paths: &[String],
     goal: &str,
-    read_only_target: bool,
+    _read_only_target: bool,
     data_root: &Path,
 ) -> Result<Json> {
-    let subjects = Arr(subject_paths.iter().map(|p| s(p)).collect());
+    let slug_source = subject_paths
+        .first()
+        .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(goal);
+    let class_slug = sanitize_class_slug(slug_source);
     let (tool, args) = if let Some(session_id) = session_id_opt.filter(|id| !id.is_empty()) {
         (
             "workshop_resume",
-            obj(vec![
-                ("session_id", s(session_id)),
-                ("subject_paths", subjects),
-                ("goal", s(goal)),
-                ("read_only_target", Bool(read_only_target)),
-            ]),
+            obj(vec![("run_id", s(session_id))]),
         )
     } else {
         let stored = load_sessions(data_root);
         let active = text(&stored, "active");
         if !active.is_empty() {
-            let status_args = obj(vec![("session_id", s(active))]);
+            let status_args = obj(vec![("run_id", s(active))]);
             if transport.call_tool("workshop_status", &status_args).is_ok() {
                 (
                     "workshop_resume",
-                    obj(vec![
-                        ("session_id", s(active)),
-                        ("subject_paths", subjects),
-                        ("goal", s(goal)),
-                        ("read_only_target", Bool(read_only_target)),
-                    ]),
+                    obj(vec![("run_id", s(active))]),
                 )
             } else {
                 (
                     "workshop_start",
                     obj(vec![
-                        ("subject_paths", subjects),
+                        ("class_slug", s(&class_slug)),
                         ("goal", s(goal)),
-                        ("read_only_target", Bool(read_only_target)),
                     ]),
                 )
             }
@@ -426,9 +448,8 @@ pub fn start_or_resume(
             (
                 "workshop_start",
                 obj(vec![
-                    ("subject_paths", subjects),
+                    ("class_slug", s(&class_slug)),
                     ("goal", s(goal)),
-                    ("read_only_target", Bool(read_only_target)),
                 ]),
             )
         }
@@ -436,19 +457,20 @@ pub fn start_or_resume(
     let result = transport.call_tool(tool, &args)?;
     let session_id = extract_session_id(&result);
     if session_id.is_empty() {
-        return Err("workshop start/resume did not return a session_id".into());
+        return Err("workshop start/resume did not return a run_id or session_id".into());
     }
     remember_session(data_root, &session_id, goal)?;
     Ok(obj(vec![
         ("action", s(tool)),
         ("rea_session_id", s(&session_id)),
+        ("run_id", s(&session_id)),
         ("result", result),
     ]))
 }
 
 /// Stop a workshop session when the caller is done.
 pub fn workshop_stop(transport: &dyn WorkshopTransport, session_id: &str) -> Result<Json> {
-    transport.call_tool("workshop_stop", &obj(vec![("session_id", s(session_id))]))
+    transport.call_tool("workshop_stop", &obj(vec![("run_id", s(session_id))]))
 }
 
 fn artifact_object(result: &Json) -> Json {
@@ -477,7 +499,7 @@ pub fn harvest_artifact(
 ) -> Result<Json> {
     let status = transport.call_tool(
         "workshop_status",
-        &obj(vec![("session_id", s(session_id))]),
+        &obj(vec![("run_id", s(session_id))]),
     )?;
     let mut artifact = artifact_object(&status);
     if text(&artifact, "tool_rs").is_empty() && text(&artifact, "prebuilt_b64").is_empty() {
@@ -821,13 +843,17 @@ fn build_ingest_payload(data_root: &Path, request: &LiveMismatchRequest) -> Resu
     let observed = scrub_live_capture(data_root, &request.observed_error);
     let expected = scrub_live_capture(data_root, &request.expected_outcome);
     let scrubbed_frames = Arr(frames.iter().map(|f| s(f)).collect());
-    let payload = obj(vec![
-        ("session_id", s(&request.session_id)),
+    let capture_body = obj(vec![
         ("blueprint_id", s(&request.blueprint_id)),
         ("capture_format", s(&request.capture_format)),
         ("scrubbed_frames", scrubbed_frames),
         ("observed_error", s(&observed)),
         ("expected_outcome", s(&expected)),
+    ])
+    .string();
+    let payload = obj(vec![
+        ("run_id", s(&request.session_id)),
+        ("capture", s(&capture_body)),
     ]);
     let serialized = payload.string();
     Ok((payload, serialized))

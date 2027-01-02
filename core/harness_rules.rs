@@ -89,6 +89,7 @@ pub(super) fn readonly(t:&str,a:&Json)->bool{
  if t==feed_mark::TOOL {return feed_mark::read_only(a);}
  if t==sealed_slot::TOOL {return sealed_slot::read_only(a);}
  if t==crate::device_tools::TOOL {return crate::device_tools::read_only(a);}
+ if t==crate::rea_workshop_bridge::TOOL {return crate::rea_workshop_bridge::read_only(a);}
  if t==crate::runtime_loop::TOOL {return crate::runtime_loop::read_only(a);}
  if t==resolve::TOOL {return resolve::read_only(a);}
  if t=="rea" {return crate::rea_tool::read_only(a);}
