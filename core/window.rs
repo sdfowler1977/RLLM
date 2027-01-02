@@ -449,6 +449,7 @@ struct App {
     /// Last text accepted for each dialog edit. An unfocused control that has moved off this value still holds a user edit.
     field_sync: BTreeMap<String, String>,
     synced_draft: String,
+    inflight_send_draft: String,
     draft_lines: i32,
     dpi: u32,
     width: i32,
@@ -1602,7 +1603,18 @@ fn launch(action: String) {
         app.busy_nav.reset();
         app.tick = 0;
         app.menu = false;
-        app.synced_draft = window_text(app.draft);
+        let current_draft = window_text(app.draft);
+        if name == "send" && get(get(&app.state, "rc"), "active") != &Bool(true) {
+            app.inflight_send_draft = current_draft;
+            set_text(app.draft, "");
+            app.synced_draft.clear();
+            app.draft_lines = 1;
+            place(app);
+            invalidate(app.frame);
+        } else {
+            app.inflight_send_draft.clear();
+            app.synced_draft = current_draft;
+        }
         unsafe { SetTimer(app.frame, 1, 40, 0); }
         Some((app.state.clone(), Vault { path: app.vault.path.clone(), key: app.vault.key }, app.root.clone(), inputs, name))
     })
@@ -1676,6 +1688,7 @@ fn finish() {
         unsafe { KillTimer(app.frame, 1); }
         match finished.result {
             Ok((mut state, mut ui, vault)) => {
+                app.inflight_send_draft.clear();
                 app.busy_nav.reconcile_finished(&mut state, &mut ui);
                 let before = text(&app.state, "notice");
                 let said = text(&state, "notice");
@@ -1693,20 +1706,25 @@ fn finish() {
                 adopt(app, ui, true);
             }
             Err(error) => {
+                let inflight = std::mem::take(&mut app.inflight_send_draft);
                 app.busy_nav.reset();
                 let active_id = text(&app.state, "active");
                 let pending = super::pending_local_steers(&active_id);
                 super::clear_local_steers();
                 adopt(app, super::application::ui(&app.state), true);
+                let existing = window_text(app.draft);
                 if !pending.is_empty() {
                     let mut combined = pending.join("\n");
-                    let existing = window_text(app.draft);
-                    if !existing.trim().is_empty() {
+                    if !existing.trim().is_empty() && existing.trim() != combined.trim() {
                         combined.push('\n');
                         combined.push_str(existing.trim());
                     }
                     set_text(app.draft, &combined);
                     app.synced_draft = combined;
+                    app.draft_lines = draft_lines(app);
+                } else if existing.trim().is_empty() && !inflight.trim().is_empty() {
+                    set_text(app.draft, &inflight);
+                    app.synced_draft = inflight;
                     app.draft_lines = draft_lines(app);
                 }
                 toast(app, &error);
@@ -2539,6 +2557,7 @@ fn session(frame: isize, state: Json, ui: Json, vault: Vault, root: String) -> A
         pending_back: String::new(),
         field_sync: BTreeMap::new(),
         synced_draft: String::new(),
+        inflight_send_draft: String::new(),
         draft_lines: 1,
         dpi,
         width: area.right.max(1),

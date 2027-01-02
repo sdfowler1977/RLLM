@@ -1066,8 +1066,11 @@ fn handle_event(st: &mut Json, action: &str, inputs: &Json) -> Result<Json> {
             Ok(Null)
         }
         "send" | "rc_send" => {
-            let msg = text(inputs, "draft");
-            let msg = if msg.trim().is_empty() { text(&rc, "draft") } else { msg };
+            let msg = if get(inputs, "draft") == &Null {
+                text(&rc, "draft")
+            } else {
+                text(inputs, "draft")
+            };
             if msg.trim().is_empty() {
                 return Err("Enter a message first".into());
             }

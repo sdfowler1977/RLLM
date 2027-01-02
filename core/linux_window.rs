@@ -389,6 +389,7 @@ struct App {
     pending_back: String,
     field_sync: BTreeMap<String, String>,
     synced_draft: String,
+    inflight_send_draft: String,
     draft_lines: i32,
     dpi: u32,
     width: i32,
@@ -1666,7 +1667,16 @@ fn launch(app: &mut App, action: String) {
     app.busy_nav.reset();
     app.tick = 0;
     app.menu = false;
-    app.synced_draft = app.draft.text.clone();
+    if name == "send" && get(get(&app.state, "rc"), "active") != &Bool(true) {
+        app.inflight_send_draft = app.draft.text.clone();
+        app.draft = Edit::new("");
+        app.synced_draft.clear();
+        app.draft_lines = 1;
+        place(app);
+    } else {
+        app.inflight_send_draft.clear();
+        app.synced_draft = app.draft.text.clone();
+    }
     app.tick_at = Instant::now() + Duration::from_millis(40);
     app.dirty = true;
     let mut state = app.state.clone();
@@ -1712,6 +1722,7 @@ fn finish(app: &mut App, finished: Finished) {
     app.tick = 0;
     match finished.result {
         Ok((mut state, mut ui, vault)) => {
+            app.inflight_send_draft.clear();
             app.busy_nav.reconcile_finished(&mut state, &mut ui);
             let before = text(&app.state, "notice");
             let said = text(&state, "notice");
@@ -1729,6 +1740,7 @@ fn finish(app: &mut App, finished: Finished) {
             adopt(app, ui, true);
         }
         Err(error) => {
+            let inflight = std::mem::take(&mut app.inflight_send_draft);
             app.busy_nav.reset();
             let active_id = text(&app.state, "active");
             let pending = super::pending_local_steers(&active_id);
@@ -1736,12 +1748,16 @@ fn finish(app: &mut App, finished: Finished) {
             adopt(app, super::application::ui(&app.state), true);
             if !pending.is_empty() {
                 let mut combined = pending.join("\n");
-                if !app.draft.text.trim().is_empty() {
+                if !app.draft.text.trim().is_empty() && app.draft.text.trim() != combined.trim() {
                     combined.push('\n');
                     combined.push_str(app.draft.text.trim());
                 }
                 app.draft = Edit::new(&combined);
                 app.synced_draft = combined;
+                app.draft_lines = draft_lines(app);
+            } else if app.draft.text.trim().is_empty() && !inflight.trim().is_empty() {
+                app.draft = Edit::new(&inflight);
+                app.synced_draft = inflight;
                 app.draft_lines = draft_lines(app);
             }
             toast(app, &error);
@@ -2230,6 +2246,7 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
         pending_back: String::new(),
         field_sync: BTreeMap::new(),
         synced_draft: text(&ui, "draft"),
+        inflight_send_draft: String::new(),
         draft_lines: 1,
         dpi: 96,
         width: width as i32,

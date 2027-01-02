@@ -1002,7 +1002,8 @@ impl ExchangeFailure {
     }
 
     fn upload(message: String) -> Self {
-        if matches!(message.as_str(), UPLOAD_STALL | "peer closed early") {
+        let reason = message.split_once(": ").map_or(message.as_str(), |(reason, _)| reason);
+        if matches!(reason, UPLOAD_STALL | "peer closed early") {
             return Self::transient(message);
         }
         Self::permanent(message)
@@ -1030,7 +1031,7 @@ impl ExchangeFailure {
             return Self::provider_failure(message);
         }
         let reason = message.split_once(": ").map_or(message.as_str(), |(reason, _)| reason);
-        if matches!(reason, RESPONSE_SILENCE | "peer closed before finishing"
+        if matches!(reason, RESPONSE_SILENCE | "peer closed early" | "peer closed before finishing"
             | "Incomplete HTTP headers" | "Incomplete chunk header" | "Incomplete chunk trailers"
             | "Incomplete chunk data" | "Incomplete or oversized response body" | "HTTP response framing is incomplete"
             | "Connection ended before the model completed its reply"
@@ -4441,26 +4442,33 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
         && get(state, "pending") == &Null
         && !application::is_paused(state)
     {
-        let saved_draft = text(state, "draft");
+        let mut saved_draft = text(state, "draft");
         let active_id = text(state, "active");
-        for steer in take_local_steers(&active_id) {
-            let _ = application::queue_steer(state, &steer);
+        let local_steers = take_local_steers(&active_id);
+        if !local_steers.is_empty() {
+            // A local steer was typed and submitted from the live composer, so any
+            // draft still sitting in state predates the steer and must not resurrect.
+            saved_draft.clear();
+            for steer in local_steers {
+                let _ = application::queue_steer(state, &steer);
+            }
         }
         let next_msg = application::take_queued_steers_for_followup(state).ok().flatten();
         let Some(msg) = next_msg else {
             if !saved_draft.is_empty() { put(state, "draft", s(&saved_draft)); }
             break;
         };
+        let saved_distinct = !saved_draft.trim().is_empty() && saved_draft.trim() != msg.trim();
         result = advance_inner(state, root, "send", obj(vec![("draft", s(&msg))]), shown);
         if result.is_ok() && boolean(state, "notice_error") && !boolean(state, "busy") {
             let mut combined = msg;
-            if !saved_draft.trim().is_empty() {
+            if saved_distinct {
                 combined.push('\n');
                 combined.push_str(saved_draft.trim());
             }
             put(state, "draft", s(&combined));
             if let Ok(ui) = &mut result { *ui = application::ui(state); }
-        } else if !saved_draft.is_empty() {
+        } else if saved_distinct {
             put(state, "draft", s(&saved_draft));
             if let Ok(ui) = &mut result { put(ui, "draft", s(&saved_draft)); }
         }
@@ -4476,7 +4484,7 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
         if !undelivered.is_empty() {
             let existing = text(state, "draft");
             let mut combined = undelivered.join("\n");
-            if !existing.trim().is_empty() {
+            if !existing.trim().is_empty() && existing.trim() != combined.trim() {
                 combined.push('\n');
                 combined.push_str(existing.trim());
             }
@@ -4507,6 +4515,29 @@ fn advance_shown(state: &mut Json, root: &str, action: &str, inputs: Json, shown
     result
 }
 
+fn active_progress_marker(state: &Json) -> (i64, i64, usize, usize) {
+    let active = text(state, "active");
+    let messages = get(state, "chats")
+        .array()
+        .ok()
+        .and_then(|chats| chats.iter().find(|c| text(c, "id") == active))
+        .and_then(|c| c.get("messages").ok())
+        .and_then(|m| m.array().ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let trail = get(get(state, "task_run"), "tool_trail")
+        .array()
+        .ok()
+        .map(|m| m.len())
+        .unwrap_or(0);
+    (
+        number(state, "steps"),
+        number(state, "tool_progress_seq"),
+        messages,
+        trail,
+    )
+}
+
 fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&mut dyn FnMut(&Json))->Result<Json>{
     let base_root = root;
     let mut action = action.to_string();
@@ -4524,7 +4555,13 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
     }
     let mut task=task_host::Task::default();
     let mut provider_bytes = None::<Vec<u8>>;
-    for _ in 0..EFFECT_HOPS {
+    const MAX_TOTAL_EFFECT_HOPS: usize = 4096;
+    let mut no_progress_hops: usize = 0;
+    let mut total_hops: usize = 0;
+    let mut last_progress = active_progress_marker(state);
+    while no_progress_hops < EFFECT_HOPS && total_hops < MAX_TOTAL_EFFECT_HOPS {
+        no_progress_hops += 1;
+        total_hops += 1;
         let workspace_root = conversation_workspace_root(state, base_root);
         let root = workspace_root.as_str();
         if action!="cancel" && !task.ready() {
@@ -4553,6 +4590,11 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
         };
         let Obj(fields) = &mut reply else { return Err("Invalid application reply".into()); };
         *state = fields.remove("state").ok_or("Missing state")?;
+        let current_progress = active_progress_marker(state);
+        if current_progress != last_progress {
+            last_progress = current_progress;
+            no_progress_hops = 0;
+        }
         let effect = fields.remove("effect").ok_or("Missing effect")?;
         if action=="toggle_auto_updates" {
             desktop_update::enabled(boolean(state,"auto_updates"));
@@ -9702,6 +9744,215 @@ fn round12_steer_failure_resume_and_commit_permit_callback() {
     assert_eq!(pending_local_steers("c1"), vec!["first hop steer".to_string()]);
     commit_inflight_local_steers();
     clear_local_steers();
+}
+
+#[test]
+fn e2e_desktop_loopback_retries_stale_draft_and_over_256_hops() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    enum WireReply {
+        DropEarly,
+        Status(u16, &'static str),
+        Json(String),
+        JsonThenSteer { content: String, chat_id: String, steer: String },
+    }
+
+    fn spawn_raw_peer(steps: Vec<WireReply>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for step in steps {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let mut req = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut wanted = usize::MAX;
+                let mut header = 0usize;
+                while req.len() < wanted {
+                    match socket.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&chunk[..n]);
+                            if header == 0 {
+                                if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header = at + 4;
+                                    let head = String::from_utf8_lossy(&req[..header]).into_owned();
+                                    let len = head
+                                        .lines()
+                                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                                        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().parse::<usize>().unwrap_or(0)))
+                                        .unwrap_or(0);
+                                    wanted = header.saturating_add(len);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                seen.push(String::from_utf8_lossy(&req).into_owned());
+                match step {
+                    WireReply::DropEarly => {
+                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{\"partial\":");
+                        let _ = socket.flush();
+                    }
+                    WireReply::Status(code, body) => {
+                        let wire = format!(
+                            "HTTP/1.1 {code} Err\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(wire.as_bytes());
+                        let _ = socket.flush();
+                    }
+                    WireReply::Json(content) => {
+                        let body = obj(vec![("choices", Arr(vec![obj(vec![
+                            ("index", Num("0".into())),
+                            ("message", obj(vec![("role", s("assistant")), ("content", s(&content))])),
+                            ("finish_reason", s("stop")),
+                        ])]))]).string();
+                        let wire = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(wire.as_bytes());
+                        let _ = socket.flush();
+                    }
+                    WireReply::JsonThenSteer { content, chat_id, steer } => {
+                        push_local_steer(&chat_id, &steer);
+                        let body = obj(vec![("choices", Arr(vec![obj(vec![
+                            ("index", Num("0".into())),
+                            ("message", obj(vec![("role", s("assistant")), ("content", s(&content))])),
+                            ("finish_reason", s("stop")),
+                        ])]))]).string();
+                        let wire = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(wire.as_bytes());
+                        let _ = socket.flush();
+                    }
+                }
+            }
+            seen
+        });
+        (port, handle)
+    }
+
+    fn make_state(root: &str, port: u16, perm_mode: &str) -> Json {
+        let opened = core_event(&Null, root, "resume", &Null).expect("resume");
+        let mut state = get(&opened, "state").clone();
+        put(&mut state, "profiles", Arr(vec![profile(port)]));
+        put(&mut state, "permission_mode", s(perm_mode));
+        put(&mut state, "approval_root", s(root));
+        let mut agents = get(&state, "agents").array().cloned().unwrap_or_default();
+        if let Some(a) = agents.first_mut() {
+            put(a, "tools", s("list,read,write,run_shell_command"));
+        }
+        put(&mut state, "agents", Arr(agents));
+        state
+    }
+
+    // Sub-test A: real TCP peer drops early -> HTTP 503 -> HTTP 200 EMPTY_REPLY -> XML write with PowerShell backticks -> TASK_COMPLETE.
+    let dir_a = std::env::temp_dir().join(format!("rllm-e2e-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_a);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let root_a = dir_a.to_string_lossy().to_string();
+    let ps_script = "$joined = $lines -join \"`n\"\n$old = \"    'f10'   = @(0x79, 0x44, `$false)\"\n";
+    let xml_write = format!(
+        "<tool_call>\n<function=write>\n<parameter=path>patch.ps1</parameter>\n<parameter=content>\n{ps_script}\n</parameter>\n</function>\n</tool_call>"
+    );
+    let (port_a, handle_a) = spawn_raw_peer(vec![
+        WireReply::DropEarly,
+        WireReply::Status(503, "overloaded"),
+        WireReply::Json(String::new()),
+        WireReply::Json(xml_write),
+        WireReply::Json("Wrote patch.ps1 cleanly.\nTASK_COMPLETE".into()),
+    ]);
+    let mut state_a = make_state(&root_a, port_a, "yolo");
+    let ui_a = advance_shown(
+        &mut state_a,
+        &root_a,
+        "send",
+        obj(vec![("draft", s("Write patch.ps1 and verify. Do not stop until done."))]),
+        &mut |_| {},
+    ).expect("advance_shown must recover across peer drop, 503, and EMPTY_REPLY");
+    assert!(!boolean(&state_a, "notice_error"), "unexpected error: {}", text(&state_a, "notice"));
+    assert_eq!(text(&ui_a, "draft"), "");
+    assert_eq!(std::fs::read_to_string(dir_a.join("patch.ps1")).unwrap(), ps_script);
+    assert_eq!(handle_a.join().unwrap().len(), 5, "all 5 loopback HTTP exchanges must occur");
+    let _ = std::fs::remove_dir_all(&dir_a);
+
+    // Sub-test B: stale state["draft"] captured during approve must NEVER resurrect or concatenate when a live local steer arrives!
+    let dir_b = std::env::temp_dir().join(format!("rllm-e2e-steer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_b);
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let root_b = dir_b.to_string_lossy().to_string();
+    let mut state_b = make_state(&root_b, 9, "ask");
+    let active_b = text(&state_b, "active");
+    let (port_b, handle_b) = spawn_raw_peer(vec![
+        WireReply::Json(r#"{"tool":"write","args":{"path":"step.txt","content":"ok"}}"#.into()),
+        WireReply::JsonThenSteer {
+            content: "First answer done.\nTASK_COMPLETE".into(),
+            chat_id: active_b.clone(),
+            steer: "Fresh live steer".into(),
+        },
+        WireReply::Json("Steer answer done.\nTASK_COMPLETE".into()),
+    ]);
+    put(&mut state_b, "profiles", Arr(vec![profile(port_b)]));
+    clear_local_steers();
+    let _ui_wait = advance_shown(
+        &mut state_b,
+        &root_b,
+        "send",
+        obj(vec![("draft", s("Write step.txt"))]),
+        &mut |_| {},
+    ).expect("send stops at approval");
+    assert_eq!(text(&state_b, "dialog"), "approval");
+    // Simulate stale composer text carried into approve, while live local steer arrives during the in-flight model call.
+    let ui_b = advance_shown(
+        &mut state_b,
+        &root_b,
+        "approve",
+        obj(vec![("draft", s("stale old composer draft"))]),
+        &mut |_| {},
+    ).expect("advance_shown approve + local steer");
+    let seen_b = handle_b.join().unwrap();
+    assert_eq!(seen_b.len(), 3, "write proposal + post-write reply + steered turn must all execute");
+    assert!(seen_b[2].contains("Fresh live steer"), "steered turn must carry the live steer");
+    assert!(!seen_b[2].contains("stale old composer draft"), "stale draft must not be sent with steer");
+    assert_eq!(text(&state_b, "draft"), "", "stale draft must not resurrect into state['draft']");
+    assert_eq!(text(&ui_b, "draft"), "", "stale draft must not resurrect into ui['draft']");
+    clear_local_steers();
+    let _ = std::fs::remove_dir_all(&dir_b);
+
+    // Sub-test C: productive multi-step run with 135 real file writes (>270 hops, past old EFFECT_HOPS=256 cap).
+    let dir_c = std::env::temp_dir().join(format!("rllm-e2e-hops-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_c);
+    std::fs::create_dir_all(&dir_c).unwrap();
+    let root_c = dir_c.to_string_lossy().to_string();
+    let mut replies_c = Vec::with_capacity(136);
+    for idx in 1..=135usize {
+        replies_c.push(WireReply::Json(
+            obj(vec![
+                ("tool", s("write")),
+                ("args", obj(vec![("path", s(&format!("f{idx}.txt"))), ("content", s(&format!("ok-{idx}")))])),
+            ]).string()
+        ));
+    }
+    replies_c.push(WireReply::Json("All 135 files written.\nTASK_COMPLETE".into()));
+    let (port_c, handle_c) = spawn_raw_peer(replies_c);
+    let mut state_c = make_state(&root_c, port_c, "yolo");
+    let _ui_c = advance_shown(
+        &mut state_c,
+        &root_c,
+        "send",
+        obj(vec![("draft", s("Write 135 files without stopping"))]),
+        &mut |_| {},
+    ).expect("productive 135-tool (>270 hop) run must complete without hitting artificial EFFECT_HOPS cap");
+    assert!(!boolean(&state_c, "notice_error"), "unexpected error: {}", text(&state_c, "notice"));
+    assert_eq!(std::fs::read_to_string(dir_c.join("f135.txt")).unwrap(), "ok-135");
+    assert_eq!(handle_c.join().unwrap().len(), 136);
+    let _ = std::fs::remove_dir_all(&dir_c);
 }
 
 #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
