@@ -15551,4 +15551,152 @@ read
         assert_eq!(text(get(&inspect_calls[0], "args"), "content"), "complete_digest");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queen_markup_fences_backticks_and_early_stop_regression_suite() {
+        let dir = temp_ws("queen-markup-suite");
+
+        // 1. Fence-adjacent <tool_call> with paired backticks AND fenced JSON payload stays intact and never executes inner example.
+        let same_line_paired = "```\nexample\n```<tool_call><function=run_shell_command><parameter=command>echo \"a`nb`nc\"</parameter></function></tool_call>";
+        let cleaned = strip_fences_and_inline_code(same_line_paired);
+        assert!(cleaned.contains("a`nb`nc"), "paired backticks after closing fence on same line must survive: {cleaned:?}");
+        let calls = task_text_calls(same_line_paired).expect("fence-adjacent tool_call must parse");
+        assert_eq!(text(&calls[0], "tool"), "run_shell_command");
+        assert_eq!(text(get(&calls[0], "args"), "command"), "echo \"a`nb`nc\"");
+
+        let same_line_write_fenced = concat!(
+            "```\nexample\n```<tool_call><function=write><parameter=path>a.md</parameter><parameter=content>\n",
+            "```json\n{\"tool\":\"run_shell_command\",\"args\":{\"command\":\"echo BAD\"}}\n```\n",
+            "</parameter></function></tool_call>"
+        );
+        let calls = task_text_calls(same_line_write_fenced).expect("fence-adjacent write with inner fenced JSON must parse");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(text(&calls[0], "tool"), "write");
+        assert!(text(get(&calls[0], "args"), "content").contains("echo BAD"));
+
+        // 2. Two consecutive single-line XML tool calls with PowerShell backticks.
+        let two = "<tool_call><function=run_shell_command><parameter=command>echo \"a`nb\"</parameter></function></tool_call><tool_call><function=run_shell_command><parameter=command>echo \"c`nd\"</parameter></function></tool_call>";
+        let calls = task_text_calls(two).expect("two single-line calls must parse");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(text(get(&calls[0], "args"), "command"), "echo \"a`nb\"");
+        assert_eq!(text(get(&calls[1], "args"), "command"), "echo \"c`nd\"");
+
+        // 3. Direct <invoke name="run_shell_command"><command>...</command></invoke> with backtick.
+        let invoke = "<invoke name=\"run_shell_command\"><command>echo \"a`nb\"</command></invoke>";
+        let calls = task_text_calls(invoke).expect("invoke command must parse");
+        assert_eq!(text(get(&calls[0], "args"), "command"), "echo \"a`nb\"");
+
+        // 4. Inline and fenced quoted examples between prose <function=foo> and </function> must never execute.
+        let inline_between = "The log showed <function=foo> and `{\"tool\":\"run_shell_command\",\"args\":{\"command\":\"echo BAD\"}}` before </function>.";
+        assert!(task_text_calls(inline_between).is_none(), "inline quoted JSON after prose opener must not execute");
+        let fenced_between = "The log showed <function=foo>\n```xml\n<invoke name=\"run_shell_command\"><parameter name=\"command\">echo BAD</parameter></invoke>\n```\nand finally </function>.\nTASK_COMPLETE";
+        assert!(task_text_calls(fenced_between).is_none(), "fenced example between prose tags must not execute");
+
+        // 5. Mixed backtick and tilde fences inside write content preserve backticks and tildes byte-exact.
+        let mixed = "<tool_call>\n<function=write>\n<parameter=path>README.md</parameter>\n<parameter=content>\n```text\n~~~\n```\n$x = \"`n\"\n</parameter>\n</function>\n</tool_call>";
+        let calls = task_text_calls(mixed).expect("write with mixed fences must parse");
+        let content = text(get(&calls[0], "args"), "content");
+        assert!(content.contains("$x = \"`n\""), "mixed fence content lost backticks: {content:?}");
+        assert!(content.contains("~~~"), "mixed fence content lost tilde fence: {content:?}");
+
+        // 6. CRLF + multi-byte UTF-8 offsets before fenced JSON, and bare <function=write> with inner fenced JSON.
+        let crlf = "a\r\na\r\n—\r\n```json\r\n{\"tool\":\"read\",\"args\":{\"path\":\"x\"}}\r\n```\r\n";
+        let calls = task_text_calls(crlf).expect("CRLF + UTF-8 fenced JSON must parse cleanly");
+        assert_eq!(text(&calls[0], "tool"), "read");
+        assert_eq!(text(get(&calls[0], "args"), "path"), "x");
+
+        let bare_write = "<function=write><parameter=path>README.md</parameter><parameter=content>\n```json\n{\"tool\":\"run_shell_command\",\"args\":{\"command\":\"echo BAD\"}}\n```\n</parameter></function>";
+        let calls = task_text_calls(bare_write).expect("bare <function=write> with fenced JSON must parse as write");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(text(&calls[0], "tool"), "write");
+        assert!(text(get(&calls[0], "args"), "content").contains("echo BAD"));
+
+        // 7. Embedded JSON with PowerShell escapes (`r`n, `n, `$false), double-backtick inline example,
+        // multi-line inline code example, and 4-backtick nested closed fence.
+        let embedded_ps = "Running now:\n{\"tool\":\"run_shell_command\",\"args\":{\"command\":\"$a = \\\"x`ny\\\"; $b = `$false\"}}";
+        let calls = task_text_calls(embedded_ps).expect("embedded JSON with PowerShell escapes must parse");
+        assert_eq!(text(get(&calls[0], "args"), "command"), "$a = \"x`ny\"; $b = `$false");
+
+        let pair_rn = r#"{"tool":"write","args":{"path":"a.ps1","content":"$lines -join \"`r`n\""}}"#;
+        assert_eq!(strip_fences_and_inline_code(pair_rn), pair_rn, "bare JSON with paired backticks `r`n must stay untouched");
+        let calls = task_text_calls(&format!("Writing file:\n{pair_rn}")).expect("embedded JSON with paired backticks `r`n must parse");
+        assert!(text(get(&calls[0], "args"), "content").contains("`r`n"));
+
+        let dbl_bt = r#"Example: ``{"tool":"run_shell_command","args":{"command":"echo BAD"}}``"#;
+        assert!(task_text_calls(dbl_bt).is_none(), "double-backtick example must not execute");
+
+        let multiline_inline = "Example: `{\n\"tool\":\"run_shell_command\",\n\"args\":{\"command\":\"echo BAD\"}\n}`";
+        assert!(task_text_calls(multiline_inline).is_none(), "multi-line inline code example must not execute");
+
+        let four_tick_nested = "````markdown\n```xml\n<tool_call><function=run_shell_command><parameter=command>echo BAD</parameter></function></tool_call>\n```\n````";
+        assert!(task_text_calls(four_tick_nested).is_none(), "4-backtick nested fence example must not execute");
+
+        // 8. Quoted XML content & mixed raw '&' with XML entities stay accurate; inspect layout newlines trim cleanly.
+        let quoted_entities = "<tool_call><function=write><parameter=path>q.txt</parameter><parameter=content>\"quoted\" &amp; $x && a &lt; b</parameter></function></tool_call>";
+        let calls = task_text_calls(quoted_entities).expect("quoted XML with mixed & and entities must parse");
+        assert_eq!(text(get(&calls[0], "args"), "content"), "\"quoted\" & $x && a < b");
+
+        let inspect_nl = "<tool_call><function=inspect><parameter=path>a.txt</parameter><parameter=content>\ncomplete_digest\n</parameter></function></tool_call>";
+        let calls = task_text_calls(inspect_nl).expect("inspect layout newline call must parse");
+        assert_eq!(text(get(&calls[0], "args"), "content"), "complete_digest");
+
+        // 9. End-to-end XML write + real shell heredoc + mark_agent_task early prose stop continuation.
+        let mut st_init = desktop_chat_state(&dir, "json", "yolo", "list,read,write,run_shell_command");
+        mark_agent_task(&mut st_init);
+        let send = dispatch(st_init, &dir, "send", obj(vec![("draft", s("Write helper and run shell heredoc"))]));
+        let st = get(&send, "state").clone();
+        let eff = get(&send, "effect").clone();
+        let script_body = "$joined = $lines -join \"`n\"\n$h = $_\n$old = \"    'f10'   = @(0x79, 0x44, `$false)\"\n";
+        let xml_write = format!(
+            "<tool_call>\n<function=write>\n<parameter=path>story.ps1</parameter>\n<parameter=content>\n{script_body}\n</parameter>\n</function>\n</tool_call>"
+        );
+        let w_step = dispatch(st, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff, "model_ticket").clone()),
+            ("data", s(&http_json_response(&openai_reply(&xml_write)))),
+        ]));
+        let tool_eff = get(&w_step, "effect").clone();
+        assert_eq!(text(&tool_eff, "tool"), "write");
+        let mut req = tool_eff.clone();
+        put(&mut req, "root", s(&dir.to_string_lossy()));
+        let out = tool(&req).expect("write executes");
+        assert_eq!(fs::read_to_string(dir.join("story.ps1")).unwrap(), script_body);
+
+        let done = dispatch(get(&w_step, "state").clone(), &dir, "tool_result", obj(vec![
+            ("purpose", s("local_tool")),
+            ("tool_ticket", get(&tool_eff, "tool_ticket").clone()),
+            ("tool_binding", get(&tool_eff, "tool_binding").clone()),
+            ("output", out),
+        ]));
+        // Early prose stop without TASK_COMPLETE must continue.
+        let stopped = dispatch(get(&done, "state").clone(), &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(get(&done, "effect"), "model_ticket").clone()),
+            ("data", s(&http_json_response(&openai_reply("Wrote the helper script story.ps1.")))),
+        ]));
+        assert_eq!(text(get(&stopped, "effect"), "purpose"), "model", "early prose stop after tool must continue");
+        assert!(boolean(get(&stopped, "state"), "busy"));
+
+        #[cfg(not(windows))]
+        {
+            let command = "cat > shell-out.txt <<'EOF'\n$p = 'a`nb'; $_ $h \"q\"\nEOF";
+            let shell_reply = format!(
+                "<tool_call>\n<function=run_shell_command>\n<parameter=command>\n{command}\n</parameter>\n</function>\n</tool_call>"
+            );
+            let s_step = dispatch(get(&stopped, "state").clone(), &dir, "network_result", obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", get(get(&stopped, "effect"), "model_ticket").clone()),
+                ("data", s(&http_json_response(&openai_reply(&shell_reply)))),
+            ]));
+            let shell_eff = get(&s_step, "effect").clone();
+            assert_eq!(text(&shell_eff, "tool"), "run_shell_command");
+            assert_eq!(text(get(&shell_eff, "args"), "command"), command);
+            let mut s_req = shell_eff.clone();
+            put(&mut s_req, "root", s(&dir.to_string_lossy()));
+            shell_tool(&s_req, || false).expect("shell heredoc executes");
+            assert_eq!(fs::read_to_string(dir.join("shell-out.txt")).unwrap(), "$p = 'a`nb'; $_ $h \"q\"\n");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }}
