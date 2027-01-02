@@ -1037,18 +1037,29 @@ fn wire_call(protocol: &str, call: &Json, index: usize) -> Option<Json> {
     Some(obj(vec![("id", s(&format!("namespaced-{index}"))), ("type", s("function")), ("function", function)]))
 }
 
+fn has_task_complete_line(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == "TASK_COMPLETE")
+}
+
 pub(super) fn namespaced_tool_calls(text: &str) -> (String, Vec<Json>) {
     if !namespaced_markup(text) { return (text.to_string(), Vec::new()); }
+    let code_ranges = stream_markdown_code_ranges(text);
     let mut ordered: Vec<(usize, usize, Json)> = Vec::new();
     let mut ranges = Vec::new();
     let mut cursor = 0;
     while let Some((start, open_end)) = find_wrapped(text, cursor, "tool_call", false) {
+        if range_covers(&code_ranges, start) {
+            cursor = open_end.max(start + 1);
+            continue;
+        }
         if let Some((close_start, close_end)) = find_wrapped(text, open_end, "tool_call", true) {
             let inner = &text[open_end..close_start];
-            // The controller decodes function/parameter tags with the active
-            // tool schema. Their embedded JSON describes arguments, not an
-            // independent call. Preserve the complete reply for that decoder.
-            if inner.trim_start().starts_with("<function=") {
+            // The controller decodes function/parameter and attribute-named invoke
+            // tags with the active tool schema. Preserve the complete reply raw.
+            if inner.trim_start().starts_with("<function=")
+                || inner.contains("<parameter=")
+                || inner.contains("<parameter ")
+            {
                 return (text.to_owned(), Vec::new());
             }
             let invokes = invoke_spans(inner);
@@ -1062,20 +1073,26 @@ pub(super) fn namespaced_tool_calls(text: &str) -> (String, Vec<Json>) {
             ranges.push((start, close_end));
             cursor = close_end;
         } else {
-            ranges.push((start, open_end));
-            cursor = open_end;
+            // Leave unclosed tool_call markup untouched so application.rs can
+            // detect and re-prompt it instead of treating it as plain prose.
+            return (text.to_owned(), Vec::new());
         }
         if cursor <= start { break; }
     }
-    for (call, start, end) in json_call_spans(text) {
-        if range_covers(&ranges, start) { continue; }
-        ordered.push((start, end, call));
-        ranges.push((start, end));
+    if text.contains("<function=") || text.contains("<parameter=") || text.contains("<parameter ") {
+        return (text.to_owned(), Vec::new());
     }
-    for (call, start, end) in invoke_spans(text) {
-        if range_covers(&ranges, start) { continue; }
-        ordered.push((start, end, call));
-        ranges.push((start, end));
+    if !has_task_complete_line(text) {
+        for (call, start, end) in json_call_spans(text) {
+            if range_covers(&ranges, start) || range_covers(&code_ranges, start) { continue; }
+            ordered.push((start, end, call));
+            ranges.push((start, end));
+        }
+        for (call, start, end) in invoke_spans(text) {
+            if range_covers(&ranges, start) || range_covers(&code_ranges, start) { continue; }
+            ordered.push((start, end, call));
+            ranges.push((start, end));
+        }
     }
     ordered.sort_by_key(|(start, end, _)| (*start, *end));
     let mut calls = Vec::new();
@@ -1084,11 +1101,16 @@ pub(super) fn namespaced_tool_calls(text: &str) -> (String, Vec<Json>) {
         if calls.len() >= 32 { break; }
         ranges.push((start, end));
     }
+    if calls.is_empty() {
+        return (text.to_owned(), Vec::new());
+    }
     for needle in [NAMESPACE_MARK, "<tool_call>", "</tool_call>", "<tool_calls>", "</tool_calls>"] {
         let mut from = 0;
         while let Some(rel) = text[from..].find(needle) {
             let start = from + rel;
-            ranges.push((start, start + needle.len()));
+            if !range_covers(&code_ranges, start) {
+                ranges.push((start, start + needle.len()));
+            }
             from = start + needle.len();
         }
     }
@@ -1104,8 +1126,109 @@ fn range_covers(ranges: &[(usize, usize)], index: usize) -> bool {
     ranges.iter().any(|(start, end)| index >= *start && index < *end)
 }
 
-fn invoke_calls(text: &str) -> Vec<Json> { invoke_spans(text).into_iter().map(|(call, _, _)| call).collect() }
-fn json_calls(text: &str) -> Vec<Json> { json_call_spans(text).into_iter().map(|(call, _, _)| call).collect() }
+fn stream_starts_with_tool_tag(rest: &str) -> bool {
+    let t = rest.trim_start();
+    t.starts_with("<tool_call>")
+        || t.starts_with("<minimax:tool_call>")
+        || t.starts_with("<tool_calls>")
+        || t.starts_with("<function=")
+        || t.starts_with("<invoke")
+        || t.starts_with(NAMESPACE_MARK)
+}
+
+fn stream_markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start {
+            let line_end = bytes[i..].iter().position(|&b| b == b'\n').map(|p| i + p).unwrap_or(bytes.len());
+            let mut p = i;
+            while p < line_end && matches!(bytes[p], b' ' | b'\t') { p += 1; }
+            let marker = if p < line_end { bytes[p] } else { 0 };
+            if matches!(marker, b'`' | b'~') {
+                let mut n = 0;
+                while p + n < line_end && bytes[p + n] == marker { n += 1; }
+                let tail = &text[p + n..line_end];
+                let close_marker: String = std::iter::repeat(marker as char).take(n).collect();
+                if n >= 3 && !tail.contains(&close_marker) {
+                    let mut scan = (line_end + 1).min(bytes.len());
+                    let mut close_at = bytes.len();
+                    while scan < bytes.len() {
+                        let q_end = bytes[scan..].iter().position(|&b| b == b'\n').map(|d| scan + d).unwrap_or(bytes.len());
+                        let mut qp = scan;
+                        while qp < q_end && matches!(bytes[qp], b' ' | b'\t') { qp += 1; }
+                        let mut qn = 0;
+                        while qp + qn < q_end && bytes[qp + qn] == marker { qn += 1; }
+                        if qn >= n {
+                            let after_close = text[qp + qn..q_end].trim();
+                            if after_close.is_empty() || stream_starts_with_tool_tag(after_close) {
+                                close_at = qp + qn;
+                                break;
+                            }
+                        }
+                        scan = (q_end + 1).min(bytes.len());
+                    }
+                    spans.push((i, close_at));
+                    i = close_at;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'{' {
+            if let Some((end, value)) = balanced_object(text, i) {
+                if tool_call_value(&value).is_some() {
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'`' {
+            let mut n = 0;
+            while i + n < bytes.len() && bytes[i + n] == b'`' { n += 1; }
+            let line_end = bytes[i..].iter().position(|&b| b == b'\n').map(|p| i + p).unwrap_or(bytes.len());
+            let mut q = i + n;
+            let mut closed = None;
+            while q < line_end {
+                if stream_starts_with_tool_tag(&text[q..line_end]) {
+                    break;
+                }
+                if bytes[q] == b'{' {
+                    if let Some((_, value)) = balanced_object(text, q) {
+                        if tool_call_value(&value).is_some() && q > i + n {
+                            // Allow inline code literally wrapping a JSON example (`{"tool":...}`),
+                            // but abort if prose backtick appears before an unquoted JSON tool call.
+                            let between = &text[i + n..q];
+                            if !between.trim().is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if bytes[q] == b'`' {
+                    let r = q;
+                    while q < line_end && bytes[q] == b'`' { q += 1; }
+                    if q - r == n {
+                        closed = Some(q);
+                        break;
+                    }
+                } else {
+                    q += 1;
+                }
+            }
+            if let Some(end) = closed {
+                spans.push((i, end));
+                i = end;
+                continue;
+            }
+            i += n;
+            continue;
+        }
+        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    spans
+}
 
 fn invoke_spans(text: &str) -> Vec<(Json, usize, usize)> {
     let mut out = Vec::new();
@@ -1127,10 +1250,15 @@ fn invoke_spans(text: &str) -> Vec<(Json, usize, usize)> {
 }
 
 fn json_call_spans(text: &str) -> Vec<(Json, usize, usize)> {
+    let code_ranges = stream_markdown_code_ranges(text);
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < text.len() {
+        if let Some(&(_, span_end)) = code_ranges.iter().find(|&&(s, e)| index >= s && index < e) {
+            index = span_end.max(index + 1);
+            continue;
+        }
         if bytes[index] == b'{' {
             if let Some((end, value)) = balanced_object(text, index) {
                 if let Some(call) = tool_call_value(&value) {

@@ -1,0 +1,145 @@
+{
+  "contract": "rea-runner-contract/1",
+  "note": "Machine-readable REA runner contract (census P-05-S1). Prose form: docs/runner-contract.md. The in-tree checker core/runner_conformance.rs embeds this file and validates runner behavior against it. Report schemas below are restricted to the validator subset {type, required, properties, enum}; type may name one of object/string/number/integer/array/null or an array of those.",
+  "program": {
+    "name": "rea-build-runner",
+    "language": "Rust (no third-party interpreter on REA's build path)",
+    "resolution_order": [
+      "REA_BUILD_RUNNER_COMMAND: absolute path, canonicalized; a relative or unreadable value is an error naming the variable",
+      "rea-build-runner on PATH"
+    ],
+    "legacy_fallback": "none: the previous third-party program is not accepted; it fails conformance and the degradation path names this contract"
+  },
+  "verbs": {
+    "run": {
+      "argv": [
+        "run",
+        "<bundle-dir>",
+        "--task", "<task>",
+        "--agent", "<agent>",
+        "--model", "<model>",
+        "--keep",
+        "--env-sandbox", "local",
+        "--no-emulate",
+        "--result-file", "<path>"
+      ],
+      "bracketed_means_optional": true,
+      "start_shape": {
+        "subsumes": "the build computer's kept-computer invocation",
+        "argv_example": ["run", "<bundle-dir>", "--task", "smoke", "--keep", "--env-sandbox", "local", "--no-emulate"]
+      },
+      "solve_shape": {
+        "subsumes": "the measure path's per-solve invocation",
+        "argv_example": ["run", "<bundle-dir>", "--task", "<task>", "--agent", "<agent>", "--model", "<model>"]
+      },
+      "result_file": {
+        "flag": "--result-file",
+        "duty": "when present, the runner MUST write the result report JSON to the named path"
+      }
+    },
+    "conformance": {
+      "argv_example": ["conformance"],
+      "duty": "print one JSON conformance report on stdout and exit 0 within the checker's budget"
+    }
+  },
+  "environment": {
+    "REA_DOCKER_COMMAND": "optional absolute path to the container runtime; REA passes it when known and the runner MAY use it for sandbox lifecycle",
+    "bundle_settings": "REA_* variables of 5 to 64 characters, uppercase letters, digits and underscores, excluding REA_BUILD_RUNNER_COMMAND, REA_DOCKER_COMMAND, REA_BUILD_COMPUTER_SUBJECT_INSPECT_AMD64 and REA_BUILD_COMPUTER_SUBJECT_INSPECT_ARM64",
+    "required_interpreters": "none beyond the Rust runtime the runner itself carries",
+    "model_endpoint": "the runner's own: REA's measurement path starts solves with LITELLM_BASE_URL and LITELLM_API_KEY visible in the environment and/or a [model] configuration file the runner defines; the contract does not fix that file's path"
+  },
+  "handshake": {
+    "transport": "one JSON line on stdout or stderr",
+    "line_limit_bytes": 65536,
+    "diagnostic_tail_limit_bytes": 16384,
+    "shape": {
+      "type": "object",
+      "required": ["sandbox_id", "mcp_url", "base_url"],
+      "properties": {
+        "sandbox_id": {"type": "string"},
+        "mcp_url": {"type": "string"},
+        "base_url": {"type": "string"},
+        "control_token": {"type": "string"}
+      }
+    },
+    "token_rules": {
+      "sandbox_id": "a whitespace-delimited token starting local- that is a safe name: non-empty, at most 128 characters, not '.' or '..', ASCII letters, digits, dash, underscore and dot only",
+      "mcp_url": "a whitespace-delimited token starting http:// whose path before any ? or # ends /mcp",
+      "base_url": "the mcp_url value without its /mcp suffix"
+    },
+    "error_field": "a first JSON line carrying an error field is a runner-reported start failure; the runner's exit code decides whether REA retains or discards the attempt",
+    "serving": "after the handshake the runner serves an MCP endpoint at mcp_url until teardown"
+  },
+  "teardown": {
+    "sequence": "REA drops the runner's stdin, sends SIGINT (or terminates the process tree on Windows), then waits at most the budget",
+    "budget_seconds": 120,
+    "runner_duty": "on stdin EOF or SIGINT the runner tears down its sandbox and exits",
+    "confirmed_exit_codes": [0, 2],
+    "confirmed_means": "0: clean teardown. 2: teardown confirmed with a degraded note on stderr.",
+    "fallback_owner": "when the runner does not confirm within the budget, REA removes the sandbox by container label through the docker program"
+  },
+  "result_report": {
+    "emission": "written to --result-file when that flag is given, and/or printed as the last stdout line beginning with '{'",
+    "schema": {
+      "type": "object",
+      "required": ["contract", "runner", "outcome", "seconds"],
+      "properties": {
+        "contract": {"type": "string", "enum": ["rea-runner-contract/1"]},
+        "runner": {"type": "string"},
+        "outcome": {"type": "string", "enum": ["passed", "scored below 1", "unscored", "failed", "cancelled"]},
+        "seconds": {"type": "number"},
+        "turns": {"type": ["integer", "null"]},
+        "checks": {"type": "array"},
+        "usd": {"type": ["number", "null"]},
+        "instance_id": {"type": ["string", "null"]},
+        "error": {"type": ["string", "null"]}
+      }
+    },
+    "failure_rule": "a runner-reported failure (exit 1) MUST still emit a report carrying outcome and error"
+  },
+  "conformance_report": {
+    "emission": "stdout of the conformance verb",
+    "schema": {
+      "type": "object",
+      "required": ["contract", "runner", "version", "capabilities"],
+      "properties": {
+        "contract": {"type": "string", "enum": ["rea-runner-contract/1"]},
+        "runner": {"type": "string"},
+        "version": {"type": "string"},
+        "capabilities": {"type": "array"}
+      }
+    },
+    "note": "the self-report is necessary but never sufficient: the checker also observes the runtime probes (start-shape handshake, result-shape report, teardown) because published catalog schemas are looser than runtime validators"
+  },
+  "exit_codes": {
+    "0": "success",
+    "2": "completed with confirmed cleanup, or a degraded note explained on stderr",
+    "1": "runner-reported failure; a result report with outcome and error MUST still be emitted",
+    "other": "hard failure; REA uses the diagnostic tail as the failure detail"
+  },
+  "conformance_bundle": {
+    "purpose": "the probe bundle the checker synthesizes so conformance needs no image build",
+    "task_file": "tasks/conformance.json",
+    "task_content": [
+      {"id": "conformance", "type": "conformance"}
+    ],
+    "shape_note": "the same tasks/<task>.json array-of-steps shape REA's own bundle renderer writes",
+    "runner_duty": "every conformant runner handles the conformance task without image builds; the conformance task is runner-internal"
+  },
+  "checks": [
+    {"id": "CHK-1", "rule": "C1", "summary": "the program resolves per program.resolution_order and is an executable regular file"},
+    {"id": "CHK-2", "rule": "C2", "summary": "the conformance verb exits 0 within its budget and prints a JSON report"},
+    {"id": "CHK-3", "rule": "C3", "summary": "the conformance report validates against conformance_report.schema"},
+    {"id": "CHK-4", "rule": "C4", "summary": "the start-shape probe on the conformance bundle emits a handshake line whose sandbox_id and mcp_url satisfy handshake.token_rules, and the mcp_url is TCP-reachable while the runner is alive"},
+    {"id": "CHK-5", "rule": "C5", "summary": "the result-shape probe on the conformance bundle exits 0 and writes a result report validating against result_report.schema with outcome passed"},
+    {"id": "CHK-6", "rule": "C6", "summary": "stdin EOF tears the start-shape runner down with exit code 0 or 2 within the teardown budget"}
+  ],
+  "sandbox_dependency": {
+    "note": "the runner runs INSIDE the container sandbox the P-06 supervisor builds (namespaces, cgroup v2, seccomp-BPF, pivot_root, Landlock - a sibling census row, out of A4 scope); the runner receives no host privileges beyond what the supervisor grants; REA_DOCKER_COMMAND remains the cleanup owner until the runner owns sandbox lifecycle"
+  },
+  "degradation": {
+    "missing_runner": "capability_unavailable/unsupported_provider document carrying the build-in-Rust handoff that names this contract",
+    "non_conformant_runner": "the same document shape carrying the failing checks and the conformance findings",
+    "not_a_hard_fail": "every build tool keeps answering; the document passes through the MCP adapter unchanged"
+  }
+}
