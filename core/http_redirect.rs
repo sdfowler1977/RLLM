@@ -18,6 +18,7 @@ pub(crate) fn eligible(e:&Json)->bool{let p=text(e,"purpose");p=="model"||p=="co
 fn key(root:&str,e:&Json)->String{format!("{root}\0{}",obj(vec![("purpose",s(&text(e,"purpose"))),("model",s(&text(e,"model_ticket"))),("child",s(&text(e,"child_ticket")))]).string())}
 pub(crate) fn forget(root:&str,input:Option<&Json>){if crate::busy_nav_preview_active(){return;}let mut held=requests().lock().unwrap_or_else(|e|e.into_inner());if let Some(input)=input{held.remove(&key(root,input));if text(input,"purpose")=="parallel"{parallel().lock().unwrap_or_else(|e|e.into_inner()).remove(&parallel_key(root,input));}}else{let prefix=format!("{root}\0");held.retain(|key,_|!key.starts_with(&prefix));parallel().lock().unwrap_or_else(|e|e.into_inner()).retain(|key,_|!key.starts_with(&prefix));}}
 pub(crate) fn track(root:&str,e:&Json){
+ if crate::busy_nav_preview_active(){return;}
  if text(e,"kind")=="network"&&eligible(e){requests().lock().unwrap_or_else(|e|e.into_inner()).insert(key(root,e),e.clone());}
  if text(e,"kind")=="parallel"{let requests=array(e,"requests");if requests.iter().any(eligible){let count=requests.len();parallel().lock().unwrap_or_else(|e|e.into_inner()).entry(parallel_key(root,e)).or_insert_with(||Parallel{effect:e.clone(),requests,indexes:(0..count).collect(),results:vec![Null;count]});}}
 }

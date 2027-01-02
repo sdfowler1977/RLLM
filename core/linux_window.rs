@@ -1636,6 +1636,7 @@ fn launch(app: &mut App, action: String) {
                 match super::preview_busy_navigation(&nav_base, &app.root, &name, inputs) {
                     Ok(Some((next_state, mut next_ui))) => {
                         app.menu = false;
+                        app.pending_back.clear();
                         if text(&next_state, "page") == "chat" && get(&next_state, "dialog") == &Null {
                             let live_is_chat = if let Some(live) = app.busy_live_ui.as_ref() {
                                 text(live, "page") == "chat" && get(live, "modal") == &Null
@@ -1798,6 +1799,8 @@ fn finish(app: &mut App, finished: Finished) {
                 app.dirty = true;
             }
             toast(app, &error);
+            place(app);
+            app.dirty = true;
         }
     }
     if let Some(action) = std::mem::take(&mut app.pending_back).into_option() {

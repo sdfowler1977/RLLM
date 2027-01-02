@@ -66,7 +66,7 @@ fn settings_dialog(st:&Json)->Json{
   field_ui("role_prompt","Role prompt for a full-duplex speech connection (optional)",&text(&cfg,"role_prompt"),"multiline")
  ],vec![button("Save microphone preferences","voice_settings_save"),button("Review open microphone conversation","voice_open_review"),button("Review manual voice conversation","voice_review"),button("Configure speech connections","service_connections"),button("App microphone permissions","voice_permissions"),button("Close","close")])
 }
-fn cancel_watch(st:&mut Json){let watch=get(st,"voice_watch_expected");voice_audio::cancel_capture(&text(watch,"ticket"),&text(watch,"session"));put(st,"voice_watch_expected",Null);put(st,"voice_interruption_status",Null);}
+fn cancel_watch(st:&mut Json){if super::super::busy_nav_preview_active(){return;}let watch=get(st,"voice_watch_expected");voice_audio::cancel_capture(&text(watch,"ticket"),&text(watch,"session"));put(st,"voice_watch_expected",Null);put(st,"voice_interruption_status",Null);}
 fn watch(st:&mut Json)->Result<Json>{
  if !open(st)||!boolean(&settings(st),"interruption"){return Ok(Null);}let session=text(st,"voice_consent");let playback=text(get(st,"voice_playback_expected"),"ticket");
  let ticket=match voice_audio::watch(&session,&settings(st),&playback){Ok(ticket)=>ticket,Err(reason)=>{put(st,"voice_interruption_status",s("unavailable"));put(st,"notice",s(&format!("Spoken interruption unavailable: {reason}. Speak now remains available.")));return Ok(Null);}};
@@ -82,8 +82,8 @@ fn spoken_interrupt(st:&mut Json,input:&Json)->Result<Json>{
 }
 fn set_phase(st:&mut Json,value:&str){put(st,"voice_status",s(value));}
 pub(super) fn open(st:&Json)->bool{boolean(st,"voice_open")&&authorized(st)}
-fn retire_playback(st:&mut Json){cancel_watch(st);let session=text(st,"voice_consent");if let Ok(mut held)=playbacks().lock(){held.retain(|_,(owner,_)|*owner!=session);}put(st,"voice_playback_expected",Null);}
-fn pause(st:&mut Json,reason:&str){end_speech_capture(st);let session=text(st,"voice_consent");if let Ok(mut held)=playbacks().lock(){held.retain(|_,(s,_)|*s!=session);}put(st,"voice_audio_expected",Null);put(st,"voice_watch_expected",Null);put(st,"voice_interruption_status",Null);put(st,"voice_playback_expected",Null);put(st,"voice_turn",Bool(false));if boolean(st,"voice_open"){set_phase(st,"paused");}put(st,"notice",s(reason));}
+fn retire_playback(st:&mut Json){if super::super::busy_nav_preview_active(){return;}cancel_watch(st);let session=text(st,"voice_consent");if let Ok(mut held)=playbacks().lock(){held.retain(|_,(owner,_)|*owner!=session);}put(st,"voice_playback_expected",Null);}
+fn pause(st:&mut Json,reason:&str){if super::super::busy_nav_preview_active(){return;}end_speech_capture(st);let session=text(st,"voice_consent");if let Ok(mut held)=playbacks().lock(){held.retain(|_,(s,_)|*s!=session);}put(st,"voice_audio_expected",Null);put(st,"voice_watch_expected",Null);put(st,"voice_interruption_status",Null);put(st,"voice_playback_expected",Null);put(st,"voice_turn",Bool(false));if boolean(st,"voice_open"){set_phase(st,"paused");}put(st,"notice",s(reason));}
 fn operation_pending(st:&Json)->bool{boolean(st,"busy")||get(st,"pending")!=&Null||get(st,"task_run")!=&Null}
 fn listen_block(st:&Json)->Option<&'static str>{
  if !open(st){Some("Review and enable microphone conversation first")}else if operation_pending(st){Some("Finish the current operation before resuming the microphone")}else if !text(st,"draft").trim().is_empty(){Some("Send or clear the existing draft before starting the microphone")}else{None}

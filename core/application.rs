@@ -713,8 +713,19 @@ pub(crate) fn is_busy_safe_navigation(action: &str) -> bool {
             | "mcp_client_connections"
             | "mcp_tools"
             | "mcp_streams"
+            | "capabilities"
+            | "mcp_client_observation"
     ) && !workspace::retired_provider_route(action)
-        || action.starts_with("monitor:")
+        || matches!(
+            action,
+            "monitor:models"
+                | "monitor:range"
+                | "monitor:details"
+                | "monitor:measurements"
+                | "monitor:all"
+        )
+        || action.starts_with("monitor:model:")
+        || action.starts_with("monitor:request:")
         || action.starts_with("server_monitor_panel:")
 }
 
@@ -5939,7 +5950,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     let observation_format=boolean(get(&st,"operation_expected"),"observation_format");
     approval_rules::namespace(&mut st,&effective_root);harness_rules::identity_refresh(&mut st);
     let verifying=get(&st,"verification_wait")!=&Null;
-    let verification_action=verifying&&matches!(requested_action,"verification_open"|"verification_retry"|"verification_return"|"verification_unavailable"|"verification_skip"|"back"|"close");
+    let verification_action=verifying&&matches!(requested_action,"verification_open"|"verification_retry"|"verification_return"|"verification_unavailable"|"verification_skip"|"back"|"close")&&!crate::busy_nav_preview_active();
     if verifying {
         if requested_action=="cancel" {web_verification::clear(&mut st);}
         else if requested_action=="resume" {
@@ -5985,7 +5996,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         return Ok(obj(vec![("state",st),("ui",display),("effect",Null)]));
     }
     if requested_action=="turn_protection"{put(&mut st,"notice",s("Background protection was lost. The turn still runs."));put(&mut st,"notice_error",Bool(true));let display=ui(&st);return Ok(obj(vec![("state",st),("ui",display),("effect",Null)]));}
-    let action = if matches!(requested_action,"back"|"close")&&get(&st,"media_expected")!=&Null{"cancel"}else if matches!(requested_action,"approve_session"|"approve_always"|"approve_matching_rule"){"approve"}else{requested_action};
+    let action = if matches!(requested_action,"back"|"close")&&get(&st,"media_expected")!=&Null&&!crate::busy_nav_preview_active(){"cancel"}else if matches!(requested_action,"approve_session"|"approve_always"|"approve_matching_rule"){"approve"}else{requested_action};
     let voice_callback=voice::callback(action);
     let oauth_callback=oauth::callback(action,inputs);
     if oauth_callback&&!oauth::expected(&st,action,inputs){let display=ui(&callback_original);return Ok(obj(vec![("state",callback_original),("ui",display),("effect",Null)]));}

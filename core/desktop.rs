@@ -4203,19 +4203,11 @@ fn advance(state: &mut Json, root: &str, action: &str, inputs: Json) -> Result<J
 
 /// The same, showing every surface the core renders on the way: the turn as it
 /// is sent, and the reply as it arrives.
-thread_local! {
-    static BUSY_NAV_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(crate) fn busy_nav_preview_active() -> bool {
-    BUSY_NAV_PREVIEW.with(|flag| flag.get())
-}
-
 struct BusyNavPreviewGuard;
 
 impl Drop for BusyNavPreviewGuard {
     fn drop(&mut self) {
-        BUSY_NAV_PREVIEW.with(|flag| flag.set(false));
+        set_busy_nav_preview(false);
     }
 }
 
@@ -4243,7 +4235,7 @@ pub(crate) fn preview_busy_navigation(
         put(&mut inputs, "link_suggestion", s(&task_host::suggest()));
     }
     let workspace_root = conversation_workspace_root(base_state, root);
-    BUSY_NAV_PREVIEW.with(|flag| flag.set(true));
+    set_busy_nav_preview(true);
     let _preview_guard = BusyNavPreviewGuard;
     let mut reply = core_event(base_state, &workspace_root, action, &inputs)?;
     let Obj(fields) = &mut reply else {
@@ -4283,6 +4275,22 @@ pub(crate) fn merge_busy_navigation(state: &mut Json, nav: &Json) -> Option<Json
     // or replace edit when they open. Keep that panel's edit, not a stale one.
     if get(nav, "dialog") != &Null {
         put(state, "edit", get(nav, "edit").clone());
+    }
+    for key in ["monitor_request", "monitor_model", "server_monitor_panel"] {
+        if let Obj(fields) = nav {
+            if let Some(value) = fields.get(key) {
+                put(state, key, value.clone());
+            }
+        }
+    }
+    if text(nav, "dialog") == "link_settings" {
+        if let Obj(fields) = nav {
+            for (key, value) in fields {
+                if key.starts_with("linked_voice_") {
+                    put(state, key, value.clone());
+                }
+            }
+        }
     }
     Some(application::ui(state))
 }

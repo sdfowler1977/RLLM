@@ -1415,3 +1415,15 @@ pub unsafe extern "C" fn client_litert_on_token(handle: i64, utf16: *const u16, 
 
 static DIRECT_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn direct_ui_bound() -> bool { DIRECT_UI.load(std::sync::atomic::Ordering::Acquire) }
+
+thread_local! {
+    static BUSY_NAV_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn busy_nav_preview_active() -> bool {
+    BUSY_NAV_PREVIEW.with(|flag| flag.get())
+}
+
+pub(crate) fn set_busy_nav_preview(active: bool) {
+    BUSY_NAV_PREVIEW.with(|flag| flag.set(active));
+}
