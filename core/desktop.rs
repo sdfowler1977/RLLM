@@ -10898,4 +10898,212 @@ fn headless_stdio_retries_emit_retry_and_error_lines_to_stdout() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn e2e_desktop_audit_and_coding_stay_normal_while_phone_tasks_route_to_phone() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn spawn_loopback_peer(replies: Vec<String>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for content in replies {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let mut req = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut wanted = usize::MAX;
+                let mut header = 0usize;
+                while req.len() < wanted {
+                    match socket.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&chunk[..n]);
+                            if header == 0 {
+                                if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header = at + 4;
+                                    let head = String::from_utf8_lossy(&req[..header]).into_owned();
+                                    let len = head
+                                        .lines()
+                                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                                        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().parse::<usize>().unwrap_or(0)))
+                                        .unwrap_or(0);
+                                    wanted = header.saturating_add(len);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                seen.push(String::from_utf8_lossy(&req).into_owned());
+                let body = obj(vec![(
+                    "choices",
+                    Arr(vec![obj(vec![
+                        ("index", Num("0".into())),
+                        ("message", obj(vec![("role", s("assistant")), ("content", s(&content))])),
+                        ("finish_reason", s("stop")),
+                    ])]),
+                )])
+                .string();
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(wire.as_bytes());
+                let _ = socket.flush();
+            }
+            seen
+        });
+        (port, handle)
+    }
+
+    let dir = temp_dir("audit-phone-routing");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("v45.diff"),
+        "diff --git a/src/menu.rs b/src/menu.rs\n--- a/src/menu.rs\n+++ b/src/menu.rs\n@@ -1,2 +1,2 @@\n-pub fn on_middle_mouse() { open_phone(); }\n+pub fn on_middle_mouse() { toggle_lock_on(); }\n",
+    )
+    .unwrap();
+    for file in ["ds3_root_motion.rs", "lib.rs", "menu.rs", "moveset.rs"] {
+        std::fs::write(
+            dir.join("src").join(file),
+            format!("// {file}\npub fn up_arrow_opens_phone() -> bool {{ true }}\n"),
+        )
+        .unwrap();
+    }
+    let root = dir.to_string_lossy().to_string();
+
+    let audit_prompt = format!(
+        "Independent read-only audit. Do not edit, commit, install, or launch the game.\n\n\
+Audit the diff at {root}\\v45.diff against Ethan's specification only. The changed files are src/ds3_root_motion.rs, src/lib.rs, src/menu.rs, and src/moveset.rs on branch wip/v4.5 of {root}. You may read those source files.\n\n\
+Ethan's v4.5 spec:\n\
+1. Shoulder carry: stance and hand pose stay unchanged. The BKGS mesh must line up with the vanilla machete model in the hand. Ethan then asked to yaw the blade a smidge closer to the ear, about 2-3 cm at ear height, with no intersection of head, ear, or neck. Blade tip used for hit sampling must match the installed mesh tip.\n\
+2. Bring back strong DS3-style knockback on hit targets, and slam/heavy shockwave that pushes nearby enemies and debris outward with a dust ring. No fire, explosions, or lightning. The player is never knocked down or hurt by his own effects. Hits only on active frames. Shockwave originates at the blade impact point in front of him, not behind. Vehicles may be pushed but not launched dozens of feet by normal swings.\n\
+3. Keep RMB guard, Shift+LMB strong, Shift+RMB Stomp, roll recovery 200 ms shorter, damped vertical correction.\n\
+4. Fix combat-movement crouch/hunch and jitter.\n\
+5. Lock-on attack tracking: while locked on, attacks rotate toward the target during wind-up and early animation, capped yaw until active frames, then committed. When not locked on, attacks keep fixed heading, except running attacks may soft-aim the nearest ped in the front cone during lunge wind-up.\n\
+6. In DS3 mode, middle mouse is lock-on only and must never open the phone. Phone still opens with Up Arrow. Incoming calls still work. DS3 mode off restores vanilla.\n\
+7. Sprinting plus light attack plays the UGS running R1 with the clip's real root-motion translation, not a forced speed.\n\
+8. Hits only entities intersecting the blade swept capsule during active frames. No radius/cleave sweep.\n\n\
+For EACH changed file, give PASS or FAIL, and list concrete defects with file and line evidence. Say explicitly whether crouch/jitter is fixed in this diff. End with an overall verdict."
+    );
+
+    // 1. Real desktop loop for the exact audit prompt with default General agent (device_phone enabled).
+    let (port, peer) = spawn_loopback_peer(vec![
+        r#"{"tool":"list","args":{"path":"."}}"#.into(),
+        r#"{"tool":"read","args":{"path":"v45.diff"}}"#.into(),
+        "The workspace root has v45.diff and src/. Let me read each source file in full.".into(),
+        r#"{"tool":"read","args":{"path":"src/menu.rs"}}"#.into(),
+        "src/ds3_root_motion.rs: PASS\nsrc/lib.rs: PASS\nsrc/menu.rs: PASS\nsrc/moveset.rs: PASS\nCrouch/jitter: fixed in this diff.\nOverall verdict: PASS.\nTASK_COMPLETE".into(),
+    ]);
+    let opened = core_event(&Null, &root, "resume", &Null).expect("cold resume");
+    let mut state = get(&opened, "state").clone();
+    put(&mut state, "profiles", Arr(vec![profile(port)]));
+    put(&mut state, "permission_mode", s("yolo"));
+    put(&mut state, "approval_root", s(&root));
+    // Confirm the default General agent keeps device_phone enabled so this proves the classifier itself fixes routing.
+    let general_tools = get(&state, "agents")
+        .array()
+        .ok()
+        .and_then(|list| list.first())
+        .map(|a| text(a, "tools"))
+        .unwrap_or_default();
+    assert!(general_tools.split(',').any(|t| t == "device_phone"));
+
+    let _ = advance_shown(&mut state, &root, "new", Null, &mut |_| {}).expect("new chat");
+    let ui = advance_shown(
+        &mut state,
+        &root,
+        "send",
+        obj(vec![("draft", s(&audit_prompt))]),
+        &mut |_| {},
+    )
+    .expect("audit send must settle cleanly without phone misrouting");
+    let seen = peer.join().unwrap();
+    assert_eq!(seen.len(), 5, "all 5 loopback exchanges (list, read diff, narration recovery, read menu, verdict) must complete");
+    assert_eq!(get(get(&state, "answer_turn"), "phone_app"), &Bool(false));
+    assert_eq!(get(get(&state, "answer_turn"), "play_game"), &Bool(false));
+    assert!(!boolean(&state, "busy"));
+    assert!(!boolean(&state, "notice_error"), "unexpected error: {}", text(&state, "notice"));
+    for (idx, req) in seen.iter().enumerate() {
+        assert!(
+            !req.contains("This request concerns the phone or a real app on it."),
+            "request {idx} must not inject phone guidance"
+        );
+        assert!(
+            !req.contains("send the actual device_phone tool call now"),
+            "request {idx} must not demand a device_phone tool call"
+        );
+    }
+    assert!(seen[2].contains("toggle_lock_on"), "read(v45.diff) must reach the model");
+    assert!(seen[4].contains("up_arrow_opens_phone"), "read(src/menu.rs) must reach the model");
+    let mut rendered = Vec::new();
+    collect_strings(&ui, &mut rendered);
+    assert!(
+        rendered.iter().any(|line| line.contains("Overall verdict: PASS")),
+        "rendered UI must include the delivered review verdict"
+    );
+
+    // 2. Coding request about phone controls stays a normal task.
+    let (code_port, code_peer) = spawn_loopback_peer(vec![
+        "Updated phone lock-on guard analysis.\nTASK_COMPLETE".into(),
+    ]);
+    put(&mut state, "profiles", Arr(vec![profile(code_port)]));
+    let _ = advance_shown(&mut state, &root, "new", Null, &mut |_| {}).expect("new coding chat");
+    let _ = advance_shown(
+        &mut state,
+        &root,
+        "send",
+        obj(vec![(
+            "draft",
+            s("Implement a fix in src/menu.rs so middle mouse never opens the phone and Up Arrow opens the phone."),
+        )]),
+        &mut |_| {},
+    )
+    .expect("coding request must settle cleanly");
+    let code_seen = code_peer.join().unwrap();
+    assert_eq!(code_seen.len(), 1);
+    assert_eq!(get(get(&state, "answer_turn"), "phone_app"), &Bool(false));
+    assert!(!code_seen[0].contains("This request concerns the phone or a real app on it."));
+
+    // 3. Genuine phone requests still route to phone handling over the same real loop.
+    for (prompt, expect_game) in [
+        ("Open Chrome on my phone", false),
+        ("Check my phone", false),
+        ("Play a game on my phone", true),
+    ] {
+        let (phone_port, phone_peer) = spawn_loopback_peer(vec![
+            "Completed phone request.\nTASK_COMPLETE".into(),
+        ]);
+        put(&mut state, "profiles", Arr(vec![profile(phone_port)]));
+        let _ = advance_shown(&mut state, &root, "new", Null, &mut |_| {}).expect("new phone chat");
+        let _ = advance_shown(
+            &mut state,
+            &root,
+            "send",
+            obj(vec![("draft", s(prompt))]),
+            &mut |_| {},
+        )
+        .expect("genuine phone prompt must settle");
+        let phone_seen = phone_peer.join().unwrap();
+        assert_eq!(phone_seen.len(), 1);
+        assert_eq!(
+            get(get(&state, "answer_turn"), "phone_app"),
+            &Bool(true),
+            "genuine phone prompt `{prompt}` must route to phone handling"
+        );
+        assert_eq!(
+            get(get(&state, "answer_turn"), "play_game"),
+            &Bool(expect_game),
+            "genuine phone prompt `{prompt}` play_game state mismatch"
+        );
+        assert!(
+            phone_seen[0].contains("This request concerns the phone or a real app on it."),
+            "genuine phone prompt `{prompt}` must inject phone task guidance"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 }
