@@ -277,11 +277,16 @@ fn spawn_unix_bounded(
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
         }
-        if cancelled() || start.elapsed() > timeout {
+        let is_cancelled = cancelled() || stop_requested();
+        if is_cancelled || start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
             drop(group);
-            return Err("Child process exceeded its time limit or was cancelled".into());
+            return Err(if is_cancelled {
+                "Child process was cancelled".into()
+            } else {
+                "Child process exceeded its time limit".into()
+            });
         }
         if last_output.elapsed() >= PROCESS_IDLE {
             let _ = child.kill();
@@ -422,14 +427,19 @@ pub(super) fn spawn_bounded(program: &str, mut command: Command, timeout: Durati
             seen = current;
             last_output = Instant::now();
         }
-        if cancelled() || start.elapsed() > timeout {
+        let is_cancelled = cancelled() || stop_requested();
+        if is_cancelled || start.elapsed() > timeout {
             unsafe { TerminateJobObject(job, 1); }
             let _ = child.kill();
             let _ = child.wait();
             let _ = out_thread.join();
             let _ = err_thread.join();
             unsafe { CloseHandle(job); }
-            return Err("Child process exceeded its time limit or was cancelled".into());
+            return Err(if is_cancelled {
+                "Child process was cancelled".into()
+            } else {
+                "Child process exceeded its time limit".into()
+            });
         }
         if last_output.elapsed() >= PROCESS_IDLE {
             unsafe { TerminateJobObject(job, 1); }
@@ -529,9 +539,8 @@ enum DesktopScriptKind {
 fn clean_desktop_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(raw) = path.to_str() {
-        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-            return PathBuf::from(stripped);
-        }
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        return PathBuf::from(stripped.replace('/', "\\"));
     }
     path.to_path_buf()
 }

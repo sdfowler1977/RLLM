@@ -8,10 +8,41 @@ use std::{
 
 pub const FEED: &str = "https://api.github.com/repos/sdfowler1977/RLLM/releases?per_page=100";
 const PREFIX: &str = "https://github.com/sdfowler1977/RLLM/releases/download/";
-pub const LIMIT: u64 = 256 * 1024 * 1024;
+pub const LIMIT: u64 = 512 * 1024 * 1024;
 const META_LIMIT: u64 = 4 * 1024 * 1024;
 #[path = "incremental_digest.rs"]
 mod hashing;
+
+pub fn valid_utc_stamp(stamp: &str) -> bool {
+    let pattern = b"0000-00-00__00-00-00Z";
+    stamp.len() == pattern.len()
+        && stamp.bytes().zip(pattern).all(|(a, &b)| {
+            if b == b'0' {
+                a.is_ascii_digit()
+            } else {
+                a == b
+            }
+        })
+}
+
+pub fn release_stamp<'a>(tag: &'a str, os: &str) -> Option<&'a str> {
+    let legacy_prefix = match os {
+        "android" => "RLLM__Android-Lab__",
+        "windows" => "RLLM__Windows-Desktop__",
+        "linux" => "RLLM__Linux-Desktop__",
+        _ => return None,
+    };
+    let stamp = tag
+        .strip_prefix(legacy_prefix)
+        .or_else(|| tag.strip_prefix("RLLM__"))?;
+    valid_utc_stamp(stamp).then_some(stamp)
+}
+
+fn android_apk_version(name: &str) -> Option<u64> {
+    name.strip_prefix("RLLM-Lab-")
+        .and_then(|s| s.strip_suffix(".apk"))
+        .and_then(|s| s.parse::<u64>().ok())
+}
 
 #[derive(Clone)]
 pub struct Release {
@@ -39,27 +70,9 @@ impl Release {
         ])
     }
     fn eligible(&self, os: &str, arch: &str, floor: &str, version: u64) -> bool {
-        let prefix = match os {
-            "android" => "RLLM__Android-Lab__",
-            "windows" => "RLLM__Windows-Desktop__",
-            "linux" => "RLLM__Linux-Desktop__",
-            _ => return false,
-        };
-        let Some(stamp) = self.tag.strip_prefix(prefix) else {
+        let Some(stamp) = release_stamp(&self.tag, os) else {
             return false;
         };
-        let pattern = b"0000-00-00__00-00-00Z";
-        if stamp.len() != pattern.len()
-            || !stamp.bytes().zip(pattern).all(|(a, &b)| {
-                if b == b'0' {
-                    a.is_ascii_digit()
-                } else {
-                    a == b
-                }
-            })
-        {
-            return false;
-        }
         if self.size == 0
             || self.size > LIMIT
             || self.digest.len() != 64
@@ -68,11 +81,7 @@ impl Release {
             return false;
         }
         if os == "android" {
-            self.name
-                .strip_prefix("RLLM-Lab-")
-                .and_then(|s| s.strip_suffix(".apk"))
-                .and_then(|s| s.parse::<u64>().ok())
-                .is_some_and(|v| v > version)
+            android_apk_version(&self.name).is_some_and(|v| v > version)
         } else {
             let name = match (os, arch) {
                 ("windows", "x86_64") => "RLLM-Setup-x64.exe",
@@ -172,7 +181,7 @@ fn locking_unsupported(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(38 | 95))
 }
 
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         unsafe extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
@@ -322,21 +331,60 @@ fn without_lock<T>(lock: &mut UpdateLock, body: impl FnOnce() -> Result<T>) -> R
     outcome
 }
 
-fn partial_path(directory: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TICK: AtomicU64 = AtomicU64::new(0);
-    let tick = TICK.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    directory.join(format!("download.{}.{nanos}.{tick}.part", std::process::id()))
+const PARTIAL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+fn digest_partial_path(directory: &Path, digest: &str) -> PathBuf {
+    directory.join(format!("download.{digest}.part"))
 }
 
-fn stale_partial(name: &str) -> bool {
-    if matches!(name, "download.part" | "record.part") { return true; }
-    let Some(rest) = name.strip_prefix("download.").and_then(|s| s.strip_suffix(".part")) else { return false };
-    let Some((pid, _)) = rest.split_once('.') else { return false };
-    let Ok(pid) = pid.parse::<u32>() else { return false };
+fn is_hex_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn stale_partial(name: &str, path: &Path, keep_digest: Option<&str>) -> bool {
+    if matches!(name, "download.part" | "record.part") {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("download.").and_then(|s| s.strip_suffix(".part")) else {
+        return false;
+    };
+    if is_hex_digest(rest) {
+        if let Some(target) = keep_digest {
+            return !rest.eq_ignore_ascii_case(target);
+        }
+        let Ok(meta) = fs::metadata(path) else { return true; };
+        if meta.len() == 0 || meta.len() > LIMIT {
+            return true;
+        }
+        return meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > PARTIAL_MAX_AGE);
+    }
+    let Some((pid, _)) = rest.split_once('.') else {
+        return true;
+    };
+    let Ok(pid) = pid.parse::<u32>() else {
+        return true;
+    };
     !process_alive(pid)
 }
+
+pub(crate) fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path).map_err(io)?;
+    let mut hash = hashing::Digest::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let count = file.read(&mut buffer).map_err(io)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count])?;
+    }
+    Ok(hash.finish())
+}
+
 fn hash_file(path: &Path, size: u64) -> Result<String> {
     let mut file = fs::File::open(path).map_err(io)?;
     if file.metadata().map_err(io)?.len() != size {
@@ -353,6 +401,24 @@ fn hash_file(path: &Path, size: u64) -> Result<String> {
     }
     Ok(hash.finish())
 }
+
+fn select_latest_release(assets: Vec<Release>, os: &str, arch: &str, floor: &str, version: u64) -> Option<Release> {
+    assets
+        .into_iter()
+        .filter(|r| r.eligible(os, arch, floor, version))
+        .max_by(|a, b| {
+            if os == "android" {
+                android_apk_version(&a.name)
+                    .unwrap_or(0)
+                    .cmp(&android_apk_version(&b.name).unwrap_or(0))
+            } else {
+                release_stamp(&a.tag, os)
+                    .unwrap_or("")
+                    .cmp(release_stamp(&b.tag, os).unwrap_or(""))
+            }
+        })
+}
+
 pub struct Cache<'a> {
     pub directory: &'a Path,
     pub os: &'a str,
@@ -397,31 +463,60 @@ impl Cache<'_> {
         }
         let path = self.payload(&asset);
         if hash_file(&path, asset.size)? != asset.digest {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(self.record());
             return Err("The saved update failed SHA-256 verification".into());
         }
         Ok(Some((path, asset)))
+    }
+    pub fn clear_ready(&self) -> Result<()> {
+        let _ = fs::remove_file(self.record());
+        self.clean()
     }
     pub fn accepted(&self, asset: &Release) -> Result<()> {
         // Launching an installer does not prove installation. Keep the ready
         // record until the running version confirms that it was replaced.
         fs::write(self.directory.join("offered"), &asset.digest).map_err(io)
     }
+    fn clean_partials(&self, keep_digest: Option<&str>) -> Result<()> {
+        let Ok(entries) = fs::read_dir(self.directory) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let entry = entry.map_err(io)?;
+            if !entry.file_type().map_err(io)?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if stale_partial(name, &entry.path(), keep_digest) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
     /// Called with update.lock held. Only inspect direct children of our private cache.
     pub fn clean(&self) -> Result<()> {
-        let keep = match fs::read_to_string(self.record()) {
+        let (keep, keep_partial_digest) = match fs::read_to_string(self.record()) {
             Ok(record) => {
                 let asset = Release::from_json(&super::parse(&record)?).ok_or("Unreadable update record")?;
                 if !asset.eligible(self.os, self.arch, "", 0) {
-                    return Err("Unrecognized staged update".into());
-                }
-                if self.floor == "unstamped" || asset.eligible(self.os, self.arch, self.floor, self.version) {
-                    Some(self.payload(&asset))
+                    let _ = fs::remove_file(self.record());
+                    (None, None)
+                } else if self.floor == "unstamped" || asset.eligible(self.os, self.arch, self.floor, self.version) {
+                    let path = self.payload(&asset);
+                    if path.is_file() {
+                        (Some(path), None)
+                    } else {
+                        let _ = fs::remove_file(self.record());
+                        (None, None)
+                    }
                 } else {
                     fs::remove_file(self.record()).map_err(io)?;
-                    None
+                    (None, None)
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
             Err(e) => return Err(io(e)),
         };
         for entry in fs::read_dir(self.directory).map_err(io)? {
@@ -434,32 +529,24 @@ impl Cache<'_> {
                     && match self.os {
                         "windows" => matches!(file, "RLLM-Setup.exe" | "RLLM-Setup-x64.exe"),
                         "linux" => matches!(file, "RLLM-Desktop-linux-x86_64" | "RLLM-Desktop-linux-aarch64"),
-                        "android" => file.strip_prefix("RLLM-Lab-").and_then(|v| v.strip_suffix(".apk"))
-                            .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())),
+                        "android" => android_apk_version(file).is_some(),
                         _ => false,
                     }
             });
-            if owned || stale_partial(name) {
+            if owned || stale_partial(name, &entry.path(), keep_partial_digest) {
                 fs::remove_file(entry.path()).map_err(io)?;
             }
         }
         Ok(())
     }
-    pub fn stage(
-        &self,
-        lock: &mut UpdateLock,
-        download: impl FnMut(&str, u64, &mut dyn Write) -> Result<()>,
-    ) -> Result<String> {
-        self.stage_with_downloads(lock, download, None)
-    }
     fn obsolete_downloads(&self, directory: &Path, assets: &[Release]) -> Result<()> {
         let (older, current_or_newer): (Vec<_>, Vec<_>) = assets.iter()
             .filter(|r| r.eligible(self.os, self.arch, "", 0)).partition(|r| {
             if self.os == "android" {
-                r.name.strip_prefix("RLLM-Lab-").and_then(|n| n.strip_suffix(".apk"))
-                    .and_then(|n| n.parse::<u64>().ok()).is_some_and(|v| v < self.version)
+                android_apk_version(&r.name).is_some_and(|v| v < self.version)
             } else {
-                self.floor != "unstamped" && r.tag.rsplit_once("Desktop__").is_some_and(|(_, t)| t < self.floor)
+                self.floor != "unstamped"
+                    && release_stamp(&r.tag, self.os).is_some_and(|t| t < self.floor)
             }
         });
         if older.is_empty() { return Ok(()); }
@@ -484,26 +571,54 @@ impl Cache<'_> {
         }
         Ok(())
     }
-    pub fn stage_with_downloads(
-        &self, lock: &mut UpdateLock, mut download: impl FnMut(&str, u64, &mut dyn Write) -> Result<()>, downloads: Option<&Path>,
+    pub fn stage_resumable_with_downloads(
+        &self,
+        lock: &mut UpdateLock,
+        mut fetch_feed: impl FnMut(&str, u64, &mut dyn Write) -> Result<()>,
+        mut fetch_asset: impl FnMut(&str, u64, &Path) -> Result<()>,
+        downloads: Option<&Path>,
+        installed_digest: Option<&str>,
+        mut on_progress: impl FnMut(&str),
     ) -> Result<String> {
-        // The feed and the asset are transferred with the lock released. A stalled
-        // read must not leave every later check reporting that one is still running.
         let feed = without_lock(lock, || {
             let mut feed = Vec::new();
-            download(FEED, META_LIMIT, &mut feed)?;
+            fetch_feed(FEED, META_LIMIT, &mut feed)?;
             Ok(feed)
         })?;
-        let assets = releases(&feed)?;
-        let cleanup = downloads.filter(|d| d.is_dir()).and_then(|dir| self.obsolete_downloads(dir, &assets).err());
+        self.stage_feed_resumable(
+            lock,
+            &feed,
+            &mut fetch_asset,
+            downloads,
+            installed_digest,
+            &mut on_progress,
+        )
+    }
+    fn stage_feed_resumable(
+        &self,
+        lock: &mut UpdateLock,
+        feed: &[u8],
+        fetch_asset: &mut dyn FnMut(&str, u64, &Path) -> Result<()>,
+        downloads: Option<&Path>,
+        installed_digest: Option<&str>,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Result<String> {
+        let assets = releases(feed)?;
+        let cleanup = downloads
+            .filter(|d| d.is_dir())
+            .and_then(|dir| self.obsolete_downloads(dir, &assets).err());
         let message = |status: &str| match &cleanup {
             Some(error) => format!("{status}. Downloads cleanup: {error}"),
             None => status.to_owned(),
         };
-        let Some(asset) = assets.into_iter().filter(|r| r.eligible(self.os, self.arch, self.floor, self.version))
-            .max_by(|a,b| a.tag.cmp(&b.tag)) else {
+        let Some(asset) = select_latest_release(assets, self.os, self.arch, self.floor, self.version) else {
+            let _ = self.clean_partials(Some(""));
             return Ok(message("Up to date"));
         };
+        if installed_digest.is_some_and(|digest| digest.eq_ignore_ascii_case(&asset.digest)) {
+            let _ = self.clean_partials(Some(""));
+            return Ok(message("Up to date"));
+        }
         if fs::read_to_string(self.directory.join("offered"))
             .ok()
             .as_deref()
@@ -517,30 +632,62 @@ impl Cache<'_> {
             .flatten()
             .is_some_and(|(_, previous)| previous.digest == asset.digest)
         {
+            let _ = self.clean_partials(Some(""));
             return Ok(message("Update ready for next opening"));
         }
-        let partial = partial_path(self.directory);
-        let url = format!("{PREFIX}{}/{}", asset.tag, asset.name);
+        // Clean stale legacy partials and any partial from an older release digest.
+        self.clean_partials(Some(&asset.digest))?;
+        let partial = digest_partial_path(self.directory, &asset.digest);
         let size = asset.size;
-        let fetched = without_lock(lock, || {
-            let mut output = fs::File::create(&partial).map_err(io)?;
-            download(&url, size, &mut output)?;
-            output.sync_all().map_err(io)?;
-            Ok(())
-        });
-        if let Err(error) = fetched {
+        let existing_len = fs::metadata(&partial)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if existing_len > size {
             let _ = fs::remove_file(&partial);
-            return Err(error);
         }
-        if hash_file(&partial, size)? != asset.digest {
-            let _ = fs::remove_file(&partial);
-            return Err("Downloaded update failed SHA-256 verification".into());
+        let already_complete = existing_len == size
+            && hash_file(&partial, size)
+                .ok()
+                .is_some_and(|digest| digest == asset.digest);
+        if !already_complete {
+            if existing_len == size {
+                let _ = fs::remove_file(&partial);
+            }
+            let resuming = existing_len > 0 && existing_len < size;
+            on_progress(&if resuming {
+                format!(
+                    "Resuming update download ({}) from {} bytes…",
+                    asset.tag, existing_len
+                )
+            } else {
+                format!("Downloading update ({})…", asset.tag)
+            });
+            let url = format!("{PREFIX}{}/{}", asset.tag, asset.name);
+            let fetched = without_lock(lock, || fetch_asset(&url, size, &partial));
+            if let Err(error) = fetched {
+                let kept = fs::metadata(&partial)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if kept == 0 || kept >= size {
+                    let _ = fs::remove_file(&partial);
+                }
+                return Err(error);
+            }
+            if hash_file(&partial, size)? != asset.digest {
+                let _ = fs::remove_file(&partial);
+                return Err("Downloaded update failed SHA-256 verification".into());
+            }
         }
         let path = self.payload(&asset);
         fs::rename(&partial, path).map_err(io)?;
         let record = self.directory.join("record.part");
         fs::write(&record, asset.json().string()).map_err(io)?;
         fs::rename(record, self.record()).map_err(io)?;
+        self.clean_partials(Some(""))?;
         self.clean()?;
         Ok(message("Update ready for next opening"))
     }
@@ -584,7 +731,21 @@ fn android_check(request: &Json) -> Result<Json> {
                 let _ = fs::remove_file(dir.join("offered"));
             }
             let downloads = request.get("downloads").ok().and_then(|v| v.text().ok()).map(Path::new);
-            let status = cache.stage_with_downloads(&mut held, crate::release_https::download, downloads)?;
+            let status = cache.stage_resumable_with_downloads(
+                &mut held,
+                crate::release_https::download,
+                |url, size, partial| {
+                    crate::release_https::download_resumable(
+                        url,
+                        size,
+                        partial,
+                        crate::release_https::DOWNLOAD_TIMEOUT,
+                    )
+                },
+                downloads,
+                None,
+                |note| lock_note(note),
+            )?;
             lock_note(&format!("Update status: {status}"));
             Ok(super::s(&status))
         }

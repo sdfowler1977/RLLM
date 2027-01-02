@@ -3,7 +3,7 @@
 //! On Windows the image is a GUI program, so a double-click does not open a console.
 //! `--stdio` and `--mcp` attach to a parent console when standard output is not
 //! already open, which keeps a redirected pipe on the handles the parent passed.
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 include!("lib.rs");
 mod harness_mcp;
 mod task_host;
@@ -673,7 +673,11 @@ impl Vault {
             "{reason}. Its refused bytes are preserved beside the vault as {}; a fresh vault was started.",
             kept.display()
         );
-        eprintln!("{notice}");
+        if EXPECTED_REFUSAL_CHECK.with(std::cell::Cell::get) {
+            let _ = write_stdout_line(&format!("note expected refusal check: {reason}"));
+        } else {
+            write_stderr_line(&notice);
+        }
         let mut state = obj(vec![]);
         put(&mut state, "notice", s(&notice));
         put(&mut state, "state_refused", s(&kept.to_string_lossy()));
@@ -1260,7 +1264,12 @@ fn converse<S: Read + Write>(
         guard.disarm();
         if response.is_err() && guard.expired() { Err(ExchangeFailure::permanent(RESPONSE_SILENCE)) } else { response }
     } else {
-        let response = collect_until(&mut reader, response_budget(effect), deadline).map_err(ExchangeFailure::permanent);
+        let budget_error = if text(effect, "purpose") == "web_tool" {
+            "Web response exceeds the 2 MiB in-memory page buffer; use web_read with save_to (or run_shell_command) to download large files directly to disk"
+        } else {
+            "Response exceeds the current memory budget"
+        };
+        let response = collect_until(&mut reader, response_budget(effect), deadline, budget_error).map_err(ExchangeFailure::permanent);
         guard.disarm();
         response
     };
@@ -1413,19 +1422,19 @@ fn provider_retry_after(value: &str) -> Option<Duration> {
 
 
 /// One deadline for the whole body. Bytes that arrive later do not move it.
-fn collect_until(stream: &mut dyn Read, limit: usize, deadline: std::time::Instant) -> Result<Vec<u8>> {
+fn collect_until(stream: &mut dyn Read, limit: usize, deadline: std::time::Instant, budget_error: &str) -> Result<Vec<u8>> {
     let mut response = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         if response.len() > limit {
-            return Err("Response exceeds the current memory budget".into());
+            return Err(budget_error.into());
         }
         let room = limit - response.len();
         if room == 0 {
             let mut extra = [0u8; 1];
             match wait_until(stream, &mut extra, Some(deadline))? {
                 0 => break,
-                _ => return Err("Response exceeds the current memory budget".into()),
+                _ => return Err(budget_error.into()),
             }
         }
         let take = room.min(chunk.len());
@@ -1435,6 +1444,336 @@ fn collect_until(stream: &mut dyn Read, limit: usize, deadline: std::time::Insta
         }
     }
     Ok(response)
+}
+
+enum WebFileTransfer {
+    RedirectHead(Vec<u8>),
+    Saved {
+        saved_path: String,
+        bytes: u64,
+        sha256: String,
+        status: u16,
+        content_type: String,
+    },
+}
+
+fn resolve_web_save_path(workspace_root: &str, save_to: &str) -> Result<(PathBuf, PathBuf)> {
+    if save_to.is_empty()
+        || save_to.len() > 512
+        || save_to.contains('\0')
+        || save_to.chars().any(char::is_control)
+    {
+        return Err("Invalid web_read save_to destination".into());
+    }
+    let normalized = save_to.replace('\\', "/");
+    if normalized.starts_with('/')
+        || normalized.ends_with('/')
+        || normalized.contains(':')
+        || normalized.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err("web_read save_to must be a relative path inside the workspace root".into());
+    }
+    let root_canon = std::fs::canonicalize(workspace_root)
+        .map_err(|e| format!("Workspace root is unavailable for download: {e}"))?;
+    let mut dest = root_canon.clone();
+    for segment in normalized.split('/') {
+        dest.push(segment);
+    }
+    let parent = dest.parent().ok_or("Invalid download destination parent")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("Could not create download directory: {e}"))?;
+    let parent_canon = std::fs::canonicalize(parent)
+        .map_err(|e| format!("Could not verify download directory: {e}"))?;
+    if !parent_canon.starts_with(&root_canon) {
+        return Err("web_read save_to resolves outside the workspace root".into());
+    }
+    let file_name = dest.file_name().ok_or("Invalid download filename")?;
+    Ok((parent_canon.clone(), parent_canon.join(file_name)))
+}
+
+fn read_chunked_to_file(
+    stream: &mut dyn Read,
+    pending: &mut Vec<u8>,
+    file: &mut std::fs::File,
+    wall_deadline: Instant,
+) -> Result<u64> {
+    let mut total = 0u64;
+    let mut buf = [0u8; 65536];
+    let read_more = |stream: &mut dyn Read, pending: &mut Vec<u8>, buf: &mut [u8]| -> Result<usize> {
+        let idle = Instant::now() + Duration::from_secs(120);
+        let step = idle.min(wall_deadline);
+        let n = wait_until(stream, buf, Some(step))?;
+        if n > 0 {
+            pending.extend_from_slice(&buf[..n]);
+        }
+        Ok(n)
+    };
+    loop {
+        let line_end = loop {
+            if let Some(pos) = pending.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            if pending.len() > 8192 {
+                return Err("Chunked download header exceeded 8 KiB".into());
+            }
+            if read_more(stream, pending, &mut buf)? == 0 {
+                return Err("Incomplete chunked download".into());
+            }
+        };
+        let size_line = std::str::from_utf8(&pending[..line_end])
+            .map_err(|_| "Invalid chunked download header")?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = u64::from_str_radix(size_hex, 16)
+            .map_err(|_| "Invalid chunked download size")?;
+        pending.drain(..line_end + 2);
+        if chunk_size == 0 {
+            return Ok(total);
+        }
+        let mut remaining = chunk_size;
+        while remaining > 0 {
+            if !pending.is_empty() {
+                let take = (pending.len() as u64).min(remaining) as usize;
+                file.write_all(&pending[..take]).map_err(|e| e.to_string())?;
+                pending.drain(..take);
+                remaining -= take as u64;
+                total += take as u64;
+            } else {
+                let want = (buf.len() as u64).min(remaining) as usize;
+                let idle = Instant::now() + Duration::from_secs(120);
+                let n = wait_until(stream, &mut buf[..want], Some(idle.min(wall_deadline)))?;
+                if n == 0 {
+                    return Err("Incomplete chunked download".into());
+                }
+                file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                remaining -= n as u64;
+                total += n as u64;
+            }
+        }
+        while pending.len() < 2 {
+            if read_more(stream, pending, &mut buf)? == 0 {
+                return Err("Incomplete chunked download delimiter".into());
+            }
+        }
+        if &pending[..2] != b"\r\n" {
+            return Err("Malformed chunked download delimiter".into());
+        }
+        pending.drain(..2);
+    }
+}
+
+fn stream_http_to_file<S: Read + Write>(
+    stream: &mut S,
+    effect: &Json,
+    save_to: &str,
+    workspace_root: &str,
+    wall_deadline: Instant,
+    guard: WriteDeadline,
+) -> std::result::Result<WebFileTransfer, ExchangeFailure> {
+    write_request(stream, effect, wall_deadline).map_err(|error| {
+        let mut failure = ExchangeFailure::upload(error);
+        failure.sent = true;
+        failure
+    })?;
+    if Instant::now() >= wall_deadline {
+        return Err(ExchangeFailure::transient(UPLOAD_STALL));
+    }
+    stream
+        .flush()
+        .map_err(|error| ExchangeFailure::transient(format!("peer closed early: {error}")))?;
+    guard.disarm();
+    let mut head_buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut offset = 0usize;
+    let mut interim = 0usize;
+    let (status, content_length, chunked, content_type, body_start) = loop {
+        if let Some(rel_end) = network::response_head_end(&head_buf[offset..])
+            .map_err(ExchangeFailure::permanent)?
+        {
+            let end = offset + rel_end;
+            let head = std::str::from_utf8(&head_buf[offset..end])
+                .map_err(|_| ExchangeFailure::permanent("Invalid response headers"))?;
+            let mut lines = head.split("\r\n");
+            let status = network::response_status(lines.next().unwrap_or_default())
+                .map_err(ExchangeFailure::permanent)?;
+            if status >= 200 {
+                let mut content_length: Option<u64> = None;
+                let mut chunked = false;
+                let mut content_type = String::new();
+                for line in lines {
+                    let (name, value) =
+                        network::response_field(line).map_err(ExchangeFailure::permanent)?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        let parsed = value
+                            .trim()
+                            .parse::<u64>()
+                            .map_err(|_| ExchangeFailure::permanent("Invalid Content-Length header"))?;
+                        if content_length.is_some_and(|prev| prev != parsed) {
+                            return Err(ExchangeFailure::permanent("Conflicting Content-Length headers"));
+                        }
+                        content_length = Some(parsed);
+                    } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                        let lower = value.trim().to_ascii_lowercase();
+                        if lower.split(',').any(|tok| tok.trim() == "chunked") {
+                            chunked = true;
+                        }
+                    } else if name.eq_ignore_ascii_case("content-type") && content_type.is_empty() {
+                        content_type = value.trim().to_owned();
+                    }
+                }
+                break (status, content_length, chunked, content_type, end + 4);
+            }
+            interim += 1;
+            if interim > 4 || status == 101 {
+                return Err(ExchangeFailure::permanent("Unsupported informational response"));
+            }
+            offset = end + 4;
+            continue;
+        }
+        let idle = Instant::now() + Duration::from_secs(120);
+        let n = wait_until(stream, &mut chunk, Some(idle.min(wall_deadline)))
+            .map_err(ExchangeFailure::permanent)?;
+        if n == 0 {
+            return Err(ExchangeFailure::permanent(
+                "Connection ended before complete download headers arrived",
+            ));
+        }
+        head_buf.extend_from_slice(&chunk[..n]);
+        if head_buf.len() > 64 * 1024 {
+            return Err(ExchangeFailure::permanent("Download response headers exceeded 64 KiB"));
+        }
+    };
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Ok(WebFileTransfer::RedirectHead(
+            head_buf[offset..body_start].to_vec(),
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(ExchangeFailure::permanent(format!(
+            "Website returned HTTP {status}; no file was saved."
+        )));
+    }
+    let (parent_canon, dest) =
+        resolve_web_save_path(workspace_root, save_to).map_err(ExchangeFailure::permanent)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let part = parent_canon.join(format!(".rllm-web-dl-{}-{nanos}.part", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&part)
+        .map_err(|e| ExchangeFailure::permanent(format!("Could not create download file: {e}")))?;
+    let mut pending = head_buf.split_off(body_start);
+    let write_outcome: Result<u64> = (|| {
+        if chunked {
+            read_chunked_to_file(stream, &mut pending, &mut file, wall_deadline)
+        } else if let Some(expected) = content_length {
+            let mut written = 0u64;
+            if !pending.is_empty() {
+                let take = (pending.len() as u64).min(expected) as usize;
+                file.write_all(&pending[..take]).map_err(|e| e.to_string())?;
+                written += take as u64;
+            }
+            let mut buf = [0u8; 65536];
+            while written < expected {
+                let want = (buf.len() as u64).min(expected - written) as usize;
+                let idle = Instant::now() + Duration::from_secs(120);
+                let n = wait_until(stream, &mut buf[..want], Some(idle.min(wall_deadline)))?;
+                if n == 0 {
+                    return Err(format!(
+                        "Incomplete download ({written} of {expected} bytes received)"
+                    ));
+                }
+                file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                written += n as u64;
+            }
+            Ok(written)
+        } else {
+            let mut written = 0u64;
+            if !pending.is_empty() {
+                file.write_all(&pending).map_err(|e| e.to_string())?;
+                written += pending.len() as u64;
+            }
+            let mut buf = [0u8; 65536];
+            loop {
+                let idle = Instant::now() + Duration::from_secs(120);
+                let n = wait_until(stream, &mut buf, Some(idle.min(wall_deadline)))?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                written += n as u64;
+            }
+            Ok(written)
+        }
+    })();
+    let bytes = match write_outcome {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            return Err(ExchangeFailure::permanent(error));
+        }
+    };
+    if let Err(error) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&part);
+        return Err(ExchangeFailure::permanent(format!("Could not flush downloaded file: {error}")));
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&part, &dest) {
+        let _ = std::fs::remove_file(&part);
+        return Err(ExchangeFailure::permanent(format!("Could not finalize downloaded file: {error}")));
+    }
+    let sha256 = release_update::file_sha256(&dest).map_err(ExchangeFailure::permanent)?;
+    Ok(WebFileTransfer::Saved {
+        saved_path: save_to.to_owned(),
+        bytes,
+        sha256,
+        status,
+        content_type,
+    })
+}
+
+fn download_web_to_workspace(
+    effect: &Json,
+    workspace_root: &str,
+) -> std::result::Result<WebFileTransfer, ExchangeFailure> {
+    if transport_cancelled() {
+        return Err(ExchangeFailure::permanent(CANCELLED));
+    }
+    let save_to = text(effect, "save_to");
+    let host = text(effect, "host");
+    let port = number(effect, "port");
+    if host.is_empty() || port == 0 || port > 65535 {
+        return Err(ExchangeFailure::permanent("Network effect has no usable destination"));
+    }
+    let connect = host.replace('%', "");
+    let display = if connect.contains(':') { format!("[{connect}]") } else { connect.clone() };
+    let wall_deadline = Instant::now() + Duration::from_secs(600);
+    let mut raw = connect_within(&display, port as u16, Instant::now() + Duration::from_secs(30))
+        .map_err(ExchangeFailure::transport)?;
+    let guard = arm_write_deadline(&raw, wall_deadline);
+    let poll = Some(Duration::from_millis(200));
+    if boolean(effect, "tls") {
+        let named = effect
+            .get("tls_host")
+            .and_then(Json::text)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&connect);
+        let named = named.trim_start_matches('[').trim_end_matches(']');
+        raw.set_read_timeout(Some(Duration::from_secs(30))).ok();
+        #[cfg(windows)]
+        let mut link = secure::Secure::open(raw, named).map_err(ExchangeFailure::handshake)?;
+        #[cfg(not(windows))]
+        let mut link = tls_client::Client::open(raw, named).map_err(ExchangeFailure::handshake)?;
+        link.set_read_timeout(poll);
+        return stream_http_to_file(&mut link, effect, &save_to, workspace_root, wall_deadline, guard);
+    }
+    raw.set_read_timeout(poll).ok();
+    raw.set_write_timeout(poll).ok();
+    stream_http_to_file(&mut raw, effect, &save_to, workspace_root, wall_deadline, guard)
 }
 
 const RESPONSE_HARD_CAP: usize = 6 * 1024 * 1024;
@@ -4727,6 +5066,46 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                 return Ok(reply.get("ui")?.clone());
             }
             "network" => {
+                if text(&effect, "purpose") == "web_tool" && !text(&effect, "save_to").is_empty() {
+                    let started = std::time::Instant::now();
+                    let target_root = conversation_workspace_root(state, root);
+                    let (next, callback) = match download_web_to_workspace(&effect, &target_root) {
+                        Ok(WebFileTransfer::RedirectHead(raw)) => {
+                            let mut callback = callback_inputs(&effect, state);
+                            put(&mut callback, "data", Str(network::b64(&raw)));
+                            ("network_result", callback)
+                        }
+                        Ok(WebFileTransfer::Saved {
+                            saved_path,
+                            bytes,
+                            sha256,
+                            status,
+                            content_type,
+                        }) => {
+                            let mut callback = callback_inputs(&effect, state);
+                            put(&mut callback, "download_saved", Bool(true));
+                            put(&mut callback, "saved_path", s(&saved_path));
+                            put(&mut callback, "saved_bytes", Num(bytes.to_string()));
+                            put(&mut callback, "saved_sha256", s(&sha256));
+                            put(&mut callback, "http_status", Num(status.to_string()));
+                            put(&mut callback, "content_type", s(&content_type));
+                            ("network_result", callback)
+                        }
+                        Err(error) if error.message == CANCELLED => {
+                            set_cancel_flag(false);
+                            ("cancel", obj(vec![("elapsed_ms", Num(started.elapsed().as_millis().to_string()))]))
+                        }
+                        Err(error) => {
+                            let mut callback = callback_inputs(&effect, state);
+                            put(&mut callback, "error", Str(error.message));
+                            put(&mut callback, "sent", Bool(error.sent));
+                            ("failure", callback)
+                        }
+                    };
+                    action = next.into();
+                    inputs = callback;
+                    continue;
+                }
                 let ticket = text(&effect, "model_ticket");
                 let started = std::time::Instant::now();
                 let mut task_text = None;
@@ -8416,6 +8795,45 @@ unsafe extern "C" fn install_directory_lock() {
 #[link_section = ".CRT$XCU"]
 static INSTALL_DIRECTORY_LOCK: unsafe extern "C" fn() = install_directory_lock;
 
+fn is_pipe_closed(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::BrokenPipe
+        || matches!(error.raw_os_error(), Some(232 | 109))
+}
+
+fn is_gui_mode(args: &[std::ffi::OsString]) -> bool {
+    !has_flag(args, "--mcp")
+        && !has_flag(args, "--stdio")
+        && !has_flag(args, "--check")
+        && !has_flag(args, "--linked")
+        && !has_flag(args, "--scene-report")
+        && !has_flag(args, "--write-icon")
+        && !has_flag(args, "--jsonl")
+        && !has_flag(args, "--tls-self-check")
+        && !has_flag(args, "--self-continue")
+}
+
+fn write_stdout_line(line: &str) -> Result<bool> {
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    match handle
+        .write_all(line.as_bytes())
+        .and_then(|_| handle.write_all(b"\n"))
+        .and_then(|_| handle.flush())
+    {
+        Ok(()) => Ok(true),
+        Err(error) if is_pipe_closed(&error) => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn write_stderr_line(line: &str) {
+    let stderr = std::io::stderr();
+    let mut handle = stderr.lock();
+    let _ = handle.write_all(line.as_bytes());
+    let _ = handle.write_all(b"\n");
+    let _ = handle.flush();
+}
+
 fn jsonl_session() -> Result<()> {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -8436,11 +8854,16 @@ fn jsonl_session() -> Result<()> {
             },
             Err(error) => obj(vec![("error", s(&error))]),
         };
-        writer
+        if let Err(error) = writer
             .write_all(output.string().as_bytes())
             .and_then(|_| writer.write_all(b"\n"))
             .and_then(|_| writer.flush())
-            .map_err(|error| error.to_string())?;
+        {
+            if is_pipe_closed(&error) {
+                break;
+            }
+            return Err(error.to_string());
+        }
     }
     Ok(())
 }
@@ -8448,52 +8871,41 @@ fn jsonl_session() -> Result<()> {
 fn main() {
     let args = arguments();
     #[cfg(windows)]
-    if has_flag(&args, "--stdio")
-        || has_flag(&args, "--mcp")
-        || has_flag(&args, "--check")
-        || has_flag(&args, "--jsonl")
-        || has_flag(&args, "--tls-self-check")
-        || has_flag(&args, "--self-continue")
-        || has_flag(&args, "--write-icon")
-        || has_flag(&args, "--scene-report")
-    {
+    if !is_gui_mode(&args) {
         attach_parent_console();
     }
     if let Err(error) = validate_cli_args(&args) {
         #[cfg(windows)]
         attach_parent_console();
-        eprintln!("{error}");
+        write_stderr_line(&error);
         std::process::exit(1);
     }
     if has_flag(&args, "--help") || has_flag(&args, "-h") {
         #[cfg(windows)]
         attach_parent_console();
-        print!(
-            "RLLM-Desktop
-
-Usage: RLLM-Desktop [options]
-
-Options:
-  --mcp            Serve the harness over MCP on standard input and output
-  --stdio          Drive the runtime one JSON action per line on standard input
-  --check          Run the self-test against a scratch vault
-  --linked         Wait for shared tasks (requires link_start)
-  --state <path>    Saved state file (default: state.bin in the data directory)
-  --state-dir <dir> State directory containing state.bin and key
-  --key <path>     State key file (default: key in the data directory)
-  --root <path>    Workspace root (default: the current directory)
-  --help, -h       Show this help and exit
-"
+        let _ = write_stdout_line(
+            "RLLM-Desktop\n\n\
+Usage: RLLM-Desktop [options]\n\n\
+Options:\n\
+  --mcp            Serve the harness over MCP on standard input and output\n\
+  --stdio          Drive the runtime one JSON action per line on standard input\n\
+  --check          Run the self-test against a scratch vault\n\
+  --linked         Wait for shared tasks (requires link_start)\n\
+  --state <path>    Saved state file (default: state.bin in the data directory)\n\
+  --state-dir <dir> State directory containing state.bin and key\n\
+  --key <path>     State key file (default: key in the data directory)\n\
+  --root <path>    Workspace root (default: the current directory)\n\
+  --help, -h       Show this help and exit",
         );
         return;
     }
     if has_flag(&args, "--self-continue") {
-        println!("{}", self_build::continuation_report());
+        let _ = write_stdout_line(&self_build::continuation_report());
         return;
     }
     if has_flag(&args, "--jsonl") {
         if let Err(error) = jsonl_session() {
-            eprintln!("{error}");
+            write_stderr_line(&error);
             std::process::exit(1);
         }
         return;
@@ -8501,22 +8913,22 @@ Options:
     if has_flag(&args, "--tls-self-check") {
         match tls_client::Client::primitive_self_check() {
             Ok(()) => {
-                println!("tls primitives ok");
+                let _ = write_stdout_line("tls primitives ok");
                 std::process::exit(0);
             }
             Err(error) => {
-                eprintln!("{error}");
+                write_stderr_line(&error);
                 std::process::exit(1);
             }
         }
     }
     if let Err(error) = run(&args) {
         #[cfg(windows)]
-        if !has_flag(&args, "--stdio") && !has_flag(&args, "--check") {
+        if is_gui_mode(&args) {
             report(&error);
             std::process::exit(1);
         }
-        eprintln!("{error}");
+        write_stderr_line(&error);
         std::process::exit(1);
     }
 }
@@ -8539,7 +8951,16 @@ fn report(error: &str) {
 fn next_line_bounded(reader: &mut impl std::io::BufRead, limit: usize) -> Result<Option<String>> {
     let mut line = Vec::new();
     loop {
-        let available = reader.fill_buf().map_err(|error| format!("Input: {error}"))?;
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(error) if is_pipe_closed(&error) => {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            Err(error) => return Err(format!("Input: {error}")),
+        };
         if available.is_empty() {
             if line.is_empty() {
                 return Ok(None);
@@ -8592,6 +9013,24 @@ fn parse_stdio_request(line: &str) -> Result<Json> {
     Ok(request)
 }
 
+thread_local! {
+    static EXPECTED_REFUSAL_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_expected_refusal<T>(run: impl FnOnce() -> T) -> T {
+    EXPECTED_REFUSAL_CHECK.with(|flag| {
+        let prior = flag.replace(true);
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                EXPECTED_REFUSAL_CHECK.with(|flag| flag.set(self.0));
+            }
+        }
+        let _reset = Reset(prior);
+        run()
+    })
+}
+
 fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let _gateway_on_exit = GatewayOnExit;
     #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
@@ -8602,11 +9041,56 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     if let Some(path) = option_path(args, "--write-icon")? {
         return std::fs::write(&path, window::icon_file()?).map_err(|error| format!("{}: {error}", path.display()));
     }
-    let root = match option_path(args, "--root")? {
+    let explicit_root = option_path(args, "--root")?;
+    let state_dir = option_path(args, "--state-dir")?;
+    if has_flag(args, "--check") {
+        // Isolate every self-test artifact (vault, key, workspace, and voice capture)
+        // inside a scratch directory so neither cwd nor --root is ever mutated.
+        let base = match &state_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)
+                    .map_err(|error| format!("State directory {}: {error}", dir.display()))?;
+                dir.clone()
+            }
+            None => std::env::temp_dir(),
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let scratch = base.join(format!("rllm-check-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&scratch).map_err(|error| format!("Self-test folder: {error}"))?;
+        struct ScratchCleanup(PathBuf);
+        impl Drop for ScratchCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = ScratchCleanup(scratch.clone());
+        let workspace = scratch.join("workspace");
+        std::fs::create_dir_all(&workspace).map_err(|error| format!("Self-test workspace: {error}"))?;
+        let readme_seed = explicit_root
+            .as_deref()
+            .map(|dir| dir.join("README.md"))
+            .filter(|path| path.is_file())
+            .and_then(|path| std::fs::read(path).ok())
+            .unwrap_or_else(|| b"# RLLM self-test workspace fixture\n".to_vec());
+        std::fs::write(workspace.join("README.md"), readme_seed)
+            .map_err(|error| format!("Self-test fixture: {error}"))?;
+        let explicit_key = option_path(args, "--key")?;
+        let key = match explicit_key {
+            Some(path) if path.is_file() => read_key(&path)?,
+            _ => read_key(&scratch.join("key"))?,
+        };
+        let trial = Vault { path: scratch.join("state.bin"), key };
+        let _ = EXPORT_STORE.set((scratch.join("export.bin"), trial.key));
+        let workspace_root = path_text(&workspace);
+        return self_test(&trial, &workspace_root);
+    }
+    let root = match explicit_root {
         Some(path) => path_text(&path),
         None => std::env::current_dir().map(|value| path_text(&value)).unwrap_or_else(|_| ".".into()),
     };
-    let state_dir = option_path(args, "--state-dir")?;
     let directory = match &state_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir)
@@ -8618,7 +9102,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let state_path = option_path(args, "--state")?.unwrap_or_else(|| directory.join("state.bin"));
     let key_path = option_path(args, "--key")?.unwrap_or_else(|| directory.join("key"));
     #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
-    if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") && !has_flag(args, "--check") && !has_flag(args,"--linked") {
+    if is_gui_mode(args) {
         #[cfg(windows)]
         hide_console();
         return window::open(root, move |root| {
@@ -8626,6 +9110,9 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
             let mut state = vault.load()?.unwrap_or(Null);
             if get(&state,"task_host")!=&Null {task_host::apply(&mut state);}
             desktop_update::opening(boolean(&state,"auto_updates"));
+            if matches!(state, Obj(_)) {
+                put(&mut state, "update_status", s(&desktop_update::status()));
+            }
             // Show the resume surface without settling network or cleanup effects.
             let reply = core_event(&state, root, "resume", &Null)?;
             task_host::session::publish(reply.get("state")?,reply.get("ui")?);
@@ -8633,16 +9120,6 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         });
     }
     let vault = desktop_vault(state_path, &key_path)?;
-    if has_flag(args, "--check") {
-        // The self-test writes a vault of its own. It never opens the person's
-        // saved state, so checking the program cannot replace their history.
-        let scratch = std::env::temp_dir().join(format!("rllm-check-{}", std::process::id()));
-        std::fs::create_dir_all(&scratch).map_err(|error| format!("Self-test folder: {error}"))?;
-        let trial = Vault { path: scratch.join("state.bin"), key: vault.key };
-        let outcome = self_test(&trial, &root);
-        let _ = std::fs::remove_dir_all(&scratch);
-        return outcome;
-    }
     let (mut state, ui) = startup(&vault, &root)?;
     if has_flag(args, "--mcp") {
         let mcp_root = conversation_workspace_root(&state, &root);
@@ -8682,20 +9159,22 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     run_stdio_session(&mut state, &vault, &root, &ui, reader, &mut out, &mut err)
 }
 
-fn emit_stdio_ui(writer: &mut impl Write, last_emitted: &mut Option<String>, ui: &Json) -> Result<()> {
+fn emit_stdio_ui(writer: &mut impl Write, last_emitted: &mut Option<String>, ui: &Json) -> Result<bool> {
     let line = ui.string();
     if last_emitted.as_deref() == Some(line.as_str()) {
-        return Ok(());
+        return Ok(true);
     }
     let mut framed = String::with_capacity(line.len() + 1);
     framed.push_str(&line);
     framed.push('\n');
-    writer
-        .write_all(framed.as_bytes())
-        .and_then(|_| writer.flush())
-        .map_err(|error| format!("Output: {error}"))?;
-    *last_emitted = Some(line);
-    Ok(())
+    match writer.write_all(framed.as_bytes()).and_then(|_| writer.flush()) {
+        Ok(()) => {
+            *last_emitted = Some(line);
+            Ok(true)
+        }
+        Err(error) if is_pipe_closed(&error) => Ok(false),
+        Err(error) => Err(format!("Output: {error}")),
+    }
 }
 
 fn stdio_error_ui(error: &str) -> Json {
@@ -8718,25 +9197,31 @@ fn run_stdio_session(
     err: &mut impl Write,
 ) -> Result<()> {
     let mut initial_last = None;
-    emit_stdio_ui(out, &mut initial_last, initial_ui)?;
+    if !emit_stdio_ui(out, &mut initial_last, initial_ui)? {
+        return Ok(());
+    }
     let mut mutated = false;
     // The text surface drives the runtime one action at a time; provider retry
-    // lines and final results (including errors) flush to stdout, and the sealed
-    // vault is rewritten after every settled action so a crash cannot lose a turn.
+    // lines and final results (including errors) flush to stdout, closed peer
+    // pipes end the session cleanly, and the sealed vault is rewritten after
+    // every settled action so a crash cannot lose a turn.
     loop {
         if task_host::session::waiting() {
             set_cancel_flag(false);
             let draft = text(state, "draft");
             let mut last_emitted = None;
             let mut write_err: Option<String> = None;
+            let mut pipe_closed = false;
             let ui = advance_shown(state, root, "__linked", obj(vec![("draft", s(&draft))]), &mut |surface| {
                 if let Ok(retry) = surface.get("provider_retry").and_then(Json::text) {
                     if !retry.is_empty() {
                         let _ = writeln!(err, "[rllm] {retry}");
                         let _ = err.flush();
-                        if write_err.is_none() {
-                            if let Err(error) = emit_stdio_ui(out, &mut last_emitted, surface) {
-                                write_err = Some(error);
+                        if write_err.is_none() && !pipe_closed {
+                            match emit_stdio_ui(out, &mut last_emitted, surface) {
+                                Ok(true) => {}
+                                Ok(false) => pipe_closed = true,
+                                Err(error) => write_err = Some(error),
                             }
                         }
                     }
@@ -8747,7 +9232,9 @@ fn run_stdio_session(
             if let Some(error) = write_err {
                 return Err(error);
             }
-            emit_stdio_ui(out, &mut last_emitted, &ui)?;
+            if pipe_closed || !emit_stdio_ui(out, &mut last_emitted, &ui)? {
+                break;
+            }
         }
         let line = match reader.recv_timeout(Duration::from_millis(120)) {
             Ok(Ok(Some(line))) => line,
@@ -8760,6 +9247,7 @@ fn run_stdio_session(
         }
         let mut last_emitted: Option<String> = None;
         let mut write_err: Option<String> = None;
+        let mut pipe_closed = false;
         let outcome = (|| -> Result<Json> {
             let request = parse_stdio_request(&line)?;
             let action = field(&request, "action")?.to_string();
@@ -8773,9 +9261,11 @@ fn run_stdio_session(
                     if !retry.is_empty() {
                         let _ = writeln!(err, "[rllm] {retry}");
                         let _ = err.flush();
-                        if write_err.is_none() {
-                            if let Err(error) = emit_stdio_ui(out, &mut last_emitted, surface) {
-                                write_err = Some(error);
+                        if write_err.is_none() && !pipe_closed {
+                            match emit_stdio_ui(out, &mut last_emitted, surface) {
+                                Ok(true) => {}
+                                Ok(false) => pipe_closed = true,
+                                Err(error) => write_err = Some(error),
                             }
                         }
                     }
@@ -8789,12 +9279,21 @@ fn run_stdio_session(
         if let Some(write_error) = write_err {
             return Err(write_error);
         }
+        if pipe_closed {
+            break;
+        }
         match outcome {
-            Ok(ui) => emit_stdio_ui(out, &mut last_emitted, &ui)?,
+            Ok(ui) => {
+                if !emit_stdio_ui(out, &mut last_emitted, &ui)? {
+                    break;
+                }
+            }
             Err(error) => {
                 let _ = writeln!(err, "{error}");
                 let _ = err.flush();
-                emit_stdio_ui(out, &mut last_emitted, &stdio_error_ui(&error))?;
+                if !emit_stdio_ui(out, &mut last_emitted, &stdio_error_ui(&error))? {
+                    break;
+                }
             }
         }
     }
@@ -8903,7 +9402,7 @@ fn self_test(vault: &Vault, root: &str) -> Result<()> {
             return Err(format!("self-test failed: {name}"));
         }
         checks += 1;
-        println!("ok   {name}");
+        let _ = write_stdout_line(&format!("ok   {name}"));
         Ok(())
     };
 
@@ -8943,7 +9442,7 @@ fn self_test(vault: &Vault, root: &str) -> Result<()> {
     let mut tampered = bytes.clone();
     tampered[13] ^= 1;
     std::fs::write(&vault.path, &tampered).map_err(|error| error.to_string())?;
-    let refused = vault.load()?;
+    let refused = with_expected_refusal(|| vault.load())?;
     let refused_path = refused.as_ref().map_or(String::new(), |state| text(state, "state_refused"));
     said(
         "a one-byte change is refused and kept beside the vault instead of silently discarded",
@@ -8963,7 +9462,7 @@ fn self_test(vault: &Vault, root: &str) -> Result<()> {
     let mut foreign_key = vault.key;
     foreign_key[0] ^= 1;
     let foreign = Vault { path: vault.path.clone(), key: foreign_key };
-    let (foreign_state, _) = startup(&foreign, root)?;
+    let (foreign_state, _) = with_expected_refusal(|| startup(&foreign, root))?;
     let foreign_path = text(&foreign_state, "state_refused");
     said(
         "a restart against a foreign key refuses the sealed state and keeps its bytes",
@@ -9118,7 +9617,7 @@ fn self_test(vault: &Vault, root: &str) -> Result<()> {
 
     let ui = advance(&mut state.clone(), root, "resume", Null)?;
     said("the surface still renders after every leg", ui != Null)?;
-    println!("desktop self-test: {checks} checks passed");
+    let _ = write_stdout_line(&format!("desktop self-test: {checks} checks passed"));
     Ok(())
 }
 
@@ -10776,6 +11275,727 @@ fn defect2_desktop_sealed_vault_startup_sanitizes_real_history_without_mutating_
 }
 
 #[test]
+fn e9_updater_stale_status_timeout_unified_tag_and_resumable_partial() {
+    use std::io::{BufRead, BufReader};
+
+    assert_eq!(desktop_update::format_utc_stamp(0), "1970-01-01__00-00-00Z");
+    assert_eq!(desktop_update::format_utc_stamp(1_709_164_800), "2024-02-29__00-00-00Z");
+    assert_eq!(desktop_update::format_utc_stamp(1_798_876_696), "2027-01-02__07-58-16Z");
+
+    // 1. Stale "Checking for updates…" left by older build (missing checking.json), dead PID, or expired deadline.
+    let stale_dir = temp_dir("e9-stale");
+    std::fs::write(stale_dir.join("status"), "Checking for updates…").unwrap();
+    let recovered = desktop_update::reconcile_stale_status_in(&stale_dir, false, 1_800_000_000);
+    assert!(
+        !recovered.contains("Checking for updates"),
+        "missing checking.json must clear stale status: {recovered:?}"
+    );
+    assert!(recovered.contains("did not finish"), "{recovered:?}");
+    assert_eq!(std::fs::read_to_string(stale_dir.join("status")).unwrap(), recovered);
+
+    // Active in-process check must NOT be overwritten.
+    std::fs::write(stale_dir.join("status"), "Checking for updates…").unwrap();
+    assert_eq!(
+        desktop_update::reconcile_stale_status_in(&stale_dir, true, 1_800_000_000),
+        "Checking for updates…"
+    );
+
+    // Expired checking.json deadline must report timeout error.
+    std::fs::write(
+        stale_dir.join("checking.json"),
+        r#"{"pid":999999,"started":100,"deadline":200}"#,
+    )
+    .unwrap();
+    let timed_out = desktop_update::reconcile_stale_status_in(&stale_dir, false, 300);
+    assert!(timed_out.contains("timed out"), "{timed_out:?}");
+    assert!(!stale_dir.join("checking.json").exists());
+
+    // 2. Download timeout on stalled socket must fail promptly and never leave "Checking for updates…".
+    let hang_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hang_addr = hang_listener.local_addr().unwrap().to_string();
+    let hang_server = std::thread::spawn(move || {
+        if let Ok((_sock, _)) = hang_listener.accept() {
+            std::thread::sleep(Duration::from_millis(900));
+        }
+    });
+    let timeout_dir = temp_dir("e9-timeout");
+    let payload = b"RLLM_UPDATE_PAYLOAD_FOR_RESUME_TEST_0123456789abcdef".repeat(256);
+    let payload_file = timeout_dir.join("fixture.bin");
+    std::fs::write(&payload_file, &payload).unwrap();
+    let digest = release_update::file_sha256(&payload_file).unwrap();
+    let _ = std::fs::remove_file(&payload_file);
+    let asset_name = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "RLLM-Setup-x64.exe",
+        ("windows", "aarch64") => "RLLM-Setup.exe",
+        ("linux", "aarch64") => "RLLM-Desktop-linux-aarch64",
+        _ => "RLLM-Desktop-linux-x86_64",
+    };
+    let old_tag = match std::env::consts::OS {
+        "windows" => "RLLM__Windows-Desktop__2026-12-20__00-42-30Z",
+        _ => "RLLM__Linux-Desktop__2026-12-20__00-42-30Z",
+    };
+    let unified_tag = "RLLM__2027-01-02__07-58-16Z";
+    let feed = format!(
+        r#"[
+            {{"draft":false,"prerelease":false,"tag_name":"{old_tag}","assets":[{{"name":"{asset_name}","size":12,"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}]}},
+            {{"draft":false,"prerelease":false,"tag_name":"{unified_tag}","assets":[{{"name":"{asset_name}","size":{},"digest":"sha256:{digest}"}}]}}
+        ]"#,
+        payload.len()
+    );
+    let identity = desktop_update::BuildIdentity {
+        floor: "2027-01-01__13-23-48Z".into(),
+        installed_digest: None,
+        source_build: false,
+    };
+    let status_after_timeout = desktop_update::run_check_in(
+        &timeout_dir,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &identity,
+        None,
+        |_url, _limit, out| out.write_all(feed.as_bytes()).map_err(|e| e.to_string()),
+        |_url, size, partial| {
+            release_https::download_plain_http_resumable_for_test(
+                &hang_addr,
+                "/asset",
+                size,
+                partial,
+                Duration::from_millis(250),
+            )
+        },
+    );
+    let _ = hang_server.join();
+    assert!(
+        status_after_timeout.to_ascii_lowercase().contains("timed out"),
+        "stalled download must surface clear timeout error: {status_after_timeout:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(timeout_dir.join("status")).unwrap(),
+        status_after_timeout
+    );
+    assert!(!timeout_dir.join("checking.json").exists());
+
+    // 3. Unified tag selection beats legacy tag, dead legacy .part is cleaned up,
+    //    and digest partial resumes via HTTP Range 206 to verified ready.json.
+    let resume_dir = temp_dir("e9-resume");
+    let legacy_part = resume_dir.join("download.999999.12345.0.part");
+    std::fs::write(&legacy_part, b"stale-partial-bytes-from-dead-run").unwrap();
+    let split = payload.len() / 2;
+    let digest_part = resume_dir.join(format!("download.{digest}.part"));
+    std::fs::write(&digest_part, &payload[..split]).unwrap();
+
+    let range_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let range_addr = range_listener.local_addr().unwrap().to_string();
+    let payload_for_server = payload.clone();
+    let saw_range = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_range_srv = std::sync::Arc::clone(&saw_range);
+    let range_server = std::thread::spawn(move || {
+        let (mut sock, _) = range_listener.accept().unwrap();
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+        let mut range_start = 0usize;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix("Range: bytes=") {
+                if let Some(start) = rest.trim().strip_suffix('-') {
+                    if let Ok(v) = start.parse::<usize>() {
+                        range_start = v;
+                        saw_range_srv.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        let body = &payload_for_server[range_start..];
+        let end = payload_for_server.len() - 1;
+        let total = payload_for_server.len();
+        let resp_head = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range_start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(resp_head.as_bytes()).unwrap();
+        sock.write_all(body).unwrap();
+        sock.flush().unwrap();
+    });
+
+    let resume_status = desktop_update::run_check_in(
+        &resume_dir,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &identity,
+        None,
+        |_url, _limit, out| out.write_all(feed.as_bytes()).map_err(|e| e.to_string()),
+        |_url, size, partial| {
+            release_https::download_plain_http_resumable_for_test(
+                &range_addr,
+                "/asset",
+                size,
+                partial,
+                Duration::from_secs(5),
+            )
+        },
+    );
+    range_server.join().unwrap();
+    assert_eq!(resume_status, "Update ready for next opening");
+    assert!(saw_range.load(Ordering::SeqCst), "download must send HTTP Range header to resume partial");
+    assert!(!legacy_part.exists(), "stale legacy partial must be cleaned up");
+    assert!(!digest_part.exists(), "completed partial must be renamed into verified payload");
+    let cache = release_update::Cache {
+        directory: &resume_dir,
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        floor: &identity.floor,
+        version: 0,
+    };
+    let (staged_file, staged_asset) = cache.ready().unwrap().expect("verified update must be ready");
+    assert_eq!(staged_asset.tag, unified_tag, "unified tag must beat older legacy tag");
+    assert_eq!(std::fs::read(&staged_file).unwrap(), payload);
+
+    let _ = std::fs::remove_dir_all(&stale_dir);
+    let _ = std::fs::remove_dir_all(&timeout_dir);
+    let _ = std::fs::remove_dir_all(&resume_dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn e9_linux_apply_binary_verifies_startup_and_updates_version() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("e9-linux-apply");
+    let current = dir.join("RLLM-Desktop");
+    let version = dir.join("version");
+    std::fs::write(&current, "#!/bin/sh\necho old-build\n").unwrap();
+    std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&version, "github-main-303f4b5\n").unwrap();
+
+    // A broken staged binary that fails --tls-self-check must be refused without touching current.
+    let bad_staged = dir.join("bad-staged");
+    std::fs::write(&bad_staged, "#!/bin/sh\necho broken >&2\nexit 1\n").unwrap();
+    let asset = release_update::Release {
+        tag: "RLLM__2027-01-02__07-58-16Z".into(),
+        name: "RLLM-Desktop-linux-x86_64".into(),
+        digest: "a".repeat(64),
+        size: 32,
+    };
+    let err = desktop_update::apply_linux_binary(&current, &bad_staged, &asset).unwrap_err();
+    assert!(err.contains("startup self-check"), "{err}");
+    assert!(std::fs::read_to_string(&current).unwrap().contains("old-build"));
+    assert_eq!(std::fs::read_to_string(&version).unwrap(), "github-main-303f4b5\n");
+
+    // A valid staged binary passing --tls-self-check replaces current atomically and stamps version.
+    let good_staged = dir.join("good-staged");
+    std::fs::write(
+        &good_staged,
+        "#!/bin/sh\nif [ \"$1\" = \"--tls-self-check\" ]; then echo 'tls primitives ok'; exit 0; fi\necho new-build\n",
+    )
+    .unwrap();
+    desktop_update::apply_linux_binary(&current, &good_staged, &asset).unwrap();
+    let probe = std::process::Command::new(&current).output().unwrap();
+    assert!(probe.status.success());
+    assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "new-build");
+    assert_eq!(
+        std::fs::read_to_string(&version).unwrap(),
+        format!("{} {}\n", asset.tag, asset.digest)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dev_build_mtime_floor_stages_newer_official_release_and_never_downgrades() {
+    let dir = temp_dir("dev-build-update");
+    let exe = dir.join("RLLM-Desktop");
+    std::fs::write(&exe, b"local-source-build-binary").unwrap();
+    // Simulate mini-mcp's local source-built version stamp (non-official github-main-*).
+    std::fs::write(dir.join("version"), "github-main-303f4b5\n").unwrap();
+
+    let identity = desktop_update::resolve_build_identity(
+        Some(&exe),
+        None,
+        std::env::consts::OS,
+    )
+    .expect("unstamped source build must resolve a valid mtime floor");
+    assert!(identity.source_build, "local build must be classified as source_build");
+    assert!(
+        release_update::valid_utc_stamp(&identity.floor),
+        "floor must be a valid UTC stamp: {}",
+        identity.floor
+    );
+
+    let asset_name = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "RLLM-Setup-x64.exe",
+        ("windows", "aarch64") => "RLLM-Setup.exe",
+        ("linux", "aarch64") => "RLLM-Desktop-linux-aarch64",
+        _ => "RLLM-Desktop-linux-x86_64",
+    };
+
+    // 1. Older official release must NOT downgrade the fresher local source build.
+    let old_feed = format!(
+        r#"[{{"draft":false,"prerelease":false,"tag_name":"RLLM__2026-01-01__00-00-00Z","assets":[{{"name":"{asset_name}","size":16,"digest":"sha256:{}"}}]}}]"#,
+        "b".repeat(64)
+    );
+    let cache_old = temp_dir("dev-build-old");
+    let status_old = desktop_update::run_check_in(
+        &cache_old,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &identity,
+        None,
+        |_url, _limit, out| out.write_all(old_feed.as_bytes()).map_err(|e| e.to_string()),
+        |_url, _size, _partial| Err("should not download older release".into()),
+    );
+    assert!(
+        status_old.starts_with("Up to date (local build "),
+        "must not refuse with old dev-build error and must not downgrade: {status_old:?}"
+    );
+    assert!(!status_old.contains("This development build has no release timestamp"));
+
+    // 2. Newer official release MUST stage cleanly for the unstamped source build.
+    let new_payload = b"newer-official-release-bytes";
+    let payload_file = dir.join("official.bin");
+    std::fs::write(&payload_file, new_payload).unwrap();
+    let new_digest = release_update::file_sha256(&payload_file).unwrap();
+    let future_feed = format!(
+        r#"[{{"draft":false,"prerelease":false,"tag_name":"RLLM__2099-01-01__00-00-00Z","assets":[{{"name":"{asset_name}","size":{},"digest":"sha256:{new_digest}"}}]}}]"#,
+        new_payload.len()
+    );
+    let cache_new = temp_dir("dev-build-new");
+    let status_new = desktop_update::run_check_in(
+        &cache_new,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &identity,
+        None,
+        |_url, _limit, out| out.write_all(future_feed.as_bytes()).map_err(|e| e.to_string()),
+        |_url, _size, partial| std::fs::write(partial, new_payload).map_err(|e| e.to_string()),
+    );
+    assert_eq!(status_new, "Update ready for next opening");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cache_old);
+    let _ = std::fs::remove_dir_all(&cache_new);
+}
+
+#[test]
+fn e8_pipe_closed_os_error_232_and_headless_gui_mode() {
+    // 1. Verify Windows ERROR_NO_DATA (232), ERROR_BROKEN_PIPE (109), and BrokenPipe classification.
+    assert!(is_pipe_closed(&io::Error::from_raw_os_error(232)));
+    assert!(is_pipe_closed(&io::Error::from_raw_os_error(109)));
+    assert!(is_pipe_closed(&io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "The pipe is being closed. (os error 232)"
+    )));
+    assert!(!is_pipe_closed(&io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "access denied"
+    )));
+
+    // 2. Verify headless invocations are NEVER classified as GUI mode (no startup-error.txt / MessageBoxW).
+    let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+        items.iter().map(std::ffi::OsString::from).collect()
+    };
+    assert!(is_gui_mode(&os(&["RLLM-Desktop"])));
+    for flag in [
+        "--mcp",
+        "--stdio",
+        "--check",
+        "--linked",
+        "--jsonl",
+        "--scene-report",
+        "--write-icon",
+        "--tls-self-check",
+        "--self-continue",
+    ] {
+        assert!(
+            !is_gui_mode(&os(&["RLLM-Desktop", flag])),
+            "{flag} must not be treated as GUI mode"
+        );
+    }
+
+    // 3. Drive harness_mcp::serve_io against a stdout pipe failing with Windows os error 232.
+    struct Pipe232Writer;
+    impl Write for Pipe232Writer {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(232))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(232))
+        }
+    }
+    let dir = temp_dir("e8-mcp-pipe-232");
+    let vault = Vault {
+        path: dir.join("state.bin"),
+        key: read_key(&dir.join("key")).unwrap(),
+    };
+    let root = path_text(&dir);
+    let (mut state, _) = startup(&vault, &root).unwrap();
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n";
+    let res = harness_mcp::serve_io(
+        &mut state,
+        &vault,
+        &root,
+        move || io::Cursor::new(req.as_bytes().to_vec()),
+        Pipe232Writer,
+    );
+    assert!(
+        res.is_ok(),
+        "MCP server must treat closed stdout pipe (os error 232) as clean EOF, got: {res:?}"
+    );
+
+    // 4. next_line_bounded must treat closed stdin pipe (os error 232) as clean EOF.
+    struct Pipe232Reader;
+    impl Read for Pipe232Reader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(232))
+        }
+    }
+    let mut buffered = io::BufReader::new(Pipe232Reader);
+    assert_eq!(next_line_bounded(&mut buffered, 4096).unwrap(), None);
+
+    // 5. run_stdio_session must also treat closed stdout pipe (os error 232) as clean EOF.
+    let (_tx, rx) = std::sync::mpsc::sync_channel::<Result<Option<String>>>(1);
+    let mut err_buf = Vec::new();
+    let stdio_res = run_stdio_session(
+        &mut state,
+        &vault,
+        &root,
+        &obj(vec![("page", s("chat"))]),
+        rx,
+        &mut Pipe232Writer,
+        &mut err_buf,
+    );
+    assert!(
+        stdio_res.is_ok(),
+        "stdio session must treat closed stdout pipe (os error 232) as clean EOF, got: {stdio_res:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue20_desktop_install_large_download_success_failure_cancel_and_prep_only() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = temp_dir("issue20-install");
+    let root = path_text(&dir);
+
+    // 1. Starter desktop build profiles must advertise script_run.
+    let mut init_state = core_event(&Null, &root, "resume", &Null)
+        .unwrap()
+        .get("state")
+        .unwrap()
+        .clone();
+    let agents = get(&init_state, "agents").array().cloned().unwrap_or_default();
+    let builder = agents
+        .iter()
+        .find(|a| text(a, "starter_id") == "general-worker")
+        .expect("general-worker starter profile must exist");
+    assert!(
+        text(builder, "tools")
+            .split(',')
+            .any(|t| t.trim() == "script_run"),
+        "desktop builder profile must advertise script_run: {}",
+        text(builder, "tools")
+    );
+
+    // 2. Serve a >2 MiB benign installer payload over real loopback HTTP, save it with
+    //    web_read(save_to), then write and execute a small runner script via script_run
+    //    (matching the real Issue #20 desktop install sequence).
+    let payload_rel = "downloads/benign-installer.bin";
+    #[cfg(windows)]
+    let (installer_rel, installer_script, fail_rel, fail_script, slow_rel, slow_script) = (
+        "downloads/run-installer.cmd",
+        "@echo off\r\nif not exist downloads\\benign-installer.bin exit /b 2\r\nif not exist installed mkdir installed\r\necho BENIGN_INSTALL_OK>installed\\ok.txt\r\necho BENIGN_INSTALL_OK\r\nexit /b 0\r\n",
+        "downloads/fail-installer.cmd",
+        "@echo off\r\necho missing prerequisite 1>&2\r\nexit /b 42\r\n",
+        "downloads/slow-installer.cmd",
+        "@echo off\r\nping -n 10 127.0.0.1 >nul\r\necho SHOULD_NOT_EXIST>installed\\cancelled.txt\r\nexit /b 0\r\n",
+    );
+    #[cfg(not(windows))]
+    let (installer_rel, installer_script, fail_rel, fail_script, slow_rel, slow_script) = (
+        "downloads/run-installer.sh",
+        "#!/bin/sh\ntest -s downloads/benign-installer.bin || exit 2\nmkdir -p installed\necho BENIGN_INSTALL_OK > installed/ok.txt\necho BENIGN_INSTALL_OK\nexit 0\n",
+        "downloads/fail-installer.sh",
+        "#!/bin/sh\necho 'missing prerequisite' >&2\nexit 42\n",
+        "downloads/slow-installer.sh",
+        "#!/bin/sh\nsleep 10\nmkdir -p installed\necho SHOULD_NOT_EXIST > installed/cancelled.txt\nexit 0\n",
+    );
+    let big_installer = vec![0x5Au8; 2_250_000];
+
+    let file_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let file_port = file_listener.local_addr().unwrap().port();
+    let file_url = format!("http://127.0.0.1:{file_port}/installer.bin");
+    let big_for_server = big_installer.clone();
+    let file_server = std::thread::spawn(move || {
+        // Serve two requests: (a) plain web_read exceeding 2 MiB buffer, (b) web_read with save_to streaming to disk.
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = file_listener.accept() else { break };
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                big_for_server.len()
+            );
+            let _ = sock.write_all(head.as_bytes());
+            let _ = sock.write_all(&big_for_server);
+            let _ = sock.flush();
+        }
+    });
+
+    // Local model peer driving the full desktop install sequence:
+    // Turn 1: plain web_read -> fails >2 MiB buffer -> core returns download_handoff with save_to
+    // Turn 2: web_read with save_to -> desktop streams >2 MiB payload to disk and returns SHA-256 receipt
+    // Turn 3: write runner script -> saves downloads/run-installer.{sh,cmd}
+    // Turn 4: script_run on runner script -> desktop executes it -> exit 0 + installed/ok.txt
+    // Turn 5: final verified answer
+    let model_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model_port = model_listener.local_addr().unwrap().port();
+    let write_call = obj(vec![
+        ("tool", s("write")),
+        (
+            "args",
+            obj(vec![
+                ("path", s(installer_rel)),
+                ("content", s(installer_script)),
+            ]),
+        ),
+    ])
+    .string();
+    let write_reply = obj(vec![(
+        "choices",
+        Arr(vec![obj(vec![
+            ("message", obj(vec![("content", s(&write_call))])),
+            ("finish_reason", s("stop")),
+        ])]),
+    )])
+    .string();
+    let replies = vec![
+        format!("{{\"choices\":[{{\"message\":{{\"content\":\"{{\\\"tool\\\":\\\"web_read\\\",\\\"args\\\":{{\\\"url\\\":\\\"{file_url}\\\"}}}}\"}},\"finish_reason\":\"stop\"}}]}}"),
+        format!("{{\"choices\":[{{\"message\":{{\"content\":\"{{\\\"tool\\\":\\\"web_read\\\",\\\"args\\\":{{\\\"url\\\":\\\"{file_url}\\\",\\\"save_to\\\":\\\"{payload_rel}\\\"}}}}\"}},\"finish_reason\":\"stop\"}}]}}"),
+        write_reply,
+        format!("{{\"choices\":[{{\"message\":{{\"content\":\"{{\\\"tool\\\":\\\"script_run\\\",\\\"args\\\":{{\\\"path\\\":\\\"{installer_rel}\\\"}}}}\"}},\"finish_reason\":\"stop\"}}]}}"),
+        "{\"choices\":[{\"message\":{\"content\":\"Installed and verified.\"},\"finish_reason\":\"stop\"}]}".to_string(),
+    ];
+    let seen_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_requests_srv = std::sync::Arc::clone(&seen_requests);
+    let model_server = std::thread::spawn(move || {
+        for reply in replies {
+            let (mut sock, _) = model_listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap_or(0);
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            seen_requests_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        }
+    });
+
+    put(&mut init_state, "profiles", Arr(vec![profile(model_port)]));
+    put(&mut init_state, "model", s("Linux loopback"));
+    put(&mut init_state, "permission_mode", s("yolo"));
+    // Select general-worker profile so web_read, write, and script_run are all enabled.
+    let builder_idx = agents
+        .iter()
+        .position(|a| text(a, "starter_id") == "general-worker")
+        .unwrap();
+    put(&mut init_state, "default_agent", Num(builder_idx.to_string()));
+    let mut chats = get(&init_state, "chats").array().cloned().unwrap_or_default();
+    if let Some(first) = chats.first_mut() {
+        put(first, "agent_profile", Num(builder_idx.to_string()));
+    }
+    put(&mut init_state, "chats", Arr(chats));
+    put(&mut init_state, "approval_root", s(&root));
+
+    let ui = advance(
+        &mut init_state,
+        &root,
+        "send",
+        obj(vec![("draft", s("Download and run the benign installer, then verify it."))]),
+    )
+    .expect("desktop install workflow must complete end to end");
+    model_server.join().unwrap();
+    file_server.join().unwrap();
+
+    let reqs = seen_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 5, "expected 5 model turns");
+    assert!(
+        reqs[1].contains("download_handoff") && reqs[1].contains("save_to"),
+        "web_read >2 MiB failure must include download_handoff guidance: {}",
+        reqs[1]
+    );
+    assert!(
+        reqs[2].contains("Saved download to workspace path:") && reqs[2].contains("SHA-256:"),
+        "web_read(save_to) must deliver compact disk-download receipt: {}",
+        reqs[2]
+    );
+    assert!(
+        reqs[4].contains("Execution: exit 0") && reqs[4].contains("BENIGN_INSTALL_OK"),
+        "script_run must deliver real installer exit 0 and stdout: {}",
+        reqs[4]
+    );
+    assert_eq!(
+        std::fs::read(dir.join(payload_rel)).unwrap().len(),
+        big_installer.len()
+    );
+    assert!(
+        std::fs::read_to_string(dir.join("installed").join("ok.txt"))
+            .unwrap()
+            .contains("BENIGN_INSTALL_OK")
+    );
+    let mut shown = Vec::new();
+    collect_strings(&ui, &mut shown);
+    assert!(shown.iter().any(|line| line.contains("Installed and verified.")));
+
+    // 3. Installer non-zero failure must surface exact exit code and stderr.
+    std::fs::write(dir.join(fail_rel), fail_script).unwrap();
+    let fail_out = execution::run_desktop_script(
+        &dir,
+        &dir.join(fail_rel),
+        fail_script,
+        false,
+        &|| false,
+    )
+    .expect("failing script must return its exit code and stderr");
+    assert!(fail_out.contains("Execution: exit 42"), "{fail_out}");
+    assert!(fail_out.contains("missing prerequisite"), "{fail_out}");
+
+    // 4. Cancellation during script execution must surface explicit cancellation (not timeout)
+    //    and prevent the installer from finishing.
+    std::fs::write(dir.join(slow_rel), slow_script).unwrap();
+    set_cancel_flag(false);
+    let cancel_trigger = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(180));
+        set_cancel_flag(true);
+    });
+    let cancel_err = execution::run_desktop_script(
+        &dir,
+        &dir.join(slow_rel),
+        slow_script,
+        false,
+        &transport_cancelled,
+    )
+    .unwrap_err();
+    cancel_trigger.join().unwrap();
+    set_cancel_flag(false);
+    assert!(
+        cancel_err.to_ascii_lowercase().contains("cancelled") && !cancel_err.contains("time limit"),
+        "cancellation must be distinct from timeout: {cancel_err:?}"
+    );
+    assert!(
+        !dir.join("installed").join("cancelled.txt").exists(),
+        "cancelled installer must not complete its installation"
+    );
+
+    // 5. Preparation-only host response to script_run must continue cleanly WITHOUT re-offering script_run.
+    let send_step = core_event(
+        &init_state,
+        &root,
+        "send",
+        &obj(vec![("draft", s("Run the installer script again."))]),
+    )
+    .expect("send step for prep-only test");
+    let send_state = send_step.get("state").unwrap().clone();
+    let send_eff = send_step.get("effect").unwrap().clone();
+    let script_call_body = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{{\"choices\":[{{\"message\":{{\"content\":\"{{\\\"tool\\\":\\\"script_run\\\",\\\"args\\\":{{\\\"path\\\":\\\"{installer_rel}\\\"}}}}\"}},\"finish_reason\":\"stop\"}}]}}"
+    );
+    let mut net_cb = callback_inputs(&send_eff, &send_state);
+    put(&mut net_cb, "data", Str(network::b64(script_call_body.as_bytes())));
+    let tool_step = core_event(&send_state, &root, "network_result", &net_cb)
+        .expect("model script_run proposal must produce a bound tool effect");
+    let prep_state = tool_step.get("state").unwrap().clone();
+    let tool_eff = tool_step.get("effect").unwrap().clone();
+    assert_eq!(text(&tool_eff, "kind"), "tool");
+    assert_eq!(text(&tool_eff, "tool"), "script_run");
+
+    let mut prep_cb = obj(vec![
+        ("purpose", s("local_tool")),
+        ("tool_ticket", get(&tool_eff, "tool_ticket").clone()),
+        ("tool_binding", get(&tool_eff, "tool_binding").clone()),
+        (
+            "output",
+            obj(vec![("source", s(installer_script)), ("check", Bool(false))]),
+        ),
+    ]);
+    if get(&prep_cb, "tool_ticket") == &Null {
+        put(
+            &mut prep_cb,
+            "tool_ticket",
+            get(get(&prep_state, "operation_expected"), "ticket").clone(),
+        );
+    }
+    let prep_reply = core_event(&prep_state, &root, "tool_result", &prep_cb)
+        .expect("preparation-only response must continue via failure followup");
+    let prep_next = prep_reply.get("state").unwrap();
+    let prep_effect = prep_reply.get("effect").unwrap();
+    assert_eq!(text(prep_effect, "kind"), "network");
+    assert_eq!(text(prep_effect, "purpose"), "model");
+    let prep_chats = get(prep_next, "chats").array().unwrap();
+    let active_id = text(prep_next, "active");
+    let active_chat = prep_chats.iter().find(|c| text(c, "id") == active_id).unwrap();
+    let last_msg = get(active_chat, "messages")
+        .array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let content = text(last_msg, "content");
+    let payload_json = content
+        .strip_prefix("Tool result data:\n")
+        .expect("followup must append Tool result data");
+    let parsed = parse(payload_json).unwrap();
+    assert_eq!(get(&parsed, "completed_result"), &Bool(false));
+    assert_eq!(
+        text(&parsed, "diagnostic"),
+        "This host returned prepared script source without executing it."
+    );
+    let avail: Vec<String> = get(get(&parsed, "allowed_fix"), "available_operations")
+        .array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.text().ok().map(str::to_owned))
+        .collect();
+    assert!(
+        !avail.iter().any(|op| op == "script_run" || op == "script_check"),
+        "preparation-only followup must NEVER re-offer script_run/script_check: {avail:?}"
+    );
+    assert!(
+        avail.iter().any(|op| op == workspace_command::TOOL),
+        "desktop preparation-only followup must offer run_shell_command: {avail:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn headless_stdio_retries_emit_retry_and_error_lines_to_stdout() {
     use std::io::{Read, Write};
     let dir = std::env::temp_dir().join(format!(
@@ -10896,6 +12116,45 @@ fn headless_stdio_retries_emit_retry_and_error_lines_to_stdout() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_mode_leaves_empty_cwd_untouched_honors_state_dir_and_cleans_stderr() {
+    let empty_cwd = temp_dir("check-empty-cwd");
+    let state_dir = temp_dir("check-state-dir");
+    let original_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&empty_cwd).unwrap();
+    let args = vec![
+        std::ffi::OsString::from("RLLM-Desktop"),
+        std::ffi::OsString::from("--check"),
+        std::ffi::OsString::from("--state-dir"),
+        state_dir.as_os_str().to_os_string(),
+    ];
+    let outcome = run(&args);
+    std::env::set_current_dir(&original_cwd).unwrap();
+    outcome.expect("--check must pass 31/31 in an empty working directory");
+
+    let cwd_entries: Vec<_> = std::fs::read_dir(&empty_cwd)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        cwd_entries.is_empty(),
+        "--check must leave an empty working directory untouched, found: {cwd_entries:?}"
+    );
+    let sd_entries: Vec<_> = std::fs::read_dir(&state_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        sd_entries.is_empty(),
+        "--check must clean up its scratch directory inside --state-dir, found: {sd_entries:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&empty_cwd);
+    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 }

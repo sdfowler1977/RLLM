@@ -195,6 +195,10 @@ fi
 : "${CLIENT_TOOLS:?Set CLIENT_TOOLS to Android build-tools 35.0.0}"
 : "${CLIENT_NDK:?Set CLIENT_NDK to Android NDK r28c}"
 : "${CLIENT_RUST:?Set CLIENT_RUST to Rust with Android standard-library targets installed}"
+if [[ "${CLIENT_RELEASE_SIGNED:-0}" == 1 && "${CLIENT_UNSIGNED:-0}" == 1 ]]; then
+ printf '%s\n' 'Refusing CLIENT_UNSIGNED=1 during a release build: Android release APKs must be signed.' >&2
+ exit 2
+fi
 if [[ "${CLIENT_UNSIGNED:-0}" != 1 ]]; then
 if [[ "$CLIENT_VARIANT" == lab && -n "${CLIENT_SIGNING_DIR:-}" ]]; then
  CLIENT_KEYSTORE="${CLIENT_KEYSTORE:-$CLIENT_SIGNING_DIR/rllm.p12}"
@@ -357,7 +361,9 @@ fi
 printf '%s\n' "$build_source" > "$out/build-inputs.sha256"
 if [[ "${CLIENT_UNSIGNED:-0}" == 1 ]]; then
  cp "$out/aligned.apk" "$out/$artifact-unsigned.apk"
- advance_baseline "$CLIENT_VERSION_CODE"
+ if [[ "${CLIENT_SKIP_BASELINE_ADVANCE:-0}" != 1 ]]; then
+  advance_baseline "$CLIENT_VERSION_CODE"
+ fi
  printf '%s\n' "$out/$artifact-unsigned.apk"
  exit 0
 fi

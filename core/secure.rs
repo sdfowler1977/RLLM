@@ -118,6 +118,7 @@ pub struct Secure {
     plain: Vec<u8>,
     plain_at: usize,
     closed: bool,
+    read_deadline: Option<std::time::Instant>,
 }
 
 impl Secure {
@@ -148,11 +149,15 @@ impl Secure {
         if status != OK {
             return Err(format!("Windows TLS is unavailable: {}", explain(status)));
         }
-        let mut link = Secure { stream, credential, context: Handle { lower: 0, upper: 0 }, sizes: Sizes::default(), sealed: Vec::new(), plain: Vec::new(), plain_at: 0, closed: false };
+        let mut link = Secure { stream, credential, context: Handle { lower: 0, upper: 0 }, sizes: Sizes::default(), sealed: Vec::new(), plain: Vec::new(), plain_at: 0, closed: false, read_deadline: None };
         let target = wide(host);
         let mut started = false;
         let mut chunk = vec![0u8; 16384];
+        let handshake_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
+            if std::time::Instant::now() >= handshake_deadline {
+                return Err(format!("{host}: TLS handshake timed out"));
+            }
             let mut input = [Buffer { size: link.sealed.len() as u32, kind: TOKEN, data: link.sealed.as_mut_ptr() }, Buffer { size: 0, kind: EMPTY, data: std::ptr::null_mut() }];
             let mut inputs = Buffers { version: 0, count: 2, items: input.as_mut_ptr() };
             let mut output = [Buffer { size: 0, kind: TOKEN, data: std::ptr::null_mut() }, Buffer { size: 0, kind: ALERT, data: std::ptr::null_mut() }, Buffer { size: 0, kind: EMPTY, data: std::ptr::null_mut() }];
@@ -215,6 +220,10 @@ impl Secure {
 
     pub fn set_read_timeout(&self, wait: Option<std::time::Duration>) {
         self.stream.set_read_timeout(wait).ok();
+    }
+
+    pub fn set_read_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.read_deadline = deadline;
     }
 
     /// Hands post-handshake messages (session tickets, key updates) back to the
@@ -306,6 +315,16 @@ impl Read for Secure {
             }
             if self.open_record()? {
                 continue;
+            }
+            if let Some(deadline) = self.read_deadline {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS read timed out"));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                if self.stream.read_timeout().ok().flatten().is_none_or(|t| t > remaining) {
+                    let _ = self.stream.set_read_timeout(Some(remaining.max(std::time::Duration::from_millis(1))));
+                }
             }
             let mut chunk = [0u8; 16384];
             let read = self.stream.read(&mut chunk)?;

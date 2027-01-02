@@ -25,7 +25,7 @@ if not exist "%REA_CORE%" (
   echo REA core was not found at %REA_CORE%. Set REA_CORE to REA's core\service.rs.
   exit /b 1
 )
-rustup target add i686-pc-windows-msvc
+rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc i686-pc-windows-msvc
 if errorlevel 1 exit /b 1
 if not "%RLLM_DESKTOP_OUT%"=="" (
   set "out=%RLLM_DESKTOP_OUT%"
@@ -34,7 +34,32 @@ if not "%RLLM_DESKTOP_OUT%"=="" (
 )
 set "windows=%project_dir%\platform\windows"
 set "vcvars=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat"
-set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16"
+if not exist "%vcvars%" if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" (
+  for /f "usebackq delims=" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
+    if exist "%%I\VC\Auxiliary\Build\vcvarsall.bat" set "vcvars=%%I\VC\Auxiliary\Build\vcvarsall.bat"
+  )
+)
+if not exist "%vcvars%" (
+  for %%E in (Enterprise Professional Community BuildTools) do (
+    if exist "C:\Program Files\Microsoft Visual Studio\2022\%%E\VC\Auxiliary\Build\vcvarsall.bat" (
+      set "vcvars=C:\Program Files\Microsoft Visual Studio\2022\%%E\VC\Auxiliary\Build\vcvarsall.bat"
+    )
+  )
+)
+if not exist "%vcvars%" (
+  echo Could not locate Visual Studio vcvarsall.bat. Install Visual Studio Build Tools or Visual Studio 2022 C++ toolset. 1>&2
+  exit /b 1
+)
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
+  set "vc_arm64=arm64"
+  set "vc_x64=arm64_amd64"
+  set "vc_x86=arm64_x86"
+) else (
+  set "vc_arm64=amd64_arm64"
+  set "vc_x64=amd64"
+  set "vc_x86=amd64_x86"
+)
+set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 --target aarch64-pc-windows-msvc"
 if not exist "%out%\x64" mkdir "%out%\x64"
 if not exist "%out%\package" mkdir "%out%\package"
 if not exist "%windows%\rllm.ico" (
@@ -42,7 +67,7 @@ if not exist "%windows%\rllm.ico" (
   exit /b 1
 )
 
-call "%vcvars%" arm64 >nul
+call "%vcvars%" %vc_arm64% >nul
 if errorlevel 1 exit /b 1
 rc /nologo /fo "%out%\rllm.res" "%windows%\rllm.rc"
 if errorlevel 1 exit /b 1
@@ -62,14 +87,14 @@ rustc %rust% --crate-name client --crate-type bin --extern rea_native="%out%\lib
 if errorlevel 1 exit /b 1
 call :require_icon "%out%\RLLM-Desktop.exe" || exit /b 1
 call :sign "%out%\RLLM-Desktop.exe" || exit /b 1
-rem REA_CORE has to cross this endlocal with the rest: every later target compiles it,
-rem and an empty value reaches rustc as an empty file argument.
-endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%"
+rem REA_CORE and RLLM_BUILD_UTC must cross this endlocal with the rest: every later target
+rem compiles REA_CORE and embeds RLLM_BUILD_UTC for self-update eligibility.
+endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%" & set "RLLM_BUILD_UTC=%RLLM_BUILD_UTC%" & set "vc_arm64=%vc_arm64%" & set "vc_x64=%vc_x64%" & set "vc_x86=%vc_x86%" & set "RLLM_SKIP_LINUX=%RLLM_SKIP_LINUX%" & set "RLLM_REQUIRE_SIGNING=%RLLM_REQUIRE_SIGNING%"
 
 setlocal
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 --target x86_64-pc-windows-msvc"
-call "%vcvars%" arm64_amd64 >nul
+call "%vcvars%" %vc_x64% >nul
 if errorlevel 1 exit /b 1
 rustc %rust% --crate-name rea_native --crate-type rlib "%REA_CORE%" -o "%out%\x64\librea_native.rlib"
 if errorlevel 1 exit /b 1
@@ -86,7 +111,7 @@ call :sign "%out%\RLLM-Setup.exe" || exit /b 1
 rustc %rust% --crate-name setup --crate-type bin -C link-arg="%out%\setup.res" "%windows%\setup.rs" -o "%out%\x64\RLLM-Setup-x64.exe"
 if errorlevel 1 exit /b 1
 call :sign "%out%\x64\RLLM-Setup-x64.exe" || exit /b 1
-endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%"
+endlocal & set "project_dir=%project_dir%" & set "out=%out%" & set "windows=%windows%" & set "vcvars=%vcvars%" & set "REA_CORE=%REA_CORE%" & set "RLLM_BUILD_UTC=%RLLM_BUILD_UTC%" & set "vc_arm64=%vc_arm64%" & set "vc_x64=%vc_x64%" & set "vc_x86=%vc_x86%" & set "RLLM_SKIP_LINUX=%RLLM_SKIP_LINUX%" & set "RLLM_REQUIRE_SIGNING=%RLLM_REQUIRE_SIGNING%"
 
 call :build_x86
 if errorlevel 1 exit /b 1
@@ -123,7 +148,7 @@ exit /b 0
 setlocal
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 set "rust=--edition 2021 --remap-path-prefix "%project_dir%=RLLM" -C opt-level=2 -C codegen-units=16 --target i686-pc-windows-msvc"
-call "%vcvars%" arm64_x86 >nul
+call "%vcvars%" %vc_x86% >nul
 if errorlevel 1 goto :x86_failed
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 if not exist "%out%\x86" mkdir "%out%\x86"
@@ -193,9 +218,18 @@ exit /b 0
 
 :sign
 set "SIGNTOOL=C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\arm64\signtool.exe"
+if not exist "%SIGNTOOL%" (
+  for /f "delims=" %%S in ('dir /b /s "C:\Program Files (x86)\Windows Kits\10\bin\signtool.exe" 2^>nul') do (
+    echo %%S | findstr /i "\\x64\\" >nul && set "SIGNTOOL=%%S"
+  )
+)
 if not exist "%SIGNTOOL%" set "SIGNTOOL=signtool.exe"
 certutil -user -store My "RLLM" | findstr /C:"Subject:" | findstr /C:"RLLM" >nul
 if errorlevel 1 (
+  if /i "%RLLM_REQUIRE_SIGNING%"=="1" (
+    echo The RLLM signing certificate is not installed and RLLM_REQUIRE_SIGNING=1 was requested. 1>&2
+    exit /b 1
+  )
   echo The RLLM signing certificate is not installed. %~nx1 was left unsigned.
   exit /b 0
 )
