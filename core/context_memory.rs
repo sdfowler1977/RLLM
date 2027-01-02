@@ -200,27 +200,67 @@ pub(super) fn retrieve_into_prompt(st: &Json, messages: &mut Vec<Json>) {
     messages.insert(insert_at, obj(vec![("role", s("user")), ("content", s(&block))]));
 }
 
-pub(super) fn project_offloads(messages: &mut [Json]) {
-    // Keep the current live turn's freshly returned tool results in full so the
-    // model can inspect what it just requested without re-reading scratch files
-    // in a loop. Earlier offloaded results still compact to excerpt + path.
-    let live_start = messages
+const CURRENT_TURN_LIVE_BYTES: usize = 256 * 1024;
+
+pub(super) fn project_offloads(messages: &mut [Json]) -> Vec<String> {
+    // Keep the current user turn's tool results in full (newest first, up to
+    // CURRENT_TURN_LIVE_BYTES) so multi-chunk reads of a diff or source files
+    // stay visible together in the prompt without forcing scratch-file rereads.
+    // Earlier turns — and any current-turn outputs exceeding the live budget —
+    // compact to excerpt + scratch pointer and are returned as evicted so
+    // read_tracker allows context recovery rereads for them.
+    let turn_start = messages
         .iter()
-        .rposition(|message| text(message, "role") == "assistant")
-        .map(|index| index + 1)
-        .unwrap_or_else(|| messages.len().saturating_sub(1));
-    for message in &mut messages[..live_start] {
+        .rposition(|message| {
+            text(message, "role") == "user"
+                && !operation_result_message(message)
+                && text(message, "web_result_label").is_empty()
+        })
+        .unwrap_or_else(|| {
+            messages
+                .iter()
+                .rposition(|message| text(message, "role") == "assistant")
+                .map(|index| index + 1)
+                .unwrap_or_else(|| messages.len().saturating_sub(1))
+        });
+
+    let mut keep_live = vec![false; messages.len()];
+    let mut live_bytes = 0usize;
+    let mut kept_any_offload = false;
+    for idx in (turn_start..messages.len()).rev() {
+        if offload_path(&messages[idx]).is_none() {
+            continue;
+        }
+        let len = text(&messages[idx], "content").len();
+        if !kept_any_offload || live_bytes.saturating_add(len) <= CURRENT_TURN_LIVE_BYTES {
+            keep_live[idx] = true;
+            live_bytes = live_bytes.saturating_add(len);
+            kept_any_offload = true;
+        }
+    }
+
+    let mut evicted = Vec::new();
+    for (idx, message) in messages.iter_mut().enumerate() {
+        if keep_live[idx] {
+            continue;
+        }
         let Some(path) = offload_path(message) else { continue };
+        evicted.push(path.clone());
         let content = text(message, "content");
         if content.contains("Full output saved at") {
             continue;
         }
         let excerpt = text_prefix(&content, EXCERPT_BYTES);
-        put(message, "content", s(&format!(
-            "Tool output is {} bytes. Full output saved at {path}. Open it with read.\nExcerpt:\n{excerpt}",
-            content.len()
-        )));
+        put(
+            message,
+            "content",
+            s(&format!(
+                "Tool output is {} bytes. Full output saved at {path}. Open it with read.\nExcerpt:\n{excerpt}",
+                content.len()
+            )),
+        );
     }
+    evicted
 }
 
 pub(super) fn remember_offload(st: &mut Json, path: &str) {

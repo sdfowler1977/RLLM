@@ -17,6 +17,8 @@ pub(crate) fn stop_error() -> String {
     model::stop_error()
 }
 
+pub(crate) const MARKER: &str = model::MARKER;
+
 pub(crate) fn cap_text(text: &str) -> String {
     model::cap_output(text, model::OUTPUT_CAP)
 }

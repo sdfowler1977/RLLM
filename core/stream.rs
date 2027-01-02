@@ -72,6 +72,8 @@ struct Transfer {
     call_input: String,
     call_block: Option<usize>,
     activity: u64,
+    reasoning_bytes: usize,
+    tool_bytes: usize,
 }
 impl Transfer {
     fn progressed(&mut self) { self.activity = self.activity.saturating_add(1); }
@@ -134,6 +136,7 @@ impl Transfer {
                 if block_kind=="server_tool_use" {return Err("Provider-hosted tool blocks require their configured hosted workflow".into());}
                 if block_kind=="tool_use" {
                     self.open_call=Some(block.clone());self.call_input.clear();self.call_block=Some(index);
+                    self.tool_bytes = self.tool_bytes.saturating_add(block.string().len().max(1));
                     self.progressed();
                 }
                 let text=block_kind=="text";
@@ -155,10 +158,18 @@ impl Transfer {
                     let fragment=field(delta,"partial_json")?;
                     self.call_input.try_reserve(fragment.len()).map_err(|_| STREAM_MEMORY)?;
                     self.call_input.push_str(fragment);
-                    if !fragment.is_empty() { self.progressed(); }
+                    if !fragment.is_empty() {
+                        self.tool_bytes = self.tool_bytes.saturating_add(fragment.len());
+                        self.progressed();
+                    }
                 }
                 else if is_text && ["thinking_delta","signature_delta"].contains(&kind) {return Err("Non-text delta does not belong to a text block".into());}
-                else if kind=="thinking_delta" && delta.get("thinking").ok().and_then(|t|t.text().ok()).is_some_and(|t|!t.is_empty()) { self.progressed(); }
+                else if kind=="thinking_delta" {
+                    if let Some(t) = delta.get("thinking").ok().and_then(|t|t.text().ok()).filter(|t|!t.is_empty()) {
+                        self.reasoning_bytes = self.reasoning_bytes.saturating_add(t.len());
+                        self.progressed();
+                    }
+                }
                 // Other typed deltas are not promoted to generated text or tools.
             },
             "content_block_stop" => {
@@ -245,10 +256,16 @@ impl Transfer {
                 self.content_parts=self.content_parts.checked_add(parts.len()).ok_or("Content part count overflow")?;
                 if self.content_parts>4096 {return Err("Content reply exceeds 4096 parts".into());}
                 for part in parts {
-                    if part.get("thought")==Ok(&Bool(true)) && part.get("text").ok().and_then(|t|t.text().ok()).is_some_and(|t|!t.is_empty()) { self.progressed(); }
+                    if part.get("thought")==Ok(&Bool(true)) {
+                        if let Some(t) = part.get("text").ok().and_then(|t|t.text().ok()).filter(|t|!t.is_empty()) {
+                            self.reasoning_bytes = self.reasoning_bytes.saturating_add(t.len());
+                            self.progressed();
+                        }
+                    }
                     if let Some(text)=content_part(part)? {self.append(text)?;}
-                    if part.get("functionCall").is_ok() {
+                    if let Ok(call) = part.get("functionCall") {
                         self.flush_content_text()?;
+                        self.tool_bytes = self.tool_bytes.saturating_add(call.string().len().max(1));
                         self.native_calls.push(part.clone());
                         self.progressed();
                     }
@@ -365,7 +382,10 @@ impl Transfer {
     fn append_thought(&mut self, content: &str) -> Result<()> {
         let size = self.thought_text.len().checked_add(content.len()).ok_or("AICore thought size overflow")?;
         if size > 512 * 1024 { return Err("AICore thought process exceeds the 512 KiB response limit".into()); }
-        if !content.is_empty() { self.progressed(); }
+        if !content.is_empty() {
+            self.reasoning_bytes = self.reasoning_bytes.saturating_add(content.len());
+            self.progressed();
+        }
         self.thought_text.try_reserve(content.len()).map_err(|_| STREAM_MEMORY)?;
         self.thought_text.push_str(content); Ok(())
     }
@@ -433,16 +453,24 @@ impl Transfer {
                     if thought != &Null { self.append_thought(thought.text()?)?; }
                 }
             } else {
-                // Reasoning models (for example Strata/Queen) stream their thinking as
-                // reasoning_content or reasoning before any answer text. That is model
-                // output: it counts as progress so the host's no-output timer restarts,
-                // while the reasoning itself stays out of the visible reply.
-                if chat_reasoning_progress(delta) { self.progressed(); }
+                // Reasoning models stream thinking in reasoning_content or
+                // reasoning fields before any visible answer text. That counts
+                // as active progress so the stall timer resets and status
+                // updates can report streamed reasoning bytes while keeping
+                // thinking out of the visible reply.
+                let reasoning = chat_reasoning_bytes(delta);
+                if reasoning > 0 {
+                    self.reasoning_bytes = self.reasoning_bytes.saturating_add(reasoning);
+                    self.progressed();
+                }
             }
             if let Ok(content) = delta.get("content") {if content != &Null {self.append(content.text()?)?;}}
             if delta.get("function_call").is_ok_and(|call| call != &Null){return Err(super::provider_calls::rejected("Legacy streamed function_call is not a supported proposal".into()));}
             if let Ok(calls)=delta.get("tool_calls"){
-                if self.call_fragments.append(calls)? { self.progressed(); }
+                if self.call_fragments.append(calls)? {
+                    self.tool_bytes = self.tool_bytes.saturating_add(calls.string().len().max(1));
+                    self.progressed();
+                }
             }
             if let Ok(reason) = choice.get("finish_reason") {if reason != &Null {self.set_finish_reason(reason.text()?);}}
         }
@@ -519,11 +547,18 @@ impl Transfer {
                 self.append(content)?;
             }
             if let Ok(calls)=message.get("tool_calls") {if calls!=&Null {for call in calls.array()? {
+                self.tool_bytes = self.tool_bytes.saturating_add(call.string().len().max(1));
                 self.native_calls.push(call.clone());
                 self.progressed();
             }}}
             // Local thinking models stream reasoning on the message before content.
-            if !self.aicore && chat_reasoning_progress(message) { self.progressed(); }
+            if !self.aicore {
+                let reasoning = chat_reasoning_bytes(message);
+                if reasoning > 0 {
+                    self.reasoning_bytes = self.reasoning_bytes.saturating_add(reasoning);
+                    self.progressed();
+                }
+            }
         }
         match record.get("done") {
             Ok(Bool(true)) => self.terminal = Some(record),
@@ -1527,18 +1562,23 @@ fn excise(text: &str, ranges: &[(usize, usize)]) -> String {
     out
 }
 
-/// Whether a chat-completions delta carries non-empty reasoning. Strings count
-/// when non-empty; reasoning_details arrays count when any entry carries text.
-fn chat_reasoning_progress(delta: &Json) -> bool {
-    fn nonempty(value: &Json) -> bool {
+/// Byte count of non-empty reasoning fields carried on a chat-completions delta.
+fn chat_reasoning_bytes(delta: &Json) -> usize {
+    fn count(value: &Json) -> usize {
         match value {
-            Str(text) => !text.is_empty(),
-            Arr(items) => items.iter().any(nonempty),
-            Obj(_) => ["text", "summary", "data"].iter().any(|key| value.get(*key).ok().is_some_and(nonempty)),
-            _ => false,
+            Str(text) => text.len(),
+            Arr(items) => items.iter().map(count).sum(),
+            Obj(_) => ["text", "summary", "data"]
+                .iter()
+                .map(|key| value.get(*key).ok().map(count).unwrap_or(0))
+                .sum(),
+            _ => 0,
         }
     }
-    ["reasoning_content", "reasoning", "reasoning_details", "thinking", "thought"].iter().any(|key| delta.get(*key).ok().is_some_and(nonempty))
+    ["reasoning_content", "reasoning", "reasoning_details", "thinking", "thought"]
+        .iter()
+        .map(|key| delta.get(*key).ok().map(count).unwrap_or(0))
+        .sum()
 }
 
 fn content_part(part:&Json)->Result<Option<&str>> {
@@ -1829,12 +1869,27 @@ chat:protocol!="local",mcp:protocol=="mcp"||protocol=="mcp_server",messages:prot
                 };
                 return Ok(obj(vec![("delta",s("")),("complete",Bool(false)),("error",s(&error)),("cleanup",cleanup),("observation",observation),("active",Bool(transfer.activity!=prior_activity))]));
             }
-            let mut fields=vec![("delta",s(&transfer.text[previous..])),("complete",Bool(false)),("error",s(&error)),("active",Bool(transfer.activity!=prior_activity))];
+            let mut fields=vec![
+                ("delta",s(&transfer.text[previous..])),
+                ("complete",Bool(false)),
+                ("error",s(&error)),
+                ("active",Bool(transfer.activity!=prior_activity)),
+                ("reasoning_bytes",Num(transfer.reasoning_bytes.to_string())),
+                ("tool_bytes",Num(transfer.tool_bytes.to_string())),
+            ];
             if transfer.aicore { fields.push(("thought_delta",s(&transfer.thought_text[previous_thought..]))); }
             return Ok(obj(fields));
         }
         let controls=std::mem::take(&mut transfer.controls);
-        let mut fields=vec![("delta",s(&transfer.text[previous..])),("complete",Bool(transfer.framed())),("controls",Arr(controls)),("observation",transfer.server_observation()),("active",Bool(transfer.activity!=prior_activity))];
+        let mut fields=vec![
+            ("delta",s(&transfer.text[previous..])),
+            ("complete",Bool(transfer.framed())),
+            ("controls",Arr(controls)),
+            ("observation",transfer.server_observation()),
+            ("active",Bool(transfer.activity!=prior_activity)),
+            ("reasoning_bytes",Num(transfer.reasoning_bytes.to_string())),
+            ("tool_bytes",Num(transfer.tool_bytes.to_string())),
+        ];
         if transfer.aicore { fields.push(("thought_delta",s(&transfer.thought_text[previous_thought..]))); }
         Ok(obj(fields))
     })();

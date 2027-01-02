@@ -147,6 +147,53 @@ fn option_path(args: &[std::ffi::OsString], flag: &str) -> Result<Option<PathBuf
     Ok(None)
 }
 
+fn option_value(args: &[std::ffi::OsString], flag: &str) -> Result<Option<String>> {
+    let mut i = 0usize;
+    let mut found = None;
+    while i < args.len() {
+        if args[i] == flag {
+            let Some(next) = args.get(i + 1) else {
+                return Err(format!("{flag} needs a value"));
+            };
+            let value = next.to_str().ok_or_else(|| format!("{flag} value must be UTF-8"))?;
+            if value.is_empty() {
+                return Err(format!("{flag} needs a value"));
+            }
+            found = Some(value.to_string());
+            i += 2;
+            continue;
+        }
+        if let Some(utf8) = args[i].to_str() {
+            if let Some((name, rest)) = utf8.split_once('=') {
+                if name == flag {
+                    if rest.is_empty() {
+                        return Err(format!("{flag} needs a value"));
+                    }
+                    found = Some(rest.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+fn parse_budget_cli_args(args: &[std::ffi::OsString]) -> Result<(Option<usize>, Option<u64>, Option<u64>)> {
+    let steps = match option_value(args, "--turn-step-budget")? {
+        Some(raw) => Some(turn_budget::parse_step_budget(&raw)?),
+        None => None,
+    };
+    let time_secs = match option_value(args, "--turn-time-budget")? {
+        Some(raw) => Some(turn_budget::parse_time_budget_secs(&raw)?),
+        None => None,
+    };
+    let stall_secs = match option_value(args, "--stream-stall-timeout")? {
+        Some(raw) => Some(turn_budget::parse_stream_stall_secs(&raw)?),
+        None => None,
+    };
+    Ok((steps, time_secs, stall_secs))
+}
+
 fn validate_cli_args(args: &[std::ffi::OsString]) -> Result<()> {
     const BOOL_FLAGS: &[&str] = &[
         "--mcp", "--stdio", "--check", "--linked", "--jsonl",
@@ -155,6 +202,7 @@ fn validate_cli_args(args: &[std::ffi::OsString]) -> Result<()> {
     ];
     const VALUE_FLAGS: &[&str] = &[
         "--state", "--state-dir", "--key", "--root", "--write-icon",
+        "--turn-step-budget", "--turn-time-budget", "--stream-stall-timeout",
     ];
     let mut i = 0usize;
     let mut saw_state = false;
@@ -200,6 +248,7 @@ fn validate_cli_args(args: &[std::ffi::OsString]) -> Result<()> {
     if saw_state && saw_state_dir {
         return Err("Cannot specify both --state and --state-dir".into());
     }
+    let _ = parse_budget_cli_args(args)?;
     Ok(())
 }
 
@@ -785,8 +834,6 @@ struct WriteDeadline {
 enum ExchangeDeadline {
     Upload(Instant),
     Reading(Instant),
-    /// A provider response may stay silent while the model is still thinking.
-    ReadingOpen,
     Expired,
 }
 
@@ -798,10 +845,17 @@ impl WriteDeadline {
         }
     }
 
-    fn begin_provider_response(&self) {
+    fn begin_response_with(&self, deadline: Instant) {
         let mut phase = self.phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !matches!(*phase, ExchangeDeadline::Expired) {
-            *phase = ExchangeDeadline::ReadingOpen;
+            *phase = ExchangeDeadline::Reading(deadline);
+        }
+    }
+
+    fn set_reading_deadline(&self, deadline: Instant) {
+        let mut phase = self.phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let ExchangeDeadline::Reading(ref mut current) = *phase {
+            *current = deadline;
         }
     }
 
@@ -852,7 +906,6 @@ fn arm_write_deadline(stream: &TcpStream, deadline: std::time::Instant) -> Write
                 let mut phase = worker_phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let expired = match *phase {
                     ExchangeDeadline::Upload(until) | ExchangeDeadline::Reading(until) => Instant::now() >= until,
-                    ExchangeDeadline::ReadingOpen => false,
                     ExchangeDeadline::Expired => true,
                 };
                 if expired || transport_cancelled() {
@@ -1045,8 +1098,67 @@ impl ExchangeFailure {
 }
 
 const PROVIDER_ATTEMPTS: u32 = 3;
+const PROVIDER_STALL_ATTEMPTS: u32 = 2;
 const PROVIDER_SERVER_ERROR_ATTEMPTS: u32 = 3;
 const MAX_RETRY_AFTER_SECS: u64 = 120;
+
+fn provider_stall_timeout(effect: &Json) -> Duration {
+    let configured = number(effect, "stream_stall_ms");
+    if configured > 0 {
+        Duration::from_millis((configured as u64).max(1_000))
+    } else {
+        Duration::from_secs(turn_budget::DEFAULT_STREAM_STALL_SECS)
+    }
+}
+
+fn provider_request_deadline(effect: &Json) -> Option<Instant> {
+    let configured = number(effect, "provider_deadline_ms");
+    if configured > 0 {
+        Some(Instant::now() + Duration::from_millis((configured as u64).max(1_000)))
+    } else {
+        None
+    }
+}
+
+fn effective_deadline(stall_deadline: Instant, request_deadline: Option<Instant>) -> Instant {
+    match request_deadline {
+        Some(limit) => stall_deadline.min(limit),
+        None => stall_deadline,
+    }
+}
+
+fn provider_heartbeat_interval(stall_timeout: Duration) -> Duration {
+    Duration::from_millis((stall_timeout.as_millis() as u64 / 4).clamp(250, 2_000))
+}
+
+fn provider_stall_retry_delay(stall_timeout: Duration, request_deadline: Option<Instant>) -> Duration {
+    let base = Duration::from_millis((stall_timeout.as_millis() as u64 / 4).clamp(100, 2_000));
+    match request_deadline {
+        Some(limit) => {
+            let remaining = limit.saturating_duration_since(Instant::now());
+            base.min(remaining / 4).max(Duration::from_millis(50))
+        }
+        None => base,
+    }
+}
+
+fn format_duration_brief(duration: Duration) -> String {
+    if duration < Duration::from_secs(1) {
+        format!("{}ms", duration.as_millis())
+    } else {
+        format!("{}s", duration.as_secs().max(1))
+    }
+}
+
+fn format_bytes_brief(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
 
 fn provider_retry_delay(
     retry: Option<RetryDelay>,
@@ -1078,15 +1190,19 @@ fn provider_retry_delay(
 enum ExchangeProgress<'a> {
     Preview(&'a str, u128),
     TaskText(&'a str),
-    Retry { failed: u32, limit: u32, delay: Duration, idle: bool },
+    Status(String),
+    Retry { failed: u32, limit: u32, delay: Duration, idle: bool, stall_timeout: Duration },
 }
 
 fn exchange(
     effect: &Json, progress: &mut dyn FnMut(ExchangeProgress<'_>),
 ) -> std::result::Result<Vec<u8>, ExchangeFailure> {
     let provider = text(effect, "purpose") == "model";
+    let stall_timeout = provider_stall_timeout(effect);
+    let request_deadline = if provider { provider_request_deadline(effect) } else { None };
     let mut server_failure_seen = false;
     let mut server_attempts = 0;
+    let mut stall_attempts = 0u32;
     let mut attempt = 0;
     let mut attempt_limit = PROVIDER_ATTEMPTS;
     loop {
@@ -1097,7 +1213,15 @@ fn exchange(
         if transport_cancelled() {
             return Err(ExchangeFailure::permanent(CANCELLED));
         }
-        let outcome = exchange_once(effect, progress, provider);
+        if provider && request_deadline.is_some_and(|until| Instant::now() >= until) {
+            progress(ExchangeProgress::Status(
+                "Per-turn time budget reached while waiting for model; requesting final answer.".into(),
+            ));
+            let mut failure = ExchangeFailure::permanent(turn_budget::TURN_TIME_BUDGET_REACHED);
+            failure.attempts = attempt;
+            return Err(failure);
+        }
+        let outcome = exchange_once(effect, progress, provider, stall_timeout, request_deadline);
         if transport_cancelled() {
             return Err(ExchangeFailure::permanent(CANCELLED));
         }
@@ -1108,7 +1232,48 @@ fn exchange(
         if !provider {
             return Err(failure);
         }
+        if failure.message == turn_budget::TURN_TIME_BUDGET_REACHED {
+            progress(ExchangeProgress::Status(
+                "Per-turn time budget reached while waiting for model; requesting final answer.".into(),
+            ));
+            failure.attempts = attempt;
+            return Err(failure);
+        }
         if boolean(effect, "orchestrated") && (failure.sent || (failure.received_bytes == 0 && failure.retry.is_some())) {
+            failure.attempts = attempt;
+            return Err(failure);
+        }
+        if failure.message == RESPONSE_SILENCE {
+            stall_attempts += 1;
+            let has_budget_for_retry = request_deadline
+                .map_or(true, |until| until.saturating_duration_since(Instant::now()) >= Duration::from_millis(500));
+            if stall_attempts < PROVIDER_STALL_ATTEMPTS && attempt < attempt_limit && has_budget_for_retry {
+                let delay = provider_stall_retry_delay(stall_timeout, request_deadline);
+                progress(ExchangeProgress::Retry {
+                    failed: stall_attempts,
+                    limit: PROVIDER_STALL_ATTEMPTS,
+                    delay,
+                    idle: true,
+                    stall_timeout,
+                });
+                wait_for_provider(delay).map_err(ExchangeFailure::permanent)?;
+                continue;
+            }
+            if !has_budget_for_retry && stall_attempts < PROVIDER_STALL_ATTEMPTS {
+                progress(ExchangeProgress::Status(
+                    "Per-turn time budget reached after stream stall; requesting final answer.".into(),
+                ));
+                failure.message = turn_budget::TURN_TIME_BUDGET_REACHED.into();
+                failure.attempts = attempt;
+                return Err(failure);
+            }
+            let msg = format!(
+                "Model stream stalled after {} without model output (retried once; {} attempts failed).",
+                format_duration_brief(stall_timeout),
+                stall_attempts,
+            );
+            progress(ExchangeProgress::Status(msg.clone()));
+            failure.message = msg;
             failure.attempts = attempt;
             return Err(failure);
         }
@@ -1128,7 +1293,7 @@ fn exchange(
             attempt,
             progress_attempt,
             server_failure_seen,
-            failure.message == RESPONSE_SILENCE,
+            false,
         ) {
             Some(delay) => delay,
             None if attempt == 1 => return Err(failure),
@@ -1148,7 +1313,15 @@ fn exchange(
             failure.attempts = attempt;
             return Err(failure);
         }
-        progress(ExchangeProgress::Retry { failed: progress_attempt, limit: progress_limit, delay, idle: failure.message == RESPONSE_SILENCE });
+        if request_deadline.is_some_and(|until| Instant::now() + delay >= until) {
+            progress(ExchangeProgress::Status(
+                "Per-turn time budget reached before provider retry; requesting final answer.".into(),
+            ));
+            failure.message = turn_budget::TURN_TIME_BUDGET_REACHED.into();
+            failure.attempts = attempt;
+            return Err(failure);
+        }
+        progress(ExchangeProgress::Retry { failed: progress_attempt, limit: progress_limit, delay, idle: false, stall_timeout });
         wait_for_provider(delay).map_err(ExchangeFailure::permanent)?;
     }
 }
@@ -1196,7 +1369,13 @@ fn connect_provider(host: String, port: u16, deadline: Instant) -> Result<TcpStr
 
 /// HTTP to the address the core named. The platform validates TLS identity
 /// and the core validates the response framing and content.
-fn exchange_once(effect: &Json, heard: &mut dyn FnMut(ExchangeProgress<'_>), provider: bool) -> std::result::Result<Vec<u8>, ExchangeFailure> {
+fn exchange_once(
+    effect: &Json,
+    heard: &mut dyn FnMut(ExchangeProgress<'_>),
+    provider: bool,
+    stall_timeout: Duration,
+    request_deadline: Option<Instant>,
+) -> std::result::Result<Vec<u8>, ExchangeFailure> {
     let host = text(effect, "host");
     let port = number(effect, "port");
     if host.is_empty() || port == 0 || port > 65535 {
@@ -1206,6 +1385,8 @@ fn exchange_once(effect: &Json, heard: &mut dyn FnMut(ExchangeProgress<'_>), pro
     let display = if connect.contains(':') { format!("[{connect}]") } else { connect.clone() };
     let deadline = if text(effect, "purpose").starts_with("task_link:") {
         Instant::now() + Duration::from_millis(capture_remaining_ms(effect) as u64)
+    } else if provider {
+        effective_deadline(silence_deadline(), request_deadline)
     } else {
         silence_deadline()
     };
@@ -1225,16 +1406,22 @@ fn exchange_once(effect: &Json, heard: &mut dyn FnMut(ExchangeProgress<'_>), pro
         #[cfg(not(windows))]
         let mut link = tls_client::Client::open(raw, named).map_err(ExchangeFailure::handshake)?;
         link.set_read_timeout(poll);
-        return converse(&mut link, effect, heard, deadline, guard, provider);
+        return converse(&mut link, effect, heard, deadline, guard, provider, stall_timeout, request_deadline);
     }
     raw.set_read_timeout(poll).ok();
     raw.set_write_timeout(poll).ok();
-    converse(&mut raw, effect, heard, deadline, guard, provider)
+    converse(&mut raw, effect, heard, deadline, guard, provider, stall_timeout, request_deadline)
 }
 
 fn converse<S: Read + Write>(
-    stream: &mut S, effect: &Json, heard: &mut dyn FnMut(ExchangeProgress<'_>),
-    deadline: Instant, guard: WriteDeadline, provider: bool,
+    stream: &mut S,
+    effect: &Json,
+    heard: &mut dyn FnMut(ExchangeProgress<'_>),
+    deadline: Instant,
+    guard: WriteDeadline,
+    provider: bool,
+    stall_timeout: Duration,
+    request_deadline: Option<Instant>,
 ) -> std::result::Result<Vec<u8>, ExchangeFailure> {
     write_request(stream, effect, deadline).map_err(|error| {
         let mut failure=ExchangeFailure::upload(error);
@@ -1243,20 +1430,44 @@ fn converse<S: Read + Write>(
         failure
     })?;
     if Instant::now() >= deadline {
+        if provider && request_deadline.is_some_and(|until| Instant::now() >= until) {
+            return Err(ExchangeFailure::permanent(turn_budget::TURN_TIME_BUDGET_REACHED));
+        }
         return Err(ExchangeFailure::transient(UPLOAD_STALL));
     }
     stream.flush().map_err(|error| ExchangeFailure::transient(format!("peer closed early: {error}")))?;
     let streaming = boolean(effect, "stream");
-    let mut reader = ResponseReader { stream, received_bytes: 0, deadline: (provider || streaming).then_some(&guard) };
+    // For provider requests, `read_provider_response` and `read_stream` own the
+    // stall/turn-budget deadline so blank keepalive bytes cannot extend it.
+    let mut reader = ResponseReader { stream, received_bytes: 0, deadline: (!provider && streaming).then_some(&guard) };
     let outcome = if provider {
-        // Wake even a read inside TLS, where the HTTP polling loop cannot run.
-        guard.begin_provider_response();
-        let response = read_provider_response(&mut reader, effect, heard);
+        let initial_deadline = effective_deadline(Instant::now() + stall_timeout, request_deadline);
+        guard.begin_response_with(initial_deadline);
+        let response = read_provider_response(&mut reader, effect, heard, &guard, stall_timeout, request_deadline);
         guard.disarm();
-        if response.is_err() && guard.expired() { Err(ExchangeFailure::transient(RESPONSE_SILENCE)) } else { response }
+        if response.is_err() && guard.expired() {
+            if request_deadline.is_some_and(|until| Instant::now() >= until) {
+                Err(ExchangeFailure::permanent(turn_budget::TURN_TIME_BUDGET_REACHED))
+            } else {
+                Err(ExchangeFailure::transient(RESPONSE_SILENCE))
+            }
+        } else {
+            response
+        }
     } else if streaming {
         guard.begin_response();
-        let response = read_stream(&mut reader, effect, heard, deadline).map_err(ExchangeFailure::permanent);
+        let now = Instant::now();
+        let response = read_stream(
+            &mut reader,
+            effect,
+            heard,
+            now,
+            Duration::from_millis(SILENCE_MS as u64),
+            deadline,
+            Some(deadline),
+            None,
+        )
+            .map_err(ExchangeFailure::permanent);
         guard.disarm();
         if response.is_err() && guard.expired() { Err(ExchangeFailure::permanent(RESPONSE_SILENCE)) } else { response }
     } else {
@@ -1276,9 +1487,16 @@ fn silence_deadline() -> Instant {
 }
 
 fn read_provider_response(
-    stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(ExchangeProgress<'_>),
+    stream: &mut dyn Read,
+    effect: &Json,
+    heard: &mut dyn FnMut(ExchangeProgress<'_>),
+    guard: &WriteDeadline,
+    stall_timeout: Duration,
+    request_deadline: Option<Instant>,
 ) -> std::result::Result<Vec<u8>, ExchangeFailure> {
-    let mut deadline = None;
+    let started = Instant::now();
+    let heartbeat = provider_heartbeat_interval(stall_timeout);
+    let mut stall_deadline = started + stall_timeout;
     let streaming = boolean(effect, "stream");
     let limit = response_budget(effect);
     let mut response = Vec::new();
@@ -1324,7 +1542,19 @@ fn read_provider_response(
             offset = end + 4;
             continue;
         }
-        let read = wait_until(stream, &mut chunk, deadline).map_err(ExchangeFailure::response)?;
+        let read = wait_until_with_heartbeat(
+            stream,
+            &mut chunk,
+            Some(stall_deadline),
+            request_deadline,
+            Some(heartbeat),
+            &mut || {
+                heard(ExchangeProgress::Status(format!(
+                    "Waiting for model response… ({} elapsed)",
+                    format_duration_brief(started.elapsed()),
+                )));
+            },
+        ).map_err(ExchangeFailure::response)?;
         if read == 0 {
             return Err(ExchangeFailure::transient("Connection ended before the provider sent a complete response header"));
         }
@@ -1335,7 +1565,8 @@ fn read_provider_response(
     };
     if streaming && retry_failure.is_none() {
         let mut stream = std::io::Cursor::new(response).chain(stream);
-        return read_stream(&mut stream, effect, heard, deadline.unwrap_or_else(silence_deadline)).map_err(ExchangeFailure::response);
+        return read_stream(&mut stream, effect, heard, started, stall_timeout, stall_deadline, request_deadline, Some(guard))
+            .map_err(ExchangeFailure::response);
     }
 
     let mut framing = network::ResponseFrame::default();
@@ -1343,11 +1574,26 @@ fn read_provider_response(
         framing.feed(part).map_err(ExchangeFailure::response)?;
     }
     while !framing.done {
-        let read = wait_until(stream, &mut chunk, deadline).map_err(ExchangeFailure::response)?;
+        let read = wait_until_with_heartbeat(
+            stream,
+            &mut chunk,
+            Some(stall_deadline),
+            request_deadline,
+            Some(heartbeat),
+            &mut || {
+                heard(ExchangeProgress::Status(format!(
+                    "Waiting for model response… ({} received, {} elapsed)",
+                    format_bytes_brief(response.len()),
+                    format_duration_brief(started.elapsed()),
+                )));
+            },
+        ).map_err(ExchangeFailure::response)?;
         if read == 0 {
             framing.finish().map_err(ExchangeFailure::response)?;
             break;
         }
+        stall_deadline = Instant::now() + stall_timeout;
+        guard.set_reading_deadline(effective_deadline(stall_deadline, request_deadline));
         if read > limit.saturating_sub(response.len()) {
             return Err(ExchangeFailure::permanent(network::MODEL_RESPONSE_ALLOWANCE));
         }
@@ -1495,20 +1741,60 @@ fn pause_if_poll_returned_early(started: std::time::Instant, deadline: Option<st
 }
 
 fn wait_until(stream: &mut dyn Read, chunk: &mut [u8], deadline: Option<std::time::Instant>) -> Result<usize> {
+    wait_until_with_heartbeat(stream, chunk, deadline, None, None, &mut || {})
+}
+
+fn wait_until_with_heartbeat(
+    stream: &mut dyn Read,
+    chunk: &mut [u8],
+    stall_deadline: Option<std::time::Instant>,
+    request_deadline: Option<std::time::Instant>,
+    heartbeat_interval: Option<Duration>,
+    on_heartbeat: &mut dyn FnMut(),
+) -> Result<usize> {
+    let mut last_heartbeat = Instant::now();
+    let effective = match (stall_deadline, request_deadline) {
+        (Some(s), Some(r)) => Some(s.min(r)),
+        (Some(s), None) => Some(s),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    };
     loop {
         if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
+        let now = Instant::now();
+        if request_deadline.is_some_and(|until| now >= until) {
+            return Err(turn_budget::TURN_TIME_BUDGET_REACHED.into());
+        }
+        if stall_deadline.is_some_and(|until| now >= until) {
             return Err(RESPONSE_SILENCE.into());
         }
-        let started = std::time::Instant::now();
+        if let Some(interval) = heartbeat_interval {
+            if last_heartbeat.elapsed() >= interval {
+                on_heartbeat();
+                last_heartbeat = Instant::now();
+            }
+        }
+        let started = Instant::now();
         match stream.read(chunk) {
             Ok(read) => return Ok(read),
             Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
-                pause_if_poll_returned_early(started, deadline);
+                pause_if_poll_returned_early(started, effective);
             }
-            Err(error) => return Err(format!("peer closed before finishing: {error}")),
+            Err(error) => {
+                if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(CANCELLED.into());
+                }
+                let now = Instant::now();
+                if request_deadline.is_some_and(|until| now >= until) {
+                    return Err(turn_budget::TURN_TIME_BUDGET_REACHED.into());
+                }
+                if stall_deadline.is_some_and(|until| now >= until) {
+                    return Err(RESPONSE_SILENCE.into());
+                }
+                return Err(format!("peer closed before finishing: {error}"));
+            }
         }
     }
 }
@@ -1531,7 +1817,16 @@ fn stream_response_budget(effect: &Json) -> usize {
 /// An incremental reply. The core owns the framing and the event format, as it
 /// does on Android: the host hands it the bytes as they arrive and reports the
 /// text decoded so far.
-fn read_stream(stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(ExchangeProgress<'_>), mut deadline: Instant) -> Result<Vec<u8>> {
+fn read_stream(
+    stream: &mut dyn Read,
+    effect: &Json,
+    heard: &mut dyn FnMut(ExchangeProgress<'_>),
+    started: Instant,
+    stall_timeout: Duration,
+    mut stall_deadline: Instant,
+    request_deadline: Option<Instant>,
+    guard: Option<&WriteDeadline>,
+) -> Result<Vec<u8>> {
     let provider = text(effect, "purpose") == "model";
     let protocol = if text(effect, "stream_protocol").is_empty() { "local".to_string() } else { text(effect, "stream_protocol") };
     let mut opening = obj(vec![("op", s("stream_open")), ("protocol", s(&protocol))]);
@@ -1540,16 +1835,61 @@ fn read_stream(stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(Excha
     }
     let id = core_call(opening)?;
     let limit = (!provider).then(|| stream_response_budget(effect));
-    let started = std::time::Instant::now();
+    let heartbeat = provider_heartbeat_interval(stall_timeout);
+    let status_interval = heartbeat.min(Duration::from_secs(1));
+    let non_provider_deadline = request_deadline.unwrap_or_else(silence_deadline);
     let outcome = (|| -> Result<Vec<u8>> {
         let mut said = String::new();
         let mut published = 0usize;
+        let mut published_reasoning = 0usize;
+        let mut published_tool = 0usize;
+        let mut last_reasoning_bytes = 0usize;
+        let mut last_tool_bytes = 0usize;
         let mut previous = std::time::Instant::now();
+        let mut last_status = std::time::Instant::now();
         let mut total = 0usize;
         let mut chunk = [0u8; 8192];
         let mut ended = false;
         loop {
-            let read = wait_until(stream, &mut chunk, if provider { None } else { Some(deadline) })?;
+            let read = if provider {
+                wait_until_with_heartbeat(
+                    stream,
+                    &mut chunk,
+                    Some(stall_deadline),
+                    request_deadline,
+                    Some(heartbeat),
+                    &mut || {
+                        let note = if !said.is_empty() {
+                            format!(
+                                "Streaming model response… ({} received, {} elapsed)",
+                                format_bytes_brief(said.len()),
+                                format_duration_brief(started.elapsed()),
+                            )
+                        } else if last_reasoning_bytes > 0 {
+                            format!(
+                                "Model reasoning… ({} streamed, {} elapsed)",
+                                format_bytes_brief(last_reasoning_bytes),
+                                format_duration_brief(started.elapsed()),
+                            )
+                        } else if last_tool_bytes > 0 {
+                            format!(
+                                "Receiving tool proposal… ({} streamed, {} elapsed)",
+                                format_bytes_brief(last_tool_bytes),
+                                format_duration_brief(started.elapsed()),
+                            )
+                        } else {
+                            format!(
+                                "Waiting for model response… ({} elapsed)",
+                                format_duration_brief(started.elapsed()),
+                            )
+                        };
+                        heard(ExchangeProgress::Status(note));
+                        last_status = Instant::now();
+                    },
+                )?
+            } else {
+                wait_until(stream, &mut chunk, Some(non_provider_deadline))?
+            };
             if read == 0 {
                 ended = true;
                 break;
@@ -1567,20 +1907,60 @@ fn read_stream(stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(Excha
             if get(&part, "error") != &Null {
                 return Err(text(&part, "error"));
             }
+            let reasoning_bytes = number(&part, "reasoning_bytes").max(0) as usize;
+            let tool_bytes = number(&part, "tool_bytes").max(0) as usize;
+            last_reasoning_bytes = reasoning_bytes;
+            last_tool_bytes = tool_bytes;
             // Comments and provider keepalive events carry bytes but no model
-            // progress. Only text, a tool fragment, completion, or a control
-            // moves the idle deadline.
+            // progress. Only text, reasoning, a tool fragment, completion, or
+            // a control moves the idle stall deadline.
             let controls_pending = matches!(get(&part, "controls"), Arr(items) if !items.is_empty());
-            if provider && (boolean(&part, "active") || !delta.is_empty() || boolean(&part, "complete") || controls_pending) {
-                deadline = silence_deadline();
+            let active_progress = boolean(&part, "active") || !delta.is_empty() || boolean(&part, "complete") || controls_pending;
+            if provider && active_progress {
+                stall_deadline = Instant::now() + stall_timeout;
+                if let Some(g) = guard {
+                    g.set_reading_deadline(effective_deadline(stall_deadline, request_deadline));
+                }
             }
             // A server request inside the stream is answered on its own connection.
             // The acknowledgment goes back to the core, and this stream stays open.
             let mut complete = boolean(&part, "complete");
             if let Arr(items) = get(&part, "controls") {
                 if !items.is_empty() {
-                    complete = acknowledge_controls(items, &id, if provider { silence_deadline() } else { deadline })?;
+                    let ctrl_deadline = if provider {
+                        effective_deadline(stall_deadline, request_deadline)
+                    } else {
+                        non_provider_deadline
+                    };
+                    complete = acknowledge_controls(items, &id, ctrl_deadline)?;
                 }
+            }
+            if provider && reasoning_bytes > published_reasoning && said.is_empty()
+                && (published_reasoning == 0 || last_status.elapsed() >= status_interval)
+            {
+                heard(ExchangeProgress::Status(format!(
+                    "Model reasoning… ({} streamed, {} elapsed)",
+                    format_bytes_brief(reasoning_bytes),
+                    format_duration_brief(started.elapsed()),
+                )));
+                published_reasoning = reasoning_bytes;
+                last_status = Instant::now();
+            } else if provider && tool_bytes > published_tool && said.is_empty()
+                && (published_tool == 0 || last_status.elapsed() >= status_interval)
+            {
+                heard(ExchangeProgress::Status(format!(
+                    "Receiving tool proposal… ({} streamed, {} elapsed)",
+                    format_bytes_brief(tool_bytes),
+                    format_duration_brief(started.elapsed()),
+                )));
+                published_tool = tool_bytes;
+                last_status = Instant::now();
+            } else if provider && !active_progress && !complete && last_status.elapsed() >= heartbeat {
+                heard(ExchangeProgress::Status(format!(
+                    "Waiting for model response… ({} elapsed)",
+                    format_duration_brief(started.elapsed()),
+                )));
+                last_status = Instant::now();
             }
             if said.len() != published && (published == 0 || previous.elapsed().as_millis() >= 120) {
                 heard(ExchangeProgress::Preview(&said, started.elapsed().as_millis()));
@@ -1589,6 +1969,15 @@ fn read_stream(stream: &mut dyn Read, effect: &Json, heard: &mut dyn FnMut(Excha
             }
             if complete {
                 break;
+            }
+            if provider {
+                let now = Instant::now();
+                if request_deadline.is_some_and(|until| now >= until) {
+                    return Err(turn_budget::TURN_TIME_BUDGET_REACHED.into());
+                }
+                if now >= stall_deadline {
+                    return Err(RESPONSE_SILENCE.into());
+                }
             }
         }
         if provider {
@@ -4744,17 +5133,25 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                             put(&mut progress, "stream_text", s(said));
                             put(&mut progress, "elapsed_ms", Num(elapsed.to_string()));
                         }
-                        ExchangeProgress::Retry { failed, limit, delay, idle } => {
+                        ExchangeProgress::Status(note) => {
+                            put(&mut progress, "status_note", s(&note));
+                        }
+                        ExchangeProgress::Retry { failed, limit, delay, idle, stall_timeout } => {
                             task_text = None;
-                            let reason = if idle { " after two minutes without model output" } else { "" };
                             let delay = if delay < Duration::from_secs(1) {
                                 format!("{} ms", delay.as_millis())
                             } else {
                                 format!("{} seconds", delay.as_secs())
                             };
-                            put(&mut progress, "retrying", s(&format!(
-                                "Provider attempt {failed} of {limit} failed{reason}. Retrying in {delay}."
-                            )));
+                            let text_msg = if idle {
+                                format!(
+                                    "Model stream stalled after {} without model output (attempt {failed} of {limit}). Retrying once in {delay}.",
+                                    format_duration_brief(stall_timeout),
+                                )
+                            } else {
+                                format!("Provider attempt {failed} of {limit} failed. Retrying in {delay}.")
+                            };
+                            put(&mut progress, "retrying", s(&text_msg));
                         }
                     }
                     if let Ok(reply) = core_event(state, root, "model_progress", &progress) {
@@ -5117,14 +5514,17 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                         for (index, request) in wave {
                             handles.push((index, std::thread::spawn(move || {
                                 exchange(&request, &mut |update| {
-                                    if let ExchangeProgress::Retry { failed, limit, delay, idle } = update {
-                                        let reason = if idle { " after two minutes without model output" } else { "" };
+                                    if let ExchangeProgress::Retry { failed, limit, delay, idle, stall_timeout } = update {
                                         let wait = if delay < Duration::from_secs(1) {
                                             format!("{} ms", delay.as_millis())
                                         } else {
                                             format!("{} seconds", delay.as_secs())
                                         };
-                                        eprintln!("[rllm parallel lane {index}] Provider attempt {failed} of {limit} failed{reason}. Retrying in {wait}.");
+                                        if idle {
+                                            eprintln!("[rllm parallel lane {index}] Model stream stalled after {} without model output (attempt {failed} of {limit}). Retrying once in {wait}.", format_duration_brief(stall_timeout));
+                                        } else {
+                                            eprintln!("[rllm parallel lane {index}] Provider attempt {failed} of {limit} failed. Retrying in {wait}.");
+                                        }
                                     }
                                 })
                             })));
@@ -8474,18 +8874,24 @@ fn main() {
 Usage: RLLM-Desktop [options]
 
 Options:
-  --mcp            Serve the harness over MCP on standard input and output
-  --stdio          Drive the runtime one JSON action per line on standard input
-  --check          Run the self-test against a scratch vault
-  --linked         Wait for shared tasks (requires link_start)
-  --state <path>    Saved state file (default: state.bin in the data directory)
-  --state-dir <dir> State directory containing state.bin and key
-  --key <path>     State key file (default: key in the data directory)
-  --root <path>    Workspace root (default: the current directory)
-  --help, -h       Show this help and exit
+  --mcp                        Serve the harness over MCP on standard input and output
+  --stdio                      Drive the runtime one JSON action per line on standard input
+  --check                      Run the self-test against a scratch vault
+  --linked                     Wait for shared tasks (requires link_start)
+  --state <path>               Saved state file (default: state.bin in the data directory)
+  --state-dir <dir>            State directory containing state.bin and key
+  --key <path>                 State key file (default: key in the data directory)
+  --root <path>                Workspace root (default: the current directory)
+  --turn-step-budget <n>       Per-turn tool-step budget (0 = unlimited, default 24)
+  --turn-time-budget <secs>    Per-turn time budget in seconds (0 = unlimited, default 300)
+  --stream-stall-timeout <sec> Model stream stall timeout in seconds (default 90)
+  --help, -h                   Show this help and exit
 "
         );
         return;
+    }
+    if let Ok((step_budget, time_budget, stall_timeout)) = parse_budget_cli_args(&args) {
+        turn_budget::set_cli_overrides(step_budget, time_budget, stall_timeout);
     }
     if has_flag(&args, "--self-continue") {
         println!("{}", self_build::continuation_report());
@@ -8594,6 +9000,8 @@ fn parse_stdio_request(line: &str) -> Result<Json> {
 
 fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let _gateway_on_exit = GatewayOnExit;
+    let (cli_steps, cli_time, cli_stall) = parse_budget_cli_args(args)?;
+    turn_budget::set_cli_overrides(cli_steps, cli_time, cli_stall);
     #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
     if has_flag(args, "--scene-report") {
         return window::write_scene_report();
@@ -8619,11 +9027,35 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let key_path = option_path(args, "--key")?.unwrap_or_else(|| directory.join("key"));
     #[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
     if !has_flag(args, "--mcp") && !has_flag(args, "--stdio") && !has_flag(args, "--check") && !has_flag(args,"--linked") {
+        let _instance_guard = match single_instance::acquire_for_state_path(
+            &state_path,
+            std::sync::Arc::new(window::request_focus),
+        )? {
+            single_instance::AcquireOutcome::Acquired(guard) => guard,
+            single_instance::AcquireOutcome::FocusedExisting { state_dir, owner_pid } => {
+                if owner_pid != 0 {
+                    eprintln!(
+                        "RLLM is already running for {} (PID {owner_pid}); focused the existing window.",
+                        state_dir.display()
+                    );
+                } else {
+                    eprintln!(
+                        "RLLM is already running for {}; focused the existing window.",
+                        state_dir.display()
+                    );
+                }
+                return Ok(());
+            }
+            single_instance::AcquireOutcome::AlreadyRunning { message, .. } => {
+                return Err(message);
+            }
+        };
         #[cfg(windows)]
         hide_console();
         return window::open(root, move |root| {
             let vault = desktop_vault(state_path, &key_path)?;
             let mut state = vault.load()?.unwrap_or(Null);
+            turn_budget::apply_startup_overrides(&mut state, cli_steps, cli_time, cli_stall);
             if get(&state,"task_host")!=&Null {task_host::apply(&mut state);}
             desktop_update::opening(boolean(&state,"auto_updates"));
             // Show the resume surface without settling network or cleanup effects.
@@ -8643,7 +9075,15 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         let _ = std::fs::remove_dir_all(&scratch);
         return outcome;
     }
-    let (mut state, ui) = startup(&vault, &root)?;
+    let (mut state, mut ui) = startup(&vault, &root)?;
+    if cli_steps.is_some() || cli_time.is_some() || cli_stall.is_some() {
+        turn_budget::apply_startup_overrides(&mut state, cli_steps, cli_time, cli_stall);
+        if let Ok(refreshed) = core_event(&state, &root, "status", &Null) {
+            if let Ok(next_ui) = refreshed.get("ui") {
+                ui = next_ui.clone();
+            }
+        }
+    }
     if has_flag(args, "--mcp") {
         let mcp_root = conversation_workspace_root(&state, &root);
         return harness_mcp::serve(&mut state, &vault, &mcp_root);
@@ -9575,6 +10015,8 @@ mod window;
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 #[path = "linux_window.rs"]
 mod window;
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+mod single_instance;
 #[cfg(windows)]
 mod secure;
 // tls_client is declared in lib.rs for every build, including this include!.
@@ -10086,6 +10528,12 @@ fn e2e_desktop_loopback_retries_stale_draft_and_over_256_hops() {
     replies_c.push(WireReply::Json("All 135 files written.\nTASK_COMPLETE".into()));
     let (port_c, handle_c) = spawn_raw_peer(replies_c);
     let mut state_c = make_state(&root_c, port_c, "yolo");
+    let mut res_c = match get(&state_c, "resources") {
+        Obj(_) => get(&state_c, "resources").clone(),
+        _ => obj(vec![]),
+    };
+    put(&mut res_c, "turn_step_budget", s("200"));
+    state_c = set_field(state_c, "resources", res_c);
     let _ui_c = advance_shown(
         &mut state_c,
         &root_c,
@@ -11552,6 +12000,1235 @@ fn stdio_send_streams_progress_and_breaks_repeated_tool_loops() {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn stdio_reread_budget_and_stall_regression() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    enum MockTurn {
+        Stream {
+            reasoning_deltas: Vec<String>,
+            deltas: Vec<String>,
+            chunk_delay_ms: u64,
+        },
+        StallAfterHeaders {
+            keepalive_interval_ms: Option<u64>,
+            hold_ms: u64,
+        },
+        StallBeforeHeaders {
+            hold_ms: u64,
+        },
+        HttpStatus {
+            code: u16,
+            body: String,
+        },
+    }
+
+    struct ConcurrentMockProvider {
+        port: u16,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        accept_handle: Option<std::thread::JoinHandle<()>>,
+        worker_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    }
+
+    impl ConcurrentMockProvider {
+        fn start<F>(responder: F) -> Self
+        where
+            F: Fn(usize, &str) -> MockTurn + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback mock provider");
+            listener.set_nonblocking(true).expect("nonblocking listener");
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_handles = Arc::new(Mutex::new(Vec::new()));
+            let req_log = Arc::clone(&requests);
+            let stop_flag = Arc::clone(&stop);
+            let workers = Arc::clone(&worker_handles);
+            let responder = Arc::new(responder);
+            let next_turn = Arc::new(AtomicUsize::new(0));
+
+            let accept_handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let (mut socket, _) = match listener.accept() {
+                        Ok(pair) => pair,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let turn_idx = next_turn.fetch_add(1, Ordering::SeqCst);
+                    let req_log = Arc::clone(&req_log);
+                    let stop_conn = Arc::clone(&stop_flag);
+                    let responder = Arc::clone(&responder);
+                    let worker = std::thread::spawn(move || {
+                        let _ = socket.set_nonblocking(false);
+                        let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut req = Vec::new();
+                        let mut buf = [0u8; 8192];
+                        let mut wanted = usize::MAX;
+                        let mut header_end = 0usize;
+                        while req.len() < wanted {
+                            match socket.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req.extend_from_slice(&buf[..n]);
+                                    if header_end == 0 {
+                                        if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                            header_end = at + 4;
+                                            let head = String::from_utf8_lossy(&req[..header_end]).into_owned();
+                                            let content_len = head
+                                                .lines()
+                                                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                                                .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().parse::<usize>().unwrap_or(0)))
+                                                .unwrap_or(0);
+                                            wanted = header_end.saturating_add(content_len);
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req_body = String::from_utf8_lossy(req.get(header_end..).unwrap_or(&[])).into_owned();
+                        req_log.lock().unwrap().push(req_body.clone());
+                        let turn = responder(turn_idx, &req_body);
+
+                        match turn {
+                            MockTurn::Stream { reasoning_deltas, deltas, chunk_delay_ms } => {
+                                let _ = socket.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                                );
+                                let _ = socket.flush();
+                                let mut sent_role = false;
+                                let mut send_chunk = |event: &str| -> bool {
+                                    let frame = format!("{:x}\r\n{event}\r\n", event.len());
+                                    if socket.write_all(frame.as_bytes()).is_err() || socket.flush().is_err() {
+                                        return false;
+                                    }
+                                    if chunk_delay_ms > 0 {
+                                        let until = Instant::now() + Duration::from_millis(chunk_delay_ms);
+                                        while Instant::now() < until && !stop_conn.load(Ordering::Relaxed) {
+                                            std::thread::sleep(Duration::from_millis(10));
+                                        }
+                                    }
+                                    !stop_conn.load(Ordering::Relaxed)
+                                };
+                                for part in &reasoning_deltas {
+                                    let mut delta = obj(vec![("reasoning_content", s(part))]);
+                                    if !sent_role {
+                                        put(&mut delta, "role", s("assistant"));
+                                        sent_role = true;
+                                    }
+                                    let choice = obj(vec![
+                                        ("index", Num("0".into())),
+                                        ("delta", delta),
+                                        ("finish_reason", Null),
+                                    ]);
+                                    let payload = obj(vec![("choices", Arr(vec![choice]))]).string();
+                                    if !send_chunk(&format!("data: {payload}\n\n")) {
+                                        return;
+                                    }
+                                }
+                                for (i, part) in deltas.iter().enumerate() {
+                                    let is_last = i + 1 == deltas.len();
+                                    let mut delta = obj(vec![("content", s(part))]);
+                                    if !sent_role {
+                                        put(&mut delta, "role", s("assistant"));
+                                        sent_role = true;
+                                    }
+                                    let choice = obj(vec![
+                                        ("index", Num("0".into())),
+                                        ("delta", delta),
+                                        ("finish_reason", if is_last { s("stop") } else { Null }),
+                                    ]);
+                                    let payload = obj(vec![("choices", Arr(vec![choice]))]).string();
+                                    if !send_chunk(&format!("data: {payload}\n\n")) {
+                                        return;
+                                    }
+                                }
+                                let _ = send_chunk("data: [DONE]\n\n");
+                                let _ = socket.write_all(b"0\r\n\r\n");
+                                let _ = socket.flush();
+                            }
+                            MockTurn::StallAfterHeaders { keepalive_interval_ms, hold_ms } => {
+                                let _ = socket.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                                );
+                                let _ = socket.flush();
+                                let until = Instant::now() + Duration::from_millis(hold_ms);
+                                let mut last_ping = Instant::now();
+                                while Instant::now() < until && !stop_conn.load(Ordering::Relaxed) {
+                                    if let Some(interval) = keepalive_interval_ms {
+                                        if last_ping.elapsed() >= Duration::from_millis(interval) {
+                                            let note = ": keep-alive\n\n";
+                                            let frame = format!("{:x}\r\n{note}\r\n", note.len());
+                                            if socket.write_all(frame.as_bytes()).is_err() || socket.flush().is_err() {
+                                                break;
+                                            }
+                                            last_ping = Instant::now();
+                                        }
+                                    }
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                            }
+                            MockTurn::StallBeforeHeaders { hold_ms } => {
+                                let until = Instant::now() + Duration::from_millis(hold_ms);
+                                while Instant::now() < until && !stop_conn.load(Ordering::Relaxed) {
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                            }
+                            MockTurn::HttpStatus { code, body } => {
+                                let head = format!(
+                                    "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = socket.write_all(head.as_bytes());
+                                let _ = socket.write_all(body.as_bytes());
+                                let _ = socket.flush();
+                            }
+                        }
+                    });
+                    workers.lock().unwrap().push(worker);
+                }
+            });
+            Self {
+                port,
+                requests,
+                stop,
+                accept_handle: Some(accept_handle),
+                worker_handles,
+            }
+        }
+
+        fn recorded_requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for ConcurrentMockProvider {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.accept_handle.take() {
+                let _ = handle.join();
+            }
+            let handles: Vec<_> = self.worker_handles.lock().unwrap().drain(..).collect();
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct CapturingJsonLines {
+        partial: Vec<u8>,
+        lines: Vec<Json>,
+    }
+
+    impl CapturingJsonLines {
+        fn new() -> Self {
+            Self { partial: Vec::new(), lines: Vec::new() }
+        }
+    }
+
+    impl Write for CapturingJsonLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.partial.extend_from_slice(buf);
+            while let Some(pos) = self.partial.iter().position(|b| *b == b'\n') {
+                let raw: Vec<u8> = self.partial.drain(..=pos).collect();
+                let line_str = std::str::from_utf8(&raw[..raw.len() - 1])
+                    .expect("stdio line must be valid UTF-8");
+                let parsed = parse(line_str)
+                    .unwrap_or_else(|e| panic!("stdio line must be valid JSON ({e}): {line_str}"));
+                self.lines.push(parsed);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    let make_env = |label: &str| {
+        let dir = std::env::temp_dir().join(format!(
+            "rllm_stdio_follow_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault { path: dir.join("state.bin"), key: [0x5Au8; 32] };
+        (dir, vault)
+    };
+
+    let drive = |vault: &Vault, root: &str, port: u16, actions: Vec<Json>| -> (Vec<Json>, String, Duration) {
+        let (mut state, initial_ui) = startup(vault, root).expect("stdio startup");
+        let mut p = profile(port);
+        put(&mut p, "stream", Bool(true));
+        put(&mut p, "tool_format", s("json"));
+        state = set_field(state, "profiles", Arr(vec![p]));
+        state = set_field(state, "model", s("Loopback stream"));
+        state = set_field(state, "permission_mode", s("yolo"));
+        vault.save(&state).expect("seed vault");
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(actions.len() + 2);
+        for action in actions {
+            tx.send(Ok(Some(action.string()))).unwrap();
+        }
+        tx.send(Ok(None)).unwrap();
+        drop(tx);
+
+        let mut out = CapturingJsonLines::new();
+        let mut err = Vec::new();
+        let started = Instant::now();
+        run_stdio_session(&mut state, vault, root, &initial_ui, rx, &mut out, &mut err)
+            .expect("run_stdio_session");
+        let elapsed = started.elapsed();
+        let stderr = String::from_utf8(err).expect("stderr utf-8");
+        (out.lines, stderr, elapsed)
+    };
+
+    // --- 1. 28 KB diff chunked read + scratch reread + overlapping range reread loop produces final verdict ---
+    {
+        let (dir, vault) = make_env("overlapping-rereads");
+        let root = path_text(&dir);
+        let first_half = format!(
+            "diff --git a/src/combat.rs b/src/combat.rs\nFIRST_HALF_MARKER\n{}\ndiff --git a/src/moveset.rs b/src/moveset.rs\n",
+            "+let combat_check = true; // audit hunk line\n".repeat(310)
+        );
+        let second_half = format!(
+            "diff --git a/src/render.rs b/src/render.rs\nSECOND_HALF_MARKER\n{}\ndiff --git a/src/audio.rs b/src/audio.rs\nEND_OF_PATCH_MARKER\n",
+            "+let render_check = true; // audit hunk line\n".repeat(320)
+        );
+        let patch = format!("{first_half}{second_half}");
+        assert!(patch.len() >= 27_000, "test patch should be ~28 KB, got {}", patch.len());
+        std::fs::write(dir.join("mod_patch.diff"), &patch).unwrap();
+
+        let provider = ConcurrentMockProvider::start(|turn, body| {
+            let reply = match turn {
+                0 => r#"{"tool":"read","args":{"path":"mod_patch.diff","offset":14000,"limit":15000}}"#,
+                1 => r#"{"tool":"read","args":{"path":"mod_patch.diff","offset":0,"limit":14000}}"#,
+                2 => {
+                    assert!(
+                        body.contains("FIRST_HALF_MARKER") && body.contains("SECOND_HALF_MARKER"),
+                        "both halves of 28 KB patch must remain visible in the current user turn"
+                    );
+                    r#"{"tool":"read","args":{"path":".rllm-task-scratch/tool-output-1.txt"}}"#
+                }
+                3 => {
+                    assert!(
+                        body.contains("Already read"),
+                        "rereading spilled scratch copy must return Already read note"
+                    );
+                    r#"{"tool":"read","args":{"path":"./mod_patch.diff","offset":2000,"limit":5000}}"#
+                }
+                4 => {
+                    assert!(
+                        body.contains("Already read") && body.contains("[Loop guard]"),
+                        "overlapping sub-range reread must return Already read and Loop guard warning"
+                    );
+                    r#"{"tool":"read","args":{"path":"mod_patch.diff","offset":7000,"limit":5000}}"#
+                }
+                _ => {
+                    assert!(
+                        body.contains("[Loop guard] Stopped repeated tool call"),
+                        "third reread attempt must trigger forced final-answer step"
+                    );
+                    "Audit verdict: combat.rs PASS, moveset.rs PASS, render.rs PASS, audio.rs PASS. Overall: PASS."
+                }
+            };
+            MockTurn::Stream {
+                reasoning_deltas: Vec::new(),
+                deltas: vec![reply.into()],
+                chunk_delay_ms: 5,
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Read mod_patch.diff in two chunks and write the verdict."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(10), "overlapping reread test took too long: {elapsed:?}");
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"), "final line must settle with busy=false");
+        let msgs = get(final_ui, "messages").array().unwrap();
+        assert!(
+            msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("Overall: PASS")),
+            "final answer verdict must be emitted after reread refusal and loop guard"
+        );
+        assert_eq!(provider.recorded_requests().len(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 2. Partial overlap returns unread remainder, write invalidates range, new turn resets tracking ---
+    {
+        let (dir, vault) = make_env("partial-and-reset");
+        let root = path_text(&dir);
+        let part_one = format!("HEAD_SPAN_ALPHA\n{}", "a".repeat(9984));
+        let part_two = format!("TAIL_SPAN_OMEGA\n{}", "b".repeat(9984));
+        std::fs::write(dir.join("notes.txt"), format!("{part_one}{part_two}")).unwrap();
+
+        let provider = ConcurrentMockProvider::start(|turn, body| {
+            let reply = match turn {
+                0 => r#"{"tool":"read","args":{"path":"notes.txt","offset":0,"limit":10000}}"#,
+                1 => r#"{"tool":"read","args":{"path":"notes.txt","offset":5000,"limit":15000}}"#,
+                2 => {
+                    assert!(
+                        body.contains("[Already read]") && body.contains("TAIL_SPAN_OMEGA"),
+                        "partial overlap must note skipped bytes and return unread remainder: {body}"
+                    );
+                    r#"{"tool":"write","args":{"path":"notes.txt","content":"FRESH_EDITED_CONTENT"}}"#
+                }
+                3 => r#"{"tool":"read","args":{"path":"notes.txt"}}"#,
+                4 => {
+                    assert!(
+                        body.contains("FRESH_EDITED_CONTENT"),
+                        "reread after file write must be allowed and return fresh content"
+                    );
+                    "First turn complete with FRESH_EDITED_CONTENT.\nTASK_COMPLETE"
+                }
+                5 => r#"{"tool":"read","args":{"path":"notes.txt"}}"#,
+                _ => {
+                    assert!(
+                        body.contains("FRESH_EDITED_CONTENT") && !body.contains("Already read:"),
+                        "new user turn must reset read tracking and allow a clean reread"
+                    );
+                    "Second turn reread succeeded."
+                }
+            };
+            MockTurn::Stream {
+                reasoning_deltas: Vec::new(),
+                deltas: vec![reply.into()],
+                chunk_delay_ms: 5,
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Read, update, and re-verify notes.txt."))])),
+                ]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Read notes.txt again in a new turn."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(10));
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let msgs = get(final_ui, "messages").array().unwrap();
+        assert!(msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("Second turn reread succeeded")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 3. Step budget exhaustion forces final answer (configured via resources_save) ---
+    {
+        let (dir, vault) = make_env("step-budget-force");
+        let root = path_text(&dir);
+        std::fs::write(dir.join("alpha.txt"), "ALPHA_FACT").unwrap();
+        std::fs::write(dir.join("beta.txt"), "BETA_FACT").unwrap();
+        std::fs::write(dir.join("gamma.txt"), "GAMMA_UNREACHED").unwrap();
+
+        let provider = ConcurrentMockProvider::start(|turn, body| {
+            let reply = match turn {
+                0 => r#"{"tool":"read","args":{"path":"alpha.txt"}}"#,
+                1 => r#"{"tool":"read","args":{"path":"beta.txt"}}"#,
+                2 => {
+                    assert!(
+                        body.contains("[Turn budget]") && body.contains("2/2"),
+                        "step 2 of 2 must inject Turn budget exhaustion notice"
+                    );
+                    "Final answer at step budget: ALPHA_FACT and BETA_FACT."
+                }
+                _ => "Unexpected extra turn",
+            };
+            MockTurn::Stream {
+                reasoning_deltas: Vec::new(),
+                deltas: vec![reply.into()],
+                chunk_delay_ms: 5,
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![("turn_step_budget", s("2"))])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Inspect alpha.txt, beta.txt, and gamma.txt."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(10));
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let msgs = get(final_ui, "messages").array().unwrap();
+        assert!(
+            msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("ALPHA_FACT and BETA_FACT")),
+            "step budget exhaustion must force final answer"
+        );
+        let reqs = provider.recorded_requests();
+        assert_eq!(reqs.len(), 3);
+        assert!(!reqs.iter().any(|r| r.contains("GAMMA_UNREACHED")), "gamma.txt must not execute past step budget");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 4. Forced final-answer failure emits clear final error line and ends turn cleanly ---
+    {
+        let (dir, vault) = make_env("forced-answer-fail");
+        let root = path_text(&dir);
+        std::fs::write(dir.join("alpha.txt"), "CAPTURED_SNIPPET").unwrap();
+
+        let provider = ConcurrentMockProvider::start(|turn, _| {
+            if turn == 0 {
+                MockTurn::Stream {
+                    reasoning_deltas: Vec::new(),
+                    deltas: vec![r#"{"tool":"read","args":{"path":"alpha.txt"}}"#.into()],
+                    chunk_delay_ms: 5,
+                }
+            } else {
+                MockTurn::HttpStatus {
+                    code: 400,
+                    body: r#"{"error":{"message":"forced turn rejected by upstream"}}"#.into(),
+                }
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![("turn_step_budget", s("1"))])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Inspect alpha.txt."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(10));
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"), "failed forced final answer must settle busy=false");
+        assert!(
+            text(final_ui, "status").contains("Forced final answer failed")
+                && text(final_ui, "visible_status").contains("Forced final answer failed"),
+            "final line must report clear error status; got status={:?} visible_status={:?}",
+            text(final_ui, "status"),
+            text(final_ui, "visible_status")
+        );
+        let msgs = get(final_ui, "messages").array().unwrap();
+        assert!(
+            msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("Forced final answer failed")),
+            "failed forced final answer must emit a clear final assistant message"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 5. Per-turn time budget exhaustion triggers forced final-answer step ---
+    {
+        let (dir, vault) = make_env("time-budget-force");
+        let root = path_text(&dir);
+        std::fs::write(dir.join("alpha.txt"), "TIMED_FACT").unwrap();
+
+        let provider = ConcurrentMockProvider::start(|turn, body| {
+            match turn {
+                0 => MockTurn::Stream {
+                    reasoning_deltas: Vec::new(),
+                    deltas: vec![r#"{"tool":"read","args":{"path":"alpha.txt"}}"#.into()],
+                    chunk_delay_ms: 5,
+                },
+                1 => MockTurn::StallAfterHeaders {
+                    keepalive_interval_ms: None,
+                    hold_ms: 5_000,
+                },
+                _ => {
+                    assert!(
+                        body.contains("[Turn budget]") && body.contains("time budget"),
+                        "time-budget exhaustion must force a final-answer step: {body}"
+                    );
+                    MockTurn::Stream {
+                        reasoning_deltas: Vec::new(),
+                        deltas: vec!["Final answer after time budget: TIMED_FACT.".into()],
+                        chunk_delay_ms: 5,
+                    }
+                }
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![
+                        ("turn_time_budget_seconds", s("1")),
+                        ("stream_stall_seconds", s("10")),
+                    ])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Inspect alpha.txt within time budget."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(6), "time-budget forced answer took too long: {elapsed:?}");
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let msgs = get(final_ui, "messages").array().unwrap();
+        assert!(
+            msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("TIMED_FACT")),
+            "time budget exhaustion must finish with forced final answer"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 6. Stream stall retries ONCE and recovers when retry succeeds ---
+    {
+        let (dir, vault) = make_env("stall-retry-recover");
+        let root = path_text(&dir);
+        let provider = ConcurrentMockProvider::start(|turn, _| {
+            if turn == 0 {
+                MockTurn::StallAfterHeaders {
+                    keepalive_interval_ms: None,
+                    hold_ms: 5_000,
+                }
+            } else {
+                MockTurn::Stream {
+                    reasoning_deltas: Vec::new(),
+                    deltas: vec!["RECOVERED_AFTER_RETRY".into()],
+                    chunk_delay_ms: 5,
+                }
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![
+                        ("stream_stall_seconds", s("1")),
+                        ("turn_time_budget_seconds", s("20")),
+                    ])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Say RECOVERED_AFTER_RETRY."))])),
+                ]),
+            ],
+        );
+        assert!(
+            stderr.contains("Model stream stalled") && stderr.contains("Retrying once"),
+            "expected retry diagnostic on stderr, got: {stderr:?}"
+        );
+        assert!(elapsed < Duration::from_secs(6), "stall retry recovery took too long: {elapsed:?}");
+        assert_eq!(provider.recorded_requests().len(), 2, "must perform initial attempt plus one retry");
+        assert!(
+            lines.iter().any(|u| boolean(u, "busy") && text(u, "status").contains("Waiting for model response")),
+            "must emit visible waiting progress while stalled before timeout"
+        );
+        assert!(
+            lines.iter().any(|u| boolean(u, "busy") && text(u, "status").contains("Retrying once")),
+            "must emit visible retry status line after first stream stall"
+        );
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let msgs = get(final_ui, "messages").array().unwrap();
+        assert!(msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content") == "RECOVERED_AFTER_RETRY"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 7. Stream stall (including blank SSE keepalives) retries ONCE then surfaces clear error ---
+    {
+        let (dir, vault) = make_env("stall-retry-error");
+        let root = path_text(&dir);
+        let provider = ConcurrentMockProvider::start(|turn, _| {
+            if turn == 0 {
+                // Blank SSE keep-alive comments must NOT reset the stall timer.
+                MockTurn::StallAfterHeaders {
+                    keepalive_interval_ms: Some(150),
+                    hold_ms: 5_000,
+                }
+            } else {
+                MockTurn::StallBeforeHeaders { hold_ms: 5_000 }
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![
+                        ("stream_stall_seconds", s("1")),
+                        ("turn_time_budget_seconds", s("20")),
+                    ])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Hello"))])),
+                ]),
+            ],
+        );
+        assert!(
+            stderr.contains("Model stream stalled") && stderr.contains("Retrying once"),
+            "expected retry diagnostic on stderr, got: {stderr:?}"
+        );
+        assert!(elapsed < Duration::from_secs(8), "double stall took too long: {elapsed:?}");
+        assert_eq!(
+            provider.recorded_requests().len(),
+            2,
+            "stalled stream must retry exactly once (2 total attempts)"
+        );
+        assert!(
+            lines.iter().any(|u| boolean(u, "busy") && text(u, "status").contains("Retrying once")),
+            "must emit visible retry line between attempt 1 and attempt 2"
+        );
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"), "final line after double stall must settle busy=false");
+        assert!(
+            text(final_ui, "status").contains("Model stream stalled")
+                && text(final_ui, "status").contains("retried once"),
+            "final line must surface a clear stall error after retry fails; got: {:?}",
+            text(final_ui, "status")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 8. Active long reasoning stream emits visible progress and does NOT falsely stall ---
+    {
+        let (dir, vault) = make_env("active-reasoning");
+        let root = path_text(&dir);
+        let provider = ConcurrentMockProvider::start(|_, _| MockTurn::Stream {
+            reasoning_deltas: vec!["analyzing patch hunk; ".repeat(20); 7],
+            deltas: vec!["REASONED_VERDICT".into()],
+            chunk_delay_ms: 250,
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![
+                        ("stream_stall_seconds", s("1")),
+                        ("turn_time_budget_seconds", s("20")),
+                    ])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Reason carefully then answer."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_secs(8));
+        assert_eq!(
+            provider.recorded_requests().len(),
+            1,
+            "active reasoning stream longer than stall timeout must NOT falsely stall or retry"
+        );
+        assert!(
+            lines.iter().any(|u| boolean(u, "busy") && text(u, "status").contains("Model reasoning")),
+            "must emit visible Model reasoning progress lines to --stdio while reasoning streams"
+        );
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let msgs = get(final_ui, "messages").array().unwrap();
+        assert!(msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content") == "REASONED_VERDICT"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 9. CLI budget flags parse, validate, and populate GUI Resources modal ---
+    {
+        let valid_args: Vec<std::ffi::OsString> = vec![
+            "--stdio".into(),
+            "--turn-step-budget".into(),
+            "12".into(),
+            "--turn-time-budget=180".into(),
+            "--stream-stall-timeout".into(),
+            "45".into(),
+        ];
+        validate_cli_args(&valid_args).expect("valid budget CLI flags must pass validation");
+        let parsed = parse_budget_cli_args(&valid_args).expect("parse budget CLI args");
+        assert_eq!(parsed, (Some(12), Some(180), Some(45)));
+
+        let invalid_stall: Vec<std::ffi::OsString> = vec!["--stream-stall-timeout".into(), "0".into()];
+        assert!(validate_cli_args(&invalid_stall).is_err(), "zero stall timeout must be rejected");
+
+        let (dir, _vault) = make_env("cli-budget-gui");
+        let root = path_text(&dir);
+        let mut st = Null;
+        let _ = advance(&mut st, &root, "resume", Null).expect("resume");
+        turn_budget::apply_startup_overrides(&mut st, parsed.0, parsed.1, parsed.2);
+        let ui = advance(&mut st, &root, "resources_edit", Null).expect("open resources modal");
+        let fields = get(get(&ui, "modal"), "fields").array().expect("modal fields");
+        let field_val = |k: &str| {
+            fields
+                .iter()
+                .find(|f| text(f, "key") == k)
+                .map(|f| text(f, "value"))
+                .unwrap_or_default()
+        };
+        assert_eq!(field_val("turn_step_budget"), "12");
+        assert_eq!(field_val("turn_time_budget_seconds"), "180");
+        assert_eq!(field_val("stream_stall_seconds"), "45");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 10. Multi-page >64 KiB spilled scratch file paging across 3+ chunks succeeds without self-lockout ---
+    {
+        let (dir, vault) = make_env("large-scratch-paging");
+        let root = path_text(&dir);
+        let mut huge = String::with_capacity(155_000);
+        huge.push_str(&"a".repeat(66_000));
+        huge.push_str("PAGE_TWO_MARKER_UNIQUE\n");
+        huge.push_str(&"b".repeat(30_000));
+        huge.push_str("PAGE_THREE_MARKER_UNIQUE\n");
+        huge.push_str(&"c".repeat(30_000));
+        huge.push_str("PAGE_FOUR_TAIL_MARKER\n");
+        huge.push_str(&"d".repeat(25_000));
+        assert!(huge.len() > 145_000);
+        std::fs::write(dir.join("huge_patch.diff"), &huge).unwrap();
+
+        let provider = ConcurrentMockProvider::start(|turn, body| {
+            let reply = match turn {
+                0 => r#"{"tool":"read","args":{"path":"huge_patch.diff"}}"#,
+                1 => {
+                    assert!(
+                        body.contains(".rllm-task-scratch/tool-output-1.txt"),
+                        "initial >64 KiB read must spill to scratch file"
+                    );
+                    r#"{"tool":"read","args":{"path":".rllm-task-scratch/tool-output-1.txt","offset":65536,"limit":30000}}"#
+                }
+                2 => {
+                    assert!(
+                        body.contains("PAGE_TWO_MARKER_UNIQUE"),
+                        "page 2 of spilled scratch file must be delivered cleanly"
+                    );
+                    r#"{"tool":"read","args":{"path":".rllm-task-scratch/tool-output-1.txt","offset":95536,"limit":30000}}"#
+                }
+                3 => {
+                    assert!(
+                        body.contains("PAGE_THREE_MARKER_UNIQUE") && !body.contains("Already read:"),
+                        "page 3 of spilled scratch file must NOT be blocked by self-referential scratch origin"
+                    );
+                    r#"{"tool":"read","args":{"path":".rllm-task-scratch/tool-output-1.txt","offset":125536,"limit":30000}}"#
+                }
+                4 => {
+                    assert!(
+                        body.contains("PAGE_FOUR_TAIL_MARKER") && !body.contains("Already read:"),
+                        "page 4 of spilled scratch file must be delivered cleanly"
+                    );
+                    // Now attempt to reread page 2 and verify genuine rereads are still refused.
+                    r#"{"tool":"read","args":{"path":".rllm-task-scratch/tool-output-1.txt","offset":65536,"limit":30000}}"#
+                }
+                _ => {
+                    assert!(
+                        body.contains("Already read:"),
+                        "rereading an already-read page of the scratch file must still be refused"
+                    );
+                    "Paged all chunks of huge_patch.diff including PAGE_FOUR_TAIL_MARKER.\nTASK_COMPLETE"
+                }
+            };
+            MockTurn::Stream {
+                reasoning_deltas: Vec::new(),
+                deltas: vec![reply.into()],
+                chunk_delay_ms: 5,
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Page through huge_patch.diff to the end."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(10));
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let msgs = get(final_ui, "messages").array().unwrap();
+        assert!(msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("PAGE_FOUR_TAIL_MARKER")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 11. Full 64 KiB paged read never marks truncated boundary bytes as already read ---
+    {
+        let (dir, vault) = make_env("boundary-64k-read");
+        let root = path_text(&dir);
+        let marker = "BOUNDARY_MARKER_32_BYTES_EXACT!!";
+        assert_eq!(marker.len(), 32);
+        let mut exact = vec![b'x'; 140_000];
+        exact[131_040..131_072].copy_from_slice(marker.as_bytes());
+        std::fs::write(dir.join("exact.txt"), &exact).unwrap();
+
+        let provider = ConcurrentMockProvider::start(|turn, body| {
+            let reply = match turn {
+                0 => r#"{"tool":"read","args":{"path":"exact.txt","offset":65536,"limit":65536}}"#,
+                1 => r#"{"tool":"read","args":{"path":"exact.txt","offset":131040,"limit":100}}"#,
+                _ => {
+                    assert!(
+                        body.contains("BOUNDARY_MARKER_32_BYTES_EXACT!!"),
+                        "truncated boundary bytes must remain readable instead of being marked already read"
+                    );
+                    "Recovered boundary marker BOUNDARY_MARKER_32_BYTES_EXACT!!.\nTASK_COMPLETE"
+                }
+            };
+            MockTurn::Stream {
+                reasoning_deltas: Vec::new(),
+                deltas: vec![reply.into()],
+                chunk_delay_ms: 5,
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Read exact.txt around byte 131040."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(10));
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let msgs = get(final_ui, "messages").array().unwrap();
+        assert!(msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("BOUNDARY_MARKER_32_BYTES_EXACT!!")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+#[test]
+fn gui_single_instance_guard_and_separate_stdio_state_dir() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let base = std::env::temp_dir().join(format!(
+        "rllm_single_inst_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let primary_dir = base.join("primary_state");
+    let separate_stdio_dir = base.join("stdio_state");
+    let refuse_dir = base.join("refuse_state");
+    std::fs::create_dir_all(&primary_dir).unwrap();
+    std::fs::create_dir_all(&separate_stdio_dir).unwrap();
+    std::fs::create_dir_all(&refuse_dir).unwrap();
+
+    // 1. Windows and Unix path equivalence key normalization.
+    assert_eq!(
+        single_instance::normalize_identity_key(r"\\?\C:\Users\Shawn\AppData\Local\rllm\", true),
+        "c:/users/shawn/appdata/local/rllm"
+    );
+    assert_eq!(
+        single_instance::normalize_identity_key("c:/users/shawn/appdata/local/rllm", true),
+        "c:/users/shawn/appdata/local/rllm"
+    );
+    assert_eq!(
+        single_instance::normalize_identity_key(r"C:\Users\Shawn\AppData\Local\rllm", true),
+        "c:/users/shawn/appdata/local/rllm"
+    );
+    assert_eq!(
+        single_instance::normalize_identity_key("/tmp/rllm_state/", false),
+        "/tmp/rllm_state"
+    );
+
+    // 2. First GUI instance acquires exclusive ownership on primary_dir.
+    let focus_hits = Arc::new(AtomicUsize::new(0));
+    let focus_hits_cb = Arc::clone(&focus_hits);
+    let primary_state = primary_dir.join("state.bin");
+    let guard_one = match single_instance::acquire_for_state_path(
+        &primary_state,
+        Arc::new(move || {
+            focus_hits_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    ).expect("first GUI acquire") {
+        single_instance::AcquireOutcome::Acquired(guard) => guard,
+        _ => panic!("first GUI instance must acquire exclusive guard"),
+    };
+    let canonical_primary = std::fs::canonicalize(&primary_dir).unwrap();
+    assert_eq!(guard_one.state_dir(), canonical_primary.as_path());
+
+    // 3. Second GUI instance on the same state dir hands off focus and never acquires.
+    let second = single_instance::acquire_for_state_path(&primary_state, Arc::new(|| {}))
+        .expect("second GUI acquire");
+    assert!(
+        matches!(second, single_instance::AcquireOutcome::FocusedExisting { owner_pid, .. } if owner_pid == std::process::id()),
+        "second GUI on the same state dir must focus the running instance"
+    );
+    assert_eq!(focus_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Equivalent paths (trailing slash, ./, .., symlink, --state vs --state-dir)
+    //    all hit the SAME guard and fire focus via the real GUI startup `run()`.
+    let dot_alias = primary_dir.join(".").join("state.bin");
+    let parent_alias = base.join("primary_state").join("..").join("primary_state");
+    assert!(matches!(
+        single_instance::acquire_for_state_path(&dot_alias, Arc::new(|| {})).expect("dot alias"),
+        single_instance::AcquireOutcome::FocusedExisting { .. }
+    ));
+    assert_eq!(focus_hits.load(Ordering::SeqCst), 2);
+
+    // Exercise the real `run()` GUI branch with --state-dir and --state equivalent paths.
+    let run_same_dir: Vec<std::ffi::OsString> = vec![
+        "--state-dir".into(),
+        parent_alias.as_os_str().to_os_string(),
+    ];
+    run(&run_same_dir).expect("second GUI launch via run(--state-dir) must focus existing and return Ok");
+    assert_eq!(focus_hits.load(Ordering::SeqCst), 3);
+
+    let run_same_file: Vec<std::ffi::OsString> = vec![
+        "--state".into(),
+        primary_state.as_os_str().to_os_string(),
+    ];
+    run(&run_same_file).expect("second GUI launch via run(--state) must focus existing and return Ok");
+    assert_eq!(focus_hits.load(Ordering::SeqCst), 4);
+    assert!(!primary_state.exists(), "second GUI hand-off must never create or mutate state.bin");
+
+    #[cfg(unix)]
+    {
+        let symlink_dir = base.join("symlink_to_primary");
+        std::os::unix::fs::symlink(&primary_dir, &symlink_dir).expect("create symlink alias");
+        let run_symlink: Vec<std::ffi::OsString> = vec![
+            "--state-dir".into(),
+            symlink_dir.as_os_str().to_os_string(),
+        ];
+        run(&run_symlink).expect("second GUI launch via symlinked state dir must focus existing");
+        assert_eq!(focus_hits.load(Ordering::SeqCst), 5);
+    }
+
+    // 5. While GUI guard is actively held on primary_dir, a --stdio session on a
+    //    SEPARATE --state-dir is allowed and completes normally without touching primary_dir.
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback provider");
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv.load(Ordering::Relaxed) {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf);
+                let payload = obj(vec![("choices", Arr(vec![obj(vec![
+                    ("index", Num("0".into())),
+                    ("delta", obj(vec![("role", s("assistant")), ("content", s("OK"))])),
+                    ("finish_reason", s("stop")),
+                ])]))]).string();
+                let sse = format!("data: {payload}\n\ndata: [DONE]\n\n");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    sse.len()
+                );
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(sse.as_bytes());
+                let _ = sock.flush();
+                break;
+            }
+        });
+
+        let stdio_vault = Vault { path: separate_stdio_dir.join("state.bin"), key: [0x6Bu8; 32] };
+        let stdio_root = path_text(&separate_stdio_dir);
+        let (mut stdio_state, stdio_ui) = startup(&stdio_vault, &stdio_root).expect("separate stdio startup");
+        let mut p = profile(port);
+        put(&mut p, "stream", Bool(true));
+        stdio_state = set_field(stdio_state, "profiles", Arr(vec![p]));
+        stdio_state = set_field(stdio_state, "model", s("Loopback stream"));
+        stdio_vault.save(&stdio_state).expect("save separate stdio vault");
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        tx.send(Ok(Some(obj(vec![("action", s("new")), ("inputs", obj(vec![]))]).string()))).unwrap();
+        tx.send(Ok(Some(obj(vec![
+            ("action", s("send")),
+            ("inputs", obj(vec![("draft", s("Reply with ONLY the word OK."))])),
+        ]).string()))).unwrap();
+        tx.send(Ok(None)).unwrap();
+        drop(tx);
+
+        let mut out_bytes = Vec::new();
+        let mut err_bytes = Vec::new();
+        run_stdio_session(&mut stdio_state, &stdio_vault, &stdio_root, &stdio_ui, rx, &mut out_bytes, &mut err_bytes)
+            .expect("concurrent --stdio on separate state dir must succeed while GUI holds primary guard");
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let out_text = String::from_utf8(out_bytes).unwrap();
+        assert!(err_bytes.is_empty(), "unexpected stderr on separate --stdio: {}", String::from_utf8_lossy(&err_bytes));
+        assert!(out_text.contains("\"OK\""), "separate --stdio session must complete with OK reply");
+        assert!(separate_stdio_dir.join("state.bin").exists());
+        assert!(!primary_state.exists(), "separate --stdio run must not touch primary GUI state.bin");
+    }
+
+    // 6. After first GUI exits cleanly (guard dropped), a later GUI launch acquires the lock.
+    drop(guard_one);
+    let guard_after_exit = single_instance::acquire_for_state_path(&primary_state, Arc::new(|| {}))
+        .expect("re-acquire after normal exit");
+    assert!(
+        matches!(guard_after_exit, single_instance::AcquireOutcome::Acquired(_)),
+        "later GUI launch must succeed after first GUI exits"
+    );
+    drop(guard_after_exit);
+
+    // 7. When another process holds the OS lock without a reachable focus listener,
+    //    real GUI startup refuses with a clear error; after a hard crash (SIGKILL),
+    //    the OS releases the lock and a subsequent launch acquires cleanly.
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::CommandExt;
+
+        let refuse_lock = refuse_dir.join(".rllm-gui.lock");
+        std::fs::write(&refuse_lock, "").unwrap();
+        let c_lock = CString::new(refuse_lock.as_os_str().as_bytes()).expect("valid lock path");
+        let payload: &'static [u8] = br#"{"pid":424242,"focus_port":0,"token":""}"#;
+
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        unsafe {
+            cmd.pre_exec(move || {
+                unsafe extern "C" {
+                    fn open(path: *const std::ffi::c_char, oflag: i32, ...) -> i32;
+                    fn flock(fd: i32, operation: i32) -> i32;
+                    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+                }
+                // O_RDWR = 2 (no O_CLOEXEC so the FD stays locked across exec), LOCK_EX = 2.
+                let fd = open(c_lock.as_ptr(), 2);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if flock(fd, 2) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let written = write(fd, payload.as_ptr().cast::<std::ffi::c_void>(), payload.len());
+                if written < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn pure-Rust flock holder child");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&refuse_lock)
+                .map(|body| body.contains("424242"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let run_refuse: Vec<std::ffi::OsString> = vec![
+            "--state-dir".into(),
+            refuse_dir.as_os_str().to_os_string(),
+        ];
+        match single_instance::acquire_for_state_path(&refuse_dir.join("state.bin"), Arc::new(|| {}))
+            .expect("probe locked refuse_dir")
+        {
+            single_instance::AcquireOutcome::AlreadyRunning { message } => {
+                assert!(
+                    message.contains("RLLM is already running") && message.contains("424242") && message.contains("--state-dir"),
+                    "refusal message must clearly explain why launch was refused: {message}"
+                );
+            }
+            single_instance::AcquireOutcome::Acquired(_) => {
+                panic!("active OS lock holder must prevent a second GUI from starting");
+            }
+            single_instance::AcquireOutcome::FocusedExisting { .. } => {
+                panic!("unreachable focus listener must refuse instead of claiming focus");
+            }
+        }
+        let run_err = run(&run_refuse).expect_err("real GUI run() must refuse locked state dir without listener");
+        assert!(
+            run_err.contains("RLLM is already running") && run_err.contains("424242"),
+            "real GUI run() refusal error must be clear: {run_err}"
+        );
+
+        // Simulate hard crash via SIGKILL and confirm OS kernel releases the lock immediately.
+        child.kill().expect("SIGKILL flock holder child");
+        let _ = child.wait();
+        let post_crash = single_instance::acquire_for_state_path(&refuse_dir.join("state.bin"), Arc::new(|| {}))
+            .expect("acquire after hard crash");
+        assert!(
+            matches!(post_crash, single_instance::AcquireOutcome::Acquired(_)),
+            "GUI launch must succeed immediately after prior owner crashes (SIGKILL)"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 }

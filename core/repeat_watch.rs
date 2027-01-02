@@ -236,8 +236,10 @@ pub(super) fn observe(st: &mut Json, tool: &str, args: &Json, output: &str, fail
     }
     put(st, HISTORY_KEY, Arr(history));
 
+    let call_limit = if tool == "read_overlap" { 2 } else { REPEAT_LIMIT };
+    let window_call_limit = if tool == "read_overlap" { 3 } else { WINDOW_REPEAT_LIMIT };
     let same_failure = failed && (sig_streak >= FAILURE_LIMIT || window_sig_count >= WINDOW_REPEAT_LIMIT);
-    let same_call = !failed && (sig_streak >= REPEAT_LIMIT || window_sig_count >= WINDOW_REPEAT_LIMIT);
+    let same_call = !failed && (sig_streak >= call_limit || window_sig_count >= window_call_limit);
     let same_output = track_output && (resp_streak >= REPEAT_LIMIT || window_resp_count >= WINDOW_REPEAT_LIMIT);
 
     let prev = get(st, BREAKOUT_KEY).clone();
