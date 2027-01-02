@@ -724,7 +724,7 @@ mod tests {
         let document = rank_dispatched_brief(&args, obj(vec![("marker", s("kept"))])).unwrap();
         assert_eq!(document.get("marker").unwrap().text().unwrap(), "kept");
         let lattice = document.get("lattice").unwrap();
-        assert_eq!(as_num(lattice.get("tool_count").unwrap()), 455);
+        assert_eq!(as_num(lattice.get("tool_count").unwrap()), 456);
         assert!(relation_has(
             lattice,
             "prerequisites",
@@ -856,7 +856,7 @@ mod tests {
                 .unwrap(),
             "brief-rare"
         );
-        assert_eq!(as_num(out.get("lattice").unwrap().get("tool_count").unwrap()), 455);
+        assert_eq!(as_num(out.get("lattice").unwrap().get("tool_count").unwrap()), 456);
         assert!(relation_has(
             out.get("lattice").unwrap(),
             "prerequisites",

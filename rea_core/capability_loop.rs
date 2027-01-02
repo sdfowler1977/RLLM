@@ -220,9 +220,11 @@ fn bind_root_inner(root: &Path) {
 pub fn reset_for_listing_test() {
     // Process-scoped: the GAP-7.2 parallel bar runs three concurrent suite
     // processes, and the listing tests inspect this registry in-process.
-    let root = std::env::current_dir().expect("current dir")
-        .join("scratch").join("t1-fixtures")
-        .join(format!("hot-cold-listing-{}", std::process::id()));
+    let root = crate::root_hygiene::designated_scratch(
+        &std::env::current_dir().expect("current dir"),
+    )
+    .join("t1-fixtures")
+    .join(format!("hot-cold-listing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("fixture root");
     {
@@ -1430,11 +1432,11 @@ mod journal_as_truth {
     // Process-scoped: the GAP-7.2 parallel bar runs three concurrent suite
     // processes, and REGISTRY_TEST_LOCK only serializes inside one.
     fn fixture_root(tag: &str) -> PathBuf {
-        let root = std::env::current_dir()
-            .expect("current dir")
-            .join("scratch")
-            .join("t1-fixtures")
-            .join(format!("{tag}-{}", std::process::id()));
+        let root = crate::root_hygiene::designated_scratch(
+            &std::env::current_dir().expect("current dir"),
+        )
+        .join("t1-fixtures")
+        .join(format!("{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("fixture root");
         root
@@ -1647,11 +1649,11 @@ mod catalog_single_source {
     // Process-scoped: the GAP-7.2 parallel bar runs three concurrent suite
     // processes, and REGISTRY_TEST_LOCK only serializes inside one.
     fn fixture_root(tag: &str) -> PathBuf {
-        let root = std::env::current_dir()
-            .expect("current dir")
-            .join("scratch")
-            .join("t1-fixtures")
-            .join(format!("{tag}-{}", std::process::id()));
+        let root = crate::root_hygiene::designated_scratch(
+            &std::env::current_dir().expect("current dir"),
+        )
+        .join("t1-fixtures")
+        .join(format!("{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("fixture root");
         root
@@ -1795,11 +1797,11 @@ mod wedge_canary {
     // Process-scoped: the GAP-7.2 parallel bar runs three concurrent suite
     // processes, and REGISTRY_TEST_LOCK only serializes inside one.
     fn fixture_root(tag: &str) -> PathBuf {
-        let root = std::env::current_dir()
-            .expect("current dir")
-            .join("scratch")
-            .join("t1-fixtures")
-            .join(format!("{tag}-{}", std::process::id()));
+        let root = crate::root_hygiene::designated_scratch(
+            &std::env::current_dir().expect("current dir"),
+        )
+        .join("t1-fixtures")
+        .join(format!("{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("fixture root");
         root
@@ -2563,11 +2565,11 @@ mod exploration_handoff {
     fn fixture(tag: &str) -> Fixture {
         // Process-scoped: the GAP-7.2 parallel bar runs three concurrent
         // suite processes, and REGISTRY_TEST_LOCK only serializes inside one.
-        let root = std::env::current_dir()
-            .expect("current dir")
-            .join("scratch")
-            .join("t1-fixtures")
-            .join(format!("{tag}-{}", std::process::id()));
+        let root = crate::root_hygiene::designated_scratch(
+            &std::env::current_dir().expect("current dir"),
+        )
+        .join("t1-fixtures")
+        .join(format!("{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("fixture root");
         {

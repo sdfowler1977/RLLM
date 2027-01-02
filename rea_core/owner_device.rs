@@ -1556,11 +1556,11 @@ mod pinned_leaf_trust_tests {
     /// scratch/ tree, named after the process so concurrent suite
     /// processes never share a fixture file.
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::current_dir()
-            .expect("the current directory")
-            .join("scratch")
-            .join("gap71f")
-            .join(format!("{tag}-{}", std::process::id()));
+        let dir = crate::root_hygiene::designated_scratch(
+            &std::env::current_dir().expect("the current directory"),
+        )
+        .join("gap71f")
+        .join(format!("{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the scratch directory");
         dir
     }

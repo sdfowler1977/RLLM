@@ -6361,7 +6361,7 @@ pub(super) fn report(args: &Json) -> Result<String> {
 
 /// emulate_until: run until the until address is reached, then report the
 /// registers and the memory there.
-pub(super) fn report_until(args: &Json) -> Result<String> {
+pub(crate) fn report_until(args: &Json) -> Result<String> {
     run_request(args, true, false)
 }
 

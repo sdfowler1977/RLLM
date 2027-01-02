@@ -1003,6 +1003,9 @@ fn production_lanes() -> Vec<LaneRecord> {
         // 7.0.0→7.1.0 npm-delta (GAP-7.1(a)), published here and through
         // the `register_lane!` registrar in `c81_tools/mod.rs`.
         lane(c81_tools::TOOLS, c81_tools::call),
+        // BUILD.md Phase 9: offensive adversarial input generation wired to
+        // REA's own symbolic path constraint solver and concrete emulator.
+        lane(adversarial::TOOLS, adversarial::call),
     ]
 }
 
@@ -1203,6 +1206,10 @@ mod zword_tools;
 // unlanded tools that close GAP-7.1(a), in one lane over plain objects.
 #[path = "c81_tools/mod.rs"]
 mod c81_tools;
+// BUILD.md Phase 9: adversarial input generation and differential emulation
+// verification harness (generate_adversarial_inputs).
+#[path = "emulation/adversarial.rs"]
+mod adversarial;
 
 mod host_fs;
 mod application;
@@ -1905,8 +1912,7 @@ mod gap9fold_dispatch_probe {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| since.as_nanos())
             .unwrap_or(0);
-        let directory = gap9fold_worktree_root()
-            .join("scratch")
+        let directory = crate::root_hygiene::designated_scratch(&gap9fold_worktree_root())
             .join(format!("gap9fold-{tag}-{}-{}", std::process::id(), nanos));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("the probe root can be created");
@@ -2051,8 +2057,7 @@ mod gap9fold_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| since.as_nanos())
             .unwrap_or(0);
-        let directory = gap9fold_worktree_root()
-            .join("scratch")
+        let directory = crate::root_hygiene::designated_scratch(&gap9fold_worktree_root())
             .join(format!("gap9fold-{tag}-{}-{}", std::process::id(), nanos));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("the test root can be created");

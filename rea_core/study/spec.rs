@@ -867,20 +867,25 @@ mod white_room_proof {
         // exist under the current store, without writing into it.
         let mut terms: Vec<String> = Vec::new();
         push_grammar_terms(&mut terms, &grammar());
-        let store = crate::study::notes::NotesStore::open();
-        if let Ok(entries) = std::fs::read_dir(&store.root) {
-            for entry in entries.flatten() {
-                let file = entry.file_name().to_string_lossy().to_string();
-                let Some(rest) = file.strip_prefix("grammar-") else {
-                    continue;
-                };
-                let Some(name) = rest.strip_suffix(".json") else {
-                    continue;
-                };
-                let Ok(Some(row)) = store.read_grammar(name) else {
-                    continue;
-                };
-                push_grammar_terms(&mut terms, &row);
+        {
+            let _gate = crate::perf::REA_DATA_DIR_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let store = crate::study::notes::NotesStore::open();
+            if let Ok(entries) = std::fs::read_dir(&store.root) {
+                for entry in entries.flatten() {
+                    let file = entry.file_name().to_string_lossy().to_string();
+                    let Some(rest) = file.strip_prefix("grammar-") else {
+                        continue;
+                    };
+                    let Some(name) = rest.strip_suffix(".json") else {
+                        continue;
+                    };
+                    let Ok(Some(row)) = store.read_grammar(name) else {
+                        continue;
+                    };
+                    push_grammar_terms(&mut terms, &row);
+                }
             }
         }
         assert!(

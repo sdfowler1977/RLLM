@@ -13,7 +13,7 @@
 //!
 //! * `bytes:hex:<hex>` - fixed bytes, an even number of hex digits
 //! * `bytes:width:<n>` - `n` bytes of zeros, the width of a field
-//! * `int:u8`, `int:u16be`, `int:u32be`, `int:u64be` - a big-endian integer
+//! * `int:<width>` - an 8-, 16-, 32-, or 64-bit big-endian integer
 //! * `text:<text>` - a marker text that appears in a reply
 //! * `codes:<a,b,c>` - numeric reply codes
 //! * `list:<a,b,c>` - a comma separated list of identifiers
@@ -2096,11 +2096,11 @@ mod persisted_device_key_tests {
         let lock = crate::perf::REA_DATA_DIR_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let root = std::env::current_dir()
-            .expect("the current directory")
-            .join("scratch")
-            .join("gap71f")
-            .join(format!("{tag}-{}", std::process::id()));
+        let root = crate::root_hygiene::designated_scratch(
+            &std::env::current_dir().expect("the current directory"),
+        )
+        .join("gap71f")
+        .join(format!("{tag}-{}", std::process::id()));
         let study = root.join("study");
         std::fs::create_dir_all(&study).expect("the fixture study directory");
         let source = std::path::Path::new("analysis-data").join("study").join("grammar-keyed_lan.json");

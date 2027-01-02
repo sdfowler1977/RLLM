@@ -260,4 +260,53 @@ mod tests {
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("invalid MAC address"));
     }
+
+    #[test]
+    fn wake_on_lan_delivers_exact_magic_packet_over_mcp_loopback() {
+        let _guard = crate::mcp_server::EXCHANGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let recv = UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp receiver");
+        recv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .expect("set udp timeout");
+        let port = recv.local_addr().expect("local addr").port();
+
+        let dir = crate::root_hygiene::test_fixture_root("wol-mcp-proof");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+
+        let req = obj(vec![
+            ("jsonrpc", s("2.0")),
+            ("id", Num("412".into())),
+            ("method", s("tools/call")),
+            (
+                "params",
+                obj(vec![
+                    ("name", s("wake_on_lan")),
+                    (
+                        "arguments",
+                        obj(vec![
+                            ("mac", s("02:11:22:33:44:55")),
+                            ("address", s("127.0.0.1")),
+                            ("port", Num(port.to_string())),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let reply = crate::mcp_server::exchange(&dir, &req.string());
+        let parsed = crate::parse(&reply).expect("parse MCP reply");
+        let result = parsed.get("result").expect("result present");
+        assert_ne!(result.get("isError").ok(), Some(&Bool(true)), "unexpected error: {reply}");
+
+        let mut buf = [0u8; 256];
+        let (n, _) = recv.recv_from(&mut buf).expect("receive magic packet on loopback");
+        assert_eq!(n, 102, "magic packet must be exactly 102 bytes");
+        assert_eq!(&buf[0..6], &[0xFF; 6]);
+        let expected_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        for i in 0..16 {
+            assert_eq!(&buf[6 + i * 6..12 + i * 6], &expected_mac);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

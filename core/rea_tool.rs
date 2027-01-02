@@ -168,6 +168,7 @@ pub fn read_only(args: &Json) -> bool {
         "lease_status", "goal_list", "intent_context",
         "scope_list_companies", "scope_list_untested_assets",
         "workshop_status", "workshop_list_blueprints",
+        "generate_adversarial_inputs",
         "i64_inspect", "program_graph_query", "program_graph_slice",
         "graph_schema", "graph_overview", "graph_node", "graph_neighbors",
         "graph_subgraph", "graph_search", "graph_context", "graph_call_path",
@@ -1697,7 +1698,7 @@ mod embedded_rea_core_tests {
     fn test_data_root(tag: &str) -> PathBuf {
         let base = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("/"))
-            .join("output")
+            .join("bloat")
             .join("test-rea-core")
             .join(format!("{tag}-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&base);
@@ -1763,6 +1764,24 @@ mod embedded_rea_core_tests {
         assert!(
             zword.contains("i64_inspect"),
             "expected i64_inspect in embedded REA core, got: {zword}"
+        );
+
+        let adv = invoke(
+            "",
+            &obj(vec![
+                ("action", s("discover")),
+                ("query", s("generate_adversarial_inputs")),
+                ("limit", Json::Num("5".into())),
+            ]),
+        )
+        .expect("discover generate_adversarial_inputs");
+        assert!(
+            adv.contains("generate_adversarial_inputs"),
+            "expected generate_adversarial_inputs in embedded REA core, got: {adv}"
+        );
+        assert!(
+            read_only(&obj(vec![("name", s("generate_adversarial_inputs"))])),
+            "generate_adversarial_inputs should be classified read_only"
         );
 
         let explore_schema = invoke(

@@ -104,10 +104,10 @@ pub fn find_project_root_bounded(start: &Path, boundary: &Path) -> Option<PathBu
     None
 }
 
-/// The designated scratch location for routed runtime artifacts: `scratch/`
+/// The designated scratch location for routed runtime artifacts: `bloat/scratch/`
 /// inside the project work tree.
 pub fn designated_scratch(root: &Path) -> PathBuf {
-    root.join("scratch")
+    root.join("bloat").join("scratch")
 }
 
 /// The project root above the current working directory, when one is visible.
@@ -268,7 +268,7 @@ pub(crate) fn test_fixture_root(tag: &str) -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let scratch = match find_project_root(&cwd) {
         Some(project) => designated_scratch(&project),
-        None => cwd.join("scratch"),
+        None => cwd.join("bloat").join("scratch"),
     };
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

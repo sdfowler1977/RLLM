@@ -13,11 +13,18 @@ if [[ ! -f "$src/service.rs" ]]; then
 fi
 
 mkdir -p "$dst"
-rsync -a --delete \
+rsync -a --delete --delete-excluded \
   --exclude '*.o' \
   --exclude '*.rlib' \
+  --exclude '*.rmeta' \
+  --exclude '*.bak*' \
+  --exclude '*.orig' \
+  --exclude '*.tmp' \
+  --exclude '*.log' \
+  --exclude '*.swp' \
   --exclude 'target/' \
   --exclude 'scratch/' \
+  --exclude 'bloat/' \
   "$src/" "$dst/"
 
 # Keep PARITY.txt beside rea_core for reference/parity verification if present.

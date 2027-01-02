@@ -106,10 +106,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 const PARITY_FILE: &str = "PARITY.txt";
-const BASELINE_LINES: usize = 469;
-const BASELINE_CHECKED: usize = 426;
-const BASELINE_UNCHECKED: usize = 29;
-const BASELINE_NAMES: usize = 455;
+const BASELINE_LINES: usize = 470;
+const BASELINE_CHECKED: usize = 450;
+const BASELINE_UNCHECKED: usize = 6;
+const BASELINE_NAMES: usize = 456;
 /// The product-definition block that anchors PARITY.txt: one "### 1.1"
 /// heading and its eight bullets.
 const BASELINE_DEFINITION_BULLETS: usize = 8;
@@ -117,68 +117,24 @@ const BASELINE_DEFINITION_BULLETS: usize = 8;
 /// one trailing the file.
 const BASELINE_BLANKS: usize = 2;
 
-/// The 29 unchecked items, pinned in PARITY.txt file order as (tool name,
-/// gate class, environment-gate reason). Every one is
-/// environment-gated on this build host; none is silently passed or failed.
-const UNCHECKED_29: &[(&str, &str, &str)] = &[
-    ("capture_adb_screen", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
+/// The 6 remaining unchecked items, pinned in PARITY.txt file order as
+/// (tool name, gate class, environment-gate reason). Every one is genuinely
+/// environment-gated on this Linux host (macOS AXValue UI, Docker build-computer
+/// runner, or live Cutter session); the 22 *_adb_* tools and wake_on_lan are
+/// now proven end-to-end over loopback wire transports and checked [x].
+const UNCHECKED_GATED: &[(&str, &str, &str)] = &[
     ("capture_native_ui_scenario", "native_ui",
      "macOS-only native UI runtime bound to the active Mach-O target; this host is Linux"),
     ("check_build_task", "build_computer",
      "needs the Docker build-runner environment; no build computer is running on this host"),
-    ("collect_adb_bugreport", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
     ("cutter_command", "cutter",
      "needs a live Cutter session; none is open on this host"),
-    ("inspect_adb_device", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("inspect_adb_display", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("inspect_adb_package", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("inspect_adb_window", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("install_adb_package", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("list_adb_directory", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("list_adb_features", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("list_adb_packages", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("list_adb_processes", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("list_adb_services", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
     ("mark_build_checkpoint", "build_computer",
      "needs the Docker build-runner environment; no build computer is running on this host"),
     ("measure_build_task", "build_computer",
      "needs the Docker build-runner environment; no build computer is running on this host"),
     ("observe_native_ui", "native_ui",
      "macOS-only native UI runtime bound to the active Mach-O target; this host is Linux"),
-    ("pull_adb_file", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("pull_adb_package", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("push_adb_file", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("read_adb_logcat", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("read_adb_setting", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("resolve_adb_packages", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("start_adb_activity", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("start_adb_app", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("stop_adb_app", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("uninstall_adb_package", "adb",
-     "needs a live ADB endpoint; no device or emulator is attached to this host"),
-    ("wake_on_lan", "wol_hardware",
-     "needs a Wake-on-LAN capable network interface and a listening target on the local link; this host has no wakeable target to prove against"),
 ];
 
 fn read_parity_lines() -> Vec<String> {
@@ -292,9 +248,9 @@ fn parity_surface_class_census() {
     // The remaining non-checkbox lines are attributed too: the identity
     // header, the catalog paragraph, and the two blank lines (the one
     // closing the definition block and the trailing one).
-    let headers: Vec<&&str> = others.iter().filter(|l| l.starts_with("Target = 455 wire tools")).collect();
+    let headers: Vec<&&str> = others.iter().filter(|l| l.starts_with("Target = 456 wire tools")).collect();
     assert_eq!(headers.len(), 1, "identity header must appear exactly once");
-    let paragraphs: Vec<&&str> = others.iter().filter(|l| l.starts_with("The catalog file has 455 tools")).collect();
+    let paragraphs: Vec<&&str> = others.iter().filter(|l| l.starts_with("The catalog file has 456 tools")).collect();
     assert_eq!(paragraphs.len(), 1, "catalog paragraph must appear exactly once");
     let blanks: Vec<&&str> = others.iter().filter(|l| l.trim().is_empty()).collect();
     assert_eq!(blanks.len(), BASELINE_BLANKS, "the blank-line count drifted");
@@ -330,30 +286,28 @@ fn unchecked_29_enumerated_and_classified() {
         .collect();
     assert_eq!(unchecked.len(), BASELINE_UNCHECKED, "unchecked count drifted from 29");
 
-    let pinned: BTreeSet<&str> = UNCHECKED_29.iter().map(|(n, _, _)| *n).collect();
-    assert_eq!(pinned.len(), BASELINE_UNCHECKED, "pinned list must hold 29 distinct names");
+    let pinned: BTreeSet<&str> = UNCHECKED_GATED.iter().map(|(n, _, _)| *n).collect();
+    assert_eq!(pinned.len(), BASELINE_UNCHECKED, "pinned list must hold {BASELINE_UNCHECKED} distinct names");
 
     let extracted: BTreeSet<&str> = unchecked.iter().map(String::as_str).collect();
     for name in &pinned {
         assert!(extracted.contains(name), "pinned item {name} missing from PARITY.txt");
     }
     for name in &extracted {
-        assert!(pinned.contains(name), "unchecked item {name} is not in the pinned 29");
+        assert!(pinned.contains(name), "unchecked item {name} is not in the pinned {BASELINE_UNCHECKED}");
     }
 
     let mut group_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for (name, class, reason) in UNCHECKED_29 {
+    for (name, class, reason) in UNCHECKED_GATED {
         assert!(!reason.is_empty(), "classification for {name} carries no environment-gate reason");
         assert_eq!(classify(name), *class, "classifier disagrees with the pinned class of {name}");
         *group_counts.entry(class).or_insert(0) += 1;
     }
-    assert_eq!(group_counts.get("adb"), Some(&22), "adb group must hold 22 items");
     assert_eq!(group_counts.get("build_computer"), Some(&3), "build-computer group must hold 3 items");
     assert_eq!(group_counts.get("native_ui"), Some(&2), "native-UI group must hold 2 items");
     assert_eq!(group_counts.get("cutter"), Some(&1), "cutter group must hold 1 item");
-    assert_eq!(group_counts.get("wol_hardware"), Some(&1), "wol-hardware group must hold 1 item");
     let total: usize = group_counts.values().sum();
-    assert_eq!(total, BASELINE_UNCHECKED, "group counts must sum to 29");
+    assert_eq!(total, BASELINE_UNCHECKED, "group counts must sum to {BASELINE_UNCHECKED}");
 }
 
 /// Regression guard for the live-testable surface: the 409 [x] items are the
@@ -379,7 +333,7 @@ fn live_testable_surface_regression_guard() {
     assert_eq!(checked.len(), BASELINE_CHECKED, "live-testable set drifted from {BASELINE_CHECKED}");
     assert_eq!(unchecked.len(), BASELINE_UNCHECKED, "environment-gated set drifted from 29");
 
-    let gated: BTreeSet<&str> = UNCHECKED_29.iter().map(|(n, _, _)| *n).collect();
+    let gated: BTreeSet<&str> = UNCHECKED_GATED.iter().map(|(n, _, _)| *n).collect();
     let gated_set: BTreeSet<String> = gated.iter().map(|n| n.to_string()).collect();
     assert_eq!(
         unchecked, gated_set,

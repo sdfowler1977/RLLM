@@ -4707,15 +4707,16 @@ fn run_discover_tools(listed: &Catalog, args: &Json) -> std::result::Result<Json
     };
     let _ = &mut matches;
     let mut enabled = progressive_enabled().lock().unwrap_or_else(|poison| poison.into_inner());
-    let already = listed.inventory.iter().filter(|tool| HOT_TOOLS.contains(&tool.name.as_str()) || enabled.contains(&tool.name)).count();
-    let newly = page.iter().filter(|name| !HOT_TOOLS.contains(&name.as_str()) && !enabled.contains(*name)).count();
-    let loaded = 1 + already + newly;
     for name in &page {
         if !HOT_TOOLS.contains(&name.as_str()) {
             enabled.insert(name.clone());
         }
     }
     drop(enabled);
+    let loaded = match hot_cold_tools(listed) {
+        Arr(items) => items.len(),
+        _ => 0,
+    };
     let next_offset = if names.is_some() || offset + page.len() >= matches.len() {
         Null
     } else {
@@ -5956,6 +5957,35 @@ mod listed_dedup {
                 field(frame, "method").unwrap_or("") == "notifications/tools/list_changed"
             });
             assert!(found, "no notifications/tools/list_changed among {} dispatch frames", frames.len());
+        });
+    }
+
+    /// BUILD.md 1.1.2 invariant: discover_tools.loaded_count must equal the
+    /// exact number of tools advertised by hot-cold tools/list after discovery.
+    #[test]
+    fn discover_tools_loaded_count_matches_tools_list() {
+        serialize(|| {
+            crate::capability_loop::reset_for_listing_test();
+            {
+                let mut enabled = progressive_enabled().lock().unwrap_or_else(|poison| poison.into_inner());
+                enabled.clear();
+            }
+            let listed = catalog().expect("the catalog loads");
+            let args = parse("{\"names\":[\"generate_adversarial_inputs\"]}").expect("args parse");
+            let result = run_discover_tools(listed, &args).expect("discover succeeds");
+            let loaded_count = result.get("loaded_count").ok().and_then(|v| match v {
+                Json::Num(n) => n.parse::<usize>().ok(),
+                _ => None,
+            }).expect("loaded_count integer");
+            let Json::Arr(items) = hot_cold_tools(listed) else {
+                panic!("hot_cold_tools must return an array");
+            };
+            assert_eq!(
+                loaded_count,
+                items.len(),
+                "discover_tools.loaded_count ({loaded_count}) must equal tools/list count ({})",
+                items.len()
+            );
         });
     }
 }

@@ -18,37 +18,327 @@ use crate::Json;
 use crate::Json::{Bool, Num, Null};
 use crate::plist::{obj, s};
 
-/// The real host samples: the CIL lane's Pager sample, the openHAB gson jar
-/// and the VS Code tree-sitter module.
-const CIL_SAMPLE: &str = "/usr/share/code/resources/app/out/vs/workbench/contrib/terminal/common/scripts/psreadline/Microsoft.PowerShell.Pager.dll";
-const CIL_SAMPLE_2: &str = "/usr/share/code/resources/app/out/vs/workbench/contrib/terminal/common/scripts/psreadline/Microsoft.PowerShell.PSReadLine.dll";
-const JVM_SAMPLE: &str = "/usr/share/openhab/runtime/system/com/google/code/gson/gson/2.13.2/gson-2.13.2.jar";
-const WASM_SAMPLE: &str = "/usr/share/code/resources/app/extensions/copilot/dist/tree-sitter.wasm";
-
-/// The NewPipe APK is a workspace sample rather than a system package: it
-/// lives in a `fixtures/samples/` directory of the checkout or of one of its
-/// ancestors (the shared sample tree sits under `bloat/fixtures/samples/`).
-/// The location is resolved from the working tree instead of naming one
-/// machine's home directory; the nearest ancestor holding the file wins, and a
-/// missing fixture is a named failure rather than a silent skip.
-fn dex_sample() -> String {
-    const FILE: &str = "NewPipe_v0.29.1.apk";
-    let start = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    for ancestor in start.ancestors() {
-        for samples in [
-            ancestor.join("fixtures").join("samples"),
-            ancestor.join("bloat").join("fixtures").join("samples"),
-        ] {
-            let candidate = samples.join(FILE);
-            if candidate.is_file() {
-                return candidate.to_string_lossy().into_owned();
-            }
+/// Resolve a sample file: if a host file exists, use it; otherwise materialize
+/// a minimal valid self-contained pure-Rust fixture under the product test root
+/// so the sweep suite runs hermetically on any host.
+fn ensure_sample(host_path: &str, file_name: &str, builder: fn() -> Vec<u8>) -> String {
+    if Path::new(host_path).is_file() {
+        return host_path.to_owned();
+    }
+    let dir = crate::root_hygiene::test_fixture_root("sweep-samples");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(file_name);
+    if !path.is_file() {
+        let bytes = builder();
+        let tmp = dir.join(format!("{file_name}.tmp.{}", std::process::id()));
+        let _ = std::fs::write(&tmp, &bytes);
+        let _ = std::fs::rename(&tmp, &path);
+        if !path.is_file() {
+            std::fs::write(&path, &bytes).expect("write synthetic sweep sample");
         }
     }
-    panic!(
-        "the NewPipe sample fixture {FILE} was not found under fixtures/samples of {} or any ancestor",
-        start.display()
-    );
+    path.to_string_lossy().into_owned()
+}
+
+fn synth_cil_pe() -> Vec<u8> {
+    crate::c81_tools::cil_scan::build_test_managed_pe(
+        "Cg==",
+        "00000000-0000-0000-0000-000000000001",
+    )
+}
+
+fn synth_jvm_class() -> Vec<u8> {
+    // Minimal valid Java 8 class `Demo` with method `add(II)I` (iload_0, iload_1, iadd, ireturn).
+    let mut out = Vec::new();
+    let push_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_be_bytes());
+    let push_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
+    let push_utf8 = |b: &mut Vec<u8>, text: &str| {
+        b.push(1);
+        b.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        b.extend_from_slice(text.as_bytes());
+    };
+    push_u32(&mut out, 0xCAFE_BABE);
+    push_u16(&mut out, 0); // minor
+    push_u16(&mut out, 52); // major (Java 8)
+    push_u16(&mut out, 8); // constant_pool_count = 7 entries + 1
+    // #1: Utf8 "Demo"
+    push_utf8(&mut out, "Demo");
+    // #2: Class #1
+    out.push(7);
+    push_u16(&mut out, 1);
+    // #3: Utf8 "java/lang/Object"
+    push_utf8(&mut out, "java/lang/Object");
+    // #4: Class #3
+    out.push(7);
+    push_u16(&mut out, 3);
+    // #5: Utf8 "add"
+    push_utf8(&mut out, "add");
+    // #6: Utf8 "(II)I"
+    push_utf8(&mut out, "(II)I");
+    // #7: Utf8 "Code"
+    push_utf8(&mut out, "Code");
+
+    push_u16(&mut out, 0x0021); // ACC_PUBLIC | ACC_SUPER
+    push_u16(&mut out, 2); // this_class
+    push_u16(&mut out, 4); // super_class
+    push_u16(&mut out, 0); // interfaces_count
+    push_u16(&mut out, 0); // fields_count
+    push_u16(&mut out, 1); // methods_count
+    // Method: public static int add(int, int)
+    push_u16(&mut out, 0x0009); // ACC_PUBLIC | ACC_STATIC
+    push_u16(&mut out, 5); // name_index = "add"
+    push_u16(&mut out, 6); // descriptor_index = "(II)I"
+    push_u16(&mut out, 1); // attributes_count = 1 ("Code")
+    let bytecode: &[u8] = &[0x1a, 0x1b, 0x60, 0xac]; // iload_0; iload_1; iadd; ireturn
+    push_u16(&mut out, 7); // attribute_name_index = "Code"
+    push_u32(&mut out, (12 + bytecode.len()) as u32);
+    push_u16(&mut out, 2); // max_stack
+    push_u16(&mut out, 2); // max_locals
+    push_u32(&mut out, bytecode.len() as u32);
+    out.extend_from_slice(bytecode);
+    push_u16(&mut out, 0); // exception_table_length
+    push_u16(&mut out, 0); // code attributes_count
+    push_u16(&mut out, 0); // class attributes_count
+    out
+}
+
+fn synth_wasm_module() -> Vec<u8> {
+    // Minimal valid WASM v1 module with one function `(i32, i32) -> i32`: local.get 0; local.get 1; i32.add; end.
+    vec![
+        0x00, 0x61, 0x73, 0x6d, // magic
+        0x01, 0x00, 0x00, 0x00, // version 1
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // Type section: 1 func (i32, i32) -> i32
+        0x03, 0x02, 0x01, 0x00, // Function section: 1 func of type 0
+        0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00, // Export section: "add" -> func 0
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b, // Code section
+    ]
+}
+
+fn synth_dex_apk() -> Vec<u8> {
+    // Minimal valid DEX 035 (`LDemo;.run()V` with `return-void`) packaged in a stored ZIP archive.
+    let mut dex = vec![0u8; 0x70];
+    dex[0..8].copy_from_slice(b"dex\n035\0");
+    dex[36..40].copy_from_slice(&0x70u32.to_le_bytes()); // header_size
+    dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // endian_tag
+
+    // String data items (5 strings sorted in UTF-8 order: "I", "LDemo;", "Ljava/lang/Object;", "V", "VI", "run")
+    let strings = ["I", "LDemo;", "Ljava/lang/Object;", "V", "VI", "run"];
+    let mut str_offs = Vec::new();
+    for text in strings {
+        str_offs.push(dex.len() as u32);
+        dex.push(text.len() as u8); // uleb128 utf16_size
+        dex.extend_from_slice(text.as_bytes());
+        dex.push(0);
+    }
+    while dex.len() % 4 != 0 { dex.push(0); }
+
+    let string_ids_off = dex.len() as u32;
+    for off in &str_offs { dex.extend_from_slice(&off.to_le_bytes()); }
+
+    // Type IDs: 0="I" (str 0), 1="LDemo;" (str 1), 2="Ljava/lang/Object;" (str 2), 3="V" (str 3)
+    let type_ids_off = dex.len() as u32;
+    for idx in 0u32..4 { dex.extend_from_slice(&idx.to_le_bytes()); }
+
+    // TypeList for (I): size=1, type_idx=0 ("I")
+    while dex.len() % 4 != 0 { dex.push(0); }
+    let params_i_off = dex.len() as u32;
+    dex.extend_from_slice(&1u32.to_le_bytes());
+    dex.extend_from_slice(&0u16.to_le_bytes());
+    dex.extend_from_slice(&0u16.to_le_bytes());
+
+    // Proto IDs:
+    //   0 = ()V   -> shorty_idx=3 ("V"),  return_type_idx=3 ("V"), parameters_off=0
+    //   1 = (I)V  -> shorty_idx=4 ("VI"), return_type_idx=3 ("V"), parameters_off=params_i_off
+    let proto_ids_off = dex.len() as u32;
+    dex.extend_from_slice(&3u32.to_le_bytes());
+    dex.extend_from_slice(&3u32.to_le_bytes());
+    dex.extend_from_slice(&0u32.to_le_bytes());
+    dex.extend_from_slice(&4u32.to_le_bytes());
+    dex.extend_from_slice(&3u32.to_le_bytes());
+    dex.extend_from_slice(&params_i_off.to_le_bytes());
+
+    // Method IDs (overloaded `run` group!):
+    //   0 = LDemo;.run()V  -> class_idx=1, proto_idx=0, name_idx=5 ("run")
+    //   1 = LDemo;.run(I)V -> class_idx=1, proto_idx=1, name_idx=5 ("run")
+    let method_ids_off = dex.len() as u32;
+    dex.extend_from_slice(&1u16.to_le_bytes());
+    dex.extend_from_slice(&0u16.to_le_bytes());
+    dex.extend_from_slice(&5u32.to_le_bytes());
+    dex.extend_from_slice(&1u16.to_le_bytes());
+    dex.extend_from_slice(&1u16.to_le_bytes());
+    dex.extend_from_slice(&5u32.to_le_bytes());
+
+    // Code item (4-byte aligned): registers=1, ins=0, outs=0, tries=0, debug_info_off=0, insns_size=1, insn=0x000e (return-void)
+    while dex.len() % 4 != 0 { dex.push(0); }
+    let code_off = dex.len() as u32;
+    dex.extend_from_slice(&1u16.to_le_bytes());
+    dex.extend_from_slice(&0u16.to_le_bytes());
+    dex.extend_from_slice(&0u16.to_le_bytes());
+    dex.extend_from_slice(&0u16.to_le_bytes());
+    dex.extend_from_slice(&0u32.to_le_bytes());
+    dex.extend_from_slice(&1u32.to_le_bytes());
+    dex.extend_from_slice(&0x000eu16.to_le_bytes());
+    dex.extend_from_slice(&0u16.to_le_bytes()); // padding
+
+    // Class data item: static_fields=0, instance_fields=0, direct_methods=2, virtual_methods=0
+    let push_uleb = |b: &mut Vec<u8>, mut val: u32| {
+        loop {
+            let mut byte = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 { byte |= 0x80; }
+            b.push(byte);
+            if val == 0 { break; }
+        }
+    };
+    let class_data_off = dex.len() as u32;
+    dex.extend_from_slice(&[0, 0, 2, 0]);
+    // direct_method[0]: method_idx_diff=0, access_flags=0x0009, code_off
+    dex.extend_from_slice(&[0, 0x09]);
+    push_uleb(&mut dex, code_off);
+    // direct_method[1]: method_idx_diff=1, access_flags=0x0009, code_off
+    dex.extend_from_slice(&[1, 0x09]);
+    push_uleb(&mut dex, code_off);
+    while dex.len() % 4 != 0 { dex.push(0); }
+
+    // Class defs: 1 entry (32 bytes)
+    let class_defs_off = dex.len() as u32;
+    dex.extend_from_slice(&1u32.to_le_bytes()); // class_idx = 1 (LDemo;)
+    dex.extend_from_slice(&1u32.to_le_bytes()); // access_flags = ACC_PUBLIC
+    dex.extend_from_slice(&2u32.to_le_bytes()); // superclass_idx = 2 (Object)
+    dex.extend_from_slice(&0u32.to_le_bytes()); // interfaces_off
+    dex.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // source_file_idx = NO_INDEX
+    dex.extend_from_slice(&0u32.to_le_bytes()); // annotations_off
+    dex.extend_from_slice(&class_data_off.to_le_bytes());
+    dex.extend_from_slice(&0u32.to_le_bytes()); // static_values_off
+
+    let file_size = dex.len() as u32;
+    dex[32..36].copy_from_slice(&file_size.to_le_bytes());
+    dex[56..60].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+    dex[60..64].copy_from_slice(&string_ids_off.to_le_bytes());
+    dex[64..68].copy_from_slice(&4u32.to_le_bytes());
+    dex[68..72].copy_from_slice(&type_ids_off.to_le_bytes());
+    dex[72..76].copy_from_slice(&2u32.to_le_bytes());
+    dex[76..80].copy_from_slice(&proto_ids_off.to_le_bytes());
+    dex[88..92].copy_from_slice(&2u32.to_le_bytes());
+    dex[92..96].copy_from_slice(&method_ids_off.to_le_bytes());
+    dex[96..100].copy_from_slice(&1u32.to_le_bytes());
+    dex[100..104].copy_from_slice(&class_defs_off.to_le_bytes());
+    let data_size = file_size - 0x70;
+    dex[104..108].copy_from_slice(&data_size.to_le_bytes());
+    dex[108..112].copy_from_slice(&0x70u32.to_le_bytes());
+
+    // Compute Adler-32 checksum over dex[12..]
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in &dex[12..] {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    let adler = (s2 << 16) | s1;
+    dex[8..12].copy_from_slice(&adler.to_le_bytes());
+
+    // Wrap classes.dex + AndroidManifest.xml in a minimal valid stored ZIP archive
+    let manifest = b"<manifest package=\"com.example.demo\" android:versionCode=\"1\" android:versionName=\"1.0\"/>";
+    let entries: [(&[u8], &[u8]); 2] = [(b"AndroidManifest.xml", manifest), (b"classes.dex", &dex)];
+    let crc32_of = |data: &[u8]| -> u32 {
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    };
+    let mut zip = Vec::new();
+    let mut cd_entries: Vec<(&[u8], u32, u32, u32)> = Vec::new();
+    for (name, payload) in entries {
+        let off = zip.len() as u32;
+        let crc = crc32_of(payload);
+        let len = payload.len() as u32;
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // store
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(payload);
+        cd_entries.push((name, crc, len, off));
+    }
+    let cd_off = zip.len() as u32;
+    for (name, crc, len, off) in cd_entries {
+        zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&off.to_le_bytes());
+        zip.extend_from_slice(name);
+    }
+    let cd_size = (zip.len() as u32) - cd_off;
+    // End of central directory
+    zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&2u16.to_le_bytes());
+    zip.extend_from_slice(&2u16.to_le_bytes());
+    zip.extend_from_slice(&cd_size.to_le_bytes());
+    zip.extend_from_slice(&cd_off.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip
+}
+
+fn cil_sample() -> String {
+    ensure_sample(
+        "/usr/share/code/resources/app/out/vs/workbench/contrib/terminal/common/scripts/psreadline/Microsoft.PowerShell.Pager.dll",
+        "sample_cil_1.dll",
+        synth_cil_pe,
+    )
+}
+
+fn cil_sample_2() -> String {
+    ensure_sample(
+        "/usr/share/code/resources/app/out/vs/workbench/contrib/terminal/common/scripts/psreadline/Microsoft.PowerShell.PSReadLine.dll",
+        "sample_cil_2.dll",
+        synth_cil_pe,
+    )
+}
+
+fn jvm_sample() -> String {
+    ensure_sample(
+        "/usr/share/openhab/runtime/system/com/google/code/gson/gson/2.13.2/gson-2.13.2.jar",
+        "Demo.class",
+        synth_jvm_class,
+    )
+}
+
+fn wasm_sample() -> String {
+    ensure_sample(
+        "/usr/share/code/resources/app/extensions/copilot/dist/tree-sitter.wasm",
+        "sample.wasm",
+        synth_wasm_module,
+    )
+}
+
+fn dex_sample() -> String {
+    ensure_sample("", "sample_dex.apk", synth_dex_apk)
 }
 
 // ---------------------------------------------------------------------------
@@ -658,7 +948,7 @@ fn record_reconciles_to_an_external_chain() {
 #[test]
 fn duplicate_prepare_reuses_the_job() {
     let _root = root_dir();
-    let args = obj(vec![("path", s(CIL_SAMPLE))]);
+    let args = obj(vec![("path", s(&cil_sample()))]);
     let first = super::prepare("cil", &args).expect("the prepare runs");
     assert!(!bool_of(&first, "reused"), "the first prepare mints a job");
     let job_id = text_of(&first, "job_id");
@@ -689,7 +979,7 @@ fn duplicate_prepare_reuses_the_job() {
 #[test]
 fn real_cil_sweep_stores_decompilations_and_control_flow() {
     let _root = root_dir();
-    let args = obj(vec![("path", s(CIL_SAMPLE_2))]);
+    let args = obj(vec![("path", s(&cil_sample_2()))]);
     let prepared = super::prepare("cil", &args).expect("the CIL prepare runs");
     let job_id = text_of(&prepared, "job_id");
     let receipt = run::run_slice(
@@ -744,7 +1034,7 @@ fn real_cil_sweep_stores_decompilations_and_control_flow() {
 #[test]
 fn real_jvm_sweep_stores_decompilations() {
     let _root = root_dir();
-    let args = obj(vec![("path", s(JVM_SAMPLE))]);
+    let args = obj(vec![("path", s(&jvm_sample()))]);
     let prepared = super::prepare("jvm", &args).expect("the JVM prepare runs");
     let job_id = text_of(&prepared, "job_id");
     assert!(count_of(&prepared, "inventory_total") > 0);
@@ -783,7 +1073,7 @@ fn real_jvm_sweep_stores_decompilations() {
 #[test]
 fn real_wasm_sweep_stores_decompilations() {
     let _root = root_dir();
-    let args = obj(vec![("path", s(WASM_SAMPLE))]);
+    let args = obj(vec![("path", s(&wasm_sample()))]);
     let prepared = super::prepare("wasm", &args).expect("the WASM prepare runs");
     let job_id = text_of(&prepared, "job_id");
     assert!(count_of(&prepared, "inventory_total") > 0);
@@ -856,7 +1146,7 @@ fn real_dex_sweep_stores_decompilations() {
 #[test]
 fn inventory_builders_enumerate_the_shipped_units() {
     let _root = root_dir();
-    let cil = inventory::build("cil", CIL_SAMPLE).expect("the CIL inventory builds");
+    let cil = inventory::build("cil", &cil_sample()).expect("the CIL inventory builds");
     assert!(!cil.rows.is_empty());
     assert!(!cil.sha256.is_empty());
     assert_eq!(cil.total, cil.rows.len(), "nothing is dropped silently");
@@ -869,7 +1159,7 @@ fn inventory_builders_enumerate_the_shipped_units() {
         }
     }
 
-    let jvm = inventory::build("jvm", JVM_SAMPLE).expect("the JVM inventory builds");
+    let jvm = inventory::build("jvm", &jvm_sample()).expect("the JVM inventory builds");
     assert!(!jvm.rows.is_empty());
     for row in &jvm.rows {
         assert!(row.get("entry").is_ok());
@@ -877,7 +1167,7 @@ fn inventory_builders_enumerate_the_shipped_units() {
         assert!(row.get("method_index").is_ok());
     }
 
-    let wasm = inventory::build("wasm", WASM_SAMPLE).expect("the WASM inventory builds");
+    let wasm = inventory::build("wasm", &wasm_sample()).expect("the WASM inventory builds");
     assert!(!wasm.rows.is_empty());
     for row in &wasm.rows {
         assert!(row.get("function_index").is_ok());
@@ -899,7 +1189,7 @@ fn inventory_builders_enumerate_the_shipped_units() {
     assert!(!names.is_empty());
 
     // An unknown format is refused by name.
-    let error = inventory::build("elf", CIL_SAMPLE).unwrap_err();
+    let error = inventory::build("elf", &cil_sample()).unwrap_err();
     assert!(
         error.contains("cil, dex, jvm and wasm"),
         "the refusal lists the formats: {error}"

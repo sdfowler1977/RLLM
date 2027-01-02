@@ -331,7 +331,7 @@ mod tests {
     fn catalog_and_runner_schemas_have_zero_2020_12_dialect_violations() {
         let catalog = parse(include_str!("mcp_catalog.json")).expect("catalog parses");
         let tools = catalog.get("tools").and_then(crate::Json::array).expect("tools");
-        assert_eq!(tools.len(), 455, "census counted 455 catalog tools");
+        assert_eq!(tools.len(), 456, "census counted 456 catalog tools");
         let mut input_schemas = 0;
         let mut output_schemas = 0;
         for tool in tools {
@@ -343,7 +343,7 @@ mod tests {
                 output_schemas += 1;
             }
         }
-        assert_eq!(input_schemas, 455);
+        assert_eq!(input_schemas, 456);
         assert_eq!(output_schemas, 12, "census counted 12 output schemas");
         let runner = parse(include_str!("runner_contract_schema.json")).expect("runner contract parses");
         let mut runner_schemas = 0;
@@ -379,7 +379,7 @@ mod tests {
     fn audited_tools_declare_their_required_arguments() {
         let catalog = parse(include_str!("mcp_catalog.json")).expect("catalog parses");
         let tools = catalog.get("tools").and_then(crate::Json::array).expect("tools");
-        assert_eq!(tools.len(), 455, "census counted 455 catalog tools");
+        assert_eq!(tools.len(), 456, "census counted 456 catalog tools");
         let audited: [(&str, &[&str]); 8] = [
             ("read_jvm_method_instructions", &["path"]),
             ("decompile_jvm_method", &["path"]),
@@ -456,6 +456,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(declared, 380, "census counted the tools that declare required arguments");
+        assert_eq!(declared, 381, "census counted the tools that declare required arguments");
     }
 }

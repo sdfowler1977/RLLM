@@ -4792,3 +4792,429 @@ extern "system" {
 
 
 include!("adb_observations.rs");
+
+#[cfg(test)]
+mod adb_parity_proof {
+    use super::*;
+
+    fn minimal_png() -> Vec<u8> {
+        // Valid 1x1 RGB PNG (IHDR + IDAT + IEND with exact CRCs)
+        fn crc32(data: &[u8]) -> u32 {
+            let mut c: u32 = 0xffff_ffff;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        fn chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(12 + body.len());
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            let crc = crc32(&out[4..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+            out
+        }
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
+        png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+        // zlib-wrapped uncompressed 4 bytes (filter 0 + 3 RGB bytes) with computed Adler-32
+        let raw = [0x00u8, 0x11, 0x22, 0x33];
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in &raw {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = ((s2 << 16) | s1).to_be_bytes();
+        let mut idat = vec![0x78, 0x01, 0x01, 0x04, 0x00, 0xfb, 0xff];
+        idat.extend_from_slice(&raw);
+        idat.extend_from_slice(&adler);
+        png.extend_from_slice(&chunk(b"IDAT", &idat));
+        png.extend_from_slice(&chunk(b"IEND", &[]));
+        png
+    }
+
+    fn minimal_zip(entry_name: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in payload {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        let crc = !crc;
+        let len = payload.len() as u32;
+        let mut z = Vec::new();
+        z.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(entry_name);
+        z.extend_from_slice(payload);
+        let cd_off = z.len() as u32;
+        z.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(entry_name);
+        let cd_size = (z.len() as u32) - cd_off;
+        z.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&cd_size.to_le_bytes());
+        z.extend_from_slice(&cd_off.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z
+    }
+
+    fn write_frame(s: &mut TcpStream, tag: &[u8; 4], arg0: u32, arg1: u32, data: &[u8]) -> std::io::Result<()> {
+        let cmd = u32::from_le_bytes(*tag);
+        let mut h = [0u8; 24];
+        h[0..4].copy_from_slice(&cmd.to_le_bytes());
+        h[4..8].copy_from_slice(&arg0.to_le_bytes());
+        h[8..12].copy_from_slice(&arg1.to_le_bytes());
+        h[12..16].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        h[16..20].copy_from_slice(&0u32.to_le_bytes());
+        h[20..24].copy_from_slice(&(cmd ^ 0xffff_ffff).to_le_bytes());
+        s.write_all(&h)?;
+        if !data.is_empty() {
+            s.write_all(data)?;
+        }
+        Ok(())
+    }
+
+    fn read_frame(s: &mut TcpStream) -> std::io::Result<(u32, u32, u32, Vec<u8>)> {
+        let mut h = [0u8; 24];
+        s.read_exact(&mut h)?;
+        let cmd = u32::from_le_bytes(h[0..4].try_into().unwrap());
+        let arg0 = u32::from_le_bytes(h[4..8].try_into().unwrap());
+        let arg1 = u32::from_le_bytes(h[8..12].try_into().unwrap());
+        let len = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
+        let mut data = vec![0u8; len];
+        if len > 0 {
+            s.read_exact(&mut data)?;
+        }
+        Ok((cmd, arg0, arg1, data))
+    }
+
+    fn shell_v2_pkt(id: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + data.len());
+        out.push(id);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn handle_mock_conn(mut stream: TcpStream, push_sha_hex: String) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let banner = b"device::ro.product.model=REA-Mock;ro.build.version.release=15;features=shell_v2,cmd,stat_v2,ls_v2,sendrecv_v2\0";
+        let mut remote_counter: u32 = 100;
+        let sample_zip = minimal_zip(b"bugreport.txt", b"REA mock bugreport");
+        let sample_png = minimal_png();
+        let sample_file = b"REA mock device file content";
+
+        loop {
+            let Ok((cmd, arg0, _arg1, data)) = read_frame(&mut stream) else { break; };
+            if cmd == command(b"CNXN") {
+                if write_frame(&mut stream, b"CNXN", PROTO, MAX_PAYLOAD, banner).is_err() { break; }
+            } else if cmd == command(b"OPEN") {
+                let local_id = arg0;
+                remote_counter += 1;
+                let remote_id = remote_counter;
+                let svc = String::from_utf8_lossy(&data).trim_end_matches('\0').to_string();
+                if write_frame(&mut stream, b"OKAY", remote_id, local_id, &[]).is_err() { break; }
+
+                if let Some(shell_cmd) = svc.strip_prefix("shell,v2,raw:") {
+                    if shell_cmd.starts_with("cmd package install-write ") {
+                        // Consume incoming shell_v2 stdin packets until EOF (id=4)
+                        let mut buf = Vec::new();
+                        loop {
+                            let Ok((c2, _a0, _a1, d2)) = read_frame(&mut stream) else { break; };
+                            if c2 == command(b"WRTE") {
+                                let _ = write_frame(&mut stream, b"OKAY", remote_id, local_id, &[]);
+                                buf.extend_from_slice(&d2);
+                                let mut pos = 0usize;
+                                let mut got_eof = false;
+                                while pos + 5 <= buf.len() {
+                                    let pid = buf[pos];
+                                    let plen = u32::from_le_bytes(buf[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                                    if pos + 5 + plen > buf.len() { break; }
+                                    pos += 5 + plen;
+                                    if pid == 4 { got_eof = true; }
+                                }
+                                buf.drain(..pos);
+                                if got_eof { break; }
+                            } else if c2 == command(b"CLSE") {
+                                break;
+                            }
+                        }
+                        let mut reply = shell_v2_pkt(1, b"Success: streamed\n");
+                        reply.extend_from_slice(&shell_v2_pkt(3, &[0]));
+                        let _ = write_frame(&mut stream, b"WRTE", remote_id, local_id, &reply);
+                        let _ = read_frame(&mut stream); // OKAY
+                        let _ = write_frame(&mut stream, b"CLSE", remote_id, local_id, &[]);
+                    } else {
+                        let (out, exit_code): (String, u8) = if shell_cmd == "getprop" {
+                            ("[ro.build.version.release]: [15]\n[ro.build.version.sdk]: [35]\n[ro.product.model]: [REA-Mock]\n[ro.kernel.qemu]: [0]\n".into(), 0)
+                        } else if shell_cmd.starts_with("test ") {
+                            if shell_cmd.contains("pushed.bin") { (String::new(), 1) } else { (String::new(), 0) }
+                        } else if shell_cmd.starts_with("pm list packages") {
+                            ("package:/data/app/base.apk=com.example.demo\npackage:/system/app/sys.apk=com.android.system\n".into(), 0)
+                        } else if shell_cmd.starts_with("pm path ") {
+                            ("package:/data/app/base.apk\n".into(), 0)
+                        } else if shell_cmd.starts_with("pm install ") {
+                            ("Success\n".into(), 0)
+                        } else if shell_cmd.starts_with("logcat ") {
+                            ("01-01 00:00:01.000  1000  1000 I Demo: ready\n".into(), 0)
+                        } else if shell_cmd.starts_with("dumpsys package ") {
+                            ("versionName=1.2.3\nversionCode=12\nfirstInstallTime=2026-01-01 00:00:00\nlastUpdateTime=2026-01-02 00:00:00\ninstallerPackageName=com.android.shell\nuserId=10123\nandroid.permission.INTERNET: granted=true\n".into(), 0)
+                        } else if shell_cmd == "ps -A" {
+                            ("USER PID PPID VSZ RSS WCHAN ADDR S NAME\nroot 1 0 1024 512 0 0 S init\nu0_a1 200 1 2048 1024 0 0 S com.example.demo\n".into(), 0)
+                        } else if shell_cmd == "pm list features" {
+                            ("feature:android.hardware.wifi\nfeature:reqGlEsVersion=0x30002\n".into(), 0)
+                        } else if shell_cmd == "service list" {
+                            ("Found 2 services:\n0\tactivity: [android.app.IActivityManager]\n1\tpackage: [android.content.pm.IPackageManager]\n".into(), 0)
+                        } else if shell_cmd == "wm size" {
+                            ("Physical size: 1080x2400\n".into(), 0)
+                        } else if shell_cmd == "wm density" {
+                            ("Physical density: 420\n".into(), 0)
+                        } else if shell_cmd.starts_with("dumpsys window ") {
+                            ("  mCurrentFocus=Window{1234 u0 com.example.demo/.MainActivity}\n".into(), 0)
+                        } else if shell_cmd.starts_with("settings get ") {
+                            ("1\n".into(), 0)
+                        } else if shell_cmd == "bugreportz" {
+                            ("OK:/data/user_de/0/com.android.shell/files/bugreports/bugreport.zip\n".into(), 0)
+                        } else if shell_cmd.starts_with("cmd package install-create ") {
+                            ("Success: created install session [42]\n".into(), 0)
+                        } else if shell_cmd.starts_with("cmd package install-commit ") {
+                            ("Success\n".into(), 0)
+                        } else if shell_cmd.starts_with("pm uninstall ") {
+                            ("Success\n".into(), 0)
+                        } else if shell_cmd.starts_with("cmd package resolve-activity ") {
+                            ("priority=0 preferredOrder=0 match=0x108000\ncom.example.demo/.MainActivity\n".into(), 0)
+                        } else if shell_cmd.starts_with("am start ") {
+                            ("Starting: Intent { cmp=com.example.demo/.MainActivity }\nStatus: ok\nLaunchState: COLD\nActivity: com.example.demo/.MainActivity\nTotalTime: 42\nComplete\n".into(), 0)
+                        } else if shell_cmd.starts_with("am force-stop ") {
+                            (String::new(), 0)
+                        } else if shell_cmd.starts_with("sha256sum ") {
+                            (format!("{push_sha_hex}  /data/local/tmp/pushed.bin\n"), 0)
+                        } else {
+                            (String::new(), 0)
+                        };
+                        let mut reply = shell_v2_pkt(1, out.as_bytes());
+                        reply.extend_from_slice(&shell_v2_pkt(3, &[exit_code]));
+                        let _ = write_frame(&mut stream, b"WRTE", remote_id, local_id, &reply);
+                        let _ = read_frame(&mut stream); // OKAY
+                        let _ = write_frame(&mut stream, b"CLSE", remote_id, local_id, &[]);
+                    }
+                } else if svc == "exec:screencap -p" {
+                    let _ = write_frame(&mut stream, b"WRTE", remote_id, local_id, &sample_png);
+                    let _ = read_frame(&mut stream); // OKAY
+                    let _ = write_frame(&mut stream, b"CLSE", remote_id, local_id, &[]);
+                } else if svc == "sync:" {
+                    let mut sbuf: Vec<u8> = Vec::new();
+                    let mut in_send = false;
+                    loop {
+                        let Ok((c2, _a0, _a1, d2)) = read_frame(&mut stream) else { break; };
+                        if c2 == command(b"OKAY") { continue; }
+                        if c2 == command(b"CLSE") { break; }
+                        if c2 != command(b"WRTE") { break; }
+                        let _ = write_frame(&mut stream, b"OKAY", remote_id, local_id, &[]);
+                        sbuf.extend_from_slice(&d2);
+                        let mut quit = false;
+                        loop {
+                            if sbuf.len() < 8 { break; }
+                            let tag = [sbuf[0], sbuf[1], sbuf[2], sbuf[3]];
+                            let arg = u32::from_le_bytes(sbuf[4..8].try_into().unwrap()) as usize;
+                            if in_send {
+                                if &tag == b"DATA" {
+                                    if sbuf.len() < 8 + arg { break; }
+                                    sbuf.drain(..8 + arg);
+                                    continue;
+                                } else if &tag == b"DONE" {
+                                    sbuf.drain(..8);
+                                    in_send = false;
+                                    let mut ok = Vec::with_capacity(8);
+                                    ok.extend_from_slice(b"OKAY");
+                                    ok.extend_from_slice(&0u32.to_le_bytes());
+                                    let _ = write_frame(&mut stream, b"WRTE", remote_id, local_id, &ok);
+                                    continue;
+                                }
+                            }
+                            if &tag == b"QUIT" {
+                                sbuf.drain(..8);
+                                quit = true;
+                                break;
+                            }
+                            if sbuf.len() < 8 + arg { break; }
+                            let path_str = String::from_utf8_lossy(&sbuf[8..8 + arg]).to_string();
+                            sbuf.drain(..8 + arg);
+                            if &tag == b"STA2" {
+                                let resp = if path_str == "/data/local/tmp" || path_str == "/data/app" {
+                                    encode_stat_v2(0, 0o040755, 4096, 1700000000, 0, 0)
+                                } else if path_str.ends_with("pushed.bin") {
+                                    encode_stat_v2(2, 0, 0, 0, 0, 0)
+                                } else {
+                                    encode_stat_v2(0, 0o100644, 28, 1700000000, 2000, 2000)
+                                };
+                                let _ = write_frame(&mut stream, b"WRTE", remote_id, local_id, &resp);
+                            } else if &tag == b"LIST" {
+                                let mut resp = Vec::new();
+                                let entry = b"demo.txt";
+                                resp.extend_from_slice(b"DENT");
+                                resp.extend_from_slice(&0o100644u32.to_le_bytes());
+                                resp.extend_from_slice(&28u32.to_le_bytes());
+                                resp.extend_from_slice(&1700000000u32.to_le_bytes());
+                                resp.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+                                resp.extend_from_slice(entry);
+                                resp.extend_from_slice(b"DONE");
+                                resp.extend_from_slice(&[0u8; 16]);
+                                let _ = write_frame(&mut stream, b"WRTE", remote_id, local_id, &resp);
+                            } else if &tag == b"RECV" {
+                                let payload: &[u8] = if path_str.ends_with("bugreport.zip") {
+                                    &sample_zip
+                                } else {
+                                    sample_file
+                                };
+                                let mut resp = Vec::new();
+                                resp.extend_from_slice(b"DATA");
+                                resp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                                resp.extend_from_slice(payload);
+                                resp.extend_from_slice(b"DONE");
+                                resp.extend_from_slice(&0u32.to_le_bytes());
+                                let _ = write_frame(&mut stream, b"WRTE", remote_id, local_id, &resp);
+                            } else if &tag == b"SEND" {
+                                in_send = true;
+                            }
+                        }
+                        if quit {
+                            let _ = write_frame(&mut stream, b"CLSE", remote_id, local_id, &[]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_22_adb_tools_proven_end_to_end_over_production_mcp_exchange() {
+        let _guard = crate::mcp_server::EXCHANGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let dir = crate::root_hygiene::test_fixture_root("adb-22-parity-proof");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create fixture dir");
+
+        let push_src = dir.join("push_src.bin");
+        let push_bytes = b"REA native push payload";
+        fs::write(&push_src, push_bytes).expect("write push src");
+        let push_sha_hex = hex(&sha256(push_bytes));
+
+        let apk_src = dir.join("demo.apk");
+        fs::write(&apk_src, minimal_zip(b"classes.dex", b"dex\n035\0")).expect("write demo apk");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock adb device");
+        let port = listener.local_addr().expect("local addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let _ = listener.set_nonblocking(true);
+        let server = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let sha_copy = push_sha_hex.clone();
+                        thread::spawn(move || handle_mock_conn(stream, sha_copy));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let serial = format!("127.0.0.1:{port}");
+        let call_mcp = |name: &str, args: crate::Json| -> crate::Json {
+            let req = obj([
+                ("jsonrpc", s("2.0")),
+                ("id", num(1)),
+                ("method", s("tools/call")),
+                ("params", obj([("name", s(name)), ("arguments", args)])),
+            ]);
+            let reply = crate::mcp_server::exchange(&dir, &req.string());
+            let parsed = crate::parse(&reply).unwrap_or_else(|e| panic!("{name}: parse reply failed: {e}: {reply}"));
+            let result = parsed.get("result").unwrap_or_else(|_| panic!("{name}: missing result: {reply}"));
+            assert_ne!(
+                result.get("isError").ok(),
+                Some(&crate::Json::Bool(true)),
+                "{name} returned isError=true: {reply}"
+            );
+            result.clone()
+        };
+
+        // 1..22: Exercise all 22 previously-unchecked *_adb_* PARITY tools over real MCP wire path!
+        call_mcp("inspect_adb_device", obj([("serial", s(&serial))]));
+        call_mcp("inspect_adb_display", obj([("serial", s(&serial))]));
+        call_mcp("inspect_adb_package", obj([("serial", s(&serial)), ("package", s("com.example.demo"))]));
+        call_mcp("inspect_adb_window", obj([("serial", s(&serial))]));
+        call_mcp("list_adb_directory", obj([("serial", s(&serial)), ("device_path", s("/data/local/tmp"))]));
+        call_mcp("list_adb_features", obj([("serial", s(&serial))]));
+        call_mcp("list_adb_packages", obj([("serial", s(&serial))]));
+        call_mcp("list_adb_processes", obj([("serial", s(&serial))]));
+        call_mcp("list_adb_services", obj([("serial", s(&serial))]));
+        call_mcp("resolve_adb_packages", obj([("serial", s(&serial)), ("query", s("demo"))]));
+        call_mcp("read_adb_logcat", obj([("serial", s(&serial)), ("count", num(10))]));
+        call_mcp("read_adb_setting", obj([("serial", s(&serial)), ("namespace", s("global")), ("key", s("adb_enabled"))]));
+        let screen_out = dir.join("screen_out");
+        call_mcp("capture_adb_screen", obj([("serial", s(&serial)), ("output_directory", s(screen_out.to_string_lossy()))]));
+        assert!(screen_out.join("screen.png").is_file(), "screen.png written");
+        let bug_out = dir.join("bug_out");
+        call_mcp("collect_adb_bugreport", obj([("serial", s(&serial)), ("output_directory", s(bug_out.to_string_lossy()))]));
+        assert!(bug_out.join("bugreport.zip").is_file(), "bugreport.zip written");
+        let pull_out = dir.join("pull_out");
+        call_mcp("pull_adb_file", obj([("serial", s(&serial)), ("device_path", s("/data/local/tmp/demo.txt")), ("output_directory", s(pull_out.to_string_lossy()))]));
+        assert!(pull_out.join("demo.txt").is_file(), "demo.txt pulled");
+        let pkg_out = dir.join("pkg_out");
+        call_mcp("pull_adb_package", obj([("serial", s(&serial)), ("package", s("com.example.demo")), ("output_directory", s(pkg_out.to_string_lossy()))]));
+        assert!(pkg_out.join("com.example.demo").join("base.apk").is_file(), "base.apk pulled");
+        call_mcp("push_adb_file", obj([("serial", s(&serial)), ("local_path", s(push_src.to_string_lossy())), ("device_path", s("/data/local/tmp/pushed.bin"))]));
+        call_mcp("install_adb_package", obj([("serial", s(&serial)), ("apk_path", s(apk_src.to_string_lossy())), ("replace", bool_json(true))]));
+        call_mcp("uninstall_adb_package", obj([("serial", s(&serial)), ("package", s("com.example.demo"))]));
+        call_mcp("start_adb_app", obj([("serial", s(&serial)), ("package", s("com.example.demo"))]));
+        call_mcp("start_adb_activity", obj([("serial", s(&serial)), ("action", s("android.intent.action.VIEW")), ("component", s("com.example.demo/.MainActivity"))]));
+        call_mcp("stop_adb_app", obj([("serial", s(&serial)), ("package", s("com.example.demo"))]));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

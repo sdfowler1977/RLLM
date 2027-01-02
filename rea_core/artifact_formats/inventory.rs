@@ -5346,14 +5346,66 @@ mod member_walk_totals {
     use super::inspect;
     use crate::{Json, JsonObject};
 
-    fn fixture(tag: &str) -> String {
-        std::env::current_dir()
-            .expect("current dir")
-            .join("scratch")
-            .join("t4-fixtures")
-            .join(tag)
-            .to_string_lossy()
-            .into_owned()
+    fn synth_stored_zip(entry_name: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in payload {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        let crc = !crc;
+        let len = payload.len() as u32;
+        let mut z = Vec::new();
+        z.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(entry_name);
+        z.extend_from_slice(payload);
+        let cd_off = z.len() as u32;
+        z.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(entry_name);
+        let cd_size = (z.len() as u32) - cd_off;
+        z.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&cd_size.to_le_bytes());
+        z.extend_from_slice(&cd_off.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z
+    }
+
+    fn write_fixture(tag: &str, name: &str, bytes: &[u8]) -> (std::path::PathBuf, String) {
+        let dir = crate::root_hygiene::test_fixture_root(tag);
+        let file = dir.join(name);
+        std::fs::write(&file, bytes).expect("write zip fixture");
+        (dir, file.to_string_lossy().into_owned())
     }
 
     fn inspect_args(path: &str) -> Json {
@@ -5369,11 +5421,15 @@ mod member_walk_totals {
     /// the fat slice count).
     #[test]
     fn fat_macho_magic_member_completes_the_walk() {
-        let path = fixture("rf1_fat_macho_magic.zip");
+        let mut payload = vec![0u8; 1728];
+        payload[..8].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x34]);
+        let zip = synth_stored_zip(b"DebugProbesKt.bin", &payload);
+        let (dir, path) = write_fixture("t4-rf1", "rf1_fat_macho_magic.zip", &zip);
         let rendered = match inspect(&inspect_args(&path)) {
             Ok(value) => value.string(),
             Err(error) => panic!("inspect aborted on the fat-macho-magic member: {error}"),
         };
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             rendered.contains("DebugProbesKt.bin"),
             "the completed inventory must name the walked member: {rendered}"
@@ -5386,11 +5442,13 @@ mod member_walk_totals {
     /// rejection aborted the whole inventory.
     #[test]
     fn colon_member_name_completes_the_walk() {
-        let path = fixture("rf2_colon_member.zip");
+        let zip = synth_stored_zip(b"org.fdroid.fdroid.libs:download.kotlin_module", b"");
+        let (dir, path) = write_fixture("t4-rf2", "rf2_colon_member.zip", &zip);
         let rendered = match inspect(&inspect_args(&path)) {
             Ok(value) => value.string(),
             Err(error) => panic!("inspect aborted on the colon-named member: {error}"),
         };
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             rendered.contains("org.fdroid.fdroid.libs:download.kotlin_module"),
             "the completed inventory must name the walked member: {rendered}"

@@ -938,6 +938,12 @@ fn run_adb(host: &Host, operation: &str, serial: &str, args: &[String], limits: 
 }
 
 fn run_direct(_host: &Host, operation: &str, serial: &str, args: &[String], limits: Limits, path: Option<&str>) -> Result<Captured, String> {
+    let captured = run_direct_raw(_host, operation, serial, args, limits)?;
+    classify_exit(operation, serial, path, &captured)?;
+    Ok(captured)
+}
+
+fn run_direct_raw(_host: &Host, operation: &str, serial: &str, args: &[String], limits: Limits) -> Result<Captured, String> {
     if args.first().map(String::as_str) != Some("shell") && args.first().map(String::as_str) != Some("exec-out") {
         return err_of(fail_engine_capability(operation, &direct_verb(args)));
     }
@@ -971,9 +977,7 @@ fn run_direct(_host: &Host, operation: &str, serial: &str, args: &[String], limi
         }
     }
     session.pipe.consume_close();
-    let captured = Captured { stdout, stderr: String::from_utf8_lossy(&stderr).into_owned(), code: code as i32 };
-    classify_exit(operation, serial, path, &captured)?;
-    Ok(captured)
+    Ok(Captured { stdout, stderr: String::from_utf8_lossy(&stderr).into_owned(), code: code as i32 })
 }
 
 fn text_stdout(captured: &Captured) -> (String, usize) {
@@ -1674,7 +1678,7 @@ fn probe_path(host: &Host, operation: &str, serial: &str, path: &str, flag: &str
     let fact = if flag == "-d" { "destination_directory" } else { "destination_existence" };
     let args = vec!["shell".into(), "test".into(), flag.into(), path.to_string()];
     let captured = if host.direct {
-        run_direct(host, operation, serial, &args, Limits { timeout_ms: SETTINGS_MS, max_stdout: 1024, volatile_output: true }, Some(path))
+        run_direct_raw(host, operation, serial, &args, Limits { timeout_ms: SETTINGS_MS, max_stdout: 1024, volatile_output: true })
     } else {
         let argv = adb_argv(serial, &args);
         run_process(&host.binary, &argv, ProcCtx { operation, timeout_ms: SETTINGS_MS, max_stdout: 1024, volatile: true, version_probe: false })
@@ -2479,7 +2483,7 @@ fn obs_uninstall_package(args: &crate::Json) -> Result<crate::Json, String> {
     let host = load_host(operation)?;
     let args = ["shell".into(), "pm".into(), "uninstall".into(), "--user".into(), "0".into(), package.into()];
     let captured = if host.direct {
-        run_direct(&host, operation, serial, &args, shell_limits(PACKAGE_LIST_MS, PULL_BYTES), None)
+        run_direct_raw(&host, operation, serial, &args, shell_limits(PACKAGE_LIST_MS, PULL_BYTES))
     } else {
         let ran = run_process(&host.binary, &adb_argv(serial, &args), ProcCtx { operation, timeout_ms: PACKAGE_LIST_MS, max_stdout: PULL_BYTES, volatile: true, version_probe: false })?;
         Ok(ran)
@@ -2562,7 +2566,17 @@ fn run_am(host: &Host, operation: &str, serial: &str, flags: &[String], base: cr
     let mut argv = vec!["shell".into(), "am".into(), "start".into(), "-W".into()];
     argv.extend(flags.iter().cloned());
     let captured = if host.direct {
-        run_direct(host, operation, serial, &argv, shell_limits(SHELL_MS, PM_PATH_BYTES), None)
+        let ran = run_direct_raw(host, operation, serial, &argv, shell_limits(SHELL_MS, PM_PATH_BYTES))?;
+        if ran.code != 0 {
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            let verdict = parse_am_start(&stdout, "");
+            if ran.code == 1 && verdict.status == "refused" && verdict.started.is_some() {
+                return err_of(fail_unsupported(operation, serial, verdict.reason.as_deref().unwrap_or("am start refused the intent")));
+            }
+            classify_exit(operation, serial, None, &ran)?;
+            return err_of(fail_unreadable());
+        }
+        ran
     } else {
         let ran = run_process(&host.binary, &adb_argv(serial, &argv), ProcCtx { operation, timeout_ms: SHELL_MS, max_stdout: PM_PATH_BYTES, volatile: true, version_probe: false })?;
         if ran.code != 0 {
@@ -2574,8 +2588,8 @@ fn run_am(host: &Host, operation: &str, serial: &str, flags: &[String], base: cr
             classify_exit(operation, serial, None, &ran)?;
             return err_of(fail_unreadable());
         }
-        Ok(ran)
-    }?;
+        ran
+    };
     let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
     let verdict = parse_am_start(&stdout, &captured.stderr);
     if verdict.status == "refused" {
