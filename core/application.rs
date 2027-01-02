@@ -618,10 +618,19 @@ fn append(st: &mut Json, role: &str, content: &str) -> Result<()> {
 }
 // Presentation only: raw history and proposal/harness inputs stay unchanged.
 fn assistant_display(raw:&str,streaming:bool)->String {
-    let projection=reasoning_text::project(raw,streaming);
-    if (projection.hidden||projection.pending)&&projection.text.trim().is_empty(){
-        if streaming{"Thinking…".into()}else{"No final answer returned".into()}
-    }else{projection.text.to_string()}
+    tool_format::sanitize_assistant_ui(raw, streaming, false)
+}
+pub(crate) fn format_assistant_message_for_ui(message: &Json) -> String {
+    if let Some(tool) = operation_request_name(message) {
+        if text(message, "content").trim().is_empty() {
+            return format!("{} · Details", tool.replace('_', " "));
+        }
+        return tool_format::preview(message);
+    }
+    if boolean(message, "tool_format_error") {
+        return tool_format::display(message);
+    }
+    tool_format::preview(message)
 }
 fn field_ui(key: &str, label: &str, value: &str, kind: &str) -> Json {
     obj(vec![
@@ -642,6 +651,98 @@ const NAVIGATION: &[(&str, &str, &str)] = &[
     ("App settings", "config", "settings"),
     ("Agent settings", "agent_settings", "settings"),
 ];
+
+/// Safe read-only sidebar and submenu navigation actions that may open and
+/// render immediately even while a model or tool turn is busy, without
+/// cancelling or mutating the active turn or losing queued steers.
+pub(crate) fn is_busy_safe_navigation(action: &str) -> bool {
+    let name = action.split_once('#').map(|(head, _)| head).unwrap_or(action);
+    if workspace::retired_provider_route(name) {
+        return false;
+    }
+    matches!(
+        name,
+        "chat"
+            | "history"
+            | "workspace"
+            | "link_home"
+            | "link_share"
+            | "link_codes"
+            | "link_add"
+            | "link_devices"
+            | "config"
+            | "settings"
+            | "agent_settings"
+            | "back"
+            | "close"
+            | "navigation"
+            | "status"
+            | "configuration"
+            | "diagnostics"
+            | "chat_actions"
+            | "chat_models"
+            | "answer_modes"
+            | "agent_modes"
+            | "permission_modes"
+            | "permissions"
+            | "hosted_details"
+            | "harness_settings"
+            | "harness_rules"
+            | "harness_decisions"
+            | "harness_pools"
+            | "harness_memory"
+            | "harness_list"
+            | "storage_settings"
+            | "instruction_settings"
+            | "instructions"
+            | "investigation_preferences"
+            | "connections"
+            | "connection_choose"
+            | "connection_current"
+            | "connection_tools"
+            | "connection_oauth"
+            | "connection_builtin"
+            | "services"
+            | "observability"
+            | "server_monitor"
+            | "apps_view"
+            | "appearance"
+            | "resources_edit"
+            | "web_browser"
+            | "web_settings"
+            | "gateway_edit"
+            | "capabilities"
+            | "default_main_agent"
+            | "agents"
+            | "routing"
+            | "skills"
+            | "tools"
+            | "mcp_client_menu"
+            | "mcp_client_connections"
+            | "mcp_tools"
+            | "mcp_tools_next"
+            | "mcp_tools_previous"
+            | "mcp_streams"
+            | "workspace_projects"
+            | "workspace_storage"
+            | "workspace_setup"
+            | "workspace_permissions"
+            | "workspace_defaults"
+            | "workspace_locations"
+            | "phone_locations"
+            | "network_locations"
+            | "document_providers"
+            | "workspace_programs"
+            | "workspace_research"
+            | "workspace_snapshots"
+            | "workspace_files"
+            | "cloud_setup"
+            | "phone_access"
+            | "drive_edit"
+    ) || name.starts_with("branch:")
+        || name.starts_with("monitor:")
+        || name.starts_with("server_monitor_panel:")
+}
 
 
 fn tab(label: &str, event: &str, icon: &str) -> Json {
@@ -840,7 +941,7 @@ pub(crate) fn ui(st: &Json) -> Json {
                 number(get(st, "policy"), "workers")
             )),
         ),
-        ("messages", {let mut messages=array(&current,"messages");let partial=text(st,"stream_text");if !partial.is_empty(){messages.push(obj(vec![("role",s("assistant")),("content",s(&partial)),("model",s(&text(st,"request_model"))),("streaming",Bool(true))]));}for message in &mut messages {if get(message,"attachments")!=&Null{let metadata=array(message,"attachments").iter().filter_map(|value|crate::attachments::metadata(value).ok()).collect();put(message,"attachments",Arr(metadata));}let model=text(message,"model");let source=text(message,"web_result_label");let search_status=web_operation::search_status_message(message);let page_status=web_operation::page_status_message(message);let operation_result=operation_result_message(message);let speaker=if !source.is_empty(){"RLLM · Web".to_string()}else if operation_result{"RLLM · Tool status".to_string()}else if text(message,"role")=="user" {"You".to_string()}else{format!("{}{}",if model.is_empty(){"Assistant"}else{&model},if boolean(message,"interrupted"){" · Interrupted"}else if boolean(message,"streaming"){" · Responding"}else{""})};put(message,"speaker",s(&speaker));if search_status{put(message,"content",s("A search source could not return results. Tap for details."));}else if page_status{put(message,"content",s("A page could not be opened. Tap for details."));}else if !source.is_empty(){put(message,"content",s(&format!("{source} received. Tap to view details.")));}else if operation_result{if text(message,"content").trim().is_empty(){put(message,"content",s("Tool result · Details"));}}else if let Some(tool)=operation_request_name(message){if text(message,"content").trim().is_empty(){put(message,"content",s(&format!("{} · Details",tool.replace('_'," "))));}}else if text(message,"role")=="assistant" {if boolean(message,"tool_format_error")||unsupported_tool_markup(&text(message,"content")){put(message,"content",s(&tool_format::display(message)));}else{let content=tool_format::preview(message);put(message,"content",s(&content));}}}for q in array(&current,"queued_steers"){let qt=q.text().unwrap_or("");if !qt.is_empty(){messages.push(obj(vec![("role",s("user")),("speaker",s("You · Queued steer")),("content",s(qt)),("queued_steer",Bool(true))]));}}Arr(messages)}),
+        ("messages", {let mut messages=array(&current,"messages");let partial=text(st,"stream_text");if !partial.is_empty(){messages.push(obj(vec![("role",s("assistant")),("content",s(&partial)),("model",s(&text(st,"request_model"))),("streaming",Bool(true))]));}for message in &mut messages {if get(message,"attachments")!=&Null{let metadata=array(message,"attachments").iter().filter_map(|value|crate::attachments::metadata(value).ok()).collect();put(message,"attachments",Arr(metadata));}let model=text(message,"model");let source=text(message,"web_result_label");let search_status=web_operation::search_status_message(message);let page_status=web_operation::page_status_message(message);let operation_result=operation_result_message(message);let speaker=if !source.is_empty(){"RLLM · Web".to_string()}else if operation_result{"RLLM · Tool status".to_string()}else if text(message,"role")=="user" {"You".to_string()}else{format!("{}{}",if model.is_empty(){"Assistant"}else{&model},if boolean(message,"interrupted"){" · Interrupted"}else if boolean(message,"streaming"){" · Responding"}else{""})};put(message,"speaker",s(&speaker));if search_status{put(message,"content",s("A search source could not return results. Tap for details."));}else if page_status{put(message,"content",s("A page could not be opened. Tap for details."));}else if !source.is_empty(){put(message,"content",s(&format!("{source} received. Tap to view details.")));}else if operation_result{if text(message,"content").trim().is_empty(){put(message,"content",s("Tool result · Details"));}}else if text(message,"role")=="assistant" {let content=format_assistant_message_for_ui(message);put(message,"content",s(&content));}}for q in array(&current,"queued_steers"){let qt=q.text().unwrap_or("");if !qt.is_empty(){messages.push(obj(vec![("role",s("user")),("speaker",s("You · Queued steer")),("content",s(qt)),("queued_steer",Bool(true))]));}}Arr(messages)}),
         ("telemetry", get(st, "telemetry").clone()),
         ("local_rate",throughput::ui(st)),
         ("palette", interaction::palette(st)),
@@ -4160,6 +4261,14 @@ fn find_tool_call_close(text: &str, open_end: usize) -> Option<usize> {
 fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
     let body = reply.trim().strip_prefix("<tool_call>")?.strip_suffix("</tool_call>")?.trim();
     let (name, parameters) = body.strip_prefix("<function=")?.split_once('>')?;
+    let name = name.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+    {
+        return None;
+    }
     let mut rest = if let Some(stripped) = parameters.strip_suffix("</function>") {
         stripped.trim()
     } else if let Some(end) = find_function_tag_close(parameters) {
@@ -7136,6 +7245,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             return Ok(());
         }
         if boolean(&st, "busy")
+            && !is_busy_safe_navigation(action)
             && !(
                 matches!(
                 action,
@@ -7163,10 +7273,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     | "parallel_result" | "send"
                 ) && !workspace::retired_provider_route(action)
             ) && !(app_observation::controls(action) && get(&st,"apps_expected")!=&Null)
+            && !(action.starts_with("branch:")
+                || action.starts_with("monitor:")
+                || action.starts_with("server_monitor_panel:"))
             && !action.starts_with("workspace_source_access:")
-            && !action.starts_with("branch:")
-            && !action.starts_with("monitor:")
-            && !action.starts_with("server_monitor_panel:")
         {
             return Err("Wait for the current operation or cancel it".into());
         }
@@ -8607,9 +8717,12 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         let reply=if let Some(proposal)=first_proposal {
                             if !tool_format::proposal_phase(&st){return Err("A structured tool proposal cannot replace this task phase's required text result; no tool was executed".into());}
                             if !phone_call_recovered && !web_recovered && !reply.trim().is_empty() {
-                                append(&mut st, "assistant", &reply)?;
-                                if let Ok(call) = proposal.get("task_chat_call") {
-                                    annotate_chat_tail(&mut st, "task_chat_intro", get(call, "turn").clone());
+                                let intro = tool_format::strip_tool_markup_prose(&reply);
+                                if !intro.is_empty() {
+                                    append(&mut st, "assistant", &intro)?;
+                                    if let Ok(call) = proposal.get("task_chat_call") {
+                                        annotate_chat_tail(&mut st, "task_chat_intro", get(call, "turn").clone());
+                                    }
                                 }
                             }
                             if get(&st,"pending")==&Null {
@@ -13312,13 +13425,15 @@ mod harness_fixes_tests {
         let projected = ui(&st);
         let msgs = array(&projected, "messages");
         assert_eq!(msgs.len(), 6);
-        // Non-empty REA proposal retains full JSON (never collapsed to "rea · Details").
-        assert_eq!(text(&msgs[1], "content"), rea_proposal);
+        // Non-empty REA proposal formats cleanly as a concise summary (never raw JSON, never generic "rea · Details").
+        assert_eq!(text(&msgs[1], "content"), "Tool call: rea (strings, sample.bin)");
+        // Stored state.bin history remains untouched so details/replay keep the exact original JSON.
+        assert_eq!(text(&array(&chat(&st), "messages")[1], "content"), rea_proposal);
         // Non-empty REA tool result retains full output (never collapsed to "Tool result · Details").
         assert_eq!(text(&msgs[2], "content"), rea_result);
         assert!(text(&msgs[2], "content").contains("SYMBOL_ALPHA=0x401000"));
-        // Reasoning-prefixed REA proposal preserves visible proposal JSON.
-        assert_eq!(text(&msgs[3], "content"), rea_proposal);
+        // Reasoning-prefixed REA proposal strips <think> and formats cleanly without raw JSON.
+        assert_eq!(text(&msgs[3], "content"), "Tool call: rea (strings, sample.bin)");
         // Genuinely empty tool result falls back to "Tool result · Details".
         assert_eq!(text(&msgs[4], "content"), "Tool result · Details");
         // Genuinely empty structured REA call falls back to "rea · Details".
@@ -15697,6 +15812,635 @@ read
             shell_tool(&s_req, || false).expect("shell heredoc executes");
             assert_eq!(fs::read_to_string(dir.join("shell-out.txt")).unwrap(), "$p = 'a`nb'; $_ $h \"q\"\n");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defect1_busy_sidebar_navigation_and_submenus_preserve_active_turn_and_steers() {
+        let dir = temp_ws("defect1-busy-nav");
+        let st0 = desktop_chat_state(&dir, "json", "yolo", "read,write,run_shell_command");
+
+        // Start a real model turn so st.busy == true and model_expected is live.
+        let started = dispatch(st0, &dir, "send", obj(vec![("draft", s("Inspect workspace"))]));
+        let mut st = get(&started, "state").clone();
+        let original_ticket = text(get(&started, "effect"), "model_ticket");
+        assert!(boolean(&st, "busy"), "send must enter busy state");
+        assert!(!original_ticket.is_empty(), "send must issue a real model_ticket");
+
+        // Queue a steer while busy.
+        let steered = dispatch(st, &dir, "send", obj(vec![("draft", s("Also check cargo tests"))]));
+        st = get(&steered, "state").clone();
+        assert!(boolean(&st, "busy"));
+        assert_eq!(text(&st, "model_expected"), original_ticket);
+        assert_eq!(array(&chat(&st), "queued_steers").len(), 1);
+
+        // Dispatch every sidebar destination and read-only submenus while busy == true.
+        let hist = dispatch(st, &dir, "history", obj(vec![]));
+        st = get(&hist, "state").clone();
+        assert_eq!(text(get(&hist, "ui"), "page"), "history");
+        assert_eq!(get(get(&hist, "ui"), "modal"), &Null);
+        assert_eq!(get(&hist, "effect"), &Null);
+        assert!(boolean(&st, "busy"));
+        assert_eq!(text(&st, "model_expected"), original_ticket);
+
+        let ws = dispatch(st, &dir, "workspace", obj(vec![]));
+        st = get(&ws, "state").clone();
+        assert_eq!(text(get(&ws, "ui"), "page"), "workspace");
+        assert_eq!(get(get(&ws, "ui"), "modal"), &Null);
+        assert_eq!(get(&ws, "effect"), &Null);
+
+        let ws_setup = dispatch(st, &dir, "workspace_setup", obj(vec![]));
+        st = get(&ws_setup, "state").clone();
+        assert_eq!(text(get(get(&ws_setup, "ui"), "modal"), "title"), "Setup");
+        let ws_defaults = dispatch(st, &dir, "workspace_defaults", obj(vec![]));
+        st = get(&ws_defaults, "state").clone();
+        assert_eq!(text(get(get(&ws_defaults, "ui"), "modal"), "title"), "Default saves");
+        let ws_back = dispatch(st, &dir, "back", obj(vec![]));
+        st = get(&ws_back, "state").clone();
+        assert_eq!(text(get(get(&ws_back, "ui"), "modal"), "title"), "Setup");
+        let ws_close = dispatch(st, &dir, "close", obj(vec![]));
+        st = get(&ws_close, "state").clone();
+        assert_eq!(get(get(&ws_close, "ui"), "modal"), &Null);
+
+        let remote = dispatch(st, &dir, "link_home", obj(vec![]));
+        st = get(&remote, "state").clone();
+        assert_eq!(text(get(get(&remote, "ui"), "modal"), "title"), "Linked tasks");
+        assert_eq!(get(&remote, "effect"), &Null);
+        let remote_share = dispatch(st, &dir, "link_share", obj(vec![]));
+        st = get(&remote_share, "state").clone();
+        assert_eq!(text(get(get(&remote_share, "ui"), "modal"), "title"), "Share this desktop");
+
+        let cfg = dispatch(st, &dir, "config", obj(vec![]));
+        st = get(&cfg, "state").clone();
+        assert_eq!(text(get(get(&cfg, "ui"), "modal"), "title"), "App settings");
+        assert_eq!(get(&cfg, "effect"), &Null);
+
+        for (action, expected_title) in [
+            ("settings", "App settings"),
+            ("harness_settings", "Harness rules"),
+            ("permissions", "Permissions"),
+            ("connections", "LLM connections"),
+            ("services", "Network services"),
+            ("observability", "Diagnostics"),
+            ("capabilities", "Capabilities"),
+            ("appearance", "Appearance"),
+            ("resources_edit", "Resources and mode"),
+            ("web_browser", "Web & browser"),
+            ("agent_settings", "Agent settings"),
+            ("agents", "Agent profiles"),
+            ("routing", "Models and routing"),
+            ("instruction_settings", "Instructions and preferences"),
+            ("instructions", "Agent instructions"),
+            ("skills", "Skills"),
+            ("tools", "Tool access"),
+            ("default_main_agent", "Default main agent"),
+        ] {
+            let sub = dispatch(st, &dir, action, obj(vec![]));
+            st = get(&sub, "state").clone();
+            assert_eq!(get(&sub, "effect"), &Null, "{action} must not emit side effects while busy");
+            assert!(boolean(&st, "busy"), "{action} must keep active turn busy");
+            assert_eq!(text(&st, "model_expected"), original_ticket, "{action} must keep active model_ticket");
+            assert_eq!(
+                text(get(get(&sub, "ui"), "modal"), "title"),
+                expected_title,
+                "{action} must render modal {expected_title} while busy"
+            );
+        }
+
+        // Mutating settings edits must remain blocked while busy.
+        let blocked_perm = event(&obj(vec![
+            ("state", st.clone()),
+            ("action", s("permission_mode:review")),
+            ("root", s(&dir.to_string_lossy())),
+            ("inputs", obj(vec![])),
+        ]))
+        .expect("event returns state with notice_error");
+        assert!(boolean(get(&blocked_perm, "state"), "notice_error"));
+        assert!(boolean(get(&blocked_perm, "state"), "busy"));
+
+        // Returning to Chat via sidebar keeps the active busy turn and queued steer intact.
+        let back_chat = dispatch(st, &dir, "chat", obj(vec![]));
+        st = get(&back_chat, "state").clone();
+        assert_eq!(text(get(&back_chat, "ui"), "page"), "chat");
+        assert_eq!(get(get(&back_chat, "ui"), "modal"), &Null);
+        assert!(boolean(&st, "busy"));
+        assert_eq!(text(&st, "model_expected"), original_ticket);
+        assert_eq!(array(&chat(&st), "queued_steers").len(), 1);
+        assert!(
+            array(get(&back_chat, "ui"), "messages")
+                .iter()
+                .any(|m| text(m, "content") == "Also check cargo tests" && boolean(m, "queued_steer")),
+            "queued steer must remain visible after returning to chat"
+        );
+
+        // Complete the active turn with the original model_ticket to prove it was never cancelled or corrupted.
+        let final_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![
+                ("role", s("assistant")),
+                ("content", s("Workspace inspected.\nTASK_COMPLETE")),
+            ])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let completed = dispatch(
+            st,
+            &dir,
+            "network_result",
+            obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", s(&original_ticket)),
+                ("data", s(&http_json_response(&final_reply))),
+            ]),
+        );
+        let done_st = get(&completed, "state");
+        let done_ui = get(&completed, "ui");
+        assert!(
+            array(done_ui, "messages")
+                .iter()
+                .any(|m| text(m, "content").contains("Workspace inspected.")),
+            "original busy turn must settle cleanly after sidebar navigation"
+        );
+        // Queued steer should automatically launch as the follow-up turn.
+        assert_eq!(text(get(&completed, "effect"), "purpose"), "model");
+        assert!(boolean(done_st, "busy"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defect2_sanitize_raw_xml_and_json_tool_markup_in_ui_and_incoming_replies() {
+        let dir = temp_ws("defect2-tool-markup");
+        let mut st = desktop_chat_state(&dir, "json", "yolo", "read,write,run_shell_command");
+
+        let assert_no_raw_leak = |rendered: &str, label: &str| {
+            for forbidden in [
+                "<tool_call>",
+                "</tool_call>",
+                "<tool_calls>",
+                "</tool_calls>",
+                "<minimax:tool_call>",
+                "<function=",
+                "</function>",
+                "<parameter=",
+                "</parameter>",
+                "{\"args\":",
+                "\"tool\":\"write\"",
+                "\"tool\":\"run_shell_command\"",
+                "\"arguments\":",
+            ] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "{label}: rendered UI content leaked raw token {forbidden:?}: {rendered:?}"
+                );
+            }
+        };
+
+        // --- PART 1: Existing sealed state.bin history rendered via ui(&st) without mutating stored data ---
+        let xml_with_prose = concat!(
+            "Let me look at actual screen content rather than trusting the process table.",
+            "<tool_call>\n",
+            "<function=write>\n",
+            "<parameter=content>\n",
+            "$msg = `powershell backtick`\n",
+            "Write-Host $msg\n",
+            "</parameter>\n",
+            "<parameter=path>\n",
+            "gta5-black-knight-greatsword\\live.ps1\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let xml_only = concat!(
+            "<tool_call>\n",
+            "<function=write>\n",
+            "<parameter=content>\n",
+            "Write-Host 'live'\n",
+            "</parameter>\n",
+            "<parameter=path>\n",
+            "gta5-black-knight-greatsword\\live.ps1\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let xml_partial_with_prose = concat!(
+            "Starting live check.",
+            "<tool_call>\n<function=write>\n<parameter=path>gta5-black-knight-greatsword\\live.ps1</parameter>\n<parameter=content>unclosed..."
+        );
+        let xml_partial_only = "<tool_call>\n<function=write>\n<parameter=path>gta5-black-knight-greatsword\\live.ps1</parameter>\n<parameter=content>unclosed...";
+        let raw_json_write = r#"{"args":{"content":"Write-Host 'hi'","path":"gta5-black-knight-greatsword\\live.ps1"},"tool":"write"}"#;
+        let raw_json_shell = r#"{"args":{"command":"powershell -NoProfile -ExecutionPolicy Bypass -File live.ps1"},"tool":"run_shell_command"}"#;
+        let raw_json_openai = r#"{"name":"write","arguments":{"path":"src/main.rs","content":"fn main() {}"}}"#;
+        let prose_with_inline_json = r#"Running verification now. {"args":{"command":"cargo test"},"tool":"run_shell_command"}"#;
+        let safe_inline_code_prose = "Done. Mentioned `<function=foo>` and `<tool_call>` in prose.";
+
+        let stored_messages = vec![
+            obj(vec![("role", s("user")), ("content", s("Fix live script"))]),
+            obj(vec![("role", s("assistant")), ("content", s(xml_with_prose))]),
+            obj(vec![("role", s("assistant")), ("content", s(xml_only))]),
+            obj(vec![("role", s("assistant")), ("content", s(xml_partial_with_prose))]),
+            obj(vec![("role", s("assistant")), ("content", s(xml_partial_only))]),
+            obj(vec![("role", s("assistant")), ("content", s(raw_json_write))]),
+            obj(vec![("role", s("assistant")), ("content", s(raw_json_shell))]),
+            obj(vec![("role", s("assistant")), ("content", s(raw_json_openai))]),
+            obj(vec![("role", s("assistant")), ("content", s(prose_with_inline_json))]),
+            obj(vec![("role", s("assistant")), ("content", s(safe_inline_code_prose))]),
+        ];
+        let mut current = chat(&st);
+        put(&mut current, "messages", Arr(stored_messages.clone()));
+        replace_chat(&mut st, current);
+
+        let projected = ui(&st);
+        let ui_msgs = array(&projected, "messages");
+        assert_eq!(ui_msgs.len(), stored_messages.len());
+
+        assert_eq!(
+            text(&ui_msgs[1], "content"),
+            "Let me look at actual screen content rather than trusting the process table."
+        );
+        assert_eq!(
+            text(&ui_msgs[2], "content"),
+            r"Tool call: write (gta5-black-knight-greatsword\live.ps1)"
+        );
+        assert_eq!(text(&ui_msgs[3], "content"), "Starting live check.");
+        assert_eq!(
+            text(&ui_msgs[4], "content"),
+            r"Tool call: write (gta5-black-knight-greatsword\live.ps1)"
+        );
+        assert_eq!(
+            text(&ui_msgs[5], "content"),
+            r"Tool call: write (gta5-black-knight-greatsword\live.ps1)"
+        );
+        assert_eq!(
+            text(&ui_msgs[6], "content"),
+            "Tool call: run_shell_command (powershell -NoProfile -ExecutionPolicy Bypass -File live.ps1)"
+        );
+        assert_eq!(text(&ui_msgs[7], "content"), "Tool call: write (src/main.rs)");
+        assert_eq!(text(&ui_msgs[8], "content"), "Running verification now.");
+        // Inline code backticks in genuine prose remain untouched.
+        assert_eq!(text(&ui_msgs[9], "content"), safe_inline_code_prose);
+
+        for (idx, msg) in ui_msgs.iter().enumerate().take(9) {
+            if idx == 0 { continue; }
+            assert_no_raw_leak(&text(msg, "content"), &format!("stored ui_msgs[{idx}]"));
+        }
+
+        // Stored state.bin history MUST NOT be mutated or destroyed by ui().
+        let after_stored = array(&chat(&st), "messages");
+        assert_eq!(text(&after_stored[1], "content"), xml_with_prose);
+        assert_eq!(text(&after_stored[5], "content"), raw_json_write);
+        assert_eq!(text(&after_stored[6], "content"), raw_json_shell);
+
+        // --- PART 2: Live streaming model_progress and incoming replies via real network_result ---
+        let mut live_st = desktop_chat_state(&dir, "json", "yolo", "read,write,run_shell_command");
+        let send1 = dispatch(live_st, &dir, "send", obj(vec![("draft", s("Write live.ps1 and run it"))]));
+        live_st = get(&send1, "state").clone();
+        let ticket1 = text(get(&send1, "effect"), "model_ticket");
+
+        // 2a. Streaming partial prose + unclosed XML must never leak raw tags.
+        let prog = dispatch(
+            live_st.clone(),
+            &dir,
+            "model_progress",
+            obj(vec![
+                ("model_ticket", s(&ticket1)),
+                ("stream_text", s("Let me inspect the screen.<tool_call>\n<function=write>\n<parameter=content>Write-Host")),
+            ]),
+        );
+        let prog_msgs = array(get(&prog, "ui"), "messages");
+        let stream_bubble = text(prog_msgs.last().unwrap(), "content");
+        assert_eq!(stream_bubble, "Let me inspect the screen.");
+        assert_no_raw_leak(&stream_bubble, "streaming partial XML");
+
+        // 2b. Incoming reply with prose + XML <tool_call><function=write>...
+        let reply1 = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![("role", s("assistant")), ("content", s(xml_with_prose))])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let net1 = dispatch(
+            live_st,
+            &dir,
+            "network_result",
+            obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", s(&ticket1)),
+                ("data", s(&http_json_response(&reply1))),
+            ]),
+        );
+        live_st = get(&net1, "state").clone();
+        let eff1 = get(&net1, "effect").clone();
+        assert_eq!(text(&eff1, "kind"), "tool", "XML write call must still execute as a real tool");
+        assert_eq!(text(&eff1, "tool"), "write");
+
+        // Verify stored intro message stripped raw XML, and rendered ui() has zero raw markup or JSON.
+        let stored_after_1 = array(&chat(&live_st), "messages");
+        assert!(
+            stored_after_1
+                .iter()
+                .filter(|m| text(m, "role") == "assistant")
+                .all(|m| !text(m, "content").contains("<tool_call>") && !text(m, "content").contains("<function=")),
+            "incoming XML tool call must not store raw <tool_call> as a plain assistant bubble"
+        );
+        assert!(
+            stored_after_1
+                .iter()
+                .any(|m| text(m, "content") == "Let me look at actual screen content rather than trusting the process table."),
+            "incoming prose before <tool_call> must be preserved cleanly"
+        );
+        let ui1_msgs = array(get(&net1, "ui"), "messages");
+        for (idx, msg) in ui1_msgs.iter().enumerate() {
+            if text(msg, "role") == "assistant" {
+                assert_no_raw_leak(&text(msg, "content"), &format!("incoming XML ui1_msgs[{idx}]"));
+            }
+        }
+        assert!(
+            ui1_msgs
+                .iter()
+                .any(|m| text(m, "content") == r"Tool call: write (gta5-black-knight-greatsword\live.ps1)"),
+            "canonical write proposal must render as clean concise summary"
+        );
+
+        // Complete tool 1 and send incoming reply with raw JSON run_shell_command.
+        let tr1 = dispatch(
+            live_st,
+            &dir,
+            "tool_result",
+            obj(vec![
+                ("purpose", s("local_tool")),
+                ("tool_ticket", get(&eff1, "tool_ticket").clone()),
+                ("tool_binding", get(&eff1, "tool_binding").clone()),
+                ("output", s("Wrote live.ps1")),
+            ]),
+        );
+        live_st = get(&tr1, "state").clone();
+        let ticket2 = text(get(&tr1, "effect"), "model_ticket");
+
+        let reply2 = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![("role", s("assistant")), ("content", s(raw_json_shell))])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let net2 = dispatch(
+            live_st,
+            &dir,
+            "network_result",
+            obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", s(&ticket2)),
+                ("data", s(&http_json_response(&reply2))),
+            ]),
+        );
+        let ui2_msgs = array(get(&net2, "ui"), "messages");
+        for (idx, msg) in ui2_msgs.iter().enumerate() {
+            if text(msg, "role") == "assistant" {
+                assert_no_raw_leak(&text(msg, "content"), &format!("incoming JSON ui2_msgs[{idx}]"));
+            }
+        }
+        assert!(
+            ui2_msgs
+                .iter()
+                .any(|m| text(m, "content") == "Tool call: run_shell_command (powershell -NoProfile -ExecutionPolicy Bypass -File live.ps1)"),
+            "incoming raw JSON run_shell_command must render cleanly without verbatim JSON"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defect2_sanitize_real_audit_fenced_empty_json_truncated_args_and_malformed_function_summaries() {
+        let dir = temp_ws("defect2-real-audit-shapes");
+        let mut st = desktop_chat_state(&dir, "json", "yolo", "read,write,run_shell_command");
+
+        let assert_clean_audit_message = |content: &str, label: &str| {
+            for forbidden in [
+                "<tool_call>",
+                "<tool_call",
+                "</tool_call>",
+                "</tool_call",
+                "<function=",
+                "</function",
+                "<parameter=",
+                "</parameter",
+                "{\"args\":",
+            ] {
+                assert!(
+                    !content.contains(forbidden),
+                    "{label} leaked forbidden markup `{forbidden}` in: {content:?}"
+                );
+            }
+            assert!(
+                !content.contains("```json"),
+                "{label} leaked leftover ```json fence in: {content:?}"
+            );
+            assert!(
+                !content.contains("[]"),
+                "{label} leaked leftover empty [] JSON array in: {content:?}"
+            );
+        };
+
+        // 1. Prose + closed ```json\n[]\n``` immediately followed by <tool_call> (with LF and CRLF).
+        let closed_fence_glued_xml = concat!(
+            "Let me check the running processes first.\n",
+            "```json\n",
+            "[]\n",
+            "```<tool_call>\n",
+            "<function=run_shell_command>\n",
+            "<parameter=command>\n",
+            "powershell -NoProfile -Command \"Get-Process\"\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let closed_fence_crlf = concat!(
+            "Checking build output now.\r\n",
+            "```json\r\n",
+            "[]\r\n",
+            "```<tool_call>\r\n",
+            "<function=run_shell_command>\r\n",
+            "<parameter=command>\r\n",
+            "cargo check\r\n",
+            "</parameter>\r\n",
+            "</function>\r\n",
+            "</tool_call>"
+        );
+        // 2. Prose + unclosed ```json\n[]<tool_call>... (both closed and unclosed </tool_call>, and with backticks in body).
+        let unclosed_fence_xml = concat!(
+            "Let me inspect the game folder now.\n",
+            "```json\n",
+            "[]<tool_call>\n",
+            "<function=run_shell_command>\n",
+            "<parameter=command>\n",
+            "dir gta5-black-knight-greatsword\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let unclosed_fence_unclosed_xml = concat!(
+            "Inspecting live script state.\n",
+            "```json\n",
+            "[]<tool_call>\n",
+            "<function=run_shell_command>\n",
+            "<parameter=command>\n",
+            "Write-Host \"```backticks```\"\n",
+            "Get-Content live.ps1"
+        );
+        let inline_fence_no_leading_newline = concat!(
+            "Let me check that file.```json\n",
+            "[]\n",
+            "```<tool_call>\n",
+            "<function=run_shell_command>\n",
+            "<parameter=command>\n",
+            "type README.md\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let closed_fence_newline_then_xml = concat!(
+            "Verifying workspace tree.\n",
+            "```json\n",
+            "[]\n",
+            "```\n",
+            "<tool_call>\n",
+            "<function=run_shell_command>\n",
+            "<parameter=command>\n",
+            "git status\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        // 3. Exact {"args":} payload and wrapped/trailing variants.
+        let exact_truncated_args = "{\"args\":}";
+        let trailing_nl_truncated_args = "{\"args\":}\n";
+        let truncated_args_with_close_tag = "{\"args\":}</tool_call>";
+        let wrapped_args_xml = "{\"args\":<tool_call>\n<function=read>\n<parameter=path>gta5-black-knight-greatsword/src/shv.rs</parameter>\n</function>\n</tool_call>}";
+        let double_wrapped_args_json = r#"{"args":{"args":{"path":"gta5-black-knight-greatsword/src/shv.rs"},"tool":"read"}}"#;
+        // 4. Malformed <function={"args":...,"tool":"read"}\n</parameter> and pre-rendered "Tool call: {...}\n</parameter".
+        let malformed_function_json_xml = concat!(
+            "<tool_call>\n",
+            "<function={\"args\":{\"path\":\"gta5-black-knight-greatsword/src/shv.rs\"},\"tool\":\"read\"}\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let malformed_function_json_unclosed = concat!(
+            "<tool_call>\n",
+            "<function={\"args\":{\"path\":\"gta5-black-knight-greatsword/src/shv.rs\"},\"tool\":\"read\"}\n",
+            "</parameter"
+        );
+        let literal_summary_with_json_and_stray_param = concat!(
+            "Tool call: {\"args\":{\"path\":\"gta5-black-knight-greatsword/src/shv.rs\"},\"tool\":\"read\"}\n",
+            "</parameter"
+        );
+        // 5. Legitimate prose + Rust code block (no tool call, and with glued <tool_call> after closing fence).
+        let legit_empty_json_doc = "An empty JSON array looks like:\n```json\n[]\n```";
+        let legit_rust_with_glued_tool = concat!(
+            "Here is the snippet:\n",
+            "```rust\n",
+            "fn main() {}\n",
+            "```<tool_call>\n",
+            "<function=write>\n",
+            "<parameter=path>src/main.rs</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+
+        let stored_messages = vec![
+            obj(vec![("role", s("user")), ("content", s("Audit real conversation"))]),
+            obj(vec![("role", s("assistant")), ("content", s(closed_fence_glued_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(closed_fence_crlf))]),
+            obj(vec![("role", s("assistant")), ("content", s(unclosed_fence_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(unclosed_fence_unclosed_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(inline_fence_no_leading_newline))]),
+            obj(vec![("role", s("assistant")), ("content", s(closed_fence_newline_then_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(exact_truncated_args))]),
+            obj(vec![("role", s("assistant")), ("content", s(trailing_nl_truncated_args))]),
+            obj(vec![("role", s("assistant")), ("content", s(truncated_args_with_close_tag))]),
+            obj(vec![("role", s("assistant")), ("content", s(wrapped_args_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(double_wrapped_args_json))]),
+            obj(vec![("role", s("assistant")), ("content", s(malformed_function_json_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(malformed_function_json_unclosed))]),
+            obj(vec![("role", s("assistant")), ("content", s(literal_summary_with_json_and_stray_param))]),
+            obj(vec![("role", s("assistant")), ("content", s(legit_empty_json_doc))]),
+            obj(vec![("role", s("assistant")), ("content", s(legit_rust_with_glued_tool))]),
+        ];
+
+        let mut current = chat(&st);
+        put(&mut current, "messages", Arr(stored_messages.clone()));
+        replace_chat(&mut st, current);
+
+        let projected = ui(&st);
+        let ui_msgs = array(&projected, "messages");
+        assert_eq!(ui_msgs.len(), stored_messages.len());
+
+        assert_eq!(text(&ui_msgs[1], "content"), "Let me check the running processes first.");
+        assert_eq!(text(&ui_msgs[2], "content"), "Checking build output now.");
+        assert_eq!(text(&ui_msgs[3], "content"), "Let me inspect the game folder now.");
+        assert_eq!(text(&ui_msgs[4], "content"), "Inspecting live script state.");
+        assert_eq!(text(&ui_msgs[5], "content"), "Let me check that file.");
+        assert_eq!(text(&ui_msgs[6], "content"), "Verifying workspace tree.");
+        assert_eq!(text(&ui_msgs[7], "content"), "Tool call");
+        assert_eq!(text(&ui_msgs[8], "content"), "Tool call");
+        assert_eq!(text(&ui_msgs[9], "content"), "Tool call");
+        assert_eq!(text(&ui_msgs[10], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+        assert_eq!(text(&ui_msgs[11], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+        assert_eq!(text(&ui_msgs[12], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+        assert_eq!(text(&ui_msgs[13], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+        assert_eq!(text(&ui_msgs[14], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+        // Unrelated documentation fence with no tool call stays intact.
+        assert_eq!(text(&ui_msgs[15], "content"), legit_empty_json_doc);
+        // Legitimate Rust code fence stays intact while glued <tool_call> is stripped.
+        assert_eq!(text(&ui_msgs[16], "content"), "Here is the snippet:\n```rust\nfn main() {}\n```");
+
+        for idx in 1..=14 {
+            assert_clean_audit_message(&text(&ui_msgs[idx], "content"), &format!("ui_msgs[{idx}]"));
+        }
+        assert!(!text(&ui_msgs[16], "content").contains("<tool_call>"));
+        assert!(!text(&ui_msgs[16], "content").contains("<function="));
+
+        // function_tag_proposal must refuse malformed <function={...}</parameter> as a tool name.
+        assert!(function_tag_proposal(malformed_function_json_xml).is_none());
+
+        // Stored state.bin messages must remain completely unmutated.
+        let after_stored = array(&chat(&st), "messages");
+        for (idx, original) in stored_messages.iter().enumerate() {
+            assert_eq!(
+                text(&after_stored[idx], "content"),
+                text(original, "content"),
+                "ui() must not mutate stored message {idx}"
+            );
+        }
+
+        // Incoming reply with prose + ```json\n[]\n```<tool_call> must strip empty fence and XML from stored intro.
+        let mut live_st = desktop_chat_state(&dir, "json", "yolo", "read,write,run_shell_command");
+        let send = dispatch(live_st, &dir, "send", obj(vec![("draft", s("Check processes"))]));
+        live_st = get(&send, "state").clone();
+        let ticket = text(get(&send, "effect"), "model_ticket");
+        let reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![("role", s("assistant")), ("content", s(closed_fence_glued_xml))])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let net = dispatch(
+            live_st,
+            &dir,
+            "network_result",
+            obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", s(&ticket)),
+                ("data", s(&http_json_response(&reply))),
+            ]),
+        );
+        let live_ui_msgs = array(get(&net, "ui"), "messages");
+        for (idx, msg) in live_ui_msgs.iter().enumerate() {
+            if text(msg, "role") == "assistant" {
+                assert_clean_audit_message(&text(msg, "content"), &format!("live_ui_msgs[{idx}]"));
+            }
+        }
+        assert!(
+            live_ui_msgs.iter().any(|m| text(m, "content") == "Let me check the running processes first."),
+            "incoming prose before ```json [] ```<tool_call> must be preserved cleanly"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }}

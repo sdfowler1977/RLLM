@@ -4,7 +4,7 @@
 use super::{advance_shown, get, obj, s, text, Bool, BusyNav, Json, Null, Num, Result, Vault};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[path = "arrange.rs"]
@@ -444,7 +444,7 @@ struct App {
     tick: u32,
     note: String,
     menu: bool,
-    /// One Esc, Back, or menu-close that arrived while a core action was busy. Applied once when that action settles.
+    /// One Esc or Back that arrived while a core action was busy and required an effect. Applied once when that action settles.
     pending_back: String,
     /// Last text accepted for each dialog edit. An unfocused control that has moved off this value still holds a user edit.
     field_sync: BTreeMap<String, String>,
@@ -495,6 +495,7 @@ struct Finished {
 static APP: Mutex<Option<App>> = Mutex::new(None);
 static FINISHED: Mutex<Option<Finished>> = Mutex::new(None);
 static SHOWN: Mutex<Option<Json>> = Mutex::new(None);
+static WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HINTS: Mutex<BTreeMap<isize, String>> = Mutex::new(BTreeMap::new());
 static FRAME: AtomicIsize = AtomicIsize::new(0);
 static EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
@@ -1531,6 +1532,10 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
 
 fn launch(action: String) {
     let prepared = with_app(|app| {
+        let (name, extra) = match action.split_once('#') {
+            Some((name, extra)) => (name.to_string(), extra.to_string()),
+            None => (action.clone(), String::new()),
+        };
         if app.busy {
             if action == "send" && get(get(&app.state, "rc"), "active") != &Bool(true) {
                 let msg = window_text(app.draft).trim().to_string();
@@ -1540,14 +1545,16 @@ fn launch(action: String) {
                     set_text(app.draft, "");
                     app.synced_draft.clear();
                     app.draft_lines = 1;
-                    let mut messages = rows(&app.ui, "messages");
-                    messages.push(obj(vec![
-                        ("role", s("user")),
-                        ("speaker", s("You · Queued steer")),
-                        ("content", s(&msg)),
-                        ("queued_steer", Bool(true)),
-                    ]));
-                    put(&mut app.ui, "messages", super::Arr(messages));
+                    if text(&app.ui, "page") == "chat" {
+                        let mut messages = rows(&app.ui, "messages");
+                        messages.push(obj(vec![
+                            ("role", s("user")),
+                            ("speaker", s("You · Queued steer")),
+                            ("content", s(&msg)),
+                            ("queued_steer", Bool(true)),
+                        ]));
+                        put(&mut app.ui, "messages", super::Arr(messages));
+                    }
                     toast(app, "Queued steer for the next turn.");
                     place(app);
                     invalidate(app.frame);
@@ -1567,6 +1574,7 @@ fn launch(action: String) {
                 let inputs = inputs_from(app, name);
                 match app.busy_nav.apply_action(&app.state, &app.ui, &app.root, &action, inputs) {
                     Ok(Some(ui)) => {
+                        app.menu = false;
                         adopt(app, ui, true);
                         return None;
                     }
@@ -1588,10 +1596,6 @@ fn launch(action: String) {
             }
             return None;
         }
-        let (name, extra) = match action.split_once('#') {
-            Some((name, extra)) => (name.to_string(), extra.to_string()),
-            None => (action.clone(), String::new()),
-        };
         let mut inputs = inputs_from(app, &name);
         for pair in extra.split('&') {
             if let Some((key, value)) = pair.split_once('=') {
@@ -1601,6 +1605,7 @@ fn launch(action: String) {
         super::set_cancel_flag(false);
         app.busy = true;
         app.busy_nav.reset();
+        WORKER_ACTIVE.store(true, Ordering::Release);
         app.tick = 0;
         app.menu = false;
         let current_draft = window_text(app.draft);
@@ -1620,13 +1625,16 @@ fn launch(action: String) {
     })
     .flatten();
     let Some((mut state, vault, root, inputs, name)) = prepared else { return };
-    std::thread::spawn(move || {
+    let spawned = std::thread::Builder::new().name("rllm-worker".into()).spawn(move || {
         let frame = FRAME.load(Ordering::Relaxed);
-        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut guard = super::WorkerExitGuard::new(move |msg| {
+            *FINISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Finished { result: Err(msg) });
+            WORKER_ACTIVE.store(false, Ordering::Release);
+            unsafe { PostMessageW(frame, WM_APP, 0, 0); }
+        });
+        let result = super::execute_worker_result(std::panic::AssertUnwindSafe(|| {
             let outcome = advance_shown(&mut state, &root, &name, inputs, &mut |ui| {
-                if let Ok(mut slot) = SHOWN.lock() {
-                    *slot = Some(ui.clone());
-                }
+                *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(ui.clone());
                 unsafe { PostMessageW(frame, WM_SHOWN, 0, 0); }
             });
             outcome.and_then(|ui| {
@@ -1641,18 +1649,36 @@ fn launch(action: String) {
                         err
                     })
             })
-        })) {
-            Ok(result) => result,
-            Err(_) => {
-                super::restore_inflight_local_steers();
-                Err("The operation stopped unexpectedly; ready for another action".into())
-            }
-        };
-        if let Ok(mut slot) = FINISHED.lock() {
-            *slot = Some(Finished { result });
-        }
+        }));
+        *FINISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Finished { result });
+        WORKER_ACTIVE.store(false, Ordering::Release);
+        guard.mark_completed();
         unsafe { PostMessageW(frame, WM_APP, 0, 0); }
     });
+    if let Err(error) = spawned {
+        WORKER_ACTIVE.store(false, Ordering::Release);
+        with_app(|app| {
+            app.busy = false;
+            app.busy_nav.reset();
+            app.tick = 0;
+            let inflight = std::mem::take(&mut app.inflight_send_draft);
+            if !inflight.is_empty() {
+                let existing = window_text(app.draft);
+                let mut restored = inflight;
+                if !existing.is_empty() {
+                    restored.push(char::from(10));
+                    restored.push_str(&existing);
+                }
+                set_text(app.draft, &restored);
+                app.synced_draft = restored;
+                app.draft_lines = draft_lines(app);
+            }
+            unsafe { KillTimer(app.frame, 1); }
+            toast(app, &format!("Could not start background operation: {error}"));
+            place(app);
+            invalidate(app.frame);
+        });
+    }
 }
 
 pub(super) fn chosen_work_tree(state: &Json) -> Option<String> {
@@ -1674,15 +1700,23 @@ pub(super) fn chosen_work_tree(state: &Json) -> Option<String> {
 }
 
 fn finish() {
-    let finished = match FINISHED.lock() {
-        Ok(mut slot) => slot.take(),
-        Err(_) => None,
+    let finished = match FINISHED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(done) => done,
+        None => {
+            if WORKER_ACTIVE.load(Ordering::Acquire) {
+                return;
+            }
+            match FINISHED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(done) => done,
+                None => Finished { result: Err("Background operation finished without a result.".into()) },
+            }
+        }
     };
-    let Some(finished) = finished else { return };
-    if let Ok(mut slot) = SHOWN.lock() {
-        *slot = None;
-    }
+    *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let pending = with_app(|app| {
+        if !app.busy && matches!(&finished.result, Err(msg) if msg == "Background operation finished without a result.") {
+            return String::new();
+        }
         app.busy = false;
         app.tick = 0;
         unsafe { KillTimer(app.frame, 1); }
@@ -1797,10 +1831,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             return 0;
         }
         WM_SHOWN => {
-            let shown = match SHOWN.lock() {
-                Ok(mut slot) => slot.take(),
-                Err(_) => None,
-            };
+            let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(ui) = shown {
                 with_app(|app| {
                     if app.busy {
@@ -1835,16 +1866,21 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             return 0;
         }
         WM_TIMER => {
+            let mut recover_finished = false;
             with_app(|app| {
                 if wparam == 1 && app.busy {
-                    app.tick += 1;
-                    if app.tick == 4 {
-                        place(app);
-                        invalidate(app.frame);
-                    } else if app.tick > 4 {
-                        for item in &app.scene.items {
-                            if let Item::Busy { area, .. } = item {
-                                invalidate_area(app.frame, *area);
+                    if !WORKER_ACTIVE.load(Ordering::Acquire) {
+                        recover_finished = true;
+                    } else {
+                        app.tick += 1;
+                        if app.tick == 4 {
+                            place(app);
+                            invalidate(app.frame);
+                        } else if app.tick > 4 {
+                            for item in &app.scene.items {
+                                if let Item::Busy { area, .. } = item {
+                                    invalidate_area(app.frame, *area);
+                                }
                             }
                         }
                     }
@@ -1855,6 +1891,9 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
                     invalidate(app.frame);
                 }
             });
+            if recover_finished {
+                finish();
+            }
             if wparam==4 && super::task_host::session::waiting() && with_app(|app|!app.busy).unwrap_or(false) {
                 launch("__linked".into());
             }

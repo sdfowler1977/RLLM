@@ -4197,7 +4197,7 @@ pub(crate) fn clear_local_steers() {
     }
 }
 
-#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
 pub(crate) fn append_pending_local_steers(ui: &mut Json, chat_id: &str) {
     let pending = pending_local_steers(chat_id);
     if pending.is_empty() {
@@ -4218,7 +4218,58 @@ pub(crate) fn append_pending_local_steers(ui: &mut Json, chat_id: &str) {
     put(ui, "messages", Arr(messages));
 }
 
-#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+/// Ensures abnormal worker termination (including panics or early unwinds)
+/// always delivers a terminal error and clears busy state on desktop hosts.
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
+pub(crate) struct WorkerExitGuard<F: FnOnce(String)> {
+    completed: bool,
+    on_abort: Option<F>,
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
+impl<F: FnOnce(String)> WorkerExitGuard<F> {
+    pub(crate) fn new(on_abort: F) -> Self {
+        Self { completed: false, on_abort: Some(on_abort) }
+    }
+
+    pub(crate) fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
+impl<F: FnOnce(String)> Drop for WorkerExitGuard<F> {
+    fn drop(&mut self) {
+        if !self.completed {
+            restore_inflight_local_steers();
+            if let Some(on_abort) = self.on_abort.take() {
+                on_abort("Background operation terminated unexpectedly.".into());
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
+pub(crate) fn execute_worker_result<T>(
+    work: impl FnOnce() -> Result<T> + std::panic::UnwindSafe,
+) -> Result<T> {
+    match std::panic::catch_unwind(work) {
+        Ok(res) => res,
+        Err(payload) => {
+            restore_inflight_local_steers();
+            let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
+                (*msg).to_string()
+            } else if let Some(msg) = payload.downcast_ref::<String>() {
+                msg.clone()
+            } else {
+                "unexpected panic".to_string()
+            };
+            Err(format!("Background operation failed unexpectedly: {detail}"))
+        }
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
 const BUSY_VIEW_KEYS: &[&str] = &[
     "page",
     "dialog",
@@ -4234,9 +4285,11 @@ const BUSY_VIEW_KEYS: &[&str] = &[
     "server_monitor_panel",
     "appearance_preview",
     "chat_target",
+    "harness_section",
+    "mcp_tool_offset",
 ];
 
-#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
 const BUSY_LIVE_UI_KEYS: &[&str] = &[
     "messages",
     "visible_status",
@@ -4255,7 +4308,7 @@ const BUSY_LIVE_UI_KEYS: &[&str] = &[
     "compacted_count",
 ];
 
-#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
 fn is_busy_view_action(name: &str) -> bool {
     matches!(
         name,
@@ -4280,7 +4333,7 @@ fn is_busy_view_action(name: &str) -> bool {
         || name.starts_with("server_monitor_panel:")
 }
 
-#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
 fn sync_live_ui_fields(target: &mut Json, source: &Json) {
     for key in BUSY_LIVE_UI_KEYS {
         let value = get(source, key);
@@ -4309,14 +4362,14 @@ fn sync_live_ui_fields(target: &mut Json, source: &Json) {
 /// Tracks view-only sidebar and modal navigation while a worker thread owns a
 /// busy turn, keeping background streaming updates alive without yanking the
 /// user back to Chat.
-#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
 #[derive(Default)]
 pub(crate) struct BusyNav {
     overlay: Vec<(&'static str, Json)>,
     worker_ui: Option<Json>,
 }
 
-#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "musl")), test))]
 impl BusyNav {
     pub(crate) fn reset(&mut self) {
         self.overlay.clear();
@@ -4335,7 +4388,7 @@ impl BusyNav {
             Some((name, extra)) => (name, extra),
             None => (action, ""),
         };
-        if !is_busy_view_action(name) {
+        if !is_busy_view_action(name) && !application::is_busy_safe_navigation(name) {
             return Ok(None);
         }
         if inputs == Null {
@@ -4410,7 +4463,7 @@ impl BusyNav {
     pub(crate) fn reconcile_finished(&mut self, finished_state: &mut Json, finished_ui: &mut Json) {
         let overlay = std::mem::take(&mut self.overlay);
         self.worker_ui = None;
-        if overlay.is_empty() || get(finished_ui, "modal") != &Null {
+        if overlay.is_empty() || get(finished_ui, "modal") != &Null || get(finished_state, "dialog") != &Null {
             return;
         }
         for (key, value) in overlay {
@@ -10304,6 +10357,330 @@ fn desktop_sidebar_busy_nav_survives_streaming_and_reconciles_finish() {
     assert_eq!(text(&current_ui, "page"), "chat", "Chat click must not be overridden by non-chat worker_ui");
     assert_eq!(get(&current_ui, "modal"), &Null);
     assert_eq!(text(&current_ui, "visible_status"), "Syncing workspace…");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defect1_desktop_busy_session_sidebar_nav_shown_updates_and_worker_panic_guard() {
+    let dir = temp_dir("defect1-busy-session");
+    let root = dir.to_string_lossy().to_string();
+    let out = application::event(&obj(vec![
+        ("state", Null),
+        ("action", s("resume")),
+        ("root", s(&root)),
+        ("inputs", obj(vec![])),
+    ]))
+    .expect("resume");
+    let app_state = get(&out, "state").clone();
+    let active_id = text(&app_state, "active");
+
+    clear_local_steers();
+    push_local_steer(&active_id, "queued steer survives busy sidebar nav");
+
+    let mut busy_session = BusyNav::default();
+    busy_session.reset();
+
+    // Simulate a live streaming UI snapshot from the background worker.
+    let mut live_shown = application::ui(&app_state);
+    put(&mut live_shown, "busy", Bool(true));
+    put(&mut live_shown, "visible_status", s("Receiving reply…"));
+    put(
+        &mut live_shown,
+        "messages",
+        Arr(vec![
+            obj(vec![("role", s("user")), ("speaker", s("You")), ("content", s("Run build"))]),
+            obj(vec![
+                ("role", s("assistant")),
+                ("speaker", s("Assistant · Responding")),
+                ("content", s("Compiling crate now...")),
+                ("streaming", Bool(true)),
+            ]),
+        ]),
+    );
+    let mut current_ui = application::ui(&app_state);
+    let adopted = busy_session.merge_shown(live_shown.clone(), &current_ui, &active_id);
+    assert_eq!(text(&adopted, "page"), "chat");
+    assert!(
+        get(&adopted, "messages")
+            .array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .any(|m| text(m, "content") == "queued steer survives busy sidebar nav" && boolean(m, "queued_steer")),
+        "queued steer must remain attached on live chat SHOWN"
+    );
+
+    // 1. Clicking History while busy opens History immediately without losing the busy turn or steer.
+    let hist_ui = busy_session.apply_action(&app_state, &current_ui, &root, "history", obj(vec![]))
+        .expect("history busy nav")
+        .expect("history must produce UI");
+    assert_eq!(text(&hist_ui, "page"), "history");
+    assert_eq!(get(&hist_ui, "modal"), &Null);
+    assert!(boolean(&hist_ui, "busy"));
+    current_ui = hist_ui;
+
+    // 2. While user is on History, a new SHOWN streaming token MUST NOT yank them back to Chat.
+    let mut live_shown_2 = live_shown.clone();
+    put(&mut live_shown_2, "visible_status", s("Still streaming…"));
+    put(
+        &mut live_shown_2,
+        "messages",
+        Arr(vec![
+            obj(vec![("role", s("user")), ("speaker", s("You")), ("content", s("Run build"))]),
+            obj(vec![
+                ("role", s("assistant")),
+                ("speaker", s("Assistant · Responding")),
+                ("content", s("Compiling crate now... done linking.")),
+                ("streaming", Bool(true)),
+            ]),
+        ]),
+    );
+    current_ui = busy_session.merge_shown(live_shown_2.clone(), &current_ui, &active_id);
+    assert_eq!(text(&current_ui, "page"), "history");
+    assert_eq!(text(&current_ui, "visible_status"), "Still streaming…");
+
+    // 3. Clicking Workspace, Remote (link_home), App settings (config), Agent settings, and submenus while busy.
+    let ws_ui = busy_session.apply_action(&app_state, &current_ui, &root, "workspace", obj(vec![]))
+        .expect("workspace busy nav")
+        .expect("workspace UI");
+    current_ui = ws_ui.clone();
+    assert_eq!(text(&ws_ui, "page"), "workspace");
+    assert_eq!(get(&ws_ui, "modal"), &Null);
+
+    let ws_sub = busy_session.apply_action(&app_state, &current_ui, &root, "workspace_projects", obj(vec![]))
+        .expect("workspace_projects busy nav")
+        .expect("workspace_projects UI");
+    current_ui = ws_sub.clone();
+    assert_eq!(text(get(&ws_sub, "modal"), "title"), "Projects");
+
+    let remote_ui = busy_session.apply_action(&app_state, &current_ui, &root, "link_home", obj(vec![]))
+        .expect("link_home busy nav")
+        .expect("link_home UI");
+    current_ui = remote_ui.clone();
+    assert_eq!(text(get(&remote_ui, "modal"), "title"), "Linked tasks");
+
+    let cfg_ui = busy_session.apply_action(&app_state, &current_ui, &root, "config", obj(vec![]))
+        .expect("config busy nav")
+        .expect("config UI");
+    current_ui = cfg_ui.clone();
+    assert_eq!(text(get(&cfg_ui, "modal"), "title"), "App settings");
+
+    let agent_ui = busy_session.apply_action(&app_state, &current_ui, &root, "agent_settings", obj(vec![]))
+        .expect("agent_settings busy nav")
+        .expect("agent_settings UI");
+    current_ui = agent_ui.clone();
+    assert_eq!(text(get(&agent_ui, "modal"), "title"), "Agent settings");
+
+    // 4. Returning to Chat via sidebar restores latest live streamed messages + queued steer.
+    let chat_ui = busy_session.apply_action(&app_state, &current_ui, &root, "chat", obj(vec![]))
+        .expect("chat busy nav")
+        .expect("chat UI");
+    current_ui = chat_ui.clone();
+    assert_eq!(text(&chat_ui, "page"), "chat");
+    assert_eq!(get(&chat_ui, "modal"), &Null);
+    let chat_msgs = get(&chat_ui, "messages").array().cloned().unwrap_or_default();
+    assert!(
+        chat_msgs.iter().any(|m| text(m, "content").contains("done linking.")),
+        "returning to chat must show latest worker SHOWN stream"
+    );
+    assert!(
+        chat_msgs
+            .iter()
+            .any(|m| text(m, "content") == "queued steer survives busy sidebar nav" && boolean(m, "queued_steer")),
+        "queued steer must survive sidebar round-trip"
+    );
+
+    // 5. Navigating to App settings before worker completion preserves modal on normal finish,
+    //    but yields to an approval modal if worker requires tool approval.
+    let _ = busy_session.apply_action(&app_state, &current_ui, &root, "config", obj(vec![]))
+        .expect("reopen config")
+        .expect("config UI");
+    let mut finished_state = app_state.clone();
+    let mut finished_ui = application::ui(&finished_state);
+    busy_session.reconcile_finished(&mut finished_state, &mut finished_ui);
+    assert_eq!(text(get(&finished_ui, "modal"), "title"), "App settings");
+
+    busy_session.reset();
+    let _ = busy_session.apply_action(&app_state, &current_ui, &root, "history", obj(vec![]))
+        .expect("open history")
+        .expect("history UI");
+    let mut approval_state = app_state.clone();
+    put(&mut approval_state, "dialog", s("approval"));
+    put(
+        &mut approval_state,
+        "pending",
+        obj(vec![("tool", s("write")), ("args", obj(vec![("path", s("a.txt"))]))]),
+    );
+    let mut approval_ui = application::ui(&approval_state);
+    busy_session.reconcile_finished(&mut approval_state, &mut approval_ui);
+    assert_eq!(text(&approval_state, "dialog"), "approval", "worker approval modal must take priority");
+
+    // 6. Worker panic and abnormal unwind recovery guarantee busy clears and inflight steers restore.
+    clear_local_steers();
+    push_local_steer("chat-panic", "steer before panic");
+    let _ = take_local_steers("chat-panic");
+    assert!(pending_local_steers("chat-panic").is_empty());
+
+    let panic_err = execute_worker_result::<()>(std::panic::AssertUnwindSafe(|| {
+        panic!("simulated worker crash");
+    }))
+    .unwrap_err();
+    assert!(panic_err.contains("simulated worker crash"), "{panic_err}");
+    assert_eq!(
+        pending_local_steers("chat-panic"),
+        vec!["steer before panic".to_string()],
+        "worker panic must restore inflight local steers"
+    );
+
+    // 7. WorkerExitGuard triggers abort callback and clears worker_active on early drop/unwind.
+    let worker_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let abort_seen = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    {
+        let active_flag = worker_active.clone();
+        let abort_slot = abort_seen.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = WorkerExitGuard::new(move |msg| {
+                *abort_slot.lock().unwrap() = Some(msg);
+                active_flag.store(false, Ordering::Release);
+            });
+            panic!("abnormal thread unwind");
+        });
+        assert!(handle.join().is_err());
+    }
+    assert!(!worker_active.load(Ordering::Acquire), "WorkerExitGuard must clear active flag on unwind");
+    assert!(
+        abort_seen.lock().unwrap().as_deref().unwrap_or("").contains("terminated unexpectedly"),
+        "WorkerExitGuard must emit terminal error on unwind"
+    );
+
+    clear_local_steers();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defect2_desktop_sealed_vault_startup_sanitizes_real_history_without_mutating_state() {
+    let dir = std::env::temp_dir().join(format!(
+        "rllm_defect2_sealed_vault_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = path_text(&dir);
+    let vault = Vault { path: dir.join("state.bin"), key: [0x5Au8; 32] };
+
+    // Initialize a real desktop state, populate stored conversation history with the exact
+    // audited shapes, and seal it to disk in state.bin.
+    let mut state = match startup(&vault, &root) {
+        Ok((st, _)) => st,
+        Err(err) => panic!("initial desktop startup failed: {err}"),
+    };
+    let closed_fence_xml = concat!(
+        "Let me check the game directory first.\n",
+        "```json\n",
+        "[]\n",
+        "```<tool_call>\n",
+        "<function=run_shell_command>\n",
+        "<parameter=command>\n",
+        "powershell -NoProfile -Command \"Get-ChildItem\"\n",
+        "</parameter>\n",
+        "</function>\n",
+        "</tool_call>"
+    );
+    let unclosed_fence_xml = concat!(
+        "Inspecting shader loader next.\n",
+        "```json\n",
+        "[]<tool_call>\n",
+        "<function=run_shell_command>\n",
+        "<parameter=command>\n",
+        "dir gta5-black-knight-greatsword\\src\n",
+        "</parameter>\n",
+        "</function>\n",
+        "</tool_call>"
+    );
+    let exact_args = "{\"args\":}";
+    let malformed_fn_xml = concat!(
+        "<tool_call>\n",
+        "<function={\"args\":{\"path\":\"gta5-black-knight-greatsword/src/shv.rs\"},\"tool\":\"read\"}\n",
+        "</parameter>\n",
+        "</function>\n",
+        "</tool_call>"
+    );
+    let literal_bad_summary = "Tool call: {\"args\":{\"path\":\"gta5-black-knight-greatsword/src/shv.rs\"},\"tool\":\"read\"}\n</parameter";
+
+    let raw_messages = vec![
+        obj(vec![("role", s("user")), ("content", s("Inspect shv.rs"))]),
+        obj(vec![("role", s("assistant")), ("content", s(closed_fence_xml))]),
+        obj(vec![("role", s("assistant")), ("content", s(unclosed_fence_xml))]),
+        obj(vec![("role", s("assistant")), ("content", s(exact_args))]),
+        obj(vec![("role", s("assistant")), ("content", s(malformed_fn_xml))]),
+        obj(vec![("role", s("assistant")), ("content", s(literal_bad_summary))]),
+    ];
+
+    let active = text(&state, "active");
+    let mut chats = get(&state, "chats").array().cloned().unwrap_or_default();
+    let target = chats
+        .iter_mut()
+        .find(|c| text(c, "id") == active)
+        .expect("active conversation must exist");
+    put(target, "messages", Arr(raw_messages.clone()));
+    put(&mut state, "chats", Arr(chats));
+    vault.save(&state).expect("seal state.bin");
+    let sealed_bytes_before = std::fs::read(&vault.path).expect("read sealed state.bin");
+
+    // Reopen through the exact desktop --stdio cold-resume startup path.
+    let (restored_state, ui) = startup(&vault, &root).expect("cold resume from sealed state.bin");
+    let rendered = parse(&ui.string()).expect("stdio UI JSON must serialize cleanly");
+    let ui_msgs = get(&rendered, "messages").array().cloned().unwrap_or_default();
+    assert_eq!(ui_msgs.len(), raw_messages.len());
+
+    assert_eq!(text(&ui_msgs[1], "content"), "Let me check the game directory first.");
+    assert_eq!(text(&ui_msgs[2], "content"), "Inspecting shader loader next.");
+    assert_eq!(text(&ui_msgs[3], "content"), "Tool call");
+    assert_eq!(text(&ui_msgs[4], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+    assert_eq!(text(&ui_msgs[5], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+
+    for idx in 1..ui_msgs.len() {
+        let content = text(&ui_msgs[idx], "content");
+        for forbidden in [
+            "<tool_call>",
+            "</tool_call>",
+            "<function=",
+            "<parameter=",
+            "</parameter",
+            "{\"args\":",
+            "```json",
+            "[]",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "desktop startup ui_msgs[{idx}] leaked `{forbidden}` in: {content:?}"
+            );
+        }
+    }
+
+    // Sealed state.bin on disk and stored conversation messages must remain untouched.
+    assert_eq!(
+        std::fs::read(&vault.path).expect("re-read state.bin"),
+        sealed_bytes_before,
+        "rendering UI must not rewrite or mutate sealed state.bin"
+    );
+    let restored_chats = get(&restored_state, "chats").array().cloned().unwrap_or_default();
+    let restored_chat = restored_chats
+        .iter()
+        .find(|c| text(c, "id") == active)
+        .expect("restored active chat");
+    let restored_msgs = get(restored_chat, "messages").array().cloned().unwrap_or_default();
+    for (idx, original) in raw_messages.iter().enumerate() {
+        assert_eq!(
+            text(&restored_msgs[idx], "content"),
+            text(original, "content"),
+            "stored message {idx} must stay intact in state"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

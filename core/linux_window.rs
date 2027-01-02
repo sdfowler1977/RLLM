@@ -420,6 +420,7 @@ struct Finished {
 
 static SHOWN: Mutex<Option<Json>> = Mutex::new(None);
 static FINISHED: Mutex<Option<Finished>> = Mutex::new(None);
+static WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PICKS: Mutex<VecDeque<Pick>> = Mutex::new(VecDeque::new());
 static SHELL: Mutex<Option<Surface>> = Mutex::new(None);
 static OPENED: AtomicBool = AtomicBool::new(false);
@@ -1595,6 +1596,10 @@ fn set_focus(app: &mut App, focus: Focus) {
 }
 
 fn launch(app: &mut App, action: String) {
+    let (name, extra) = match action.split_once('#') {
+        Some((name, extra)) => (name.to_string(), extra.to_string()),
+        None => (action.clone(), String::new()),
+    };
     if app.busy {
         if action == "send" && get(get(&app.state, "rc"), "active") != &Bool(true) {
             let msg = app.draft.text.trim().to_string();
@@ -1604,14 +1609,16 @@ fn launch(app: &mut App, action: String) {
                 app.draft = Edit::new("");
                 app.synced_draft.clear();
                 app.draft_lines = 1;
-                let mut messages = rows(&app.ui, "messages");
-                messages.push(obj(vec![
-                    ("role", s("user")),
-                    ("speaker", s("You · Queued steer")),
-                    ("content", s(&msg)),
-                    ("queued_steer", Bool(true)),
-                ]));
-                put(&mut app.ui, "messages", super::Arr(messages));
+                if text(&app.ui, "page") == "chat" {
+                    let mut messages = rows(&app.ui, "messages");
+                    messages.push(obj(vec![
+                        ("role", s("user")),
+                        ("speaker", s("You · Queued steer")),
+                        ("content", s(&msg)),
+                        ("queued_steer", Bool(true)),
+                    ]));
+                    put(&mut app.ui, "messages", super::Arr(messages));
+                }
                 toast(app, "Queued steer for the next turn.");
                 place(app);
                 app.dirty = true;
@@ -1631,6 +1638,7 @@ fn launch(app: &mut App, action: String) {
             let inputs = inputs_from(app, name);
             match app.busy_nav.apply_action(&app.state, &app.ui, &app.root, &action, inputs) {
                 Ok(Some(ui)) => {
+                    app.menu = false;
                     adopt(app, ui, true);
                     return;
                 }
@@ -1652,10 +1660,6 @@ fn launch(app: &mut App, action: String) {
         }
         return;
     }
-    let (name, extra) = match action.split_once('#') {
-        Some((name, extra)) => (name.to_string(), extra.to_string()),
-        None => (action.clone(), String::new()),
-    };
     let mut inputs = inputs_from(app, &name);
     for pair in extra.split('&') {
         if let Some((key, value)) = pair.split_once('=') {
@@ -1682,12 +1686,15 @@ fn launch(app: &mut App, action: String) {
     let mut state = app.state.clone();
     let vault = Vault { path: app.vault.path.clone(), key: app.vault.key };
     let root = app.root.clone();
-    std::thread::spawn(move || {
-        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    WORKER_ACTIVE.store(true, Ordering::Release);
+    let spawned = std::thread::Builder::new().name("rllm-worker".into()).spawn(move || {
+        let mut guard = super::WorkerExitGuard::new(|msg| {
+            *FINISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Finished { result: Err(msg) });
+            WORKER_ACTIVE.store(false, Ordering::Release);
+        });
+        let result = super::execute_worker_result(std::panic::AssertUnwindSafe(|| {
             let outcome = advance_shown(&mut state, &root, &name, inputs, &mut |ui| {
-                if let Ok(mut slot) = SHOWN.lock() {
-                    *slot = Some(ui.clone());
-                }
+                *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(ui.clone());
             });
             outcome.and_then(|ui| {
                 vault
@@ -1701,23 +1708,35 @@ fn launch(app: &mut App, action: String) {
                         err
                     })
             })
-        })) {
-            Ok(result) => result,
-            Err(_) => {
-                super::restore_inflight_local_steers();
-                Err("The operation stopped unexpectedly; ready for another action".into())
-            }
-        };
-        if let Ok(mut slot) = FINISHED.lock() {
-            *slot = Some(Finished { result });
-        }
+        }));
+        *FINISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Finished { result });
+        WORKER_ACTIVE.store(false, Ordering::Release);
+        guard.mark_completed();
     });
+    if let Err(error) = spawned {
+        WORKER_ACTIVE.store(false, Ordering::Release);
+        app.busy = false;
+        app.busy_nav.reset();
+        app.tick = 0;
+        let inflight = std::mem::take(&mut app.inflight_send_draft);
+        if !inflight.is_empty() {
+            let mut restored = inflight;
+            if !app.draft.text.is_empty() {
+                restored.push(char::from(10));
+                restored.push_str(&app.draft.text);
+            }
+            app.draft = Edit::new(&restored);
+            app.synced_draft = restored;
+            app.draft_lines = draft_lines(app);
+        }
+        toast(app, &format!("Could not start background operation: {error}"));
+        place(app);
+        app.dirty = true;
+    }
 }
 
 fn finish(app: &mut App, finished: Finished) {
-    if let Ok(mut slot) = SHOWN.lock() {
-        *slot = None;
-    }
+    *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     app.busy = false;
     app.tick = 0;
     match finished.result {
@@ -1731,8 +1750,8 @@ fn finish(app: &mut App, finished: Finished) {
             }
             app.state = state;
             app.vault = vault;
-            // What the core reports about a finished action (a file saved, an
-            // export verified) is said once when no page is showing it.
+            // What the core reports about a finished action (a file saved,
+            // an export verified) is said once when no page is showing it.
             let silent = text(&app.ui, "visible_status").is_empty() && text(&ui, "visible_status").is_empty();
             if said != before && !said.is_empty() && !said.starts_with("Ready") && silent {
                 toast(app, &said);
@@ -2208,7 +2227,9 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
     let (send, receive) = mpsc::sync_channel(1);
     let workspace = root.clone();
     std::thread::Builder::new().spawn(move || {
-        let _ = send.send(load(&workspace));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&workspace)))
+            .unwrap_or_else(|_| Err("The desktop session could not be loaded".into()));
+        let _ = send.send(result);
     }).map_err(|error| format!("The desktop session could not start: {error}"))?;
     let (state, ui, vault) = loop {
         if surface.poll().contains(&Event::Close) {
@@ -2514,19 +2535,25 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
                 launch(&mut app, "loop_due".into());
             }
         }
-        if let Ok(mut slot) = SHOWN.lock() {
-            if let Some(ui) = slot.take() {
-                if app.busy {
-                    let chat_id = text(&app.state, "active");
-                    let ui = app.busy_nav.merge_shown(ui, &app.ui, &chat_id);
-                    adopt(&mut app, ui, false);
-                }
+        let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(ui) = shown {
+            if app.busy {
+                let chat_id = text(&app.state, "active");
+                let ui = app.busy_nav.merge_shown(ui, &app.ui, &chat_id);
+                adopt(&mut app, ui, false);
             }
         }
-        if let Ok(mut slot) = FINISHED.lock() {
-            if let Some(finished) = slot.take() {
-                finish(&mut app, finished);
-            }
+        if let Some(finished) = FINISHED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            finish(&mut app, finished);
+        } else if app.busy && !WORKER_ACTIVE.load(Ordering::Acquire) {
+            let finished = FINISHED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(|| Finished {
+                    result: Err("Background operation finished without a result.".into()),
+                });
+            finish(&mut app, finished);
         }
         if app.pick.is_none() {
             let next = PICKS.lock().map(|mut slot| slot.pop_front()).unwrap_or(None);
