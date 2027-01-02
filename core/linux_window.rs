@@ -3,7 +3,7 @@
 //! X11 window, and this file owns the window itself: the pixel surface, the
 //! text boxes, the pointer and the keyboard. It mirrors the Windows window
 //! action for action so both platforms answer the core the same way.
-use super::{advance_shown, get, obj, s, text, Bool, Json, Null, Num, Result, Vault};
+use super::{advance_shown, get, obj, s, text, Bool, BusyNav, Json, Null, Num, Result, Vault};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[path = "arrange.rs"]
-mod arrange;
+pub(super) mod arrange;
 #[path = "font.rs"]
 mod font;
 #[path = "jpeg.rs"]
@@ -381,6 +381,7 @@ struct App {
     modal_scroll: i32,
     page_at: BTreeMap<String, usize>,
     busy: bool,
+    busy_nav: BusyNav,
     tick: u32,
     note: String,
     note_until: Option<Instant>,
@@ -399,6 +400,7 @@ struct App {
     thumb_drag: Option<(i32,i32)>,
     pressed: Option<usize>,
     press_at: Option<(i32, i32)>,
+    press_action: Option<String>,
     backdrop: Vec<u32>,
     backdrop_key: String,
     walls: BTreeMap<String, Vec<Picture>>,
@@ -1494,7 +1496,6 @@ fn editing(app: &App) -> bool {
 /// Take a surface the core rendered. A settled surface ends the action; one
 /// shown on the way (the turn being sent, the reply arriving) does not.
 fn adopt(app: &mut App, ui: Json, settled: bool) {
-    app.inflight_send_draft.clear();
     let typing = editing(app);
     let before = (text(&app.ui, "page"), text(&app.ui, "conversation_id"), rows(&app.ui, "messages").len(), identity(&app.ui));
     let draft = text(&ui, "draft");
@@ -1506,37 +1507,43 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
     }
     let page = text(&app.ui, "page");
     let messages = rows(&app.ui, "messages");
-    // A navigation the person is not in the middle of typing may start at the top.
-    // A refresh while a field is focused keeps the offset and the focused control.
-    if !typing && (page != before.0 || text(&app.ui, "conversation_id") != before.1) {
+    let dialog = identity(&app.ui);
+    let changed = dialog != before.3;
+    // A settled navigation explicitly moved the person to another page, chat, or
+    // dialog; only in-place refreshes keep the focused text box's state.
+    let navigated = settled && (page != before.0 || changed_chat || changed);
+    let keep_typing = typing && !navigated;
+    if !keep_typing && (page != before.0 || changed_chat) {
         app.scroll = 0;
         app.stick = true;
     }
-    if !typing && messages.len() > before.2 && messages.last().map(|message| text(message, "role") == "user").unwrap_or(false) {
+    if !keep_typing && messages.len() > before.2 && messages.last().map(|message| text(message, "role") == "user").unwrap_or(false) {
         app.stick = true;
     }
-    let dialog = identity(&app.ui);
-    let changed = dialog != before.3;
-    if changed && !typing {
+    if changed && !keep_typing {
         app.fields.clear();
         app.modal_scroll = 0;
         app.field_sync.clear();
     }
-    if !typing && (page != before.0 || changed) {
+    if !keep_typing && (page != before.0 || changed) {
         app.menu = false;
     }
     tune(app);
     place(app);
     app.draft_lines = draft_lines(app);
     place(app);
-    if settled && !typing {
+    if settled && !keep_typing {
         let dialog = identity(&app.ui);
         if !dialog.is_empty() {
             if changed && !app.scene.fields.is_empty() {
                 app.focus = Focus::Field(0);
+            } else if changed {
+                app.focus = Focus::None;
             }
         } else if page == "chat" && app.scene.draft.is_some() {
             app.focus = Focus::Draft;
+        } else {
+            app.focus = Focus::None;
         }
     }
     app.dirty = true;
@@ -1617,9 +1624,31 @@ fn launch(app: &mut App, action: String) {
             toast(app, "Cancelling…");
             place(app);
             app.dirty = true;
+            return;
+        }
+        if get(get(&app.state, "rc"), "active") != &Bool(true) {
+            let name = action.split_once('#').map(|(n, _)| n).unwrap_or(action.as_str());
+            let inputs = inputs_from(app, name);
+            match app.busy_nav.apply_action(&app.state, &app.ui, &app.root, &action, inputs) {
+                Ok(Some(ui)) => {
+                    adopt(app, ui, true);
+                    return;
+                }
+                Err(error) => {
+                    toast(app, &error);
+                    place(app);
+                    app.dirty = true;
+                    return;
+                }
+                Ok(None) => {}
+            }
         }
         if action == "close" || action == "back" || action == "menu:close" {
             app.pending_back = action;
+        } else {
+            toast(app, "Wait for the current operation or cancel it");
+            place(app);
+            app.dirty = true;
         }
         return;
     }
@@ -1635,6 +1664,7 @@ fn launch(app: &mut App, action: String) {
     }
     super::set_cancel_flag(false);
     app.busy = true;
+    app.busy_nav.reset();
     app.tick = 0;
     app.menu = false;
     if name == "send" && get(get(&app.state, "rc"), "active") != &Bool(true) {
@@ -1653,23 +1683,31 @@ fn launch(app: &mut App, action: String) {
     let vault = Vault { path: app.vault.path.clone(), key: app.vault.key };
     let root = app.root.clone();
     std::thread::spawn(move || {
-        let outcome = advance_shown(&mut state, &root, &name, inputs, &mut |ui| {
-            if let Ok(mut slot) = SHOWN.lock() {
-                *slot = Some(ui.clone());
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let outcome = advance_shown(&mut state, &root, &name, inputs, &mut |ui| {
+                if let Ok(mut slot) = SHOWN.lock() {
+                    *slot = Some(ui.clone());
+                }
+            });
+            outcome.and_then(|ui| {
+                vault
+                    .save(&state)
+                    .map(|()| {
+                        super::commit_inflight_local_steers();
+                        (state, ui, vault)
+                    })
+                    .map_err(|err| {
+                        super::restore_inflight_local_steers();
+                        err
+                    })
+            })
+        })) {
+            Ok(result) => result,
+            Err(_) => {
+                super::restore_inflight_local_steers();
+                Err("The operation stopped unexpectedly; ready for another action".into())
             }
-        });
-        let result = outcome.and_then(|ui| {
-            vault
-                .save(&state)
-                .map(|()| {
-                    super::commit_inflight_local_steers();
-                    (state, ui, vault)
-                })
-                .map_err(|err| {
-                    super::restore_inflight_local_steers();
-                    err
-                })
-        });
+        };
         if let Ok(mut slot) = FINISHED.lock() {
             *slot = Some(Finished { result });
         }
@@ -1683,7 +1721,9 @@ fn finish(app: &mut App, finished: Finished) {
     app.busy = false;
     app.tick = 0;
     match finished.result {
-        Ok((state, ui, vault)) => {
+        Ok((mut state, mut ui, vault)) => {
+            app.inflight_send_draft.clear();
+            app.busy_nav.reconcile_finished(&mut state, &mut ui);
             let before = text(&app.state, "notice");
             let said = text(&state, "notice");
             if let Some(tree) = chosen_work_tree(&state) {
@@ -1701,9 +1741,11 @@ fn finish(app: &mut App, finished: Finished) {
         }
         Err(error) => {
             let inflight = std::mem::take(&mut app.inflight_send_draft);
+            app.busy_nav.reset();
             let active_id = text(&app.state, "active");
             let pending = super::pending_local_steers(&active_id);
             super::clear_local_steers();
+            adopt(app, super::application::ui(&app.state), true);
             if !pending.is_empty() {
                 let mut combined = pending.join("\n");
                 if !app.draft.text.trim().is_empty() && app.draft.text.trim() != combined.trim() {
@@ -1718,7 +1760,6 @@ fn finish(app: &mut App, finished: Finished) {
                 app.synced_draft = inflight;
                 app.draft_lines = draft_lines(app);
             }
-            app.ui = super::application::ui(&app.state);
             toast(app, &error);
             place(app);
             app.dirty = true;
@@ -1765,12 +1806,6 @@ fn activate(app: &mut App, action: String) {
     let own = action.starts_with("scroll:") || matches!(action.as_str(), "menu:open" | "menu:close" | "latest" | "page:prev" | "page:next") || action.starts_with("check:") || action.starts_with("choice:") || action.starts_with("verify_toggle:");
     if !own {
         launch(app, action);
-        return;
-    }
-    // menu:close is settled here, so it never reaches launch. While a core
-    // action is busy it joins the same pending_back slot as Esc and Back.
-    if action == "menu:close" && app.busy {
-        app.pending_back = action.clone();
         return;
     }
     match action.as_str() {
@@ -2203,6 +2238,7 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
         modal_scroll: 0,
         page_at: BTreeMap::new(),
         busy: false,
+        busy_nav: BusyNav::default(),
         tick: 0,
         note: String::new(),
         note_until: None,
@@ -2221,6 +2257,7 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
         thumb_drag: None,
         pressed: None,
         press_at: None,
+        press_action: None,
         backdrop: Vec::new(),
         backdrop_key: String::new(),
         walls: BTreeMap::new(),
@@ -2310,7 +2347,12 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
                     if button == 1 {
                         app.press_at = Some((x, y));
                         app.pressed = hit_at(&app, x, y);
-                app.thumb_drag = app.pressed.filter(|&i| app.scene.hits[i].action == "scroll:thumb").map(|_| (y,app.scroll));
+                        app.press_action = app
+                            .pressed
+                            .and_then(|index| app.scene.hits.get(index))
+                            .map(|hit| hit.action.clone())
+                            .filter(|action| !action.is_empty());
+                        app.thumb_drag = app.pressed.filter(|&i| app.scene.hits[i].action == "scroll:thumb").map(|_| (y,app.scroll));
                         if app.pressed.is_none() {
                             // Clicking a text box gives it focus, the way the
                             // Windows edit controls take focus on click.
@@ -2322,7 +2364,13 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
                     }
                 }
                 Event::Release { button, x, y } => {
-                    if button==1 && app.thumb_drag.take().is_some(){app.pressed=None;app.press_at=None;app.dirty=true;continue;}
+                    if button == 1 && app.thumb_drag.take().is_some() {
+                        app.pressed = None;
+                        app.press_at = None;
+                        app.press_action = None;
+                        app.dirty = true;
+                        continue;
+                    }
                     if app.pick.is_some() {
                         continue;
                     }
@@ -2346,9 +2394,18 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
                         app.title_drag = None;
                         let action = {
                             let now = hit_at(&app, x, y);
-                            let fire = if now.is_some() && now == app.pressed { now.and_then(|index| app.scene.hits.get(index)).map(|hit| hit.action.clone()) } else { None };
+                            let now_action = now
+                                .and_then(|index| app.scene.hits.get(index))
+                                .map(|hit| hit.action.clone())
+                                .filter(|action| !action.is_empty());
+                            let fire = if now_action.is_some() && now_action == app.press_action {
+                                now_action
+                            } else {
+                                None
+                            };
                             app.pressed = None;
                             app.press_at = None;
+                            app.press_action = None;
                             app.dirty = true;
                             fire
                         };
@@ -2460,20 +2517,8 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
         if let Ok(mut slot) = SHOWN.lock() {
             if let Some(ui) = slot.take() {
                 if app.busy {
-                    let mut ui = ui;
-                    let pending = super::pending_local_steers(&text(&app.state, "active"));
-                    if !pending.is_empty() {
-                        let mut messages = rows(&ui, "messages");
-                        for msg in pending {
-                            messages.push(obj(vec![
-                                ("role", s("user")),
-                                ("speaker", s("You · Queued steer")),
-                                ("content", s(&msg)),
-                                ("queued_steer", Bool(true)),
-                            ]));
-                        }
-                        put(&mut ui, "messages", super::Arr(messages));
-                    }
+                    let chat_id = text(&app.state, "active");
+                    let ui = app.busy_nav.merge_shown(ui, &app.ui, &chat_id);
                     adopt(&mut app, ui, false);
                 }
             }

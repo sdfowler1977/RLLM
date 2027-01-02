@@ -1043,7 +1043,15 @@ fn listing(pen: &mut Pen, view: &View, scene: &mut Scene, area: [i32; 4]) {
         for (index, entry) in group.iter().enumerate() {
             let cell = [cx + index as i32 * (each + gap), y, each, *band];
             let event = text(entry, "event");
-            let enabled = !busy || matches!(event.as_str(), "configuration" | "configuration_export" | "export_review");
+            let enabled = !busy || matches!(
+                event.as_str(),
+                "configuration" | "configuration_export" | "export_review"
+                    | "workspace_projects" | "workspace_storage" | "workspace_setup"
+                    | "workspace_permissions" | "workspace_locations" | "phone_locations"
+                    | "network_locations" | "document_providers" | "workspace_programs"
+                    | "workspace_research" | "workspace_snapshots" | "workspace_files"
+                    | "mcp_client_menu"
+            );
             pen.panel(cell, 12, pal.card);
             if enabled {
                 pen.hit(cell, &event, 12, true);

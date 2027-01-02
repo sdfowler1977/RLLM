@@ -4,9 +4,9 @@ use super::*;
 mod builtin_skills;
 #[path="starter_agents.rs"]
 mod starter_agents;
-const TOOLS:&[&str]=&["service","delegate",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,shell_env::TOOL,tool_bound::TOOL,mcp_limit::TOOL,tool_job::TOOL,cold_digest::TOOL,context_memory::SEARCH,context_memory::EXPAND,project_scope::TOOL,domain_coverage::TOOL,honeypot_assess::TOOL,image_facts::TOOL,permit_window::TOOL,egress_policy::TOOL,safety_lab::TOOL,detection_plan::TOOL,result_mark::TOOL,activity_chain::TOOL,feed_mark::TOOL,sealed_slot::TOOL,resolve::TOOL,crate::device_tools::TOOL,crate::runtime_loop::TOOL,"list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_phone","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
+const TOOLS:&[&str]=&["service","delegate",skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,shell_env::TOOL,tool_bound::TOOL,mcp_limit::TOOL,tool_job::TOOL,cold_digest::TOOL,context_memory::SEARCH,context_memory::EXPAND,project_scope::TOOL,domain_coverage::TOOL,honeypot_assess::TOOL,image_facts::TOOL,permit_window::TOOL,egress_policy::TOOL,safety_lab::TOOL,detection_plan::TOOL,result_mark::TOOL,activity_chain::TOOL,feed_mark::TOOL,sealed_slot::TOOL,resolve::TOOL,crate::device_tools::TOOL,crate::rea_workshop_bridge::TOOL,crate::runtime_loop::TOOL,"list","read","search","write","acquire","netobserve","device","listing","regions","packets","inspect","compare","observations","hypotheses","experiments","reconstruct","capture","web_read","web_search","mcp","script_check","script_run","phone_list","phone_read","phone_stat","phone_search","phone_create","phone_create_file","phone_write","phone_update","phone_mkdir","phone_create_folder","phone_rename","phone_move","phone_copy","drive_list","drive_read","drive_create","drive_update","drive_folder","device_shell_connect","device_shell_pair","device_shell_status","device_shell_command","device_phone","device_shell_list","device_shell_stat","device_shell_read","device_shell_write","device_shell_install","device_shell_close","self_build","rea"];
 // Tools introduced after the legacy default, in the order they were added.
-const ADDED_AFTER_LEGACY:&[&str]=&[skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,shell_env::TOOL,tool_bound::TOOL,mcp_limit::TOOL,tool_job::TOOL,cold_digest::TOOL,context_memory::SEARCH,context_memory::EXPAND,project_scope::TOOL,domain_coverage::TOOL,honeypot_assess::TOOL,image_facts::TOOL,permit_window::TOOL,egress_policy::TOOL,safety_lab::TOOL,detection_plan::TOOL,result_mark::TOOL,activity_chain::TOOL,feed_mark::TOOL,sealed_slot::TOOL,resolve::TOOL,crate::device_tools::TOOL,crate::runtime_loop::TOOL];
+const ADDED_AFTER_LEGACY:&[&str]=&[skill_library::TOOL,campaign::TOOL,findings::TOOL,assets::TOOL,agent_mode::TOOL,authoring::TOOL,evidence_gates::TOOL,wstg_route::TOOL,traffic_map::TOOL,progressive_skills::TOOL,interrupt_steer::TOOL,findings_rag::TOOL,intel::TOOL,deep_assess::TOOL,work_trace::LIST,work_trace::OUTPUT,work_trace::TRACE,work_trace::SEARCH,work_trace::KILL,workflow::TOOL,shell_env::TOOL,tool_bound::TOOL,mcp_limit::TOOL,tool_job::TOOL,cold_digest::TOOL,context_memory::SEARCH,context_memory::EXPAND,project_scope::TOOL,domain_coverage::TOOL,honeypot_assess::TOOL,image_facts::TOOL,permit_window::TOOL,egress_policy::TOOL,safety_lab::TOOL,detection_plan::TOOL,result_mark::TOOL,activity_chain::TOOL,feed_mark::TOOL,sealed_slot::TOOL,resolve::TOOL,crate::device_tools::TOOL,crate::runtime_loop::TOOL,crate::rea_workshop_bridge::TOOL];
 pub(super) fn known_tool(name:&str)->bool{name=="rea"||TOOLS.contains(&name)}
 pub(crate) fn tool_names()->&'static [&'static str]{TOOLS}
 // The reference text is the single source for the web tool descriptions; the
@@ -1114,7 +1114,7 @@ const REFINEMENT_TOOLS:&[&str]=&["list","read","search","inspect","compare","obs
 pub(super) fn phase_permits(st:&Json,tool:&str)->bool{tool==interrupt_steer::TOOL||work_trace::known(tool)||tool==tool_job::TOOL||tool==cold_digest::TOOL||context_memory::known(tool)||text(get(st,"task_run"),"mode")!="refine"||REFINEMENT_TOOLS.contains(&tool)}
 // Browse reads the policy classifier still omits. The catalog and the
 // non-writing admission use this set so those reads stay available.
-fn read_catalog(name:&str)->bool{matches!(name,"phone_stat"|"phone_search"|"device_shell_status"|"device_shell_list"|"device_shell_stat"|"device_shell_read")}
+fn read_catalog(name:&str)->bool{matches!(name,"phone_stat"|"phone_search"|"device_shell_status"|"device_shell_list"|"device_shell_stat"|"device_shell_read"|"rea")}
 fn admit_tool(st:&Json,tool:&str,args:&Json)->Result<()>{
  if tool==skill_library::TOOL{skill_library::check(st,args)?;}
  if tool==campaign::TOOL{campaign::check(st,args)?;}
@@ -1151,6 +1151,7 @@ fn admit_tool(st:&Json,tool:&str,args:&Json)->Result<()>{
  if tool==sealed_slot::TOOL{sealed_slot::check(st,args)?;}
  if tool==resolve::TOOL{resolve::check(st,args)?;}
  if tool==crate::device_tools::TOOL{crate::device_tools::check(st,args)?;}
+ if tool==crate::rea_workshop_bridge::TOOL{crate::rea_workshop_bridge::check(st,args)?;}
  if tool==crate::runtime_loop::TOOL{crate::runtime_loop::check(st,args)?;}
  match harness_rules::check(st,tool,args,true){
   Ok(())=>Ok(()),
@@ -1347,8 +1348,8 @@ pub(crate) fn available_tools(st:&Json,agent:&Json)->Vec<String>{
  // is the stand-in and does not answer tools/list. Standalone remains the default.
  #[cfg(target_os = "android")]
  let rea_ready=true;
- let mut tools:Vec<String>=text(agent,"tools").split(',').map(str::trim).filter(|name|known_tool(name)&&(*name!="rea"||(rea_ready&&answer_mode::uses_rea(st)))&&answer_mode::permits(st,name,&Null)&&phase_permits(st,name)&&source_available(name)&&workspace::check_tool(st,name).is_ok()&&(!nonwrite||harness_rules::readonly(name,&empty)||read_catalog(name))&&(*name!="mcp"||configured)&&(*name!="delegate"||callable)&&(!hosted||*name!="web_search")&&seen.insert((*name).to_string())).map(str::to_string).collect();
- if !nonwrite&&rea_ready&&answer_mode::uses_rea(st)&&answer_mode::permits(st,"rea",&Null)&&phase_permits(st,"rea")&&workspace::check_tool(st,"rea").is_ok()&&seen.insert("rea".to_string()){tools.push("rea".to_string());}
+ let mut tools:Vec<String>=text(agent,"tools").split(',').map(str::trim).filter(|name|known_tool(name)&&(*name!="rea"||rea_ready)&&answer_mode::permits(st,name,&Null)&&phase_permits(st,name)&&source_available(name)&&workspace::check_tool(st,name).is_ok()&&(!nonwrite||harness_rules::readonly(name,&empty)||read_catalog(name))&&(*name!="mcp"||configured)&&(*name!="delegate"||callable)&&(!hosted||*name!="web_search")&&seen.insert((*name).to_string())).map(str::to_string).collect();
+ if answer_mode::uses_rea(st)&&!nonwrite&&rea_ready&&answer_mode::permits(st,"rea",&Null)&&phase_permits(st,"rea")&&workspace::check_tool(st,"rea").is_ok()&&seen.insert("rea".to_string()){tools.push("rea".to_string());}
  tools
 }
 // Reference text follows the same current availability as the provider catalog.
@@ -1443,6 +1444,7 @@ fn operation_reference(st:&Json,agent:&Json)->String{
   (sealed_slot::TOOL,sealed_slot::REFERENCE),
   (resolve::TOOL,resolve::REFERENCE),
   (crate::device_tools::TOOL,crate::device_tools::REFERENCE),
+  (crate::rea_workshop_bridge::TOOL,crate::rea_workshop_bridge::REFERENCE),
   (crate::runtime_loop::TOOL,crate::runtime_loop::REFERENCE),
   ("device_phone","device_phone(session,action) uses the paired phone with root disabled. ui_tree reads controls and omits password field values. screen delivers a current image and accepts the foreground app's package. Use screen for games and other canvases. Zoom performs a centered two-finger gesture in the foreground app. Pass package and direction in or out, then check the new screen. For a search in Chrome, browser_search takes plain query text and accepts an optional browser package. open_app requires package. email_compose opens an installed mail editor using the optional package. Use its compose UI for the requested draft or message. calendar_draft opens the selected calendar editor with title and local_start in YYYY-MM-DDTHH:MM phone time. Inspect the editor and verify the outcome of a requested save. recent_app identifies the latest standard Android app other than RLLM. Actions info, foreground, apps, recent_app and ui_tree take only the session. tap and long_press need x and y. long_press accepts duration_ms. swipe needs x, y, to_x, to_y and duration_ms. Aiming visually, use coordinates normalized with integer x and y from 0 to 1000 across the visible frame. For measured pixels set coordinates to image. UI tree bounds are already display pixels. press needs key: back, home, enter, tab, up, down, left or right. type_text needs printable ASCII text. Have the user enter credentials directly. Verify the screen after a change."),
   ("device_shell_list","device_shell_list(session,path) lists one device directory through the open session."),
@@ -1479,6 +1481,9 @@ pub(super) fn agent_prompt(st:&Json,agent:&Json)->String{
   return prompt;
  }
  if mode==answer_mode::Mode::Investigate{prompt.push_str(&process_context(st));}
+ if available_tools(st,agent).iter().any(|tool|tool=="rea"){
+  prompt.push_str("\nRLLM has the native Rust REA engine compiled directly into this process (not an external MCP server; MCP offload is optional only when extra compute or Android device offload is configured) alongside ARTEX exploration (campaign, explore_*, exploration_*) and unified discovery (resolve). Use rea seamlessly whenever a task involves binaries, firmware, protocols, USB/LAN/IoT devices, captures, program graphs, reverse engineering, or tool synthesis (start with action: \"route\" or action: \"discover\" to find exact REA tools, or call any tool directly by name).");
+ }
  if answer_mode::uses_rea(st){
   prompt.push_str(inquiry::WHITE_ROOM);
   let web_tools=available_tools(st,agent);

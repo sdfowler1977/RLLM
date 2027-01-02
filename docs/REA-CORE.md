@@ -1,36 +1,43 @@
 # The REA core
 
-RLLM reaches its own REA core in-process. There is no external REA executable: the
-core is linked into the binary as the crate `rea_native` and answers JSON-RPC
-over `rea_native::exchange(root, line)`. `core/rea_tool.rs` is the gateway.
+RLLM is built around its embedded native Rust REA core (`rea_core/`). Both
+`$HOME/REA` (the standalone REA MCP server) and `$HOME/RLLM` (the
+RLLM application) are parallel builds of the same native Rust REA engine —
+RLLM does not require an external REA executable or MCP server to run.
 
-## Where the core comes from
+## Embedded in-process core
 
-The core is built from the REA tree and is not part of this repository:
+The REA core lives in-repo at `rea_core/` (synchronized 1:1 with `$HOME/REA/core/`
+via `tools/sync-rea-core.sh`) and is compiled directly into RLLM as the crate
+`rea_native`, answering JSON-RPC in-process over `rea_native::exchange(root, line)`.
+`core/rea_tool.rs` is the gateway, and `core/harness.rs` exposes REA seamlessly
+to agents alongside ARTEX exploration (`campaign`, `explore_*`, `exploration_*`),
+unified discovery (`resolve`), and the persistent workshop bridge (`workshop_bridge`,
+`runtime_loop`).
 
-    rustc --edition=2021 --crate-name rea_native --crate-type rlib "$REA_CORE" -o librea_native.rlib
-    rustc ... --extern rea_native=librea_native.rlib core/console.rs -o RLLM
+    rustc --edition=2021 --crate-name rea_native --crate-type rlib rea_core/service.rs -o librea_native.rlib
+    rustc ... --extern rea_native=librea_native.rlib core/desktop.rs -o RLLM-Desktop
 
-`desktop.sh`, `desktop.cmd` and `package.sh` build it from `$REA_CORE`.
-`headless.sh` and `tools/build-units.sh` do the same when `$REA_CORE` is set.
-
-## When the core is not linked
-
-`core/rea_cabi_stub.rs` builds as `rea_native` and answers every request with a
-JSON-RPC error that says no core is linked. The build scripts link it only when
-`$REA_CORE` is absent. The product then reports the REA capability as unavailable:
-`configured()` probes the core and returns false, so the `rea` tool is not advertised.
+`desktop.sh`, `desktop.cmd`, `headless.sh`, `package.sh`, `package.cmd`, and
+`tools/build-units.sh` all default `REA_CORE` to the embedded `rea_core/service.rs`
+(honoring an explicit `REA_CORE` override when set) and refuse to silently fall
+back to `core/rea_cabi_stub.rs`.
 
 ## The catalogue is a hybrid
 
-`action catalog` and `action list` return the core's own tools with RLLM's built-in
-tools merged over them. A built-in tool that replaces a same-named core tool is
-recorded in `rllm_shadowed_core_tools` on the catalogue object, so the override is
-visible rather than silent.
+`action discover`, `action catalog`, and `action list` expose the embedded
+REA core's full toolset (450+ native Rust tools, including binary/ELF/PE/Mach-O/DEX/APK/JVM/CIL/WASM/i64
+analysis, x86-64/AArch64/RISC-V/MIPS lifting & emulation, symbolic solving,
+program graphs, USB driver synthesis, LAN/IoT protocol study & mapping, ARTEX
+exploration, and the Layer 1 workshop) merged with RLLM's owned tools. Any
+built-in tool that shadows a same-named core tool is reported in
+`rllm_shadowed_core_tools`.
 
-## Offload
+## Optional remote MCP offload (extra compute / Android)
 
-`action offload_configure` points at an MCP server for work the local core cannot
-finish. HTTPS offload is available on every platform: Windows uses the operating
-system's TLS stack and every other host uses the in-process TLS client in
-`core/tls_client.rs`. A bearer token is never sent over plaintext http.
+RLLM desktop and headless run the complete REA core locally with zero external
+server required. When extra compute is needed — or on Android when offloading
+heavy desktop-class host tasks — `action offload_configure` (or `RLLM_REA_MCP_URL`)
+can point at a remote REA MCP server. HTTPS offload uses Windows Schannel on
+Windows and the in-process TLS client (`core/tls_client.rs`) on Linux and Android.
+A bearer token is never sent over plaintext HTTP.
