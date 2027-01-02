@@ -381,6 +381,7 @@ struct App {
     modal_scroll: i32,
     page_at: BTreeMap<String, usize>,
     busy: bool,
+    busy_session: super::BusySession,
     tick: u32,
     note: String,
     note_until: Option<Instant>,
@@ -417,6 +418,7 @@ struct Finished {
 
 static SHOWN: Mutex<Option<Json>> = Mutex::new(None);
 static FINISHED: Mutex<Option<Finished>> = Mutex::new(None);
+static WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PICKS: Mutex<VecDeque<Pick>> = Mutex::new(VecDeque::new());
 static SHELL: Mutex<Option<Surface>> = Mutex::new(None);
 static OPENED: AtomicBool = AtomicBool::new(false);
@@ -1586,6 +1588,10 @@ fn set_focus(app: &mut App, focus: Focus) {
 }
 
 fn launch(app: &mut App, action: String) {
+    let (name, extra) = match action.split_once('#') {
+        Some((name, extra)) => (name.to_string(), extra.to_string()),
+        None => (action.clone(), String::new()),
+    };
     if app.busy {
         if action == "send" && get(get(&app.state, "rc"), "active") != &Bool(true) {
             let msg = app.draft.text.trim().to_string();
@@ -1595,14 +1601,16 @@ fn launch(app: &mut App, action: String) {
                 app.draft = Edit::new("");
                 app.synced_draft.clear();
                 app.draft_lines = 1;
-                let mut messages = rows(&app.ui, "messages");
-                messages.push(obj(vec![
-                    ("role", s("user")),
-                    ("speaker", s("You · Queued steer")),
-                    ("content", s(&msg)),
-                    ("queued_steer", Bool(true)),
-                ]));
-                put(&mut app.ui, "messages", super::Arr(messages));
+                if text(&app.ui, "page") == "chat" {
+                    let mut messages = rows(&app.ui, "messages");
+                    messages.push(obj(vec![
+                        ("role", s("user")),
+                        ("speaker", s("You · Queued steer")),
+                        ("content", s(&msg)),
+                        ("queued_steer", Bool(true)),
+                    ]));
+                    put(&mut app.ui, "messages", super::Arr(messages));
+                }
                 toast(app, "Queued steer for the next turn.");
                 place(app);
                 app.dirty = true;
@@ -1615,16 +1623,29 @@ fn launch(app: &mut App, action: String) {
             toast(app, "Cancelling…");
             place(app);
             app.dirty = true;
+            return;
         }
-        if action == "close" || action == "back" || action == "menu:close" {
-            app.pending_back = action;
+        if super::application::is_busy_safe_navigation(&name) {
+            match app.busy_session.navigate(&app.state, &app.root, &name, &extra) {
+                Ok(Some(ui)) => {
+                    app.menu = false;
+                    adopt(app, ui, false);
+                }
+                Ok(None) => {
+                    if name == "close" || name == "back" {
+                        app.pending_back = action;
+                    }
+                }
+                Err(error) => {
+                    toast(app, &error);
+                    place(app);
+                    app.dirty = true;
+                }
+            }
+            return;
         }
         return;
     }
-    let (name, extra) = match action.split_once('#') {
-        Some((name, extra)) => (name.to_string(), extra.to_string()),
-        None => (action.clone(), String::new()),
-    };
     let mut inputs = inputs_from(app, &name);
     for pair in extra.split('&') {
         if let Some((key, value)) = pair.split_once('=') {
@@ -1633,6 +1654,7 @@ fn launch(app: &mut App, action: String) {
     }
     super::set_cancel_flag(false);
     app.busy = true;
+    app.busy_session.start();
     app.tick = 0;
     app.menu = false;
     app.synced_draft = app.draft.text.clone();
@@ -1641,38 +1663,51 @@ fn launch(app: &mut App, action: String) {
     let mut state = app.state.clone();
     let vault = Vault { path: app.vault.path.clone(), key: app.vault.key };
     let root = app.root.clone();
-    std::thread::spawn(move || {
-        let outcome = advance_shown(&mut state, &root, &name, inputs, &mut |ui| {
-            if let Ok(mut slot) = SHOWN.lock() {
-                *slot = Some(ui.clone());
-            }
+    WORKER_ACTIVE.store(true, Ordering::Release);
+    let spawned = std::thread::Builder::new().name("rllm-worker".into()).spawn(move || {
+        let mut guard = super::WorkerExitGuard::new(|msg| {
+            *FINISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Finished { result: Err(msg) });
+            WORKER_ACTIVE.store(false, Ordering::Release);
         });
-        let result = outcome.and_then(|ui| {
-            vault
-                .save(&state)
-                .map(|()| {
-                    super::commit_inflight_local_steers();
-                    (state, ui, vault)
-                })
-                .map_err(|err| {
-                    super::restore_inflight_local_steers();
-                    err
-                })
-        });
-        if let Ok(mut slot) = FINISHED.lock() {
-            *slot = Some(Finished { result });
-        }
+        let result = super::execute_worker_result(std::panic::AssertUnwindSafe(|| {
+            let outcome = advance_shown(&mut state, &root, &name, inputs, &mut |ui| {
+                *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(ui.clone());
+            });
+            outcome.and_then(|ui| {
+                vault
+                    .save(&state)
+                    .map(|()| {
+                        super::commit_inflight_local_steers();
+                        (state, ui, vault)
+                    })
+                    .map_err(|err| {
+                        super::restore_inflight_local_steers();
+                        err
+                    })
+            })
+        }));
+        *FINISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Finished { result });
+        WORKER_ACTIVE.store(false, Ordering::Release);
+        guard.mark_completed();
     });
+    if let Err(error) = spawned {
+        WORKER_ACTIVE.store(false, Ordering::Release);
+        app.busy = false;
+        app.busy_session.reset();
+        app.tick = 0;
+        toast(app, &format!("Could not start background operation: {error}"));
+        place(app);
+        app.dirty = true;
+    }
 }
 
 fn finish(app: &mut App, finished: Finished) {
-    if let Ok(mut slot) = SHOWN.lock() {
-        *slot = None;
-    }
+    *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     app.busy = false;
     app.tick = 0;
     match finished.result {
-        Ok((state, ui, vault)) => {
+        Ok((mut state, mut ui, vault)) => {
+            app.busy_session.merge_finished(&mut state, &mut ui);
             let before = text(&app.state, "notice");
             let said = text(&state, "notice");
             if let Some(tree) = chosen_work_tree(&state) {
@@ -1680,8 +1715,8 @@ fn finish(app: &mut App, finished: Finished) {
             }
             app.state = state;
             app.vault = vault;
-            // What the core reports about a finished action (a file saved, an
-            // export verified) is said once when no page is showing it.
+            // What the core reports about a finished action (a file saved,
+            // an export verified) is said once when no page is showing it.
             let silent = text(&app.ui, "visible_status").is_empty() && text(&ui, "visible_status").is_empty();
             if said != before && !said.is_empty() && !said.starts_with("Ready") && silent {
                 toast(app, &said);
@@ -1689,6 +1724,7 @@ fn finish(app: &mut App, finished: Finished) {
             adopt(app, ui, true);
         }
         Err(error) => {
+            app.busy_session.reset();
             let active_id = text(&app.state, "active");
             let pending = super::pending_local_steers(&active_id);
             super::clear_local_steers();
@@ -1749,12 +1785,6 @@ fn activate(app: &mut App, action: String) {
     let own = action.starts_with("scroll:") || matches!(action.as_str(), "menu:open" | "menu:close" | "latest" | "page:prev" | "page:next") || action.starts_with("check:") || action.starts_with("choice:") || action.starts_with("verify_toggle:");
     if !own {
         launch(app, action);
-        return;
-    }
-    // menu:close is settled here, so it never reaches launch. While a core
-    // action is busy it joins the same pending_back slot as Esc and Back.
-    if action == "menu:close" && app.busy {
-        app.pending_back = action.clone();
         return;
     }
     match action.as_str() {
@@ -2157,7 +2187,9 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
     let (send, receive) = mpsc::sync_channel(1);
     let workspace = root.clone();
     std::thread::Builder::new().spawn(move || {
-        let _ = send.send(load(&workspace));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&workspace)))
+            .unwrap_or_else(|_| Err("The desktop session could not be loaded".into()));
+        let _ = send.send(result);
     }).map_err(|error| format!("The desktop session could not start: {error}"))?;
     let (state, ui, vault) = loop {
         if surface.poll().contains(&Event::Close) {
@@ -2187,6 +2219,7 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
         modal_scroll: 0,
         page_at: BTreeMap::new(),
         busy: false,
+        busy_session: super::BusySession::default(),
         tick: 0,
         note: String::new(),
         note_until: None,
@@ -2440,31 +2473,27 @@ pub fn open(root: String, load: impl FnOnce(&str) -> Result<(Json, Json, Vault)>
                 launch(&mut app, "loop_due".into());
             }
         }
-        if let Ok(mut slot) = SHOWN.lock() {
-            if let Some(ui) = slot.take() {
-                if app.busy {
-                    let mut ui = ui;
-                    let pending = super::pending_local_steers(&text(&app.state, "active"));
-                    if !pending.is_empty() {
-                        let mut messages = rows(&ui, "messages");
-                        for msg in pending {
-                            messages.push(obj(vec![
-                                ("role", s("user")),
-                                ("speaker", s("You · Queued steer")),
-                                ("content", s(&msg)),
-                                ("queued_steer", Bool(true)),
-                            ]));
-                        }
-                        put(&mut ui, "messages", super::Arr(messages));
-                    }
-                    adopt(&mut app, ui, false);
+        if let Some(ui) = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if app.busy {
+                if let Some(live) = app.busy_session.on_shown(&app.state, ui, &mut app.ui) {
+                    adopt(&mut app, live, false);
+                } else {
+                    place(&mut app);
+                    app.dirty = true;
                 }
             }
         }
-        if let Ok(mut slot) = FINISHED.lock() {
-            if let Some(finished) = slot.take() {
-                finish(&mut app, finished);
-            }
+        if let Some(finished) = FINISHED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            finish(&mut app, finished);
+        } else if app.busy && !WORKER_ACTIVE.load(Ordering::Acquire) {
+            let finished = FINISHED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(|| Finished {
+                    result: Err("Background operation finished without a result.".into()),
+                });
+            finish(&mut app, finished);
         }
         if app.pick.is_none() {
             let next = PICKS.lock().map(|mut slot| slot.pop_front()).unwrap_or(None);

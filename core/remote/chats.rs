@@ -780,7 +780,12 @@ fn project_message(message: &Json, index: usize) -> Json {
             }
         )
     };
-    let (content, truncated) = bound_text(&text(message, "content"));
+    let raw_content = if role == "assistant" {
+        crate::application::format_assistant_message_for_ui(message)
+    } else {
+        text(message, "content")
+    };
+    let (content, truncated) = bound_text(&raw_content);
     let attachments: Vec<Json> = array(message, "attachments")
         .iter()
         .filter_map(|v| crate::attachments::metadata(v).ok())

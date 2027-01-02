@@ -253,6 +253,703 @@ pub(crate) fn user_punt_reply(reply:&str)->bool{
 }
 pub(super) fn embedded(reply:&str)->bool{!scan(reply,false).0.is_empty()}
 
+fn starts_with_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    hb.len() >= nb.len() && hb[..nb.len()].iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return Some(0);
+    }
+    if hb.len() < nb.len() {
+        return None;
+    }
+    for i in 0..=hb.len() - nb.len() {
+        if hb[i..i + nb.len()].iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn truncate_summary_detail(value: &str, max_chars: usize) -> String {
+    let collapsed: String = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in collapsed.chars().enumerate() {
+        if idx + 1 >= max_chars && collapsed.chars().count() > max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn summarize_tool_call(tool: &str, args: &Json) -> String {
+    let name = tool.trim();
+    if name.is_empty() {
+        return "Tool call".into();
+    }
+    let detail_raw = if name == "rea" {
+        let sub = text(args, "name");
+        let action = text(args, "action");
+        let path = text(args, "path");
+        let target = text(args, "target");
+        let primary = if !sub.trim().is_empty() {
+            sub
+        } else {
+            action
+        };
+        let secondary = if !path.trim().is_empty() {
+            path
+        } else {
+            target
+        };
+        match (primary.trim().is_empty(), secondary.trim().is_empty()) {
+            (false, false) => format!("{}, {}", primary.trim(), secondary.trim()),
+            (false, true) => primary.trim().to_string(),
+            (true, false) => secondary.trim().to_string(),
+            (true, true) => String::new(),
+        }
+    } else if name == "compare" {
+        let left = text(args, "path");
+        let right = text(args, "other");
+        if !left.trim().is_empty() && !right.trim().is_empty() {
+            format!("{} vs {}", left.trim(), right.trim())
+        } else {
+            left
+        }
+    } else {
+        ["path", "command", "query", "url", "file", "name", "tool", "action", "task", "target", "package"]
+            .iter()
+            .map(|key| text(args, key))
+            .find(|val| !val.trim().is_empty())
+            .unwrap_or_default()
+    };
+    let detail = truncate_summary_detail(&detail_raw, 80);
+    if detail.is_empty() {
+        format!("Tool call: {name}")
+    } else {
+        format!("Tool call: {name} ({detail})")
+    }
+}
+
+fn parse_args_object(value: Option<&Json>) -> Json {
+    match value {
+        Some(Obj(_)) => value.cloned().unwrap_or(Null),
+        Some(Str(raw)) if raw.trim().starts_with('{') => parse(raw.trim())
+            .ok()
+            .filter(|parsed| matches!(parsed, Obj(_)))
+            .unwrap_or(Null),
+        _ => Null,
+    }
+}
+
+fn extract_single_json_tool_call(value: &Json) -> Option<(String, Json)> {
+    let Obj(fields) = value else { return None; };
+    if let Some(Str(tool_name)) = fields.get("tool") {
+        let trimmed = tool_name.trim();
+        if !trimmed.is_empty() {
+            if let Some(args_val) = fields
+                .get("args")
+                .or_else(|| fields.get("arguments"))
+                .or_else(|| fields.get("params"))
+                .or_else(|| fields.get("parameters"))
+            {
+                let valid_args = matches!(args_val, Obj(_))
+                    || matches!(args_val, Str(raw) if raw.trim().starts_with('{'));
+                let envelope_keys = fields.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "tool" | "args" | "arguments" | "params" | "parameters" | "id" | "type" | "call_id" | "task_chat_call"
+                    )
+                });
+                if valid_args && (is_recognized_tool_name(trimmed) || envelope_keys) {
+                    let args_obj = parse_args_object(Some(args_val));
+                    if trimmed == "workspace" {
+                        let inner_tool = text(&args_obj, "tool");
+                        if !inner_tool.trim().is_empty() {
+                            let inner_args = parse_args_object(args_obj.get("arguments_json").ok().or_else(|| args_obj.get("args").ok()));
+                            return Some((inner_tool.trim().to_string(), inner_args));
+                        }
+                    }
+                    return Some((trimmed.to_string(), args_obj));
+                }
+            } else if is_recognized_tool_name(trimmed)
+                && fields.keys().any(|k| !matches!(k.as_str(), "tool" | "name" | "id" | "type"))
+            {
+                let mut flat = JsonObject::new();
+                for (k, v) in fields {
+                    if !matches!(k.as_str(), "tool" | "name" | "id" | "type") {
+                        flat.insert(k.clone(), v.clone());
+                    }
+                }
+                return Some((trimmed.to_string(), Obj(flat)));
+            }
+        }
+    }
+    if let Some(Str(fn_name)) = fields.get("name") {
+        let trimmed = fn_name.trim();
+        if !trimmed.is_empty() {
+            if let Some(args_val) = fields
+                .get("arguments")
+                .or_else(|| fields.get("args"))
+                .or_else(|| fields.get("parameters"))
+            {
+                let valid_args = matches!(args_val, Obj(_))
+                    || matches!(args_val, Str(raw) if raw.trim().starts_with('{'));
+                let envelope_keys = fields.keys().all(|k| {
+                    matches!(k.as_str(), "name" | "arguments" | "args" | "parameters" | "id" | "type" | "call_id")
+                });
+                if valid_args && (is_recognized_tool_name(trimmed) || envelope_keys) {
+                    return Some((trimmed.to_string(), parse_args_object(Some(args_val))));
+                }
+            }
+        }
+    }
+    if let Some(Obj(func)) = fields.get("function") {
+        let is_func_type = fields.get("type").and_then(|v| v.text().ok()) == Some("function");
+        if is_func_type || fields.len() <= 3 {
+            return extract_single_json_tool_call(&Obj(func.clone()));
+        }
+    }
+    None
+}
+
+fn extract_json_tool_calls(value: &Json) -> Option<Vec<(String, Json)>> {
+    match value {
+        Arr(items) if !items.is_empty() => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(extract_single_json_tool_call(item)?);
+            }
+            Some(out)
+        }
+        Obj(fields) => {
+            if let Some(Arr(items)) = fields.get("tool_calls") {
+                if !items.is_empty() {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(extract_single_json_tool_call(item)?);
+                    }
+                    return Some(out);
+                }
+            }
+            extract_single_json_tool_call(value).map(|call| vec![call])
+        }
+        _ => None,
+    }
+}
+
+fn extract_json_string_field(slice: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut pos = 0usize;
+    while let Some(rel) = slice[pos..].find(&needle) {
+        let after_key = &slice[pos + rel + needle.len()..];
+        let after_ws = after_key.trim_start();
+        if let Some(after_colon) = after_ws.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            if let Some(rest) = val.strip_prefix('"') {
+                let mut out = String::new();
+                let mut esc = false;
+                for ch in rest.chars() {
+                    if esc {
+                        match ch {
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            '\\' => out.push('\\'),
+                            '"' => out.push('"'),
+                            other => out.push(other),
+                        }
+                        esc = false;
+                    } else if ch == '\\' {
+                        esc = true;
+                    } else if ch == '"' {
+                        break;
+                    } else {
+                        out.push(ch);
+                    }
+                    if out.len() >= 256 {
+                        break;
+                    }
+                }
+                if !out.trim().is_empty() {
+                    return Some(out);
+                }
+            }
+        }
+        pos += rel + needle.len();
+    }
+    None
+}
+
+fn looks_like_truncated_json_tool_call(slice: &str, streaming: bool, at_end: bool) -> bool {
+    let trimmed = slice.trim_start();
+    let Some(inner) = trimmed.strip_prefix('{') else { return false; };
+    let inner = inner.trim_start();
+    if inner.is_empty() {
+        return false;
+    }
+    if streaming && at_end && request_prefix(trimmed) {
+        return true;
+    }
+    if inner.starts_with("\"tool\"") {
+        return at_end
+            || slice.contains("\"args\"")
+            || slice.contains("\"arguments\"")
+            || slice.contains("\"command\"")
+            || slice.contains("\"path\"");
+    }
+    if inner.starts_with("\"args\"") {
+        return at_end || slice.contains("\"tool\"");
+    }
+    if inner.starts_with("\"name\"") {
+        return slice.contains("\"arguments\"") || slice.contains("\"args\"");
+    }
+    if inner.starts_with("\"arguments\"") {
+        return at_end || slice.contains("\"name\"") || slice.contains("\"tool\"");
+    }
+    false
+}
+
+fn summarize_partial_json_tool_call(slice: &str) -> Option<String> {
+    let name = extract_json_string_field(slice, "tool")
+        .or_else(|| extract_json_string_field(slice, "name"))?;
+    let mut args = JsonObject::new();
+    for key in ["path", "command", "query", "url", "action", "target"] {
+        if let Some(val) = extract_json_string_field(slice, key) {
+            args.insert(key.to_string(), s(&val));
+        }
+    }
+    Some(summarize_tool_call(&name, &Obj(args)))
+}
+
+fn extract_xml_param_value(block: &str, key: &str) -> Option<String> {
+    let tag1 = format!("<parameter={key}>");
+    if let Some(start) = find_ascii_ci(block, &tag1) {
+        let rest = &block[start + tag1.len()..];
+        let val = match find_ascii_ci(rest, "</parameter>") {
+            Some(end) => &rest[..end],
+            None => rest.split('<').next().unwrap_or(rest),
+        };
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let tag2 = format!("name=\"{key}\"");
+    if let Some(start) = find_ascii_ci(block, &tag2) {
+        let rest = &block[start + tag2.len()..];
+        if let Some(gt) = rest.find('>') {
+            let body = &rest[gt + 1..];
+            let val = match find_ascii_ci(body, "</parameter>") {
+                Some(end) => &body[..end],
+                None => body.split('<').next().unwrap_or(body),
+            };
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn summarize_xml_tool_block(block: &str) -> Vec<String> {
+    let trimmed = block.trim();
+    if let Some((name, fields)) = function_tag_proposal(trimmed) {
+        return vec![summarize_tool_call(name, &Obj(fields))];
+    }
+    if starts_with_ascii_ci(trimmed, "<function=") {
+        let wrapped = format!("<tool_call>{trimmed}</tool_call>");
+        if let Some((name, fields)) = function_tag_proposal(&wrapped) {
+            return vec![summarize_tool_call(name, &Obj(fields))];
+        }
+    }
+    if let Some(calls) = task_text_calls(trimmed) {
+        let valid: Vec<String> = calls
+            .iter()
+            .filter(|call| get(call, "task_text_error") == &Null && !text(call, "tool").is_empty())
+            .map(|call| summarize_tool_call(&text(call, "tool"), get(call, "args")))
+            .collect();
+        if !valid.is_empty() {
+            return valid;
+        }
+    }
+    if let Some(pos) = find_ascii_ci(trimmed, "<function=") {
+        let after = &trimmed[pos + "<function=".len()..];
+        if after.trim_start().starts_with('{') {
+            if let Some(summary) = summarize_partial_json_tool_call(after) {
+                return vec![summary];
+            }
+        }
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
+            .collect();
+        if !name.is_empty() {
+            let mut args = JsonObject::new();
+            for key in ["path", "command", "query", "url", "action", "name", "target"] {
+                if let Some(val) = extract_xml_param_value(after, key) {
+                    args.insert(key.to_string(), s(&val));
+                }
+            }
+            return vec![summarize_tool_call(&name, &Obj(args))];
+        }
+    }
+    if let Some(pos) = find_ascii_ci(trimmed, "<invoke") {
+        let after = &trimmed[pos + "<invoke".len()..];
+        if let Some((tag, body)) = after.split_once('>') {
+            if let Some(name) = task_xml_attribute(tag, "name") {
+                if !name.trim().is_empty() {
+                    let args = task_xml_args(body).unwrap_or_else(|_| obj(vec![]));
+                    return vec![summarize_tool_call(&name, &args)];
+                }
+            }
+        }
+    }
+    if let Some(brace) = trimmed.find('{') {
+        let slice = &trimmed[brace..];
+        let end = object_end(slice.as_bytes(), 0);
+        if slice.is_char_boundary(end) {
+            if let Ok(parsed) = parse(&slice[..end]) {
+                if let Some(calls) = extract_json_tool_calls(&parsed) {
+                    return calls
+                        .into_iter()
+                        .map(|(tool, args)| summarize_tool_call(&tool, &args))
+                        .collect();
+                }
+            }
+        }
+        if let Some(summary) = summarize_partial_json_tool_call(slice) {
+            return vec![summary];
+        }
+    }
+    Vec::new()
+}
+
+fn consume_optional_closers(text: &str, mut pos: usize) -> usize {
+    loop {
+        let rest = &text[pos..];
+        let ws = rest.len() - rest.trim_start().len();
+        let after = &text[pos + ws..];
+        let matched = ["</function>", "</tool_call>", "</tool_calls>", "</minimax:tool_call>", "</invoke>"]
+            .iter()
+            .find(|tag| starts_with_ascii_ci(after, tag))
+            .copied();
+        if let Some(tag) = matched {
+            pos += ws + tag.len();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn collapse_blank_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blanks = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            blanks += 1;
+            if blanks <= 1 && !out.is_empty() {
+                out.push('\n');
+            }
+        } else {
+            blanks = 0;
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn scan_and_strip_tool_markup(visible: &str, streaming: bool, strip_fenced_calls: bool) -> (String, Vec<String>, bool) {
+    let b = visible.as_bytes();
+    let mut out = String::with_capacity(visible.len());
+    let mut summaries: Vec<String> = Vec::new();
+    let mut found_markup = false;
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        if i == 0 || b[i - 1] == b'\n' {
+            let line_end = b[i..].iter().position(|c| *c == b'\n').map(|p| i + p).unwrap_or(b.len());
+            let mut p = i;
+            while p < line_end && matches!(b[p], b' ' | b'\t') {
+                p += 1;
+            }
+            let marker = if p < line_end { b[p] } else { 0 };
+            let mut n = 0usize;
+            while p + n < line_end && b[p + n] == marker {
+                n += 1;
+            }
+            if let Some((ch, count)) = in_fence {
+                if marker == ch && n >= count && b[p + n..line_end].iter().all(u8::is_ascii_whitespace) {
+                    in_fence = None;
+                }
+                let next = if line_end < b.len() { line_end + 1 } else { b.len() };
+                out.push_str(&visible[i..next]);
+                i = next;
+                continue;
+            }
+            if matches!(marker, b'`' | b'~') && n >= 3 {
+                let lang = visible[p + n..line_end].trim().to_ascii_lowercase();
+                let body_start = if line_end < b.len() { line_end + 1 } else { b.len() };
+                let mut q = body_start;
+                let mut close_line_start = None;
+                let mut after_close = b.len();
+                while q < b.len() {
+                    let ls = q;
+                    let le = b[q..].iter().position(|c| *c == b'\n').map(|off| q + off).unwrap_or(b.len());
+                    let mut qp = ls;
+                    while qp < le && matches!(b[qp], b' ' | b'\t') {
+                        qp += 1;
+                    }
+                    let mut qn = 0usize;
+                    while qp + qn < le && b[qp + qn] == marker {
+                        qn += 1;
+                    }
+                    if qn >= n && b[qp + qn..le].iter().all(u8::is_ascii_whitespace) {
+                        close_line_start = Some(ls);
+                        after_close = if le < b.len() { le + 1 } else { b.len() };
+                        break;
+                    }
+                    q = if le < b.len() { le + 1 } else { b.len() };
+                }
+                let body_end = close_line_start.unwrap_or(b.len());
+                let body = visible[body_start..body_end].trim();
+                let tail_empty = visible[after_close..].trim().is_empty();
+                let only_fence = out.trim().is_empty() && tail_empty;
+                let explicit_tool_lang = matches!(lang.as_str(), "tool" | "tool_call" | "tool_calls");
+                let body_xml_tool = starts_with_ascii_ci(body, "<tool_call>")
+                    || starts_with_ascii_ci(body, "<tool_calls>")
+                    || starts_with_ascii_ci(body, "<minimax:tool_call>")
+                    || starts_with_ascii_ci(body, "<function=")
+                    || starts_with_ascii_ci(body, "<invoke ")
+                    || starts_with_ascii_ci(body, "<invoke>");
+                if strip_fenced_calls || only_fence || explicit_tool_lang || body_xml_tool {
+                    if body_xml_tool {
+                        summaries.extend(summarize_xml_tool_block(body));
+                        found_markup = true;
+                        i = after_close;
+                        continue;
+                    }
+                    if let Ok(parsed) = parse(body) {
+                        if let Some(calls) = extract_json_tool_calls(&parsed) {
+                            for (tool, args) in calls {
+                                summaries.push(summarize_tool_call(&tool, &args));
+                            }
+                            found_markup = true;
+                            i = after_close;
+                            continue;
+                        }
+                    } else if explicit_tool_lang || (only_fence && looks_like_truncated_json_tool_call(body, streaming, true)) {
+                        if let Some(summary) = summarize_partial_json_tool_call(body) {
+                            summaries.push(summary);
+                        }
+                        found_markup = true;
+                        i = after_close;
+                        continue;
+                    }
+                }
+                in_fence = Some((marker, n));
+                let next = if line_end < b.len() { line_end + 1 } else { b.len() };
+                out.push_str(&visible[i..next]);
+                i = next;
+                continue;
+            }
+        }
+        if in_fence.is_some() {
+            let line_end = b[i..].iter().position(|c| *c == b'\n').map(|p| i + p).unwrap_or(b.len());
+            let next = if line_end < b.len() { line_end + 1 } else { b.len() };
+            out.push_str(&visible[i..next]);
+            i = next;
+            continue;
+        }
+        if b[i] == b'`' {
+            let start = i;
+            while i < b.len() && b[i] == b'`' {
+                i += 1;
+            }
+            let count = i - start;
+            let mut p = i;
+            let mut found = None;
+            while p < b.len() {
+                if b[p] == b'`' {
+                    let q = p;
+                    while p < b.len() && b[p] == b'`' {
+                        p += 1;
+                    }
+                    if p - q == count {
+                        found = Some(p);
+                        break;
+                    }
+                } else {
+                    p += 1;
+                }
+            }
+            if let Some(end) = found {
+                out.push_str(&visible[start..end]);
+                i = end;
+            } else {
+                out.push_str(&visible[start..i]);
+            }
+            continue;
+        }
+        let rest = &visible[i..];
+        if b[i] == b'<' {
+            let xml_open: Option<(&str, &str)> = if starts_with_ascii_ci(rest, "<tool_call>") || starts_with_ascii_ci(rest, "<tool_call ") {
+                Some(("<tool_call", "</tool_call>"))
+            } else if starts_with_ascii_ci(rest, "<tool_calls>") || starts_with_ascii_ci(rest, "<tool_calls ") {
+                Some(("<tool_calls", "</tool_calls>"))
+            } else if starts_with_ascii_ci(rest, "<minimax:tool_call>") {
+                Some(("<minimax:tool_call>", "</minimax:tool_call>"))
+            } else if starts_with_ascii_ci(rest, "<invoke ") || starts_with_ascii_ci(rest, "<invoke>") {
+                Some(("<invoke", "</invoke>"))
+            } else if starts_with_ascii_ci(rest, "<function=") {
+                Some(("<function=", "</function>"))
+            } else if starts_with_ascii_ci(rest, "<parameter=") {
+                Some(("<parameter=", "</parameter>"))
+            } else {
+                None
+            };
+            if let Some((_, close_tag)) = xml_open {
+                let end = match find_ascii_ci(rest, close_tag) {
+                    Some(rel) => consume_optional_closers(visible, i + rel + close_tag.len()),
+                    None => visible.len(),
+                };
+                summaries.extend(summarize_xml_tool_block(&visible[i..end]));
+                found_markup = true;
+                i = end;
+                continue;
+            }
+            let stray_close = [
+                "</tool_call>",
+                "</tool_calls>",
+                "</minimax:tool_call>",
+                "</function>",
+                "</invoke>",
+                "</parameter>",
+            ]
+            .iter()
+            .find(|tag| starts_with_ascii_ci(rest, tag))
+            .copied();
+            if let Some(tag) = stray_close {
+                found_markup = true;
+                i += tag.len();
+                continue;
+            }
+            if streaming {
+                let partial_open = [
+                    "<tool_call>",
+                    "<tool_calls>",
+                    "<minimax:tool_call>",
+                    "<function=",
+                    "<parameter=",
+                    "<invoke ",
+                    "<invoke>",
+                ]
+                .iter()
+                .any(|tag| tag.len() > rest.len() && starts_with_ascii_ci(tag, &rest.to_ascii_lowercase()));
+                if partial_open {
+                    found_markup = true;
+                    break;
+                }
+            }
+        }
+        if rest.starts_with("]<]minimax[>[") {
+            let end = rest.find('\n').map(|p| i + p + 1).unwrap_or(b.len());
+            found_markup = true;
+            i = end;
+            continue;
+        }
+        if matches!(b[i], b'{' | b'[') {
+            let end = object_end(b, i);
+            if visible.is_char_boundary(end) {
+                let slice = &visible[i..end];
+                match parse(slice) {
+                    Ok(parsed) => {
+                        if let Some(calls) = extract_json_tool_calls(&parsed) {
+                            for (tool, args) in calls {
+                                summaries.push(summarize_tool_call(&tool, &args));
+                            }
+                            found_markup = true;
+                            i = end;
+                            continue;
+                        }
+                    }
+                    Err(_) if looks_like_truncated_json_tool_call(slice, streaming, end == b.len()) => {
+                        if let Some(summary) = summarize_partial_json_tool_call(slice) {
+                            summaries.push(summary);
+                        }
+                        found_markup = true;
+                        i = end;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some(ch) = rest.chars().next() else { break; };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (collapse_blank_lines(&out), summaries, found_markup)
+}
+
+/// Sanitize assistant message content at UI render time without mutating stored
+/// state.bin history. Strips raw XML tool-call blocks (including partial/unclosed
+/// blocks) and raw JSON tool-call payloads, preserving human-readable prose or
+/// replacing pure tool-call messages with a clean concise summary.
+pub(super) fn sanitize_assistant_ui(raw: &str, streaming: bool, interrupted: bool) -> String {
+    let projection = reasoning_text::project(raw, streaming);
+    if (projection.hidden || projection.pending) && projection.text.trim().is_empty() {
+        return if streaming {
+            "Thinking…".into()
+        } else {
+            "No final answer returned".into()
+        };
+    }
+    let visible = projection.text;
+    let (prose, summaries, found_markup) = scan_and_strip_tool_markup(visible, streaming, false);
+    if !found_markup {
+        return visible.to_string();
+    }
+    if !prose.is_empty() {
+        return prose;
+    }
+    if !summaries.is_empty() {
+        return summaries.join("\n");
+    }
+    if streaming {
+        "Preparing a tool request…".into()
+    } else if interrupted {
+        "Tool request interrupted. Tap for details.".into()
+    } else {
+        "Tool call".into()
+    }
+}
+
+/// Extract only human-readable intro prose from an incoming assistant reply that
+/// carries a parsed tool call, so raw XML or JSON tool-call markup is never
+/// stored as a plain assistant chat bubble.
+pub(super) fn strip_tool_markup_prose(raw: &str) -> String {
+    let projection = reasoning_text::project(raw, false);
+    if (projection.hidden || projection.pending) && projection.text.trim().is_empty() {
+        return String::new();
+    }
+    let (prose, _, _) = scan_and_strip_tool_markup(projection.text, false, true);
+    prose
+}
+
 fn without_requests(raw:&str,ranges:Vec<std::ops::Range<usize>>)->String{
     let mut visible=raw.to_owned();
     for range in ranges.into_iter().rev(){visible.replace_range(range,"");}
@@ -262,7 +959,7 @@ pub(super) fn display(message:&Json)->String {
     if boolean(message,"embedded_tool_json") {
         let raw=text(message,"content");
         let visible=without_requests(&raw,scan(&raw,false).0);
-        let prose=assistant_display(&visible,false);
+        let prose=strip_tool_markup_prose(&visible);
         let status=if boolean(message,"recovered_search"){"Search request recovered. Tap for details."}else if boolean(message,"recovered_page"){"Page request recovered. Tap for details."}else if boolean(message,"format_retry_used"){"The model used an unsupported request format. Tap for response details."}else{"The model used an unsupported request format. Tap to review the request or ask for a correction."};
         if prose.trim().is_empty(){status.into()}else{format!("{}\n\n{status}",prose.trim())}
     }else{"The model returned unsupported tool-call markup. This markup does not execute a tool. Tap this message to inspect the raw response. Use Conversation actions → Regenerate reply in new branch to retry.".into()}
@@ -270,20 +967,15 @@ pub(super) fn display(message:&Json)->String {
 pub(super) fn preview(message:&Json)->String{
     let raw=text(message,"content");
     let streaming=boolean(message,"streaming");
-    if streaming||boolean(message,"interrupted"){
+    let interrupted=boolean(message,"interrupted");
+    if streaming||interrupted{
         if let Some((intro, _)) = web_tag_start(&raw) {
-            if !intro.is_empty() { return assistant_display(intro, streaming); }
+            let clean_intro = sanitize_assistant_ui(intro, streaming, interrupted);
+            if !clean_intro.trim().is_empty() { return clean_intro; }
             return if streaming { "Preparing a web request…".into() } else { "Web request interrupted. Tap for details.".into() };
         }
-        let ranges=scan(&raw,true).0;
-        if !ranges.is_empty(){
-            let prose=without_requests(&raw,ranges);
-            let visible=assistant_display(&prose,streaming);
-            if !visible.trim().is_empty(){return visible.trim().into();}
-            return if streaming{"Preparing a tool request…"}else{"Tool request interrupted. Tap for details."}.into();
-        }
     }
-    assistant_display(&raw,streaming)
+    sanitize_assistant_ui(&raw, streaming, interrupted)
 }
 pub(super) fn request_context(st:&mut Json,profile:&Json,agent:&Json){
     put(st,"format_request_profile",profile.clone());put(st,"format_request_agent",agent.clone());

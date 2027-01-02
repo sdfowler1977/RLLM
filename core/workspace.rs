@@ -179,7 +179,7 @@ pub(super) fn modal_for(st:&Json)->Option<Json>{
 }
 pub(super) fn remember(st:&mut Json,action:&str){
  migrate_saved_routes(st);
- if ["workspace","chat","history","config","settings","navigation","agent_settings"].contains(&action){put(st,"workspace_stack",Arr(vec![]));return;}
+ if ["workspace","chat","history","config","settings","navigation","agent_settings","link_home"].contains(&action){put(st,"workspace_stack",Arr(vec![]));return;}
  let navigation=SECTIONS.contains(&action)||action.starts_with("mcp_tool:")||["cloud_setup","cloud_browse","cloud_read","mcp_client_menu","mcp_tools","mcp_streams","mcp_client_connections","mcp_client_new","mcp_client_settings","mcp_client_call","mcp_client_review","phone_access","drive_edit","phone_files","phone_reader","phone_editor","phone_update_editor","phone_revision_status","drive_list","drive_reader","drive_editor","drive_update_editor","drive_folder","drive_copy","files","editor","reader","search","investigation","web_search","script_check","script_run","project_export","project_import","project_save","project_save_drive","artifact","inquiry","investigation_records","traffic_map_view","investigation_claims","investigation_experiments","reconstruction_new"].contains(&action);
  if !navigation{return;}let current=text(st,"dialog");if current.is_empty(){put(st,"workspace_stack",Arr(vec![]));return;}
  if !SECTIONS.contains(&current.as_str())&&!["cloud_setup","mcp_client_menu","mcp_client_connections","mcp_tools","mcp_streams","mcp_client_call","storage_settings"].contains(&current.as_str()){return;}if current==action{return;}
