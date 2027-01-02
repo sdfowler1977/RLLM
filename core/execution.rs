@@ -539,9 +539,8 @@ enum DesktopScriptKind {
 fn clean_desktop_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(raw) = path.to_str() {
-        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-            return PathBuf::from(stripped);
-        }
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        return PathBuf::from(stripped.replace('/', "\\"));
     }
     path.to_path_buf()
 }

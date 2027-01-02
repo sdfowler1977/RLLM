@@ -3,7 +3,7 @@
 //! On Windows the image is a GUI program, so a double-click does not open a console.
 //! `--stdio` and `--mcp` attach to a parent console when standard output is not
 //! already open, which keeps a redirected pipe on the handles the parent passed.
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 include!("lib.rs");
 mod harness_mcp;
 mod task_host;

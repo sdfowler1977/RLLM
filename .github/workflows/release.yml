@@ -215,8 +215,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --test --edition=2021 --crate-name client -C opt-level=0 -C codegen-units=16 --extern rea_native=$rlib core/console.rs -o $consoleTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "=== Running Windows desktop_tests ==="
           & $desktopTests --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "=== Running Windows console_tests ==="
           & $consoleTests --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

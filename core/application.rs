@@ -12313,7 +12313,8 @@ mod passive_waf_integration_tests {
     }
 
     fn base_state(root: &Path) -> Json {
-        let meta = fs::metadata(root).unwrap();
+        let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let meta = fs::metadata(&canonical).unwrap();
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
@@ -12327,7 +12328,7 @@ mod passive_waf_integration_tests {
         obj(vec![
             ("version", Num("1".into())),
             ("page", s("chat")),
-            ("approval_root", s(&root.to_string_lossy())),
+            ("approval_root", s(&canonical.to_string_lossy())),
             ("approval_root_identity", s(&identity)),
             ("chats", Arr(vec![])),
             ("profiles", Arr(vec![])),
@@ -13475,7 +13476,32 @@ mod harness_fixes_tests {
                 "read" => assert_eq!(out_text, "written-in-proj"),
                 "list" => assert!(out_text.contains("created.txt"), "{out_text}"),
                 "search" => assert!(out_text.contains("needle-in-project"), "{out_text}"),
-                "run_shell_command" => assert!(out_text.contains(&proj_str), "{out_text}"),
+                "run_shell_command" => {
+                    let parsed = parse(out_text).unwrap();
+                    let raw_cwd = text(&parsed, "stdout").trim().to_string();
+                    let normalized = {
+                        let b = raw_cwd.as_bytes();
+                        if cfg!(windows)
+                            && b.len() >= 3
+                            && b[0] == b'/'
+                            && b[1].is_ascii_alphabetic()
+                            && b[2] == b'/'
+                        {
+                            format!(
+                                "{}:\\{}",
+                                (b[1] as char).to_ascii_uppercase(),
+                                raw_cwd[3..].replace('/', "\\")
+                            )
+                        } else {
+                            raw_cwd.clone()
+                        }
+                    };
+                    let actual_canon = fs::canonicalize(&normalized).unwrap_or_else(|e| {
+                        panic!("could not canonicalize shell pwd {raw_cwd:?} (normalized {normalized:?}): {e} (raw: {out_text})")
+                    });
+                    let expected_canon = fs::canonicalize(&proj).unwrap();
+                    assert_eq!(actual_canon, expected_canon, "{out_text}");
+                }
                 _ => unreachable!(),
             }
 
