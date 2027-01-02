@@ -9733,7 +9733,6 @@ fn defect1_desktop_busy_session_sidebar_nav_shown_updates_and_worker_panic_guard
             .any(|m| text(m, "content") == "queued steer survives busy sidebar nav" && boolean(m, "queued_steer")),
         "queued steer must remain attached on live chat SHOWN"
     );
-    current_ui = adopted;
 
     // 1. Clicking History while busy opens History immediately without losing the busy turn or steer.
     let hist_ui = busy_session
@@ -9887,6 +9886,133 @@ fn defect1_desktop_busy_session_sidebar_nav_shown_updates_and_worker_panic_guard
     );
 
     clear_local_steers();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defect2_desktop_sealed_vault_startup_sanitizes_real_history_without_mutating_state() {
+    let dir = std::env::temp_dir().join(format!(
+        "rllm_defect2_sealed_vault_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = path_text(&dir);
+    let vault = Vault { path: dir.join("state.bin"), key: [0x5Au8; 32] };
+
+    // Initialize a real desktop state, populate stored conversation history with the exact
+    // audited shapes, and seal it to disk in state.bin.
+    let mut state = match startup(&vault, &root) {
+        Ok((st, _)) => st,
+        Err(err) => panic!("initial desktop startup failed: {err}"),
+    };
+    let closed_fence_xml = concat!(
+        "Let me check the game directory first.\n",
+        "```json\n",
+        "[]\n",
+        "```<tool_call>\n",
+        "<function=run_shell_command>\n",
+        "<parameter=command>\n",
+        "powershell -NoProfile -Command \"Get-ChildItem\"\n",
+        "</parameter>\n",
+        "</function>\n",
+        "</tool_call>"
+    );
+    let unclosed_fence_xml = concat!(
+        "Inspecting shader loader next.\n",
+        "```json\n",
+        "[]<tool_call>\n",
+        "<function=run_shell_command>\n",
+        "<parameter=command>\n",
+        "dir gta5-black-knight-greatsword\\src\n",
+        "</parameter>\n",
+        "</function>\n",
+        "</tool_call>"
+    );
+    let exact_args = "{\"args\":}";
+    let malformed_fn_xml = concat!(
+        "<tool_call>\n",
+        "<function={\"args\":{\"path\":\"gta5-black-knight-greatsword/src/shv.rs\"},\"tool\":\"read\"}\n",
+        "</parameter>\n",
+        "</function>\n",
+        "</tool_call>"
+    );
+    let literal_bad_summary = "Tool call: {\"args\":{\"path\":\"gta5-black-knight-greatsword/src/shv.rs\"},\"tool\":\"read\"}\n</parameter";
+
+    let raw_messages = vec![
+        obj(vec![("role", s("user")), ("content", s("Inspect shv.rs"))]),
+        obj(vec![("role", s("assistant")), ("content", s(closed_fence_xml))]),
+        obj(vec![("role", s("assistant")), ("content", s(unclosed_fence_xml))]),
+        obj(vec![("role", s("assistant")), ("content", s(exact_args))]),
+        obj(vec![("role", s("assistant")), ("content", s(malformed_fn_xml))]),
+        obj(vec![("role", s("assistant")), ("content", s(literal_bad_summary))]),
+    ];
+
+    let active = text(&state, "active");
+    let mut chats = get(&state, "chats").array().cloned().unwrap_or_default();
+    let target = chats
+        .iter_mut()
+        .find(|c| text(c, "id") == active)
+        .expect("active conversation must exist");
+    put(target, "messages", Arr(raw_messages.clone()));
+    put(&mut state, "chats", Arr(chats));
+    vault.save(&state).expect("seal state.bin");
+    let sealed_bytes_before = std::fs::read(&vault.path).expect("read sealed state.bin");
+
+    // Reopen through the exact desktop --stdio cold-resume startup path.
+    let (restored_state, ui) = startup(&vault, &root).expect("cold resume from sealed state.bin");
+    let rendered = parse(&ui.string()).expect("stdio UI JSON must serialize cleanly");
+    let ui_msgs = get(&rendered, "messages").array().cloned().unwrap_or_default();
+    assert_eq!(ui_msgs.len(), raw_messages.len());
+
+    assert_eq!(text(&ui_msgs[1], "content"), "Let me check the game directory first.");
+    assert_eq!(text(&ui_msgs[2], "content"), "Inspecting shader loader next.");
+    assert_eq!(text(&ui_msgs[3], "content"), "Tool call");
+    assert_eq!(text(&ui_msgs[4], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+    assert_eq!(text(&ui_msgs[5], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+
+    for idx in 1..ui_msgs.len() {
+        let content = text(&ui_msgs[idx], "content");
+        for forbidden in [
+            "<tool_call>",
+            "</tool_call>",
+            "<function=",
+            "<parameter=",
+            "</parameter",
+            "{\"args\":",
+            "```json",
+            "[]",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "desktop startup ui_msgs[{idx}] leaked `{forbidden}` in: {content:?}"
+            );
+        }
+    }
+
+    // Sealed state.bin on disk and stored conversation messages must remain untouched.
+    assert_eq!(
+        std::fs::read(&vault.path).expect("re-read state.bin"),
+        sealed_bytes_before,
+        "rendering UI must not rewrite or mutate sealed state.bin"
+    );
+    let restored_chats = get(&restored_state, "chats").array().cloned().unwrap_or_default();
+    let restored_chat = restored_chats
+        .iter()
+        .find(|c| text(c, "id") == active)
+        .expect("restored active chat");
+    let restored_msgs = get(restored_chat, "messages").array().cloned().unwrap_or_default();
+    for (idx, original) in raw_messages.iter().enumerate() {
+        assert_eq!(
+            text(&restored_msgs[idx], "content"),
+            text(original, "content"),
+            "stored message {idx} must stay intact in state"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -289,9 +289,38 @@ fn truncate_summary_detail(value: &str, max_chars: usize) -> String {
     out
 }
 
+fn is_valid_tool_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
 fn summarize_tool_call(tool: &str, args: &Json) -> String {
     let name = tool.trim();
     if name.is_empty() {
+        return "Tool call".into();
+    }
+    if !is_valid_tool_ident(name) {
+        if let Some(brace) = name.find('{') {
+            let slice = &name[brace..];
+            let end = object_end(slice.as_bytes(), 0);
+            if slice.is_char_boundary(end) {
+                if let Ok(parsed) = parse(&slice[..end]) {
+                    if let Some(calls) = extract_json_tool_calls(&parsed) {
+                        if let Some((inner_tool, inner_args)) = calls.into_iter().next() {
+                            if is_valid_tool_ident(inner_tool.trim()) {
+                                return summarize_tool_call(&inner_tool, &inner_args);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(summary) = summarize_partial_json_tool_call(slice) {
+                return summary;
+            }
+        }
         return "Tool call".into();
     }
     let detail_raw = if name == "rea" {
@@ -330,7 +359,13 @@ fn summarize_tool_call(tool: &str, args: &Json) -> String {
             .find(|val| !val.trim().is_empty())
             .unwrap_or_default()
     };
-    let detail = truncate_summary_detail(&detail_raw, 80);
+    let clean_detail = if detail_raw.contains('<') || detail_raw.contains("{\"args\":") || detail_raw.contains("{\"tool\":") {
+        let (stripped, _, found) = scan_and_strip_tool_markup(&detail_raw, false, true);
+        if found { stripped } else { detail_raw }
+    } else {
+        detail_raw
+    };
+    let detail = truncate_summary_detail(&clean_detail, 80);
     if detail.is_empty() {
         format!("Tool call: {name}")
     } else {
@@ -353,7 +388,7 @@ fn extract_single_json_tool_call(value: &Json) -> Option<(String, Json)> {
     let Obj(fields) = value else { return None; };
     if let Some(Str(tool_name)) = fields.get("tool") {
         let trimmed = tool_name.trim();
-        if !trimmed.is_empty() {
+        if is_valid_tool_ident(trimmed) {
             if let Some(args_val) = fields
                 .get("args")
                 .or_else(|| fields.get("arguments"))
@@ -372,7 +407,7 @@ fn extract_single_json_tool_call(value: &Json) -> Option<(String, Json)> {
                     let args_obj = parse_args_object(Some(args_val));
                     if trimmed == "workspace" {
                         let inner_tool = text(&args_obj, "tool");
-                        if !inner_tool.trim().is_empty() {
+                        if is_valid_tool_ident(inner_tool.trim()) {
                             let inner_args = parse_args_object(args_obj.get("arguments_json").ok().or_else(|| args_obj.get("args").ok()));
                             return Some((inner_tool.trim().to_string(), inner_args));
                         }
@@ -394,7 +429,7 @@ fn extract_single_json_tool_call(value: &Json) -> Option<(String, Json)> {
     }
     if let Some(Str(fn_name)) = fields.get("name") {
         let trimmed = fn_name.trim();
-        if !trimmed.is_empty() {
+        if is_valid_tool_ident(trimmed) {
             if let Some(args_val) = fields
                 .get("arguments")
                 .or_else(|| fields.get("args"))
@@ -415,6 +450,13 @@ fn extract_single_json_tool_call(value: &Json) -> Option<(String, Json)> {
         let is_func_type = fields.get("type").and_then(|v| v.text().ok()) == Some("function");
         if is_func_type || fields.len() <= 3 {
             return extract_single_json_tool_call(&Obj(func.clone()));
+        }
+    }
+    if fields.len() == 1 {
+        if let Some(inner_args @ Obj(_)) = fields.get("args") {
+            if let Some(inner) = extract_single_json_tool_call(inner_args) {
+                return Some(inner);
+            }
         }
     }
     None
@@ -488,6 +530,11 @@ fn extract_json_string_field(slice: &str, key: &str) -> Option<String> {
     None
 }
 
+fn key_has_colon_after<'a>(inner: &'a str, key: &str) -> Option<&'a str> {
+    let rest = inner.strip_prefix(key)?.trim_start();
+    rest.strip_prefix(':').map(str::trim_start)
+}
+
 fn looks_like_truncated_json_tool_call(slice: &str, streaming: bool, at_end: bool) -> bool {
     let trimmed = slice.trim_start();
     let Some(inner) = trimmed.strip_prefix('{') else { return false; };
@@ -498,35 +545,62 @@ fn looks_like_truncated_json_tool_call(slice: &str, streaming: bool, at_end: boo
     if streaming && at_end && request_prefix(trimmed) {
         return true;
     }
-    if inner.starts_with("\"tool\"") {
+    if let Some(after_colon) = key_has_colon_after(inner, "\"tool\"") {
         return at_end
+            || after_colon.is_empty()
+            || after_colon.starts_with('}')
             || slice.contains("\"args\"")
             || slice.contains("\"arguments\"")
             || slice.contains("\"command\"")
-            || slice.contains("\"path\"");
+            || slice.contains("\"path\"")
+            || find_xml_tool_start(slice).is_some();
     }
-    if inner.starts_with("\"args\"") {
-        return at_end || slice.contains("\"tool\"");
+    if let Some(after_colon) = key_has_colon_after(inner, "\"args\"") {
+        return at_end
+            || after_colon.is_empty()
+            || after_colon.starts_with('}')
+            || slice.contains("\"tool\"")
+            || find_xml_tool_start(slice).is_some();
     }
-    if inner.starts_with("\"name\"") {
-        return slice.contains("\"arguments\"") || slice.contains("\"args\"");
+    if let Some(after_colon) = key_has_colon_after(inner, "\"name\"") {
+        return slice.contains("\"arguments\"")
+            || slice.contains("\"args\"")
+            || (at_end && (after_colon.is_empty() || after_colon.starts_with('}')));
     }
-    if inner.starts_with("\"arguments\"") {
-        return at_end || slice.contains("\"name\"") || slice.contains("\"tool\"");
+    if let Some(after_colon) = key_has_colon_after(inner, "\"arguments\"") {
+        return at_end
+            || after_colon.is_empty()
+            || after_colon.starts_with('}')
+            || slice.contains("\"name\"")
+            || slice.contains("\"tool\"")
+            || find_xml_tool_start(slice).is_some();
+    }
+    if inner.starts_with("\"tool\"") || inner.starts_with("\"args\"") || inner.starts_with("\"arguments\"") {
+        return at_end;
     }
     false
 }
 
 fn summarize_partial_json_tool_call(slice: &str) -> Option<String> {
-    let name = extract_json_string_field(slice, "tool")
-        .or_else(|| extract_json_string_field(slice, "name"))?;
-    let mut args = JsonObject::new();
-    for key in ["path", "command", "query", "url", "action", "target"] {
-        if let Some(val) = extract_json_string_field(slice, key) {
-            args.insert(key.to_string(), s(&val));
+    if let Some(name) = extract_json_string_field(slice, "tool")
+        .or_else(|| extract_json_string_field(slice, "name"))
+    {
+        if is_valid_tool_ident(name.trim()) {
+            let mut args = JsonObject::new();
+            for key in ["path", "command", "query", "url", "action", "target"] {
+                if let Some(val) = extract_json_string_field(slice, key) {
+                    args.insert(key.to_string(), s(&val));
+                }
+            }
+            return Some(summarize_tool_call(&name, &Obj(args)));
         }
     }
-    Some(summarize_tool_call(&name, &Obj(args)))
+    if let Some(xml_off) = find_xml_tool_start(slice) {
+        if let Some(summary) = summarize_xml_tool_block(&slice[xml_off..]).into_iter().next() {
+            return Some(summary);
+        }
+    }
+    None
 }
 
 fn extract_xml_param_value(block: &str, key: &str) -> Option<String> {
@@ -560,21 +634,125 @@ fn extract_xml_param_value(block: &str, key: &str) -> Option<String> {
     None
 }
 
+fn xml_tool_open_tag(rest: &str) -> Option<&'static str> {
+    if !rest.starts_with('<') {
+        return None;
+    }
+    if starts_with_ascii_ci(rest, "<tool_call>")
+        || starts_with_ascii_ci(rest, "<tool_call ")
+        || starts_with_ascii_ci(rest, "<tool_call\r")
+        || starts_with_ascii_ci(rest, "<tool_call\n")
+        || (rest.len() == "<tool_call".len() && starts_with_ascii_ci(rest, "<tool_call"))
+    {
+        return Some("</tool_call>");
+    }
+    if starts_with_ascii_ci(rest, "<tool_calls>")
+        || starts_with_ascii_ci(rest, "<tool_calls ")
+        || starts_with_ascii_ci(rest, "<tool_calls\r")
+        || starts_with_ascii_ci(rest, "<tool_calls\n")
+        || (rest.len() == "<tool_calls".len() && starts_with_ascii_ci(rest, "<tool_calls"))
+    {
+        return Some("</tool_calls>");
+    }
+    if starts_with_ascii_ci(rest, "<minimax:tool_call>")
+        || (rest.len() == "<minimax:tool_call".len() && starts_with_ascii_ci(rest, "<minimax:tool_call"))
+    {
+        return Some("</minimax:tool_call>");
+    }
+    if starts_with_ascii_ci(rest, "<invoke ") || starts_with_ascii_ci(rest, "<invoke>") {
+        return Some("</invoke>");
+    }
+    if starts_with_ascii_ci(rest, "<function=") {
+        return Some("</function>");
+    }
+    if starts_with_ascii_ci(rest, "<parameter=") {
+        return Some("</parameter>");
+    }
+    None
+}
+
+fn stray_xml_tool_close_len(rest: &str) -> Option<usize> {
+    if !rest.starts_with("</") {
+        return None;
+    }
+    const BASES: &[&str] = &[
+        "</tool_call",
+        "</tool_calls",
+        "</minimax:tool_call",
+        "</function",
+        "</invoke",
+        "</parameter",
+    ];
+    for base in BASES {
+        if starts_with_ascii_ci(rest, base) {
+            let after = rest.as_bytes().get(base.len()).copied();
+            if after == Some(b'>') {
+                return Some(base.len() + 1);
+            }
+            if after.is_none()
+                || after.is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'<' | b'}' | b']' | b'`'))
+            {
+                return Some(base.len());
+            }
+        }
+    }
+    None
+}
+
+fn find_xml_tool_start(text: &str) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'<' && xml_tool_open_tag(&text[i..]).is_some() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn starts_with_tool_markup(text: &str, streaming: bool) -> bool {
+    let t = text.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    if xml_tool_open_tag(t).is_some() || stray_xml_tool_close_len(t).is_some() {
+        return true;
+    }
+    if t.starts_with('{') || t.starts_with('[') {
+        let end = object_end(t.as_bytes(), 0);
+        if t.is_char_boundary(end) {
+            let slice = &t[..end];
+            match parse(slice) {
+                Ok(parsed) => return extract_json_tool_calls(&parsed).is_some(),
+                Err(_) => return looks_like_truncated_json_tool_call(slice, streaming, t[end..].trim().is_empty()),
+            }
+        }
+    }
+    false
+}
+
 fn summarize_xml_tool_block(block: &str) -> Vec<String> {
     let trimmed = block.trim();
     if let Some((name, fields)) = function_tag_proposal(trimmed) {
-        return vec![summarize_tool_call(name, &Obj(fields))];
+        if is_valid_tool_ident(name) {
+            return vec![summarize_tool_call(name, &Obj(fields))];
+        }
     }
     if starts_with_ascii_ci(trimmed, "<function=") {
         let wrapped = format!("<tool_call>{trimmed}</tool_call>");
         if let Some((name, fields)) = function_tag_proposal(&wrapped) {
-            return vec![summarize_tool_call(name, &Obj(fields))];
+            if is_valid_tool_ident(name) {
+                return vec![summarize_tool_call(name, &Obj(fields))];
+            }
         }
     }
     if let Some(calls) = task_text_calls(trimmed) {
         let valid: Vec<String> = calls
             .iter()
-            .filter(|call| get(call, "task_text_error") == &Null && !text(call, "tool").is_empty())
+            .filter(|call| {
+                get(call, "task_text_error") == &Null && is_valid_tool_ident(text(call, "tool").trim())
+            })
             .map(|call| summarize_tool_call(&text(call, "tool"), get(call, "args")))
             .collect();
         if !valid.is_empty() {
@@ -583,19 +761,31 @@ fn summarize_xml_tool_block(block: &str) -> Vec<String> {
     }
     if let Some(pos) = find_ascii_ci(trimmed, "<function=") {
         let after = &trimmed[pos + "<function=".len()..];
-        if after.trim_start().starts_with('{') {
-            if let Some(summary) = summarize_partial_json_tool_call(after) {
+        let after_trim = after.trim_start();
+        if after_trim.starts_with('{') {
+            let end = object_end(after_trim.as_bytes(), 0);
+            if after_trim.is_char_boundary(end) {
+                if let Ok(parsed) = parse(&after_trim[..end]) {
+                    if let Some(calls) = extract_json_tool_calls(&parsed) {
+                        return calls
+                            .into_iter()
+                            .map(|(tool, args)| summarize_tool_call(&tool, &args))
+                            .collect();
+                    }
+                }
+            }
+            if let Some(summary) = summarize_partial_json_tool_call(after_trim) {
                 return vec![summary];
             }
         }
-        let name: String = after
+        let name: String = after_trim
             .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | '.' | ':'))
             .collect();
-        if !name.is_empty() {
+        if is_valid_tool_ident(&name) {
             let mut args = JsonObject::new();
             for key in ["path", "command", "query", "url", "action", "name", "target"] {
-                if let Some(val) = extract_xml_param_value(after, key) {
+                if let Some(val) = extract_xml_param_value(after_trim, key) {
                     args.insert(key.to_string(), s(&val));
                 }
             }
@@ -606,7 +796,7 @@ fn summarize_xml_tool_block(block: &str) -> Vec<String> {
         let after = &trimmed[pos + "<invoke".len()..];
         if let Some((tag, body)) = after.split_once('>') {
             if let Some(name) = task_xml_attribute(tag, "name") {
-                if !name.trim().is_empty() {
+                if is_valid_tool_ident(name.trim()) {
                     let args = task_xml_args(body).unwrap_or_else(|_| obj(vec![]));
                     return vec![summarize_tool_call(&name, &args)];
                 }
@@ -638,17 +828,265 @@ fn consume_optional_closers(text: &str, mut pos: usize) -> usize {
         let rest = &text[pos..];
         let ws = rest.len() - rest.trim_start().len();
         let after = &text[pos + ws..];
-        let matched = ["</function>", "</tool_call>", "</tool_calls>", "</minimax:tool_call>", "</invoke>"]
-            .iter()
-            .find(|tag| starts_with_ascii_ci(after, tag))
-            .copied();
-        if let Some(tag) = matched {
-            pos += ws + tag.len();
+        if let Some(len) = stray_xml_tool_close_len(after) {
+            pos += ws + len;
         } else {
             break;
         }
     }
     pos
+}
+
+fn consume_xml_tool_block_at(visible: &str, xml_abs: usize) -> (usize, Vec<String>) {
+    let rest = &visible[xml_abs..];
+    let end = match xml_tool_open_tag(rest).and_then(|close_tag| find_ascii_ci(rest, close_tag).map(|rel| (rel, close_tag.len()))) {
+        Some((rel, close_len)) => consume_optional_closers(visible, xml_abs + rel + close_len),
+        None => visible.len(),
+    };
+    (end, summarize_xml_tool_block(&visible[xml_abs..end]))
+}
+
+fn consume_optional_closing_fence_line(visible: &str, pos: usize, marker: u8, n: usize) -> usize {
+    let b = visible.as_bytes();
+    let mut p = pos;
+    while p < b.len() && matches!(b[p], b' ' | b'\t' | b'\r' | b'\n') {
+        p += 1;
+    }
+    if p >= b.len() {
+        return pos;
+    }
+    let le = b[p..].iter().position(|c| *c == b'\n').map(|off| p + off).unwrap_or(b.len());
+    let mut qn = 0usize;
+    while p + qn < le && b[p + qn] == marker {
+        qn += 1;
+    }
+    if qn >= n && b[p + qn..le].iter().all(u8::is_ascii_whitespace) {
+        if le < b.len() { le + 1 } else { b.len() }
+    } else {
+        pos
+    }
+}
+
+fn try_strip_fence(
+    visible: &str,
+    fence_start: usize,
+    marker: u8,
+    n: usize,
+    at_line_start: bool,
+    out_so_far: &str,
+    streaming: bool,
+    strip_fenced_calls: bool,
+) -> Option<(usize, Vec<String>)> {
+    let b = visible.as_bytes();
+    let open_line_end = b[fence_start..].iter().position(|c| *c == b'\n').map(|off| fence_start + off).unwrap_or(b.len());
+
+    // 1. Single-line fence on the opening line (e.g. ```json []```<tool_call>...).
+    let mut scan_pos = fence_start + n;
+    while scan_pos + n <= open_line_end {
+        if b[scan_pos] == marker {
+            let mut run = 0usize;
+            while scan_pos + run < open_line_end && b[scan_pos + run] == marker {
+                run += 1;
+            }
+            if run >= n {
+                let inner_raw = visible[fence_start + n..scan_pos].trim();
+                let (lang, body) = match inner_raw.split_once(char::is_whitespace) {
+                    Some((first, rest))
+                        if first.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+')) =>
+                    {
+                        (first.to_ascii_lowercase(), rest.trim())
+                    }
+                    _ => (String::new(), inner_raw),
+                };
+                let close_end = scan_pos + run;
+                let after_inline = &visible[close_end..];
+                let explicit_tool_lang = matches!(lang.as_str(), "tool" | "tool_call" | "tool_calls");
+                let only_fence = out_so_far.trim().is_empty() && after_inline.trim().is_empty();
+                if looks_tool_fence_lang(&lang)
+                    && empty_or_comma_json_body(body)
+                    && starts_with_tool_markup(after_inline, streaming)
+                {
+                    return Some((close_end, Vec::new()));
+                }
+                if let Some(xml_off) = find_xml_tool_start(body) {
+                    let prefix = body[..xml_off].trim();
+                    if prefix.is_empty() || (looks_tool_fence_lang(&lang) && empty_or_comma_json_body(prefix)) {
+                        let (_, summaries, _) = scan_and_strip_tool_markup(&body[xml_off..], streaming, true);
+                        return Some((close_end, summaries));
+                    }
+                }
+                if strip_fenced_calls || only_fence || explicit_tool_lang || starts_with_tool_markup(after_inline, streaming) {
+                    if let Ok(parsed) = parse(body) {
+                        if let Some(calls) = extract_json_tool_calls(&parsed) {
+                            let summaries = calls
+                                .into_iter()
+                                .map(|(tool, args)| summarize_tool_call(&tool, &args))
+                                .collect();
+                            return Some((close_end, summaries));
+                        }
+                    }
+                }
+                if looks_tool_fence_lang(&lang)
+                    && parse(body).is_err()
+                    && looks_like_truncated_json_tool_call(body, streaming, true)
+                {
+                    return Some((close_end, summarize_partial_json_tool_call(body).into_iter().collect()));
+                }
+                return None;
+            }
+            scan_pos += run;
+            continue;
+        }
+        scan_pos += 1;
+    }
+
+    // 2. Multi-line fence starting with optional language info string.
+    let lang = visible[fence_start + n..open_line_end].trim().to_ascii_lowercase();
+    if !at_line_start
+        && (lang.len() > 24 || !lang.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+')))
+    {
+        return None;
+    }
+    let body_start = if open_line_end < b.len() { open_line_end + 1 } else { b.len() };
+    let mut q = body_start;
+    let mut close_body_end: Option<usize> = None;
+    let mut after_close = b.len();
+
+    while q < b.len() {
+        let ls = q;
+        let le = b[q..].iter().position(|c| *c == b'\n').map(|off| q + off).unwrap_or(b.len());
+        let mut qp = ls;
+        while qp < le && matches!(b[qp], b' ' | b'\t') {
+            qp += 1;
+        }
+        let mut qn = 0usize;
+        while qp + qn < le && b[qp + qn] == marker {
+            qn += 1;
+        }
+        if qn >= n {
+            let tail = &visible[qp + qn..le];
+            if tail.bytes().all(|c| c.is_ascii_whitespace()) {
+                close_body_end = Some(ls);
+                after_close = if le < b.len() { le + 1 } else { b.len() };
+                break;
+            }
+            if starts_with_tool_markup(tail, streaming) {
+                close_body_end = Some(ls);
+                after_close = qp + qn;
+                break;
+            }
+        }
+        if looks_tool_fence_lang(&lang) {
+            // Handle same-line empty JSON + closing fence + tool markup (e.g. []```<tool_call>).
+            let mut mp = ls;
+            let mut found_same_line_close = false;
+            while mp + n <= le {
+                if b[mp] == marker {
+                    let mut run = 0usize;
+                    while mp + run < le && b[mp + run] == marker {
+                        run += 1;
+                    }
+                    if run >= n {
+                        let before_m = visible[body_start..mp].trim();
+                        let after_m = &visible[mp + run..le];
+                        if empty_or_comma_json_body(before_m)
+                            && (after_m.trim().is_empty() || starts_with_tool_markup(after_m, streaming))
+                        {
+                            close_body_end = Some(mp);
+                            after_close = if after_m.trim().is_empty() {
+                                if le < b.len() { le + 1 } else { b.len() }
+                            } else {
+                                mp + run
+                            };
+                            found_same_line_close = true;
+                            break;
+                        }
+                    }
+                    mp += run;
+                    continue;
+                }
+                mp += 1;
+            }
+            if found_same_line_close {
+                break;
+            }
+            // If an XML tool call starts right after empty/[] JSON inside this fence, consume
+            // the XML block directly so backticks inside <parameter=content> cannot split it.
+            if let Some(xml_rel) = find_xml_tool_start(&visible[ls..le]) {
+                let xml_abs = ls + xml_rel;
+                let prefix = visible[body_start..xml_abs].trim();
+                if prefix.is_empty() || empty_or_comma_json_body(prefix) {
+                    let (xml_end, summaries) = consume_xml_tool_block_at(visible, xml_abs);
+                    let final_end = consume_optional_closing_fence_line(visible, xml_end, marker, n);
+                    return Some((final_end, summaries));
+                }
+            }
+        }
+        q = if le < b.len() { le + 1 } else { b.len() };
+    }
+
+    let explicit_tool_lang = matches!(lang.as_str(), "tool" | "tool_call" | "tool_calls");
+    if let Some(body_end) = close_body_end {
+        let body = visible[body_start..body_end].trim();
+        let after_fence = &visible[after_close..];
+        let only_fence = out_so_far.trim().is_empty() && after_fence.trim().is_empty();
+        if looks_tool_fence_lang(&lang)
+            && empty_or_comma_json_body(body)
+            && starts_with_tool_markup(after_fence, streaming)
+        {
+            return Some((after_close, Vec::new()));
+        }
+        if let Some(xml_off) = find_xml_tool_start(body) {
+            let prefix = body[..xml_off].trim();
+            if prefix.is_empty() || (looks_tool_fence_lang(&lang) && empty_or_comma_json_body(prefix)) {
+                let (_, summaries, _) = scan_and_strip_tool_markup(&body[xml_off..], streaming, true);
+                return Some((after_close, summaries));
+            }
+        }
+        if strip_fenced_calls || only_fence || explicit_tool_lang || starts_with_tool_markup(after_fence, streaming) {
+            if let Ok(parsed) = parse(body) {
+                if let Some(calls) = extract_json_tool_calls(&parsed) {
+                    let summaries = calls
+                        .into_iter()
+                        .map(|(tool, args)| summarize_tool_call(&tool, &args))
+                        .collect();
+                    return Some((after_close, summaries));
+                }
+            }
+        }
+        if (looks_tool_fence_lang(&lang) || explicit_tool_lang)
+            && parse(body).is_err()
+            && looks_like_truncated_json_tool_call(body, streaming, true)
+        {
+            return Some((after_close, summarize_partial_json_tool_call(body).into_iter().collect()));
+        }
+        return None;
+    }
+
+    // Unclosed fence at EOF.
+    let body = visible[body_start..].trim();
+    if let Some(xml_rel) = find_xml_tool_start(&visible[body_start..]) {
+        let xml_abs = body_start + xml_rel;
+        let prefix = visible[body_start..xml_abs].trim();
+        if prefix.is_empty() || (looks_tool_fence_lang(&lang) && empty_or_comma_json_body(prefix)) {
+            let (xml_end, summaries) = consume_xml_tool_block_at(visible, xml_abs);
+            return Some((xml_end, summaries));
+        }
+    }
+    if looks_tool_fence_lang(&lang) || explicit_tool_lang {
+        if let Ok(parsed) = parse(body) {
+            if let Some(calls) = extract_json_tool_calls(&parsed) {
+                let summaries = calls
+                    .into_iter()
+                    .map(|(tool, args)| summarize_tool_call(&tool, &args))
+                    .collect();
+                return Some((b.len(), summaries));
+            }
+        } else if looks_like_truncated_json_tool_call(body, streaming, true) {
+            return Some((b.len(), summarize_partial_json_tool_call(body).into_iter().collect()));
+        }
+    }
+    None
 }
 
 fn collapse_blank_lines(text: &str) -> String {
@@ -692,8 +1130,22 @@ fn scan_and_strip_tool_markup(visible: &str, streaming: bool, strip_fenced_calls
                 n += 1;
             }
             if let Some((ch, count)) = in_fence {
-                if marker == ch && n >= count && b[p + n..line_end].iter().all(u8::is_ascii_whitespace) {
-                    in_fence = None;
+                if marker == ch && n >= count {
+                    let tail = &visible[p + n..line_end];
+                    if tail.bytes().all(|c| c.is_ascii_whitespace()) {
+                        in_fence = None;
+                        let next = if line_end < b.len() { line_end + 1 } else { b.len() };
+                        out.push_str(&visible[i..next]);
+                        i = next;
+                        continue;
+                    }
+                    if starts_with_tool_markup(tail, streaming) {
+                        in_fence = None;
+                        out.push_str(&visible[i..p + n]);
+                        out.push('\n');
+                        i = p + n;
+                        continue;
+                    }
                 }
                 let next = if line_end < b.len() { line_end + 1 } else { b.len() };
                 out.push_str(&visible[i..next]);
@@ -701,64 +1153,20 @@ fn scan_and_strip_tool_markup(visible: &str, streaming: bool, strip_fenced_calls
                 continue;
             }
             if matches!(marker, b'`' | b'~') && n >= 3 {
-                let lang = visible[p + n..line_end].trim().to_ascii_lowercase();
-                let body_start = if line_end < b.len() { line_end + 1 } else { b.len() };
-                let mut q = body_start;
-                let mut close_line_start = None;
-                let mut after_close = b.len();
-                while q < b.len() {
-                    let ls = q;
-                    let le = b[q..].iter().position(|c| *c == b'\n').map(|off| q + off).unwrap_or(b.len());
-                    let mut qp = ls;
-                    while qp < le && matches!(b[qp], b' ' | b'\t') {
-                        qp += 1;
-                    }
-                    let mut qn = 0usize;
-                    while qp + qn < le && b[qp + qn] == marker {
-                        qn += 1;
-                    }
-                    if qn >= n && b[qp + qn..le].iter().all(u8::is_ascii_whitespace) {
-                        close_line_start = Some(ls);
-                        after_close = if le < b.len() { le + 1 } else { b.len() };
-                        break;
-                    }
-                    q = if le < b.len() { le + 1 } else { b.len() };
-                }
-                let body_end = close_line_start.unwrap_or(b.len());
-                let body = visible[body_start..body_end].trim();
-                let tail_empty = visible[after_close..].trim().is_empty();
-                let only_fence = out.trim().is_empty() && tail_empty;
-                let explicit_tool_lang = matches!(lang.as_str(), "tool" | "tool_call" | "tool_calls");
-                let body_xml_tool = starts_with_ascii_ci(body, "<tool_call>")
-                    || starts_with_ascii_ci(body, "<tool_calls>")
-                    || starts_with_ascii_ci(body, "<minimax:tool_call>")
-                    || starts_with_ascii_ci(body, "<function=")
-                    || starts_with_ascii_ci(body, "<invoke ")
-                    || starts_with_ascii_ci(body, "<invoke>");
-                if strip_fenced_calls || only_fence || explicit_tool_lang || body_xml_tool {
-                    if body_xml_tool {
-                        summaries.extend(summarize_xml_tool_block(body));
-                        found_markup = true;
-                        i = after_close;
-                        continue;
-                    }
-                    if let Ok(parsed) = parse(body) {
-                        if let Some(calls) = extract_json_tool_calls(&parsed) {
-                            for (tool, args) in calls {
-                                summaries.push(summarize_tool_call(&tool, &args));
-                            }
-                            found_markup = true;
-                            i = after_close;
-                            continue;
-                        }
-                    } else if explicit_tool_lang || (only_fence && looks_like_truncated_json_tool_call(body, streaming, true)) {
-                        if let Some(summary) = summarize_partial_json_tool_call(body) {
-                            summaries.push(summary);
-                        }
-                        found_markup = true;
-                        i = after_close;
-                        continue;
-                    }
+                if let Some((next_pos, fence_summaries)) = try_strip_fence(
+                    visible,
+                    p,
+                    marker,
+                    n,
+                    true,
+                    &out,
+                    streaming,
+                    strip_fenced_calls,
+                ) {
+                    summaries.extend(fence_summaries);
+                    found_markup = true;
+                    i = next_pos;
+                    continue;
                 }
                 in_fence = Some((marker, n));
                 let next = if line_end < b.len() { line_end + 1 } else { b.len() };
@@ -774,31 +1182,53 @@ fn scan_and_strip_tool_markup(visible: &str, streaming: bool, strip_fenced_calls
             i = next;
             continue;
         }
-        if b[i] == b'`' {
+        if matches!(b[i], b'`' | b'~') {
+            let marker = b[i];
             let start = i;
-            while i < b.len() && b[i] == b'`' {
+            while i < b.len() && b[i] == marker {
                 i += 1;
             }
             let count = i - start;
-            let mut p = i;
-            let mut found = None;
-            while p < b.len() {
-                if b[p] == b'`' {
-                    let q = p;
-                    while p < b.len() && b[p] == b'`' {
-                        p += 1;
-                    }
-                    if p - q == count {
-                        found = Some(p);
-                        break;
-                    }
-                } else {
-                    p += 1;
+            if count >= 3 {
+                if let Some((next_pos, fence_summaries)) = try_strip_fence(
+                    visible,
+                    start,
+                    marker,
+                    count,
+                    false,
+                    &out,
+                    streaming,
+                    strip_fenced_calls,
+                ) {
+                    summaries.extend(fence_summaries);
+                    found_markup = true;
+                    i = next_pos;
+                    continue;
                 }
             }
-            if let Some(end) = found {
-                out.push_str(&visible[start..end]);
-                i = end;
+            if marker == b'`' {
+                let mut p = i;
+                let mut found = None;
+                while p < b.len() {
+                    if b[p] == b'`' {
+                        let q = p;
+                        while p < b.len() && b[p] == b'`' {
+                            p += 1;
+                        }
+                        if p - q == count {
+                            found = Some(p);
+                            break;
+                        }
+                    } else {
+                        p += 1;
+                    }
+                }
+                if let Some(end) = found {
+                    out.push_str(&visible[start..end]);
+                    i = end;
+                } else {
+                    out.push_str(&visible[start..i]);
+                }
             } else {
                 out.push_str(&visible[start..i]);
             }
@@ -806,45 +1236,16 @@ fn scan_and_strip_tool_markup(visible: &str, streaming: bool, strip_fenced_calls
         }
         let rest = &visible[i..];
         if b[i] == b'<' {
-            let xml_open: Option<(&str, &str)> = if starts_with_ascii_ci(rest, "<tool_call>") || starts_with_ascii_ci(rest, "<tool_call ") {
-                Some(("<tool_call", "</tool_call>"))
-            } else if starts_with_ascii_ci(rest, "<tool_calls>") || starts_with_ascii_ci(rest, "<tool_calls ") {
-                Some(("<tool_calls", "</tool_calls>"))
-            } else if starts_with_ascii_ci(rest, "<minimax:tool_call>") {
-                Some(("<minimax:tool_call>", "</minimax:tool_call>"))
-            } else if starts_with_ascii_ci(rest, "<invoke ") || starts_with_ascii_ci(rest, "<invoke>") {
-                Some(("<invoke", "</invoke>"))
-            } else if starts_with_ascii_ci(rest, "<function=") {
-                Some(("<function=", "</function>"))
-            } else if starts_with_ascii_ci(rest, "<parameter=") {
-                Some(("<parameter=", "</parameter>"))
-            } else {
-                None
-            };
-            if let Some((_, close_tag)) = xml_open {
-                let end = match find_ascii_ci(rest, close_tag) {
-                    Some(rel) => consume_optional_closers(visible, i + rel + close_tag.len()),
-                    None => visible.len(),
-                };
-                summaries.extend(summarize_xml_tool_block(&visible[i..end]));
+            if xml_tool_open_tag(rest).is_some() {
+                let (end, block_summaries) = consume_xml_tool_block_at(visible, i);
+                summaries.extend(block_summaries);
                 found_markup = true;
                 i = end;
                 continue;
             }
-            let stray_close = [
-                "</tool_call>",
-                "</tool_calls>",
-                "</minimax:tool_call>",
-                "</function>",
-                "</invoke>",
-                "</parameter>",
-            ]
-            .iter()
-            .find(|tag| starts_with_ascii_ci(rest, tag))
-            .copied();
-            if let Some(tag) = stray_close {
+            if let Some(close_len) = stray_xml_tool_close_len(rest) {
                 found_markup = true;
-                i += tag.len();
+                i += close_len;
                 continue;
             }
             if streaming {
@@ -875,6 +1276,7 @@ fn scan_and_strip_tool_markup(visible: &str, streaming: bool, strip_fenced_calls
             let end = object_end(b, i);
             if visible.is_char_boundary(end) {
                 let slice = &visible[i..end];
+                let at_end = visible[end..].trim().is_empty();
                 match parse(slice) {
                     Ok(parsed) => {
                         if let Some(calls) = extract_json_tool_calls(&parsed) {
@@ -886,7 +1288,7 @@ fn scan_and_strip_tool_markup(visible: &str, streaming: bool, strip_fenced_calls
                             continue;
                         }
                     }
-                    Err(_) if looks_like_truncated_json_tool_call(slice, streaming, end == b.len()) => {
+                    Err(_) if looks_like_truncated_json_tool_call(slice, streaming, at_end) => {
                         if let Some(summary) = summarize_partial_json_tool_call(slice) {
                             summaries.push(summary);
                         }
@@ -905,6 +1307,25 @@ fn scan_and_strip_tool_markup(visible: &str, streaming: bool, strip_fenced_calls
     (collapse_blank_lines(&out), summaries, found_markup)
 }
 
+fn sanitize_scan(visible: &str, streaming: bool, strip_fenced_calls: bool) -> (String, Vec<String>, bool) {
+    let mut current = visible.to_string();
+    let mut all_summaries = Vec::new();
+    let mut any_markup = false;
+    for _ in 0..4 {
+        let (next_prose, summaries, found) = scan_and_strip_tool_markup(&current, streaming, strip_fenced_calls);
+        if !found {
+            break;
+        }
+        any_markup = true;
+        all_summaries.extend(summaries);
+        if next_prose == current {
+            break;
+        }
+        current = next_prose;
+    }
+    (current, all_summaries, any_markup)
+}
+
 /// Sanitize assistant message content at UI render time without mutating stored
 /// state.bin history. Strips raw XML tool-call blocks (including partial/unclosed
 /// blocks) and raw JSON tool-call payloads, preserving human-readable prose or
@@ -919,11 +1340,12 @@ pub(super) fn sanitize_assistant_ui(raw: &str, streaming: bool, interrupted: boo
         };
     }
     let visible = projection.text;
-    let (prose, summaries, found_markup) = scan_and_strip_tool_markup(visible, streaming, false);
+    let (prose, summaries, found_markup) = sanitize_scan(visible, streaming, false);
     if !found_markup {
         return visible.to_string();
     }
-    if !prose.is_empty() {
+    let dangling_tool_label = matches!(prose.trim().to_ascii_lowercase().as_str(), "tool call:" | "tool call");
+    if !prose.is_empty() && !dangling_tool_label {
         return prose;
     }
     if !summaries.is_empty() {
@@ -946,7 +1368,7 @@ pub(super) fn strip_tool_markup_prose(raw: &str) -> String {
     if (projection.hidden || projection.pending) && projection.text.trim().is_empty() {
         return String::new();
     }
-    let (prose, _, _) = scan_and_strip_tool_markup(projection.text, false, true);
+    let (prose, _, _) = sanitize_scan(projection.text, false, true);
     prose
 }
 

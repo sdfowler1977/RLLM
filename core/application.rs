@@ -3873,6 +3873,14 @@ fn task_json_call(value: &Json) -> Json {
 fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
     let body = reply.trim().strip_prefix("<tool_call>")?.strip_suffix("</tool_call>")?.trim();
     let (name, parameters) = body.strip_prefix("<function=")?.split_once('>')?;
+    let name = name.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+    {
+        return None;
+    }
     let mut rest = if let Some(stripped) = parameters.strip_suffix("</function>") {
         stripped.trim()
     } else if let Some(end) = markup_outside_json(parameters, "</function>") {
@@ -14083,6 +14091,244 @@ read
                 .iter()
                 .any(|m| text(m, "content") == "Tool call: run_shell_command (powershell -NoProfile -ExecutionPolicy Bypass -File live.ps1)"),
             "incoming raw JSON run_shell_command must render cleanly without verbatim JSON"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defect2_sanitize_real_audit_fenced_empty_json_truncated_args_and_malformed_function_summaries() {
+        let dir = temp_ws("defect2-real-audit-shapes");
+        let mut st = desktop_chat_state(&dir, "json", "yolo", "read,write,run_shell_command");
+
+        let assert_clean_audit_message = |content: &str, label: &str| {
+            for forbidden in [
+                "<tool_call>",
+                "<tool_call",
+                "</tool_call>",
+                "</tool_call",
+                "<function=",
+                "</function",
+                "<parameter=",
+                "</parameter",
+                "{\"args\":",
+            ] {
+                assert!(
+                    !content.contains(forbidden),
+                    "{label} leaked forbidden markup `{forbidden}` in: {content:?}"
+                );
+            }
+            assert!(
+                !content.contains("```json"),
+                "{label} leaked leftover ```json fence in: {content:?}"
+            );
+            assert!(
+                !content.contains("[]"),
+                "{label} leaked leftover empty [] JSON array in: {content:?}"
+            );
+        };
+
+        // 1. Prose + closed ```json\n[]\n``` immediately followed by <tool_call> (with LF and CRLF).
+        let closed_fence_glued_xml = concat!(
+            "Let me check the running processes first.\n",
+            "```json\n",
+            "[]\n",
+            "```<tool_call>\n",
+            "<function=run_shell_command>\n",
+            "<parameter=command>\n",
+            "powershell -NoProfile -Command \"Get-Process\"\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let closed_fence_crlf = concat!(
+            "Checking build output now.\r\n",
+            "```json\r\n",
+            "[]\r\n",
+            "```<tool_call>\r\n",
+            "<function=run_shell_command>\r\n",
+            "<parameter=command>\r\n",
+            "cargo check\r\n",
+            "</parameter>\r\n",
+            "</function>\r\n",
+            "</tool_call>"
+        );
+        // 2. Prose + unclosed ```json\n[]<tool_call>... (both closed and unclosed </tool_call>, and with backticks in body).
+        let unclosed_fence_xml = concat!(
+            "Let me inspect the game folder now.\n",
+            "```json\n",
+            "[]<tool_call>\n",
+            "<function=run_shell_command>\n",
+            "<parameter=command>\n",
+            "dir gta5-black-knight-greatsword\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let unclosed_fence_unclosed_xml = concat!(
+            "Inspecting live script state.\n",
+            "```json\n",
+            "[]<tool_call>\n",
+            "<function=run_shell_command>\n",
+            "<parameter=command>\n",
+            "Write-Host \"```backticks```\"\n",
+            "Get-Content live.ps1"
+        );
+        let inline_fence_no_leading_newline = concat!(
+            "Let me check that file.```json\n",
+            "[]\n",
+            "```<tool_call>\n",
+            "<function=run_shell_command>\n",
+            "<parameter=command>\n",
+            "type README.md\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let closed_fence_newline_then_xml = concat!(
+            "Verifying workspace tree.\n",
+            "```json\n",
+            "[]\n",
+            "```\n",
+            "<tool_call>\n",
+            "<function=run_shell_command>\n",
+            "<parameter=command>\n",
+            "git status\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        // 3. Exact {"args":} payload and wrapped/trailing variants.
+        let exact_truncated_args = "{\"args\":}";
+        let trailing_nl_truncated_args = "{\"args\":}\n";
+        let truncated_args_with_close_tag = "{\"args\":}</tool_call>";
+        let wrapped_args_xml = "{\"args\":<tool_call>\n<function=read>\n<parameter=path>gta5-black-knight-greatsword/src/shv.rs</parameter>\n</function>\n</tool_call>}";
+        let double_wrapped_args_json = r#"{"args":{"args":{"path":"gta5-black-knight-greatsword/src/shv.rs"},"tool":"read"}}"#;
+        // 4. Malformed <function={"args":...,"tool":"read"}\n</parameter> and pre-rendered "Tool call: {...}\n</parameter".
+        let malformed_function_json_xml = concat!(
+            "<tool_call>\n",
+            "<function={\"args\":{\"path\":\"gta5-black-knight-greatsword/src/shv.rs\"},\"tool\":\"read\"}\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let malformed_function_json_unclosed = concat!(
+            "<tool_call>\n",
+            "<function={\"args\":{\"path\":\"gta5-black-knight-greatsword/src/shv.rs\"},\"tool\":\"read\"}\n",
+            "</parameter"
+        );
+        let literal_summary_with_json_and_stray_param = concat!(
+            "Tool call: {\"args\":{\"path\":\"gta5-black-knight-greatsword/src/shv.rs\"},\"tool\":\"read\"}\n",
+            "</parameter"
+        );
+        // 5. Legitimate prose + Rust code block (no tool call, and with glued <tool_call> after closing fence).
+        let legit_empty_json_doc = "An empty JSON array looks like:\n```json\n[]\n```";
+        let legit_rust_with_glued_tool = concat!(
+            "Here is the snippet:\n",
+            "```rust\n",
+            "fn main() {}\n",
+            "```<tool_call>\n",
+            "<function=write>\n",
+            "<parameter=path>src/main.rs</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+
+        let stored_messages = vec![
+            obj(vec![("role", s("user")), ("content", s("Audit real conversation"))]),
+            obj(vec![("role", s("assistant")), ("content", s(closed_fence_glued_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(closed_fence_crlf))]),
+            obj(vec![("role", s("assistant")), ("content", s(unclosed_fence_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(unclosed_fence_unclosed_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(inline_fence_no_leading_newline))]),
+            obj(vec![("role", s("assistant")), ("content", s(closed_fence_newline_then_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(exact_truncated_args))]),
+            obj(vec![("role", s("assistant")), ("content", s(trailing_nl_truncated_args))]),
+            obj(vec![("role", s("assistant")), ("content", s(truncated_args_with_close_tag))]),
+            obj(vec![("role", s("assistant")), ("content", s(wrapped_args_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(double_wrapped_args_json))]),
+            obj(vec![("role", s("assistant")), ("content", s(malformed_function_json_xml))]),
+            obj(vec![("role", s("assistant")), ("content", s(malformed_function_json_unclosed))]),
+            obj(vec![("role", s("assistant")), ("content", s(literal_summary_with_json_and_stray_param))]),
+            obj(vec![("role", s("assistant")), ("content", s(legit_empty_json_doc))]),
+            obj(vec![("role", s("assistant")), ("content", s(legit_rust_with_glued_tool))]),
+        ];
+
+        let mut current = chat(&st);
+        put(&mut current, "messages", Arr(stored_messages.clone()));
+        replace_chat(&mut st, current);
+
+        let projected = ui(&st);
+        let ui_msgs = array(&projected, "messages");
+        assert_eq!(ui_msgs.len(), stored_messages.len());
+
+        assert_eq!(text(&ui_msgs[1], "content"), "Let me check the running processes first.");
+        assert_eq!(text(&ui_msgs[2], "content"), "Checking build output now.");
+        assert_eq!(text(&ui_msgs[3], "content"), "Let me inspect the game folder now.");
+        assert_eq!(text(&ui_msgs[4], "content"), "Inspecting live script state.");
+        assert_eq!(text(&ui_msgs[5], "content"), "Let me check that file.");
+        assert_eq!(text(&ui_msgs[6], "content"), "Verifying workspace tree.");
+        assert_eq!(text(&ui_msgs[7], "content"), "Tool call");
+        assert_eq!(text(&ui_msgs[8], "content"), "Tool call");
+        assert_eq!(text(&ui_msgs[9], "content"), "Tool call");
+        assert_eq!(text(&ui_msgs[10], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+        assert_eq!(text(&ui_msgs[11], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+        assert_eq!(text(&ui_msgs[12], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+        assert_eq!(text(&ui_msgs[13], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+        assert_eq!(text(&ui_msgs[14], "content"), "Tool call: read (gta5-black-knight-greatsword/src/shv.rs)");
+        // Unrelated documentation fence with no tool call stays intact.
+        assert_eq!(text(&ui_msgs[15], "content"), legit_empty_json_doc);
+        // Legitimate Rust code fence stays intact while glued <tool_call> is stripped.
+        assert_eq!(text(&ui_msgs[16], "content"), "Here is the snippet:\n```rust\nfn main() {}\n```");
+
+        for idx in 1..=14 {
+            assert_clean_audit_message(&text(&ui_msgs[idx], "content"), &format!("ui_msgs[{idx}]"));
+        }
+        assert!(!text(&ui_msgs[16], "content").contains("<tool_call>"));
+        assert!(!text(&ui_msgs[16], "content").contains("<function="));
+
+        // function_tag_proposal must refuse malformed <function={...}</parameter> as a tool name.
+        assert!(function_tag_proposal(malformed_function_json_xml).is_none());
+
+        // Stored state.bin messages must remain completely unmutated.
+        let after_stored = array(&chat(&st), "messages");
+        for (idx, original) in stored_messages.iter().enumerate() {
+            assert_eq!(
+                text(&after_stored[idx], "content"),
+                text(original, "content"),
+                "ui() must not mutate stored message {idx}"
+            );
+        }
+
+        // Incoming reply with prose + ```json\n[]\n```<tool_call> must strip empty fence and XML from stored intro.
+        let mut live_st = desktop_chat_state(&dir, "json", "yolo", "read,write,run_shell_command");
+        let send = dispatch(live_st, &dir, "send", obj(vec![("draft", s("Check processes"))]));
+        live_st = get(&send, "state").clone();
+        let ticket = text(get(&send, "effect"), "model_ticket");
+        let reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![("role", s("assistant")), ("content", s(closed_fence_glued_xml))])),
+            ("finish_reason", s("stop")),
+        ])]))]);
+        let net = dispatch(
+            live_st,
+            &dir,
+            "network_result",
+            obj(vec![
+                ("purpose", s("model")),
+                ("model_ticket", s(&ticket)),
+                ("data", s(&http_json_response(&reply))),
+            ]),
+        );
+        let live_ui_msgs = array(get(&net, "ui"), "messages");
+        for (idx, msg) in live_ui_msgs.iter().enumerate() {
+            if text(msg, "role") == "assistant" {
+                assert_clean_audit_message(&text(msg, "content"), &format!("live_ui_msgs[{idx}]"));
+            }
+        }
+        assert!(
+            live_ui_msgs.iter().any(|m| text(m, "content") == "Let me check the running processes first."),
+            "incoming prose before ```json [] ```<tool_call> must be preserved cleanly"
         );
 
         let _ = fs::remove_dir_all(&dir);
