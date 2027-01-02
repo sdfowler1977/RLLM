@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 project_dir=$(cd "$(dirname "$0")" && pwd)
-# REA lives only on bodhi at /home/shawn/REA. Never default to the deleted cursor-rea path.
 if [[ -z "${REA_CORE:-}" ]]; then
-  if [[ -f /home/shawn/REA/core/service.rs ]]; then
-    REA_CORE=/home/shawn/REA/core/service.rs
+  if [[ -f "$project_dir/rea_core/service.rs" ]]; then
+    REA_CORE="$project_dir/rea_core/service.rs"
+  elif [[ -f "$HOME/REA/core/service.rs" ]]; then
+    REA_CORE="$HOME/REA/core/service.rs"
   else
-    printf '%s\n' "Set REA_CORE to REA's core/service.rs (bodhi: /home/shawn/REA/core/service.rs)." >&2
+    printf '%s\n' "REA core was not found at $project_dir/rea_core/service.rs or $HOME/REA/core/service.rs. Set REA_CORE to REA's core/service.rs." >&2
     exit 1
   fi
 fi

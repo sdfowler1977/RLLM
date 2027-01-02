@@ -71,8 +71,15 @@ pub fn validate_proposal(proposal: &Json) -> Result<()> {
 /// `rea_native`; a build that did not link it must not advertise the rea tool and must
 /// not report an absent core as ready. The probe runs once and is then cached.
 pub fn configured(_hint: &str) -> bool {
-    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *READY.get_or_init(|| rpc("tools/list", obj(vec![])).is_ok())
+    static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if READY.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    if rpc("tools/list", obj(vec![])).is_ok() {
+        READY.store(true, std::sync::atomic::Ordering::Release);
+        return true;
+    }
+    false
 }
 
 pub fn operation(v: &Json) -> Result<Json> {
@@ -154,6 +161,16 @@ pub fn read_only(args: &Json) -> bool {
         "info", "discover", "catalog", "schema", "route", "xref", "xrefs",
         "cfg", "callgraph", "rtti", "vtable", "pdb", "dwarf", "reloc",
         "manifest", "resources",
+        "binary_session", "current_document", "get_navigation_context",
+        "explore_overview", "explore_nodes", "explore_node", "explore_edges",
+        "explore_frontier", "explore_continuations", "explore_brief",
+        "exploration_status", "exploration_next",
+        "lease_status", "goal_list", "intent_context",
+        "scope_list_companies", "scope_list_untested_assets",
+        "workshop_status", "workshop_list_blueprints",
+        "i64_inspect", "program_graph_query", "program_graph_slice",
+        "graph_schema", "graph_overview", "graph_node", "graph_neighbors",
+        "graph_subgraph", "graph_search", "graph_context", "graph_call_path",
     ];
     if EXACT_READONLY.contains(&lower.as_str()) {
         return true;
@@ -163,6 +180,8 @@ pub fn read_only(args: &Json) -> bool {
         "search_", "scan_", "disasm_", "disassemble_", "diff_", "stat_",
         "hash_", "show_", "check_", "verify_", "detect_", "classify_",
         "describe_", "resolve_", "find_", "lookup_", "count_", "discover_",
+        "recover_", "inventory_", "plan_", "probe_", "cluster_", "certify_",
+        "match_", "rank_", "emulate_", "solve_", "sample_",
     ];
     if READONLY_VERB_PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return true;
@@ -1668,6 +1687,151 @@ mod offload {
         state.id = None;
         drop(state);
         format!("REA offload {}; {}", if removed { "configuration removed" } else { "had no saved configuration" }, status())
+    }
+}
+
+#[cfg(test)]
+mod embedded_rea_core_tests {
+    use super::*;
+
+    fn test_data_root(tag: &str) -> PathBuf {
+        let base = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join("output")
+            .join("test-rea-core")
+            .join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        base
+    }
+
+    #[test]
+    fn embedded_rea_core_is_linked_and_answers_in_process() {
+        let root = test_data_root("linked");
+        std::env::set_var("REA_DATA_DIR", &root);
+        assert!(configured(""), "REA core must be linked in-process, not stubbed");
+
+        let discovered = invoke(
+            "",
+            &obj(vec![
+                ("action", s("discover")),
+                ("query", s("workshop")),
+                ("limit", Json::Num("10".into())),
+            ]),
+        )
+        .expect("discover workshop tools");
+        assert!(
+            discovered.contains("workshop_start") && discovered.contains("workshop_list_blueprints"),
+            "expected workshop tools in discover output, got: {discovered}"
+        );
+
+        let blueprints = invoke(
+            "",
+            &obj(vec![
+                ("name", s("workshop_list_blueprints")),
+                ("arguments", obj(vec![])),
+            ]),
+        )
+        .expect("workshop_list_blueprints must succeed in-process");
+        assert!(
+            !blueprints.contains("\"isError\":true"),
+            "workshop_list_blueprints returned error: {blueprints}"
+        );
+
+        let usb = invoke(
+            "",
+            &obj(vec![
+                ("action", s("discover")),
+                ("query", s("synthesize_usb_driver")),
+                ("limit", Json::Num("5".into())),
+            ]),
+        )
+        .expect("discover synthesize_usb_driver");
+        assert!(
+            usb.contains("synthesize_usb_driver"),
+            "expected synthesize_usb_driver in embedded REA core, got: {usb}"
+        );
+
+        let zword = invoke(
+            "",
+            &obj(vec![
+                ("action", s("discover")),
+                ("query", s("i64_inspect")),
+                ("limit", Json::Num("5".into())),
+            ]),
+        )
+        .expect("discover i64_inspect");
+        assert!(
+            zword.contains("i64_inspect"),
+            "expected i64_inspect in embedded REA core, got: {zword}"
+        );
+
+        let explore_schema = invoke(
+            "",
+            &obj(vec![
+                ("action", s("schema")),
+                ("name", s("explore_overview")),
+            ]),
+        )
+        .expect("explore_overview schema must succeed in-process");
+        assert!(
+            explore_schema.contains("object_id"),
+            "explore_overview schema missing object_id: {explore_schema}"
+        );
+
+        let notes = invoke(
+            "",
+            &obj(vec![
+                ("name", s("read_how_to_notes")),
+                ("arguments", obj(vec![("device", s("probe-device"))])),
+            ]),
+        )
+        .expect("read_how_to_notes must succeed in-process");
+        assert!(
+            !notes.contains("\"isError\":true"),
+            "read_how_to_notes returned error: {notes}"
+        );
+
+        let c81 = invoke(
+            "",
+            &obj(vec![
+                ("action", s("discover")),
+                ("query", s("inspect_evtx_archive")),
+                ("limit", Json::Num("5".into())),
+            ]),
+        )
+        .expect("discover inspect_evtx_archive");
+        assert!(
+            c81.contains("inspect_evtx_archive"),
+            "expected inspect_evtx_archive in embedded REA core, got: {c81}"
+        );
+
+        let maps = invoke(
+            "",
+            &obj(vec![
+                ("name", s("list_device_maps")),
+                ("arguments", obj(vec![])),
+            ]),
+        )
+        .expect("list_device_maps must succeed in-process");
+        assert!(
+            !maps.contains("\"isError\":true"),
+            "list_device_maps returned error: {maps}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rea_read_only_recognizes_core_inspection_and_exploration_tools() {
+        assert!(read_only(&obj(vec![("action", s("discover")), ("query", s("elf"))])));
+        assert!(read_only(&obj(vec![("name", s("explore_overview"))])));
+        assert!(read_only(&obj(vec![("name", s("workshop_status"))])));
+        assert!(read_only(&obj(vec![("name", s("workshop_list_blueprints"))])));
+        assert!(read_only(&obj(vec![("name", s("i64_inspect"))])));
+        assert!(read_only(&obj(vec![("name", s("list_device_maps"))])));
+        assert!(read_only(&obj(vec![("name", s("plan_iot_access"))])));
+        assert!(read_only(&obj(vec![("name", s("inspect_evtx_archive"))])));
+        assert!(!read_only(&obj(vec![("name", s("save_device_map"))])));
     }
 }
 
