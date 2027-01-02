@@ -631,6 +631,8 @@ pub fn normalized(p: &Json) -> Result<Json> {
         ("local", "/api") => Some("/chat"),
         ("messages", "") => Some("/v1/messages"),
         ("messages", "/v1") => Some("/messages"),
+        ("messages", "/anthropic") => Some("/v1/messages"),
+        ("messages", path) if path.ends_with("/v1") => Some("/messages"),
         ("content", "") => Some("/v1beta/models/{model}:generateContent"),
         ("content", "/v1beta") => Some("/models/{model}:generateContent"),
         _ => None,
@@ -768,6 +770,153 @@ pub fn content_endpoint(endpoint:&str, streaming:bool)->Result<String> {
     if streaming && !alt {fields.push("alt=sse".into());}
     Ok(if fields.is_empty(){path}else{format!("{path}?{}",fields.join("&"))})
 }
+fn endpoint_parts(p: &Json) -> Option<(String, String)> {
+    let raw = text(p, "endpoint").trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let url_str = if raw.contains("://") {
+        raw.replace("{model}", "model")
+    } else {
+        format!("https://{}", raw.replace("{model}", "model"))
+    };
+    let parsed = network::url(&url_str, true).ok()?;
+    Some((parsed.host.to_ascii_lowercase(), parsed.path))
+}
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case(domain)
+        || (host.len() > domain.len()
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+            && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain))
+}
+fn is_anthropic_host(host: &str) -> bool {
+    host_matches_domain(host, "anthropic.com")
+}
+fn is_bearer_messages_host(host: &str) -> bool {
+    host_matches_domain(host, "minimax.io")
+        || host_matches_domain(host, "minimaxi.com")
+        || host_matches_domain(host, "minimax.chat")
+}
+fn has_bearer_messages_identity(p: &Json) -> bool {
+    [text(p, "name"), text(p, "model"), text(p, "endpoint")]
+        .iter()
+        .any(|value| value.to_ascii_lowercase().contains("minimax"))
+}
+/// Messages-protocol endpoints (such as MiniMax's `/anthropic/v1/messages`)
+/// require `Authorization: Bearer <key>` rather than `x-api-key`, whereas
+/// Anthropic (`api.anthropic.com`) requires `x-api-key`.
+pub fn uses_bearer_messages_auth(p: &Json) -> bool {
+    if let Some((host, _)) = endpoint_parts(p) {
+        if is_anthropic_host(&host) {
+            return false;
+        }
+        if is_bearer_messages_host(&host) {
+            return true;
+        }
+    }
+    has_bearer_messages_identity(p)
+}
+/// Send `anthropic-version` only when talking to a Messages-protocol endpoint
+/// that expects Anthropic Messages headers (never for chat/completions paths).
+pub fn expects_anthropic_version(p: &Json, protocol: &str) -> bool {
+    if protocol != "messages" {
+        return false;
+    }
+    if let Some((host, path)) = endpoint_parts(p) {
+        if is_anthropic_host(&host) {
+            return true;
+        }
+        let path_only = path.split('?').next().unwrap_or(&path).trim_end_matches('/');
+        let lower = path_only.to_ascii_lowercase();
+        if lower.ends_with("/chat/completions") || lower.contains("/chatcompletion") {
+            return false;
+        }
+        if is_bearer_messages_host(&host) {
+            return lower.contains("/anthropic") || lower.ends_with("/messages");
+        }
+    }
+    true
+}
+fn is_local_or_private_host(authority_part: &str) -> bool {
+    if local_address(authority_part) {
+        return true;
+    }
+    let authority = authority_part.split(['/', '?']).next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, _)) => host,
+            None => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if !lower.contains('.') {
+        return lower.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !lower.starts_with('-')
+            && !lower.ends_with('-');
+    }
+    lower.ends_with(".ts.net")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+}
+/// Remote non-local non-OAuth provider endpoints require a configured API key.
+/// Local loopback, RFC1918 LAN, Tailscale CGNAT/MagicDNS (`*.ts.net`), private
+/// LAN/bare hostnames, `local` protocol, and on-device profiles do not require a key.
+pub fn requires_api_key(p: &Json) -> bool {
+    let protocol = text(p, "protocol");
+    if crate::ondevice::for_protocol(protocol).is_some() || protocol == "local" {
+        return false;
+    }
+    if p.get("oauth_enabled") == Ok(&Bool(true)) {
+        return false;
+    }
+    let endpoint = text(p, "endpoint").trim();
+    if endpoint.is_empty() {
+        return false;
+    }
+    let authority_part = endpoint.split_once("://").map(|(_, rest)| rest).unwrap_or(endpoint);
+    !is_local_or_private_host(authority_part)
+}
+pub fn provider_display_name(p: &Json) -> String {
+    let name = text(p, "name").trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    if let Some((host, _)) = endpoint_parts(p) {
+        if is_bearer_messages_host(&host) {
+            return "MiniMax".to_string();
+        }
+        if is_anthropic_host(&host) {
+            return "Anthropic".to_string();
+        }
+        if !host.is_empty() {
+            return host;
+        }
+    }
+    let model = text(p, "model").trim();
+    if !model.is_empty() {
+        return model.to_string();
+    }
+    "This provider".to_string()
+}
+pub fn missing_api_key_error(p: &Json) -> Option<String> {
+    if !requires_api_key(p) {
+        return None;
+    }
+    if text(p, "key").trim().is_empty() {
+        let provider = provider_display_name(p);
+        return Some(format!(
+            "Cannot send to {provider}: API key is missing. Add an API key in Edit connection."
+        ));
+    }
+    None
+}
 pub fn authorization(p: &Json) -> Result<Option<(String, String)>> {
     if let Some(row)=crate::ondevice::for_protocol(&text(p,"protocol")) {
         #[cfg(target_os = "android")]
@@ -776,14 +925,16 @@ pub fn authorization(p: &Json) -> Result<Option<(String, String)>> {
         { return Err(super::ondevice_capability::refusal(row.record).into()); }
     }
     if p.get("oauth_enabled")==Ok(&Bool(true)){return application::oauth::authorization(p);}
-    let key = text(p, "key");
+    let key = text(p, "key").trim();
     if key.is_empty() {
         return Ok(None);
     }
     let custom = text(p, "auth_header").trim();
     let protocol = text(p, "protocol");
-    let (name, prefix) = if custom.is_empty() {
+    let bearer_messages = uses_bearer_messages_auth(p);
+    let (name, prefix) = if custom.is_empty() || (bearer_messages && custom.eq_ignore_ascii_case("x-api-key")) {
         match protocol {
+            "messages" if bearer_messages => ("Authorization", "Bearer"),
             "messages" => ("x-api-key", ""),
             "content" => ("x-goog-api-key", ""),
             _ => ("Authorization", "Bearer"),
@@ -805,6 +956,9 @@ pub fn probe(p: &Json) -> Result<Json> {
 }
 /// Standard remote model discovery, also used after OAuth sign-in.
 pub(crate) fn model_list_request(p:&Json)->Result<Json>{
+    if let Some(reason) = missing_api_key_error(p) {
+        return Err(reason);
+    }
     let endpoint=text(p,"endpoint");
     let (suffix,replacement)=match text(p,"protocol") {
         "local" => ("/api/chat","/api/tags"),

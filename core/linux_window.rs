@@ -1518,7 +1518,7 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
         app.scroll = 0;
         app.stick = true;
     }
-    if !keep_typing && messages.len() > before.2 && messages.last().map(|message| text(message, "role") == "user").unwrap_or(false) {
+    if !keep_typing && messages.len() > before.2 && messages.last().map(|message| text(message, "role") == "user" || get(message, "error") == &Bool(true)).unwrap_or(false) {
         app.stick = true;
     }
     if changed && !keep_typing {

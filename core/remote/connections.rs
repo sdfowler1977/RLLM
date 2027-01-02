@@ -260,14 +260,15 @@ fn plan_set_routing(st: &Json, params: &Json) -> Result<Vec<Step>> {
         let v = param_text(params, "compaction");
         if v.is_empty() { "primary".into() } else { v }
     };
-    Ok(vec![step(
-        "routing_save",
-        obj(vec![
-            ("primary", s(&primary.to_string())),
-            ("subagent", s(&subagent)),
-            ("compaction", s(&compaction)),
-        ]),
-    )])
+    let mut inputs = obj(vec![
+        ("primary", s(&primary.to_string())),
+        ("subagent", s(&subagent)),
+        ("compaction", s(&compaction)),
+    ]);
+    if let Bool(b) = get(params, "schedule_routing") {
+        put(&mut inputs, "schedule_routing", Bool(*b));
+    }
+    Ok(vec![step("routing_save", inputs)])
 }
 
 fn plan_set_generation(st: &Json, params: &Json) -> Result<Vec<Step>> {
@@ -508,6 +509,7 @@ const ROUTING_PARAMS: &[Param] = &[
     Param { key: "primary_index", label: "Primary chat model", kind: Kind::Choice(profile_options), required: true },
     Param { key: "subagent", label: "Default task and child model", kind: Kind::Choice(subagent_route_options), required: false },
     Param { key: "compaction", label: "Default compaction model", kind: Kind::Choice(compaction_route_options), required: false },
+    Param { key: "schedule_routing", label: "Allow automatic time-of-day schedule switching", kind: Kind::Check, required: false },
 ];
 
 const GENERATION_PARAMS: &[Param] = &[
@@ -905,6 +907,7 @@ fn project(st: &Json) -> Json {
         ("primary", active.map(|i| Num(i.to_string())).unwrap_or(Null)),
         ("subagent", s(&subagent)),
         ("compaction", s(&compaction)),
+        ("schedule_routing", Bool(boolean(routing_raw, "schedule_routing"))),
     ]);
 
     let oauth_phase = text(get(st, "oauth_expected"), "phase");
@@ -1085,6 +1088,7 @@ fn screen(sc: &Screen) -> Json {
             ("primary_index", s(&match get(r, "primary") { Str(t) | Num(t) => t.clone(), _ => String::new() })),
             ("subagent", s(&text(r, "subagent"))),
             ("compaction", s(&text(r, "compaction"))),
+            ("schedule_routing", Bool(boolean(r, "schedule_routing"))),
         ]);
         return form(sc.catalog, "connections.set_routing", &values, Some("Models and routing"));
     }
@@ -1235,11 +1239,15 @@ mod tests {
                 ("primary_index", s("0")),
                 ("subagent", s("1")),
                 ("compaction", s("1")),
+                ("schedule_routing", Bool(true)),
             ]),
         )
         .expect("set routing");
         assert_eq!(text(get(&st, "routing"), "subagent"), "1");
         assert_eq!(text(get(&st, "routing"), "compaction"), "1");
+        assert!(boolean(get(&st, "routing"), "schedule_routing"));
+        let proj = project(&st);
+        assert!(boolean(get(&proj, "routing"), "schedule_routing"));
 
         // Delete second profile (runs review + delete).
         invoke_locally(&mut st, "connections.delete", &obj(vec![("index", s("1"))])).expect("delete 1");
