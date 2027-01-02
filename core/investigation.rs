@@ -327,9 +327,36 @@ pub(super) fn inspect(p:&Path,source:&file_evidence::Source<'_>,cancelled:&impl 
     if let Some(binary)=binary{let (root,relative,access)=scope;if access.graph&&!binary.coordinate.is_empty(){let snapshot=binary_evidence::snapshot(root,relative,access,&after,&data,complete,&binary,&display);if cancelled(){return Err("Inspection cancelled before typed evidence publication".into());}return Ok(match snapshot{Ok((display,graph))=>observation_graph::envelope(display,Ok(vec![graph]),access.budget),Err(e)=>observation_graph::envelope(display,Err(e),access.budget)});}}
     Ok(display)
 }
+pub(super) fn validate_save_to(raw:&str)->Result<()>{
+    if raw.is_empty()||raw.len()>512||raw.contains('\0')||raw.chars().any(char::is_control){
+        return Err("web_read save_to must be a non-empty relative workspace file path (up to 512 bytes)".into());
+    }
+    let normalized=raw.replace('\\',"/");
+    if normalized.starts_with('/')||normalized.ends_with('/')||normalized.contains(':')
+        ||normalized.split('/').any(|part|part.is_empty()||part=="."||part=="..")
+    {
+        return Err("web_read save_to must be a clean relative file path inside the workspace root".into());
+    }
+    Ok(())
+}
 pub(super) fn validate_remote(v:&Json)->Result<bool>{
     let args=get(v,"args");match text(v,"tool").as_str(){
-        "web_read"=>{page_program::enabled(args)?;let u=text(args,"url");if u.len()>2048{return Err("Web URL exceeds 2048 bytes".into());}network::url(&u,u.starts_with("http://"))?;let c=get(args,"capture");if c!=&Null{let Obj(fields)=c else{return Err("Page capture settings must be an object".into());};if c.string().len()>4096||fields.keys().any(|k|!["font","output","width","height","resources"].contains(&k.as_str())){return Err("Unsupported or oversized page capture settings".into());}capture_file::validate(c)?;}},
+        "web_read"=>{
+            let inline_scripts=page_program::enabled(args)?;
+            let u=text(args,"url");
+            if u.len()>2048{return Err("Web URL exceeds 2048 bytes".into());}
+            network::url(&u,u.starts_with("http://"))?;
+            let c=get(args,"capture");
+            if c!=&Null{let Obj(fields)=c else{return Err("Page capture settings must be an object".into());};if c.string().len()>4096||fields.keys().any(|k|!["font","output","width","height","resources"].contains(&k.as_str())){return Err("Unsupported or oversized page capture settings".into());}capture_file::validate(c)?;}
+            let save_val=get(args,"save_to");
+            if save_val!=&Null{
+                let save_path=save_val.text().map_err(|_|"web_read save_to must be a relative workspace path string".to_string())?;
+                validate_save_to(save_path)?;
+                if c!=&Null||inline_scripts{
+                    return Err("web_read save_to cannot be combined with capture or inline scripts".into());
+                }
+            }
+        },
         "web_search"=>{let q=text(args,"query");if q.trim().is_empty()||q.len()>2048||q.chars().any(char::is_control){return Err("Enter a search query of at most 2048 bytes".into());}search::alternative(v)?;},
         "mcp"=>{
             if let Ok(server)=args.get("server"){
@@ -356,9 +383,19 @@ pub(super) fn web_effect(st:&mut Json,pending:&Json)->Result<Json>{
     validate_remote(pending)?;
     if text(pending,"tool")=="web_search"{search::template(st,pending)?;}
     if text(pending,"tool")=="web_search"&&search::known(st){let mut chain=search::begin(st,pending)?;let effect=match search::effect(&chain){Ok(e)=>e,Err(reason)=>{chain=search::advance(&chain,&reason,false)?;search::effect(&chain)?}};let mut effect=effect;put(st,"web_source",s(&text(&effect,"host")));put(&mut effect,"search_chain",chain);return Ok(effect);}
-    let args=get(pending,"args");let mut headers=vec![("Accept","text/html, application/json, text/plain".into())];
+    let args=get(pending,"args");
+    let save_to=if text(pending,"tool")=="web_read"{text(args,"save_to")}else{String::new()};
+    let mut headers=vec![("Accept",if !save_to.is_empty(){"*/*".into()}else{"text/html, application/json, text/plain".into()})];
     let url=if text(pending,"tool")=="web_search"{let web=get(st,"web");let template=search_template(st);let custom=!text(web,"search_url").trim().is_empty()&&template!="https://html.duckduckgo.com/html/?q={query}"&&template!=DEFAULT_SEARCH_URL;if !template.contains("{query}"){return Err("Custom search URL must contain {query}".into());}let key=text(web,"key");if custom&&!key.is_empty(){let header=text(web,"header");let prefix=text(web,"prefix");headers.push((if header.is_empty(){"Authorization"}else{get(web,"header").text()?},if prefix.is_empty(){key}else{format!("{prefix} {key}")}));}template.replace("{query}",&network::encoded(&text(args,"query")))}else{text(args,"url")};
-    let mut effect=if text(pending,"tool")=="web_read"{network::page_wire(&url,url.starts_with("http://"),headers)?}else{network::wire(&url,url.starts_with("http://"),"GET","",headers)?};put(&mut effect,"purpose",s("web_tool"));put(&mut effect,"limit",Num((2*1024*1024).to_string()));put(st,"web_source",s(&if text(pending,"tool")=="web_search"{endpoint_summary(&url)}else{url.clone()}));Ok(effect)
+    let mut effect=if text(pending,"tool")=="web_read"{network::page_wire(&url,url.starts_with("http://"),headers)?}else{network::wire(&url,url.starts_with("http://"),"GET","",headers)?};
+    put(&mut effect,"purpose",s("web_tool"));
+    if !save_to.is_empty(){
+        put(&mut effect,"save_to",s(&save_to));
+    }else{
+        put(&mut effect,"limit",Num((2*1024*1024).to_string()));
+    }
+    put(st,"web_source",s(&if text(pending,"tool")=="web_search"{endpoint_summary(&url)}else{url.clone()}));
+    Ok(effect)
 }
 /// A search response can be a verification page even with HTTP200. Only
 /// page-level title/form signals count; quoted words in result text do not.

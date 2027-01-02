@@ -4652,6 +4652,9 @@ fn tool_score_total(st:&Json)->(u64,i64){
 }
 // The allowed fix names the operations this turn may still propose.
 fn tool_allowed_fix(st:&Json)->Json{
+ tool_allowed_fix_excluding(st, &[], None)
+}
+fn tool_allowed_fix_excluding(st:&Json, exclude:&[&str], extra_guidance:Option<&str>)->Json{
  let agent=if get(st,"task_run")==&Null{harness::active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};
  let mut operations=harness::available_tools(st,&agent);
  let desktop_task=boolean(&chat(st),"desktop_agent_task") && get(st,"task_run")==&Null;
@@ -4660,14 +4663,21 @@ fn tool_allowed_fix(st:&Json)->Json{
      && !operations.iter().any(|name| name == workspace_command::TOOL) {
      operations.push(workspace_command::TOOL.into());
  }
- let guidance=if operations.is_empty() {
+ if !exclude.is_empty() {
+     operations.retain(|name| !exclude.iter().any(|skip| name == skip));
+ }
+ let base_guidance=if operations.is_empty() {
      "No operation is permitted in the current phase. Answer in ordinary text."
  } else if native_task {
      r#"Call declared functions with their required arguments. Send independent calls together in the same reply. Use workspace with {"tool":"operation_name","arguments_json":"{}"} for a catalog operation, or call run_shell_command directly when it is declared. Use an exact available operation name. Answer in ordinary text when no operation is needed."#
  } else {
      r#"Propose an available operation as bare JSON in the form {"tool":"operation_name","args":{}} with the required arguments. In a desktop task send independent proposals together in one JSON array. Answer in ordinary text when no operation is needed."#
  };
- obj(vec![("available_operations",Arr(operations.iter().map(|name|s(name.as_str())).collect())),("guidance",s(guidance))])
+ let guidance=match extra_guidance {
+     Some(extra) if !extra.is_empty() => format!("{extra} {base_guidance}"),
+     _ => base_guidance.to_string(),
+ };
+ obj(vec![("available_operations",Arr(operations.iter().map(|name|s(name.as_str())).collect())),("guidance",s(&guidance))])
 }
 // The note carries the reason and the allowed fix into the next proposal.
 fn penalty_note(kind:&str,count:u64,score:i64,total_count:u64,total_score:i64,reason:&str,fix:&Json)->String{
@@ -4720,9 +4730,12 @@ fn diagnose_phone_failure(st:&mut Json,tool:&str,reason:&str)->Result<Option<Jso
  model_proposal(st,probe).map(Some)
 }
 fn operation_failure_followup(st:&mut Json,owner:&Json,tool:&str,reason:&str,outcome:&str)->Result<Json>{
- operation_failure_followup_with_decision(st,owner,tool,reason,outcome,repeat_watch::RepeatDecision::Continue)
+ operation_failure_followup_inner(st,owner,tool,reason,outcome,repeat_watch::RepeatDecision::Continue,&[],None)
 }
 fn operation_failure_followup_with_decision(st:&mut Json,owner:&Json,tool:&str,reason:&str,outcome:&str,decision:repeat_watch::RepeatDecision)->Result<Json>{
+ operation_failure_followup_inner(st,owner,tool,reason,outcome,decision,&[],None)
+}
+fn operation_failure_followup_inner(st:&mut Json,owner:&Json,tool:&str,reason:&str,outcome:&str,decision:repeat_watch::RepeatDecision,exclude:&[&str],extra_guidance:Option<&str>)->Result<Json>{
  let index=number(owner,"request_index");
  let base_detail:String=reason.chars().take(4096).collect();
  let mut next=st.clone();put(&mut next,"busy",Bool(false));put(&mut next,"active_tool",Null);put(&mut next,"active_tool_args",Null);put(&mut next,"active_read_prefix_note",Null);inquiry::forget(&mut next);
@@ -4755,7 +4768,7 @@ fn operation_failure_followup_with_decision(st:&mut Json,owner:&Json,tool:&str,r
  }
  let count=running_count(st,"tool_error_count").saturating_add(1);
  let score=score_tenths(TOOL_ERROR_TENTHS,count);
- let fix=tool_allowed_fix(st);
+ let fix=tool_allowed_fix_excluding(st, exclude, extra_guidance);
  let output=obj(vec![("status",s(outcome)),("tool",s(tool)),("diagnostic",s(&detail)),("completed_result",Bool(false)),("tool_error_count",Num(count.to_string())),("score_tenths",Num(score.to_string())),("score_scale",s("tenths")),("allowed_fix",fix.clone())]).string();
  if matches!(decision, repeat_watch::RepeatDecision::Breakout { .. }) {
   retain_proposal_batch(&mut next, Vec::new());
@@ -7462,6 +7475,24 @@ fn web_failure_followup(st:&mut Json,context:&Json,kind:&str,reason:&str)->Resul
  let count=running_count(st,"web_error_count").saturating_add(1);
  let score=score_tenths(WEB_ERROR_TENTHS,count);
  let mut fix=tool_allowed_fix(st);
+ if text(context,"tool")=="web_read" {
+     let lower = base_diagnostic.to_ascii_lowercase();
+     if lower.contains("memory budget") || lower.contains("exceeds 2 mib") || lower.contains("page buffer") || lower.contains("response allowance") {
+         let url = text(get(context, "args"), "url");
+         let has_shell = array(&fix, "available_operations").iter().any(|op| op.text().ok() == Some(workspace_command::TOOL));
+         let next_step = if has_shell {
+             "The response exceeded the 2 MiB in-memory web_read page buffer. Stream the file directly to workspace disk with web_read using {\"url\": \"<url>\", \"save_to\": \"downloads/<filename>\"} (or download directly with run_shell_command), then run and verify the installer with script_run or run_shell_command."
+         } else {
+             "The response exceeded the 2 MiB in-memory web_read page buffer. Stream the file directly to workspace disk with web_read using {\"url\": \"<url>\", \"save_to\": \"downloads/<filename>\"}."
+         };
+         put(&mut fix, "download_handoff", obj(vec![
+             ("url", s(&url)),
+             ("preferred_tool", s("web_read")),
+             ("required_arg", s("save_to")),
+             ("next_step", s(next_step)),
+         ]));
+     }
+ }
  if answer_mode::uses_phone_app(st) {
      let turn=get(st,"answer_turn");
      put(&mut fix,"phone_recovery",obj(vec![("session",get(turn,"phone_app_session").clone()),("package",get(turn,"phone_app_package").clone()),
@@ -9325,6 +9356,47 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
             "network_result" => {
                 if text(inputs,"purpose")=="model" { release_model_route_seat(&mut st); }
                 put(&mut st, "busy", Bool(false));
+                if text(inputs, "purpose") == "web_tool"
+                    && text(&web_context, "tool") == "web_read"
+                    && boolean(inputs, "download_saved")
+                {
+                    let expected_save = text(get(&web_context, "args"), "save_to");
+                    let saved_path = text(inputs, "saved_path");
+                    if expected_save.is_empty() || saved_path != expected_save {
+                        web_failure_kind = Some("response");
+                        return Err("Saved download path did not match the approved web_read save_to target".into());
+                    }
+                    let saved_bytes = number(inputs, "saved_bytes");
+                    let saved_sha256 = text(inputs, "saved_sha256");
+                    let http_status = number(inputs, "http_status");
+                    let content_type = text(inputs, "content_type");
+                    web_fetched = true;
+                    put(&mut st, "active_tool", Null);
+                    let output = format!(
+                        "Fetched source: {}\nSaved download to workspace path: {}\nHTTP status: {}\nBytes written: {}\nSHA-256: {}\nContent-Type: {}",
+                        text(&st, "web_source"),
+                        saved_path,
+                        http_status,
+                        saved_bytes,
+                        saved_sha256,
+                        if content_type.is_empty() { "application/octet-stream" } else { &content_type },
+                    );
+                    let mut candidate = st.clone();
+                    let completion = completed_read(&mut candidate, &web_context, &output);
+                    web_evidence::adopt_retention(&mut st, &candidate);
+                    let next = completion?;
+                    let bytes = super::mcp_schema::state_bytes(&candidate);
+                    if bytes > 6 * 1024 * 1024 - 8192 {
+                        return Err("History has insufficient room for the download receipt and follow-up; existing messages and draft retained".into());
+                    }
+                    let policy = super::resources::policy(get(&candidate, "device"), get(&candidate, "resources"), bytes);
+                    if text(&next, "kind") == "network" && number(&policy, "response_bytes") < 65536 {
+                        return Err("Current memory budget cannot admit a model follow-up for this download; existing messages and draft retained".into());
+                    }
+                    st = candidate;
+                    effect = next;
+                    return Ok(());
+                }
                 let ordinary;
                 let bytes = if let Some(bytes) = provider_bytes {
                     bytes
@@ -11395,9 +11467,30 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     && matches!(get(inputs, "output"), Obj(_))
                 {
                     let reason = "This host returned prepared script source without executing it.";
-                    if boolean(&st, "agent_running") {
+                    let should_continue = boolean(&st, "agent_running")
+                        || boolean(&callback_original, "agent_running")
+                        || get(&st, "task_run") != &Null
+                        || has_proposal_batch(&st);
+                    if should_continue {
                         let decision = repeat_watch::observe(&mut st, &active_tool, &active_tool_args, reason, true);
-                        effect = operation_failure_followup_with_decision(&mut st, &callback_original, &active_tool, reason, "failed", decision)?;
+                        let has_shell = shell_host_eligible(&st)
+                            && harness::has_operation_room(&st)
+                            && shell_admission(&st, &Null).is_ok();
+                        let guidance = if has_shell {
+                            "Do not call script_run or script_check again on this host because it returned prepared script source without executing it. Execute the saved script or installer directly with run_shell_command and report its actual exit status and verified installation outcome."
+                        } else {
+                            "Do not call script_run or script_check again on this host because it cannot execute local scripts directly. Report truthfully to the user that this host only prepared the script without executing it and state the exact manual step required."
+                        };
+                        effect = operation_failure_followup_inner(
+                            &mut st,
+                            &callback_original,
+                            &active_tool,
+                            reason,
+                            "failed",
+                            decision,
+                            &["script_run", "script_check"],
+                            Some(guidance),
+                        )?;
                         return Ok(());
                     }
                     return Err(reason.into());
@@ -11732,7 +11825,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
     }
     let policy =
         super::resources::policy(get(&st, "device"), get(&st, "resources"), st.string().len());
-    if text(&effect,"kind")=="network"&&!text(&effect,"media_download").is_empty(){if number(&policy,"budget_bytes")<16*1024*1024||st.string().len()>5*1024*1024{services::interrupt(&mut st);effect=Null;put(&mut st,"busy",Bool(false));put(&mut st,"notice",s("Current memory cannot admit this transfer; existing files and text remain available"));}}else if text(&effect, "kind") == "network" {
+    if text(&effect,"kind")=="network"&&(!text(&effect,"media_download").is_empty()||!text(&effect,"save_to").is_empty()){if number(&policy,"budget_bytes")<16*1024*1024||st.string().len()>5*1024*1024{if !text(&effect,"media_download").is_empty(){services::interrupt(&mut st);}effect=Null;put(&mut st,"busy",Bool(false));put(&mut st,"notice",s("Current memory cannot admit this transfer; existing files and text remain available"));}}else if text(&effect, "kind") == "network" {
         let mut limit = number(&policy, "response_bytes");
         if text(&effect, "purpose") == "project_file" {
             if number(&policy, "budget_bytes") < 64 * 1024 * 1024
@@ -13686,7 +13779,8 @@ mod passive_waf_integration_tests {
     }
 
     fn base_state(root: &Path) -> Json {
-        let meta = fs::metadata(root).unwrap();
+        let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let meta = fs::metadata(&canonical).unwrap();
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
@@ -13700,7 +13794,7 @@ mod passive_waf_integration_tests {
         obj(vec![
             ("version", Num("1".into())),
             ("page", s("chat")),
-            ("approval_root", s(&root.to_string_lossy())),
+            ("approval_root", s(&canonical.to_string_lossy())),
             ("approval_root_identity", s(&identity)),
             ("chats", Arr(vec![])),
             ("profiles", Arr(vec![])),
@@ -14848,7 +14942,32 @@ mod harness_fixes_tests {
                 "read" => assert_eq!(out_text, "written-in-proj"),
                 "list" => assert!(out_text.contains("created.txt"), "{out_text}"),
                 "search" => assert!(out_text.contains("needle-in-project"), "{out_text}"),
-                "run_shell_command" => assert!(out_text.contains(&proj_str), "{out_text}"),
+                "run_shell_command" => {
+                    let parsed = parse(out_text).unwrap();
+                    let raw_cwd = text(&parsed, "stdout").trim().to_string();
+                    let normalized = {
+                        let b = raw_cwd.as_bytes();
+                        if cfg!(windows)
+                            && b.len() >= 3
+                            && b[0] == b'/'
+                            && b[1].is_ascii_alphabetic()
+                            && b[2] == b'/'
+                        {
+                            format!(
+                                "{}:\\{}",
+                                (b[1] as char).to_ascii_uppercase(),
+                                raw_cwd[3..].replace('/', "\\")
+                            )
+                        } else {
+                            raw_cwd.clone()
+                        }
+                    };
+                    let actual_canon = fs::canonicalize(&normalized).unwrap_or_else(|e| {
+                        panic!("could not canonicalize shell pwd {raw_cwd:?} (normalized {normalized:?}): {e} (raw: {out_text})")
+                    });
+                    let expected_canon = fs::canonicalize(&proj).unwrap();
+                    assert_eq!(actual_canon, expected_canon, "{out_text}");
+                }
                 _ => unreachable!(),
             }
 

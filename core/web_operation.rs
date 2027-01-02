@@ -46,14 +46,14 @@ fn identity(st:&Json)->Json{
 }
 pub(super) fn context(st:&Json,p:&Json)->Json{
  let agent=if get(st,"task_run")==&Null{harness::active_agent(st)}else{get(get(st,"task_run"),"agent").clone()};
- let mut context=obj(vec![("tool",s(&text(p,"tool"))),("args",get(p,"args").clone()),("model_origin",Bool(boolean(st,"agent_running")||get(st,"task_run")!=&Null)),("chat",s(&text(st,"active"))),("agent",s(&clean(&text(&agent,"name"),128))),("identity",identity(st))]);if text(p,"tool")=="web_search"{put(&mut context,"search_owner_binding",search::binding(st));}if text(p,"tool")=="web_read"{put(&mut context,"read_owner_binding",search::binding(st));if get(get(p,"args"),"capture")!=&Null{put(&mut context,"capture",get(get(p,"args"),"capture").clone());}}context
+ let mut context=obj(vec![("tool",s(&text(p,"tool"))),("args",get(p,"args").clone()),("model_origin",Bool(boolean(st,"agent_running")||get(st,"task_run")!=&Null)),("chat",s(&text(st,"active"))),("agent",s(&clean(&text(&agent,"name"),128))),("identity",identity(st))]);if text(p,"tool")=="web_search"{put(&mut context,"search_owner_binding",search::binding(st));}if text(p,"tool")=="web_read"{put(&mut context,"read_owner_binding",search::binding(st));if get(get(p,"args"),"capture")!=&Null{put(&mut context,"capture",get(get(p,"args"),"capture").clone());}if get(get(p,"args"),"save_to")!=&Null{put(&mut context,"save_to",get(get(p,"args"),"save_to").clone());}}context
 }
 pub(super) fn own(st:&Json,p:&mut Json){let owner=context(st,p);put(p,"web_owner",owner);}
 /// Model provenance comes from the actual model reply route, before approval
 /// changes agent_pending/agent_running. Proposal JSON cannot choose this flag.
 pub(super) fn own_model(st:&Json,p:&mut Json){let mut owner=context(st,p);put(&mut owner,"model_origin",Bool(true));put(p,"web_owner",owner);}
 pub(super) fn owner(st:&Json,p:&Json)->Json{if get(p,"web_owner")!=&Null{get(p,"web_owner").clone()}else{context(st,p)}}
-pub(super) fn approval(st:&Json,p:&Json)->Result<()>{let owner=owner(st,p);if get(&owner,"args")!=&Null&&get(&owner,"args")!=get(p,"args"){return Err("The web proposal arguments changed since they were captured; request a new proposal".into());}if text(p,"tool")=="web_read"&&get(&owner,"capture")!=get(get(p,"args"),"capture"){return Err("Page capture settings changed since the proposal; request it again".into());}if text(p,"tool")=="web_read"&&get(&owner,"read_owner_binding")!=&search::binding(st){return Err("The page-reading connection or settings changed since the proposal; request a new proposal before approving".into());}if text(p,"tool")=="web_search"&&get(&owner,"search_owner_binding")!=&search::binding(st){return Err("The search connection or settings changed since the proposal; request a new proposal before approving".into());}if text(&owner,"chat")!=text(st,"active"){return Err("The web proposal belongs to another conversation; request it again in the intended conversation".into());}if get(&owner,"identity")==&Null||get(&owner,"identity")!=&identity(st){return Err("The proposing agent changed; request a new web proposal before approving".into());}Ok(())}
+pub(super) fn approval(st:&Json,p:&Json)->Result<()>{let owner=owner(st,p);if get(&owner,"args")!=&Null&&get(&owner,"args")!=get(p,"args"){return Err("The web proposal arguments changed since they were captured; request a new proposal".into());}if text(p,"tool")=="web_read"&&get(&owner,"capture")!=get(get(p,"args"),"capture"){return Err("Page capture settings changed since the proposal; request it again".into());}if text(p,"tool")=="web_read"&&get(&owner,"save_to")!=get(get(p,"args"),"save_to"){return Err("Download destination changed since the proposal; request it again".into());}if text(p,"tool")=="web_read"&&get(&owner,"read_owner_binding")!=&search::binding(st){return Err("The page-reading connection or settings changed since the proposal; request a new proposal before approving".into());}if text(p,"tool")=="web_search"&&get(&owner,"search_owner_binding")!=&search::binding(st){return Err("The search connection or settings changed since the proposal; request a new proposal before approving".into());}if text(&owner,"chat")!=text(st,"active"){return Err("The web proposal belongs to another conversation; request it again in the intended conversation".into());}if get(&owner,"identity")==&Null||get(&owner,"identity")!=&identity(st){return Err("The proposing agent changed; request a new web proposal before approving".into());}Ok(())}
 pub(super) fn standing_read(st:&Json,p:&Json)->bool{
  if text(p,"tool")!="web_read"||!search::automatic(st)||search::requires_review(st,p){return false;}
  let args=get(p,"args");
@@ -160,7 +160,9 @@ pub(super) fn redirect(st:&mut Json,context:&Json,raw:&[u8])->Result<Option<Json
  page_destination(st,context,&next)?;
  if visited.iter().any(|v|v==&s(&next)){return Err("Web redirect loop detected; no additional request was sent".into());}visited.push(s(&next));
  let mut owner=context.clone();put(&mut owner,"redirect_chain",obj(vec![("current",s(&next)),("visited",Arr(visited))]));let proposal=obj(vec![("tool",s("web_read")),("web_owner",owner)]);
- let mut candidate=st.clone();let mut effect=network::page_wire(&next,next.starts_with("http://"),vec![("Accept","text/html, application/json, text/plain".into())])?;put(&mut effect,"purpose",s("web_tool"));put(&mut effect,"limit",Num((2*1024*1024).to_string()));bind(&mut candidate,&mut effect,&proposal)?;put(&mut candidate,"busy",Bool(true));put(&mut candidate,"active_tool",s("web_read"));put(&mut candidate,"web_source",s(&next));put(&mut candidate,"notice",s("Following the website's redirect."));
+ let save_to=text(get(context,"args"),"save_to");
+ let accept=if !save_to.is_empty(){"*/*".into()}else{"text/html, application/json, text/plain".into()};
+ let mut candidate=st.clone();let mut effect=network::page_wire(&next,next.starts_with("http://"),vec![("Accept",accept)])?;put(&mut effect,"purpose",s("web_tool"));if !save_to.is_empty(){put(&mut effect,"save_to",s(&save_to));}else{put(&mut effect,"limit",Num((2*1024*1024).to_string()));}bind(&mut candidate,&mut effect,&proposal)?;put(&mut candidate,"busy",Bool(true));put(&mut candidate,"active_tool",s("web_read"));put(&mut candidate,"web_source",s(&next));put(&mut candidate,"notice",s("Following the website's redirect."));
  let bytes=super::super::mcp_schema::state_bytes(&candidate);let policy=super::super::resources::policy(get(&candidate,"device"),get(&candidate,"resources"),bytes);if bytes>6*1024*1024-8192||number(&policy,"response_bytes")<65536{return Err("Current memory budget cannot admit the redirected page; existing conversation retained".into());}*st=candidate;Ok(Some(effect))
 }
 
@@ -212,7 +214,13 @@ pub(super) fn admission(st:&Json,context:&Json)->Result<()> {
  harness_rules::check(st,&tool,args,model)?;
  let proposal=obj(vec![("tool",s(&tool)),("args",args.clone())]);
  harness_rules::worker_policy(&proposal)?;
- if model{harness::allowed_tool(st,&proposal)?;}
+ if model{
+  harness::allowed_tool(st,&proposal)?;
+  if tool=="web_read"&&!text(args,"save_to").is_empty(){
+   let write_subject=obj(vec![("tool",s("write")),("args",obj(vec![("path",get(args,"save_to").clone())]))]);
+   harness::allowed_tool(st,&write_subject)?;
+  }
+ }
  Ok(())
 }
 

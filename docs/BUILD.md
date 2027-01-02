@@ -83,7 +83,9 @@ linux/aarch64/RLLM-Desktop
 
 The GUI runs in an X11 session or under Xwayland. Launch with no arguments to open the window. Use `--stdio`, `--jsonl`, or `--mcp --root /existing/workspace` for the headless interfaces. `--check` uses a scratch vault. The Windows-host `desktop.cmd` cross-compiled musl outputs retain their headless interfaces and do not link X11. Its `platform/windows/musl_renameat2.rs` supplies the rename system call for those builds.
 
-`sh launcher/build.sh` builds and installs the Linux launcher, desktop entry, and icon set for the current user. The launcher selects the newest published release with a Linux download for the current architecture, verifies its SHA-256 digest, and replaces the executable after verifying the download.
+`sh launcher/build.sh` builds and installs the Linux launcher, desktop entry, and icon set for the current user. Run `RLLM update` after `sh launcher/build.sh` to install the newest official self-updating Linux build into `~/.local/lib/RLLM/RLLM-Desktop` and stamp `~/.local/lib/RLLM/version`. On Windows, run the published `RLLM-Setup.exe` (ARM64/x64) or `RLLM-Setup-x64.exe` (x64) installer to install an official self-updating build into `%LOCALAPPDATA%\Programs\RLLM`.
+
+Source-built executables compiled via `desktop.sh` or `desktop.cmd` receive a UTC `RLLM_BUILD_UTC` build stamp; unstamped local builds fall back to a sibling `version` official release stamp or the executable's UTC modification time so automatic updates never downgrade newer local work and still adopt newer official releases automatically when Automatic updates is enabled. To switch a local Linux checkout immediately to the latest official release, run `sh launcher/build.sh && ~/.local/bin/RLLM update`.
 
 ## Android package from a Windows host
 

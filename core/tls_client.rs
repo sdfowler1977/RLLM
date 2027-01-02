@@ -63,6 +63,7 @@ pub struct Client {
     tls13: bool,
     pending: Vec<u8>,
     key_updates: u16,
+    read_deadline: Option<Instant>,
 }
 
 /// A completed LAN-television handshake and the exact leaf it presented.
@@ -173,6 +174,10 @@ pub fn open(stream: TcpStream, host: &str) -> Result<Client, String> {
 
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
         self.stream.set_read_timeout(timeout).ok();
+    }
+
+    pub fn set_read_deadline(&mut self, deadline: Option<Instant>) {
+        self.read_deadline = deadline;
     }
 }
 
@@ -405,6 +410,7 @@ fn finish_server_hello(stream: &mut TcpStream, host: &str, anchors: &[Certificat
         tls13: true,
         pending: Vec::new(),
         key_updates: 0,
+        read_deadline: None,
     })
 }
 
@@ -514,6 +520,7 @@ fn handshake_12(stream: &mut TcpStream, host: &str, anchors: &[Certificate], tra
         tls13: false,
         pending: Vec::new(),
         key_updates: 0,
+        read_deadline: None,
     })
 }
 
@@ -982,11 +989,15 @@ fn write_record(stream: &mut TcpStream, kind: u8, payload: &[u8], keys: Option<&
 }
 
 fn read_record(stream: &mut TcpStream, keys: Option<&mut Traffic>, deadline: Option<Instant>) -> Result<(u8, Vec<u8>), String> {
+    read_record_with(stream, keys, deadline, "TLS handshake timed out")
+}
+
+fn read_record_with(stream: &mut TcpStream, keys: Option<&mut Traffic>, deadline: Option<Instant>, timeout_msg: &str) -> Result<(u8, Vec<u8>), String> {
     if let Some(keys) = keys.as_ref() {
         reject_record_seq_wrap(keys)?;
     }
     let mut header = [0u8; 5];
-    read_exact(stream, &mut header, deadline, deadline.is_none())?;
+    read_exact(stream, &mut header, deadline, deadline.is_none(), timeout_msg)?;
     let kind = header[0];
     let len = u16::from_be_bytes([header[3], header[4]]) as usize;
     if len > RECORD_LIMIT + 256 {
@@ -1002,7 +1013,7 @@ fn read_record(stream: &mut TcpStream, keys: Option<&mut Traffic>, deadline: Opt
         return Err("TLS record exceeds the memory budget".into());
     }
     let mut payload = vec![0u8; len];
-    read_exact(stream, &mut payload, deadline, false)?;
+    read_exact(stream, &mut payload, deadline, false, timeout_msg)?;
     if let Some(keys) = keys {
         // A compatibility change-cipher-spec is the single unencrypted byte 0x01.
         if !keys.legacy && kind == 20 {
@@ -1109,22 +1120,43 @@ fn open_legacy(keys: &Traffic, header: &[u8], payload: &[u8]) -> Result<Vec<u8>,
     aead_open(keys, &nonce, &aad, &payload[8..])
 }
 
-fn read_exact(stream: &mut TcpStream, buf: &mut [u8], deadline: Option<Instant>, allow_poll_timeout: bool) -> Result<(), String> {
+fn read_exact(stream: &mut TcpStream, buf: &mut [u8], deadline: Option<Instant>, allow_poll_timeout: bool, timeout_msg: &str) -> Result<(), String> {
     let mut at = 0;
+    let mut last_progress = Instant::now();
+    let socket_timeout = stream.read_timeout().ok().flatten();
+    let mid_record_budget = socket_timeout.unwrap_or(Duration::from_secs(45)).max(Duration::from_secs(45));
     while at < buf.len() {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err("TLS handshake timed out".into());
+            return Err(timeout_msg.into());
         }
         match stream.read(&mut buf[at..]) {
-            Ok(0) => return Err("TLS peer closed during the handshake".into()),
-            Ok(read) => at += read,
+            Ok(0) => {
+                if timeout_msg == "TLS handshake timed out" {
+                    return Err("TLS peer closed during the handshake".into());
+                }
+                return Err("TLS peer closed mid-record".into());
+            }
+            Ok(read) => {
+                at += read;
+                last_progress = Instant::now();
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::TimedOut || error.kind() == io::ErrorKind::WouldBlock => {
                 if deadline.is_some() {
-                    return Err("TLS handshake timed out".into());
+                    if deadline.is_some_and(|d| Instant::now() >= d)
+                        || socket_timeout.is_some_and(|idle| last_progress.elapsed() >= idle)
+                        || last_progress.elapsed() >= mid_record_budget
+                    {
+                        return Err(timeout_msg.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
                 }
                 if allow_poll_timeout && at == 0 {
                     return Err("TLS read poll timed out".into());
+                }
+                if last_progress.elapsed() >= mid_record_budget {
+                    return Err(timeout_msg.into());
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1208,7 +1240,14 @@ impl Read for Client {
         }
         let mut skipped = 0usize;
         loop {
-            let (kind, payload) = read_record(&mut self.stream, Some(&mut self.read), None).map_err(|error| io::Error::new(if error == "TLS read poll timed out" { io::ErrorKind::TimedOut } else { io::ErrorKind::InvalidData }, error))?;
+            let (kind, payload) = read_record_with(&mut self.stream, Some(&mut self.read), self.read_deadline, "TLS read timed out").map_err(|error| {
+                let kind = if error == "TLS read poll timed out" || error == "TLS read timed out" {
+                    io::ErrorKind::TimedOut
+                } else {
+                    io::ErrorKind::InvalidData
+                };
+                io::Error::new(kind, error)
+            })?;
             if kind == 21 {
                 match alert_description(&payload) {
                     Ok(0) => return Ok(0),

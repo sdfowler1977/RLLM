@@ -14,15 +14,34 @@ fn task_request_id(request: &Json) -> Option<&Json> {
 }
 
 pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
-    let mut writer = std::io::BufWriter::new(std::io::stdout());
+    serve_io(
+        state,
+        vault,
+        root,
+        || std::io::stdin().lock(),
+        std::io::BufWriter::new(std::io::stdout()),
+    )
+}
+
+pub(super) fn serve_io<F, R, W>(
+    state: &mut Json,
+    vault: &Vault,
+    root: &str,
+    make_reader: F,
+    mut writer: W,
+) -> Result<()>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: std::io::BufRead,
+    W: Write,
+{
     let mut initialized = false;
     let mut ready = false;
     let tasks = Arc::new(Mutex::new(TaskRequests::default()));
     let reading = Arc::clone(&tasks);
     let (send, receive) = mpsc::sync_channel(8);
     std::thread::Builder::new().spawn(move || {
-        let stdin = std::io::stdin();
-        let mut reader = stdin.lock();
+        let mut reader = make_reader();
         loop {
             let line = match next_line_bounded(&mut reader, 8 * 1024 * 1024) {
                 Ok(Some(line)) => line,
@@ -68,9 +87,9 @@ pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
                 });
                 let token = get(get(params, "_meta"), "progressToken");
                 let mut progress = 0u64;
-                let mut progress_error = None;
+                let mut progress_stopped = false;
                 let response = handle(state, vault, root, &request, &mut initialized, &mut ready, &mut |message| {
-                    if !matches!(token, Str(_) | Num(_)) || progress_error.is_some() { return; }
+                    if !matches!(token, Str(_) | Num(_)) || progress_stopped { return; }
                     progress += 1;
                     let update = obj(vec![
                         ("jsonrpc", s("2.0")),
@@ -78,7 +97,10 @@ pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
                         ("params", obj(vec![("progressToken", token.clone()),
                             ("progress", Num(progress.to_string())), ("message", s(message))])),
                     ]);
-                    progress_error = write_message(&mut writer, &update).err();
+                    match write_message(&mut writer, &update) {
+                        Ok(PipeWrite::Written) => {}
+                        Ok(PipeWrite::Closed) | Err(_) => progress_stopped = true,
+                    }
                 });
                 if tracking {
                     let mut tasks = tasks.lock().unwrap();
@@ -90,14 +112,25 @@ pub(super) fn serve(state: &mut Json, vault: &Vault, root: &str) -> Result<()> {
             Err(error) => Some(rpc_error(&Null, -32700, &format!("Parse error: {error}"))),
         };
         if let Some(response) = response {
-            write_message(&mut writer, &response)?;
+            if matches!(write_message(&mut writer, &response)?, PipeWrite::Closed) {
+                break;
+            }
         }
     }
     Ok(())
 }
 
-fn write_message(writer: &mut impl Write, message: &Json) -> Result<()> {
-    writeln!(writer, "{}", message.string()).and_then(|_| writer.flush()).map_err(|error| error.to_string())
+enum PipeWrite {
+    Written,
+    Closed,
+}
+
+fn write_message(writer: &mut impl Write, message: &Json) -> Result<PipeWrite> {
+    match writeln!(writer, "{}", message.string()).and_then(|_| writer.flush()) {
+        Ok(()) => Ok(PipeWrite::Written),
+        Err(error) if is_pipe_closed(&error) => Ok(PipeWrite::Closed),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn handle(state: &mut Json, vault: &Vault, root: &str, request: &Json, initialized: &mut bool, ready: &mut bool, report: &mut dyn FnMut(&str)) -> Option<Json> {

@@ -1,0 +1,378 @@
+name: Multi-Platform Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      require_windows_signing:
+        description: Fail if Windows signing certificate secrets are absent
+        required: false
+        type: boolean
+        default: false
+      release_notes:
+        description: Optional short release summary
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Prepare unified release metadata and verify R Rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build_utc: ${{ steps.meta.outputs.build_utc }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      android_version_code: ${{ steps.meta.outputs.android_version_code }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Run R Rules source check
+        run: |
+          rustc --edition=2021 tools/rules.rs -o "$RUNNER_TEMP/rllm-rules"
+          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            "$RUNNER_TEMP/rllm-rules" HEAD~1 HEAD
+          fi
+
+      - name: Compute unified UTC stamp, release tag, and Android version code
+        id: meta
+        run: |
+          BUILD_UTC=$(date -u +%Y-%m-%d__%H-%M-%SZ)
+          RELEASE_TAG="RLLM__${BUILD_UTC}"
+          rustc --edition=2021 -O tools/apk.rs -o "$RUNNER_TEMP/apk"
+          ANDROID_VER=$("$RUNNER_TEMP/apk" --next-version-code --package com.local.client.lab)
+          echo "build_utc=$BUILD_UTC" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "android_version_code=$ANDROID_VER" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Build and test Linux release assets (x86_64 and aarch64)
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux x86_64 and aarch64 X11 dependencies
+        run: |
+          sudo dpkg --add-architecture arm64
+          for f in /etc/apt/sources.list.d/*.list; do
+            [ -f "$f" ] || continue
+            sudo sed -i -E '/arch=/! s|^deb \[|deb [arch=amd64 |g; /arch=/! s|^deb (http)|deb [arch=amd64] \1|g' "$f"
+          done
+          for f in /etc/apt/sources.list.d/*.sources; do
+            [ -f "$f" ] || continue
+            if ! grep -q '^Architectures:' "$f"; then
+              sudo sed -i '/^Suites:/a Architectures: amd64' "$f"
+            fi
+          done
+          cat <<'EOF' | sudo tee /etc/apt/sources.list.d/arm64-ports.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            libx11-dev:arm64
+
+      - name: Install pinned Rust toolchain
+        run: |
+          RUSTC_VER=$(jq -r '.rustc_version' docs/TOOLCHAIN.json)
+          rustup toolchain install "$RUSTC_VER" --profile minimal
+          rustup default "$RUSTC_VER"
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          echo "CLIENT_RUST=$(rustc --print sysroot)" >> "$GITHUB_ENV"
+
+      - name: Build Linux desktop binaries and launchers with unified build stamp
+        env:
+          RLLM_BUILD_UTC: ${{ needs.prepare.outputs.build_utc }}
+          RLLM_DESKTOP_OUT: ${{ runner.temp }}/desktop-out
+          RLLM_LINUX_LINK_LIBS: ${{ runner.temp }}/linklibs
+        run: |
+          diff -q core/tls_client.rs launcher/tls_client.rs
+          mkdir -p "$RLLM_LINUX_LINK_LIBS/aarch64" "$RUNNER_TEMP/stage-linux"
+          cp -a /usr/lib/aarch64-linux-gnu/libX11.so* /usr/lib/aarch64-linux-gnu/libxcb.so* \
+            /usr/lib/aarch64-linux-gnu/libXau.so* /usr/lib/aarch64-linux-gnu/libXdmcp.so* \
+            /usr/lib/aarch64-linux-gnu/libbsd.so* /usr/lib/aarch64-linux-gnu/libmd.so* \
+            "$RLLM_LINUX_LINK_LIBS/aarch64/" 2>/dev/null || true
+          bash desktop.sh
+          "$RLLM_DESKTOP_OUT/linux/x86_64/RLLM-Desktop" --tls-self-check
+          LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
+            "$CLIENT_RUST/bin/rustc" --edition=2021 -O launcher/main.rs -o "$RUNNER_TEMP/stage-linux/RLLM-Launcher-linux-x86_64"
+          LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
+            "$CLIENT_RUST/bin/rustc" --edition=2021 -O --target aarch64-unknown-linux-gnu \
+            -C linker=aarch64-linux-gnu-gcc launcher/main.rs -o "$RUNNER_TEMP/stage-linux/RLLM-Launcher-linux-aarch64"
+          cp "$RLLM_DESKTOP_OUT/linux/x86_64/RLLM-Desktop" "$RUNNER_TEMP/stage-linux/RLLM-Desktop-linux-x86_64"
+          cp "$RLLM_DESKTOP_OUT/linux/aarch64/RLLM-Desktop" "$RUNNER_TEMP/stage-linux/RLLM-Desktop-linux-aarch64"
+
+      - name: Run Linux --check and desktop/console test suites
+        run: |
+          EMPTY_DIR="$RUNNER_TEMP/check-empty"
+          mkdir -p "$EMPTY_DIR"
+          (cd "$EMPTY_DIR" && "$RUNNER_TEMP/stage-linux/RLLM-Desktop-linux-x86_64" --check >"$RUNNER_TEMP/check.out" 2>"$RUNNER_TEMP/check.err")
+          grep -Fq "desktop self-test: 31 checks passed" "$RUNNER_TEMP/check.out"
+          test ! -s "$RUNNER_TEMP/check.err"
+          test -z "$(ls -A "$EMPTY_DIR")"
+          REA_RLIB="$RUNNER_TEMP/desktop-out/linux/x86_64/librea_native.rlib"
+          LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
+            "$CLIENT_RUST/bin/rustc" --test --edition=2021 --crate-name client \
+            -C opt-level=0 -C codegen-units=16 -C linker-features=-lld \
+            --extern rea_native="$REA_RLIB" core/desktop.rs -o "$RUNNER_TEMP/desktop_tests"
+          LD_LIBRARY_PATH="$CLIENT_RUST/lib:${LD_LIBRARY_PATH:-}" \
+            "$CLIENT_RUST/bin/rustc" --test --edition=2021 --crate-name client \
+            -C opt-level=0 -C codegen-units=16 -C linker-features=-lld \
+            --extern rea_native="$REA_RLIB" core/console.rs -o "$RUNNER_TEMP/console_tests"
+          "$RUNNER_TEMP/desktop_tests" --test-threads=1
+          "$RUNNER_TEMP/console_tests" --test-threads=1
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: ${{ runner.temp }}/stage-linux/*
+          if-no-files-found: error
+
+  windows:
+    name: Build and test Windows release assets (ARM64 and x64)
+    needs: [prepare]
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $ver = (Get-Content docs/TOOLCHAIN.json | ConvertFrom-Json).rustc_version
+          rustup toolchain install $ver --profile minimal
+          rustup default $ver
+          rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc i686-pc-windows-msvc
+
+      - name: Import Windows code-signing certificate from CI secrets when configured
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          REQUIRE_SIGNING: ${{ inputs.require_windows_signing }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_BASE64)) {
+            if ($env:REQUIRE_SIGNING -eq "true") {
+              throw "WINDOWS_SIGN_PFX_BASE64 secret is missing while require_windows_signing=true."
+            }
+            Write-Host "No WINDOWS_SIGN_PFX_BASE64 secret configured; continuing without Windows Authenticode signing."
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PASSWORD)) {
+            throw "WINDOWS_SIGN_PASSWORD secret must be set alongside WINDOWS_SIGN_PFX_BASE64."
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "rllm-sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
+          $secure = ConvertTo-SecureString -String $env:WINDOWS_SIGN_PASSWORD -Force -AsPlainText
+          Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure | Out-Null
+          Remove-Item -Force $pfx
+
+      - name: Build Windows desktop executables and installers with unified build stamp
+        shell: cmd
+        env:
+          RLLM_BUILD_UTC: ${{ needs.prepare.outputs.build_utc }}
+          RLLM_DESKTOP_OUT: ${{ runner.temp }}\desktop-out
+          RLLM_SKIP_LINUX: "1"
+          RLLM_REQUIRE_SIGNING: ${{ inputs.require_windows_signing && '1' || '0' }}
+        run: call desktop.cmd
+
+      - name: Verify Windows --check and stage Windows assets
+        shell: pwsh
+        run: |
+          $emptyDir = Join-Path $env:RUNNER_TEMP "check-empty"
+          New-Item -ItemType Directory -Force -Path $emptyDir | Out-Null
+          $out = Join-Path $env:RUNNER_TEMP "desktop-out"
+          $bin = Join-Path $out "x64\RLLM-Desktop.exe"
+          $stdout = Join-Path $env:RUNNER_TEMP "check.stdout"
+          $stderr = Join-Path $env:RUNNER_TEMP "check.stderr"
+          $proc = Start-Process -FilePath $bin -ArgumentList "--check" -WorkingDirectory $emptyDir -Wait -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          if ($proc.ExitCode -ne 0) { throw "Windows --check failed with $($proc.ExitCode)" }
+          if (-not (Select-String -Path $stdout -SimpleMatch "desktop self-test: 31 checks passed")) { throw "Windows --check did not report 31/31" }
+          if ((Get-Item $stderr).Length -gt 0) { throw "Unexpected stderr from Windows --check" }
+          if ((Get-ChildItem -Force -Path $emptyDir).Count -gt 0) { throw "Windows --check wrote into cwd" }
+
+          $rlib = Join-Path $out "x64\librea_native.rlib"
+          $desktopTests = Join-Path $env:RUNNER_TEMP "desktop_tests.exe"
+          $consoleTests = Join-Path $env:RUNNER_TEMP "console_tests.exe"
+          rustc --test --edition=2021 --crate-name client -C opt-level=0 -C codegen-units=16 --extern rea_native=$rlib core/desktop.rs -o $desktopTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --test --edition=2021 --crate-name client -C opt-level=0 -C codegen-units=16 --extern rea_native=$rlib core/console.rs -o $consoleTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "=== Running Windows desktop_tests ==="
+          & $desktopTests --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "=== Running Windows console_tests ==="
+          & $consoleTests --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $stage = Join-Path $env:RUNNER_TEMP "stage-windows"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item (Join-Path $out "RLLM-Desktop.exe") (Join-Path $stage "RLLM-Desktop-arm64.exe")
+          Copy-Item (Join-Path $out "x64\RLLM-Desktop.exe") (Join-Path $stage "RLLM-Desktop-x64.exe")
+          Copy-Item (Join-Path $out "RLLM-Setup.exe") (Join-Path $stage "RLLM-Setup.exe")
+          Copy-Item (Join-Path $out "x64\RLLM-Setup-x64.exe") (Join-Path $stage "RLLM-Setup-x64.exe")
+          Copy-Item (Join-Path $out "RLLM-Windows-x64.zip") (Join-Path $stage "RLLM-Windows-x64.zip")
+          Copy-Item "release\RLLM.cer" (Join-Path $stage "RLLM.cer")
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: ${{ runner.temp }}/stage-windows/*
+          if-no-files-found: error
+
+  android:
+    name: Build signed Android Lab APK from CI secrets
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Fail loudly if Android signing secrets are absent
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "ERROR: Android release signing secrets are required (ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)." >&2
+            echo "Refusing to build or publish an unsigned Android Lab APK." >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install pinned Rust and Android SDK/NDK components
+        run: |
+          RUSTC_VER=$(jq -r '.rustc_version' docs/TOOLCHAIN.json)
+          rustup toolchain install "$RUSTC_VER" --profile minimal
+          rustup default "$RUSTC_VER"
+          rustup target add x86_64-unknown-linux-gnu aarch64-linux-android x86_64-linux-android
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          set +o pipefail
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          set -o pipefail
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" >/dev/null
+          echo "CLIENT_RUST=$(rustc --print sysroot)" >> "$GITHUB_ENV"
+          echo "CLIENT_JDK=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "CLIENT_ANDROID=$SDK_ROOT/platforms/android-35" >> "$GITHUB_ENV"
+          echo "CLIENT_TOOLS=$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_ENV"
+          echo "CLIENT_NDK=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Build and verify signed Android Lab APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          CLIENT_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          CLIENT_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CLIENT_VERSION_CODE: ${{ needs.prepare.outputs.android_version_code }}
+        run: |
+          KEYSTORE_PATH="$RUNNER_TEMP/rllm-release-keystore.p12"
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          OUT_ROOT="$RUNNER_TEMP/android-out"
+          APK_PATH=$(
+            CLIENT_OUTPUT_ROOT="$OUT_ROOT" \
+            CLIENT_VARIANT=lab \
+            CLIENT_RELEASE_SIGNED=1 \
+            CLIENT_KEYSTORE="$KEYSTORE_PATH" \
+            bash package.sh | tail -n 1
+          )
+          test -s "$APK_PATH"
+          case "$(basename "$APK_PATH")" in
+            *unsigned*) echo "Refusing unsigned APK output: $APK_PATH" >&2; exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/stage-android"
+          cp "$APK_PATH" "$RUNNER_TEMP/stage-android/RLLM-Lab-${CLIENT_VERSION_CODE}.apk"
+
+      - name: Remove temporary signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rllm-release-keystore.p12"
+
+      - name: Upload signed Android Lab APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: ${{ runner.temp }}/stage-android/*
+          if-no-files-found: error
+
+  publish:
+    name: Verify multi-platform completeness and publish release
+    needs: [prepare, linux, windows, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform artifacts into one staging directory
+        run: mkdir -p "$RUNNER_TEMP/release-stage"
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: ${{ runner.temp }}/release-stage
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: ${{ runner.temp }}/release-stage
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-android
+          path: ${{ runner.temp }}/release-stage
+
+      - name: Verify every platform artifact and generate SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          ANDROID_VER: ${{ needs.prepare.outputs.android_version_code }}
+        run: |
+          rustc --edition=2021 -O tools/release_verify.rs -o "$RUNNER_TEMP/release_verify"
+          "$RUNNER_TEMP/release_verify" \
+            --dir "$RUNNER_TEMP/release-stage" \
+            --tag "$RELEASE_TAG" \
+            --android-version "$ANDROID_VER" \
+            --write-checksums "$RUNNER_TEMP/release-stage/SHA256SUMS.txt"
+
+      - name: Publish verified multi-platform GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          ANDROID_VER: ${{ needs.prepare.outputs.android_version_code }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          NOTES="Multi-platform release built from $(git rev-parse --short HEAD) with unified build stamp ${RELEASE_TAG#RLLM__} (Windows ARM64/x64, Linux x86_64/aarch64 + launchers, and signed Android Lab APK ${ANDROID_VER})."
+          if [ -n "$EXTRA_NOTES" ]; then
+            NOTES="${EXTRA_NOTES}"$'\n\n'"${NOTES}"
+          fi
+          gh release create "$RELEASE_TAG" "$RUNNER_TEMP"/release-stage/* \
+            --target "$GITHUB_SHA" \
+            --title "RLLM ${ANDROID_VER}" \
+            --notes "$NOTES"
