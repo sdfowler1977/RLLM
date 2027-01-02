@@ -167,7 +167,7 @@ fn build_agent_inputs(params: &Json) -> Json {
             put(&mut o, key, v.clone());
         }
     }
-    for key in ["investigation_preferences", "parallel", "parallel_grounding"] {
+    for key in ["investigation_preferences", "override_chat_connection", "parallel", "parallel_grounding"] {
         if let Bool(b) = get(params, key) {
             put(&mut o, key, Bool(*b));
         }
@@ -384,6 +384,7 @@ const CREATE_AGENT_PARAMS: &[Param] = &[
     Param { key: "name", label: "Agent name", kind: Kind::Text, required: true },
     Param { key: "instructions", label: "Agent instructions", kind: Kind::Multiline, required: false },
     Param { key: "investigation_preferences", label: "Use additional investigation guidance", kind: Kind::Check, required: false },
+    Param { key: "override_chat_connection", label: "Override chat's selected connection with this profile's LLMs", kind: Kind::Check, required: false },
     Param { key: "tools", label: "Allowed tools (comma-separated)", kind: Kind::Multiline, required: false },
     Param { key: "role", label: "Execution role", kind: Kind::Choice(role_options), required: false },
     Param { key: "sub_role", label: "Sub-role (Role:Sub)", kind: Kind::Text, required: false },
@@ -400,6 +401,7 @@ const UPDATE_AGENT_PARAMS: &[Param] = &[
     Param { key: "name", label: "Agent name", kind: Kind::Text, required: false },
     Param { key: "instructions", label: "Agent instructions", kind: Kind::Multiline, required: false },
     Param { key: "investigation_preferences", label: "Use additional investigation guidance", kind: Kind::Check, required: false },
+    Param { key: "override_chat_connection", label: "Override chat's selected connection with this profile's LLMs", kind: Kind::Check, required: false },
     Param { key: "tools", label: "Allowed tools (comma-separated)", kind: Kind::Multiline, required: false },
     Param { key: "role", label: "Execution role", kind: Kind::Choice(role_options), required: false },
     Param { key: "sub_role", label: "Sub-role (Role:Sub)", kind: Kind::Text, required: false },
@@ -725,6 +727,7 @@ fn project(st: &Json) -> Json {
             ("is_default", Bool(i == default_idx)),
             ("instructions", s(&inst)),
             ("investigation_preferences", Bool(get(a, "investigation_preferences") != &Bool(false))),
+            ("override_chat_connection", Bool(boolean(a, "override_chat_connection"))),
             ("tools", s(&text(a, "tools"))),
             ("role", s(&if text(a, "role").is_empty() { "any".into() } else { text(a, "role") })),
             ("sub_role", s(&text(a, "sub_role"))),
@@ -860,6 +863,7 @@ fn screen(sc: &Screen) -> Json {
             ("Role", role_line),
             ("Agent mode", if text(&a, "agent_mode").is_empty() { "No default".into() } else { text(&a, "agent_mode") }),
             ("LLMs", model_chain),
+            ("Override chat connection", if boolean(&a, "override_chat_connection") { "On".into() } else { "Off".into() }),
             ("Tools", text(&a, "tools")),
             ("Parallel mode", if boolean(&a, "parallel") { format!("On (second model: {})", text(&a, "parallel_model")) } else { "Off".into() }),
             ("Max parallel lanes", number(&a, "parallel_agents_max_lanes").to_string()),
@@ -1149,12 +1153,20 @@ mod tests {
             &obj(vec![
                 ("index", s(&idx_s)),
                 ("name", s("Lead Researcher")),
+                ("override_chat_connection", Bool(true)),
                 ("parallel_agents_max_lanes", Num("3".into())),
             ]),
         )
         .expect("update agent");
         assert!(!boolean(&out, "error"), "update error: {}", text(&out, "notice"));
         assert_eq!(text(&array(&st, "agents")[idx], "name"), "Lead Researcher");
+        assert!(boolean(&array(&st, "agents")[idx], "override_chat_connection"));
+        let proj = project(&st);
+        let proj_agent = array(&proj, "agents")
+            .into_iter()
+            .find(|a| number(a, "index") == idx)
+            .expect("projected agent");
+        assert!(boolean(&proj_agent, "override_chat_connection"));
 
         // Model fallback chain: add, set, move up, move down, remove.
         let (out, _) = invoke_locally(

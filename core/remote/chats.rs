@@ -760,6 +760,10 @@ static VIEWS: &[&str] = &[
 fn project_message(message: &Json, index: usize) -> Json {
     let role = text(message, "role");
     let model = text(message, "model");
+    let connection_label = text(message, "connection_label");
+    let provider = text(message, "provider");
+    let routed_from = text(message, "routed_from");
+    let is_error = boolean(message, "error");
     let source = text(message, "web_result_label");
     let speaker = if !source.is_empty() {
         "RLLM · Web".to_string()
@@ -767,10 +771,34 @@ fn project_message(message: &Json, index: usize) -> Json {
         "RLLM · Tool status".to_string()
     } else if role == "user" {
         "You".to_string()
+    } else if is_error {
+        let base = if !connection_label.is_empty() {
+            connection_label.as_str()
+        } else if !provider.is_empty() {
+            provider.as_str()
+        } else if !model.is_empty() {
+            model.as_str()
+        } else {
+            "RLLM"
+        };
+        format!("{base} · Error")
     } else {
+        let base = if !connection_label.is_empty() {
+            connection_label.as_str()
+        } else if !provider.is_empty() {
+            provider.as_str()
+        } else if !model.is_empty() {
+            model.as_str()
+        } else {
+            "Assistant"
+        };
+        let route_note = if !routed_from.is_empty() && routed_from != base {
+            format!(" · Routed from {routed_from}")
+        } else {
+            String::new()
+        };
         format!(
-            "{}{}",
-            if model.is_empty() { "Assistant" } else { &model },
+            "{base}{route_note}{}",
             if boolean(message, "interrupted") {
                 " · Interrupted"
             } else if boolean(message, "streaming") {
@@ -780,7 +808,7 @@ fn project_message(message: &Json, index: usize) -> Json {
             }
         )
     };
-    let raw_content = if role == "assistant" {
+    let raw_content = if role == "assistant" && !is_error {
         crate::application::format_assistant_message_for_ui(message)
     } else {
         text(message, "content")
@@ -797,6 +825,9 @@ fn project_message(message: &Json, index: usize) -> Json {
         ("speaker", s(&speaker)),
         ("content", s(&content)),
         ("model", s(&model)),
+        ("connection_label", s(&connection_label)),
+        ("routed_from", s(&routed_from)),
+        ("error", Bool(is_error)),
         ("agent_name", s(&text(message, "agent_name"))),
         ("interrupted", Bool(boolean(message, "interrupted"))),
         ("streaming", Bool(boolean(message, "streaming"))),

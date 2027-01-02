@@ -99,6 +99,9 @@ fn rank(messages: &[Json], query: &str, before: usize) -> Vec<(usize, usize)> {
     }
     let mut scored = Vec::new();
     for (index, message) in messages.iter().enumerate().take(before) {
+        if boolean(message, "error") {
+            continue;
+        }
         let content = text(message, "content").to_ascii_lowercase();
         let mut score = 0usize;
         for term in &terms {
@@ -137,7 +140,7 @@ fn excerpt_around(content: &str, query: &str) -> String {
 
 pub(super) fn current_step(messages: &[Json]) -> String {
     let mut parts = Vec::new();
-    for message in messages.iter().rev().take(4) {
+    for message in messages.iter().rev().filter(|message| !boolean(message, "error")).take(4) {
         parts.push(text(message, "content"));
     }
     parts.join("\n")
@@ -156,6 +159,9 @@ pub(super) fn retrieve_into_prompt(st: &Json, messages: &mut Vec<Json>) {
     let ranked = rank(&saved, &query, saved.len().saturating_sub(1));
     let mut chosen = Vec::new();
     for (_, index) in ranked {
+        if boolean(&saved[index], "error") {
+            continue;
+        }
         let content = text(&saved[index], "content");
         let already = messages.iter().any(|message| text(message, "content") == content);
         if already && index >= compacted {

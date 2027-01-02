@@ -190,12 +190,15 @@ pub fn incoming(v: &Json) -> Result<Json> {
         ("messages", messages),
     ]))?
     .string();
+    if let Some(reason) = super::provider::missing_api_key_error(profile) {
+        return Ok(error(400, &reason));
+    }
     let authentication = super::provider::authorization(profile)?;
     let mut headers = vec![("Accept", "application/json".into()), ("Content-Type", "application/json; charset=utf-8".into())];
     if let Some((name, value)) = &authentication {
         headers.push((name.as_str(), value.clone()));
     }
-    if protocol == "messages" {
+    if super::provider::expects_anthropic_version(profile, protocol) {
         headers.push(("anthropic-version", "2023-06-01".into()))
     }
     let upstream = network::wire(
