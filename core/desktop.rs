@@ -1015,6 +1015,7 @@ struct ExchangeFailure {
     received_bytes: usize,
     sent: bool,
     server_failure: bool,
+    partial_reasoning: Option<String>,
 }
 
 struct ResponseReader<'a> {
@@ -1043,15 +1044,20 @@ enum RetryDelay {
 
 impl ExchangeFailure {
     fn permanent(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retry: None, attempts: 0, received_bytes: 0, sent: false, server_failure: false }
+        Self { message: message.into(), retry: None, attempts: 0, received_bytes: 0, sent: false, server_failure: false, partial_reasoning: None }
+    }
+
+    fn with_partial_reasoning(mut self, notes: Option<String>) -> Self {
+        self.partial_reasoning = notes.filter(|text| !text.trim().is_empty());
+        self
     }
 
     fn transient(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retry: Some(RetryDelay::Backoff), attempts: 0, received_bytes: 0, sent: false, server_failure: false }
+        Self { message: message.into(), retry: Some(RetryDelay::Backoff), attempts: 0, received_bytes: 0, sent: false, server_failure: false, partial_reasoning: None }
     }
 
     fn provider_failure(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retry: Some(RetryDelay::ServerFailure), attempts: 0, received_bytes: 0, sent: false, server_failure: true }
+        Self { message: message.into(), retry: Some(RetryDelay::ServerFailure), attempts: 0, received_bytes: 0, sent: false, server_failure: true, partial_reasoning: None }
     }
 
     fn upload(message: String) -> Self {
@@ -1199,6 +1205,7 @@ fn provider_retry_delay(
 enum ExchangeProgress<'a> {
     Preview(&'a str, u128),
     TaskText(&'a str),
+    PartialReasoning(String),
     Status(String),
     Retry { failed: u32, limit: u32, delay: Duration, idle: bool, stall_timeout: Duration },
 }
@@ -1462,15 +1469,17 @@ fn converse<S: Read + Write>(
         let response = read_provider_response(&mut reader, effect, heard, &guard, stall_timeout, request_deadline);
         guard.disarm();
         if response.is_err() && guard.expired() {
+            let notes = response.as_ref().err().and_then(|f| f.partial_reasoning.clone());
             if response.as_ref().is_err_and(|f| {
                 f.message == turn_budget::TURN_TIME_BUDGET_REACHED
                     || f.message == turn_budget::TURN_REASONING_BUDGET_REACHED
             }) {
                 response
             } else if request_deadline.is_some_and(|until| Instant::now() >= until) {
-                Err(ExchangeFailure::permanent(turn_budget::TURN_TIME_BUDGET_REACHED))
+                Err(ExchangeFailure::permanent(turn_budget::TURN_TIME_BUDGET_REACHED)
+                    .with_partial_reasoning(notes))
             } else {
-                Err(ExchangeFailure::transient(RESPONSE_SILENCE))
+                Err(ExchangeFailure::transient(RESPONSE_SILENCE).with_partial_reasoning(notes))
             }
         } else {
             response
@@ -1488,7 +1497,7 @@ fn converse<S: Read + Write>(
             Some(deadline),
             None,
         )
-            .map_err(ExchangeFailure::permanent);
+            .map_err(|failure| ExchangeFailure::permanent(failure.message));
         guard.disarm();
         if response.is_err() && guard.expired() { Err(ExchangeFailure::permanent(RESPONSE_SILENCE)) } else { response }
     } else {
@@ -1552,6 +1561,7 @@ fn read_provider_response(
                         received_bytes: 0,
                         sent: false,
                         server_failure: status >= 500,
+                        partial_reasoning: None,
                     });
                 }
                 break status;
@@ -1586,8 +1596,7 @@ fn read_provider_response(
     };
     if streaming && retry_failure.is_none() {
         let mut stream = std::io::Cursor::new(response).chain(stream);
-        return read_stream(&mut stream, effect, heard, started, stall_timeout, stall_deadline, request_deadline, Some(guard))
-            .map_err(ExchangeFailure::response);
+        return read_stream(&mut stream, effect, heard, started, stall_timeout, stall_deadline, request_deadline, Some(guard));
     }
 
     let mut framing = network::ResponseFrame::default();
@@ -1835,6 +1844,99 @@ fn stream_response_budget(effect: &Json) -> usize {
     }
 }
 
+fn push_bounded_utf8_tail(buf: &mut String, piece: &str, max_bytes: usize) {
+    if piece.is_empty() || max_bytes == 0 {
+        return;
+    }
+    if piece.len() >= max_bytes {
+        let tail = turn_budget::utf8_tail_slice(piece, max_bytes);
+        buf.clear();
+        buf.push_str(tail);
+        return;
+    }
+    buf.push_str(piece);
+    if buf.len() > max_bytes {
+        let mut cut = buf.len() - max_bytes;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+/// Inspect cumulative `content` text for leading `<think>...</think>` blocks.
+/// Returns `(has_visible_output, inline_reasoning_body)`.
+fn leading_inline_think(raw: &str) -> (bool, &str) {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    let mut cursor = 0usize;
+    let mut last_body = "";
+    loop {
+        let rest = &raw[cursor..];
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            return (false, last_body);
+        }
+        let start = raw.len() - trimmed.len();
+        if trimmed.starts_with(OPEN) {
+            let body_start = start + OPEN.len();
+            let mut depth = 1usize;
+            let mut p = body_start;
+            let b = raw.as_bytes();
+            while p < b.len() {
+                if b[p] == b'<' && raw[p..].starts_with(OPEN) {
+                    depth += 1;
+                    p += OPEN.len();
+                } else if b[p] == b'<' && raw[p..].starts_with(CLOSE) {
+                    depth -= 1;
+                    if depth == 0 {
+                        last_body = &raw[body_start..p];
+                        p += CLOSE.len();
+                        break;
+                    }
+                    p += CLOSE.len();
+                } else {
+                    p += 1;
+                }
+            }
+            if depth != 0 {
+                return (false, &raw[body_start..]);
+            }
+            cursor = p;
+            continue;
+        }
+        if OPEN.starts_with(trimmed) {
+            return (false, last_body);
+        }
+        return (true, "");
+    }
+}
+
+fn captured_reasoning(reasoning_said: &str, said: &str) -> Option<String> {
+    let trimmed = reasoning_said.trim();
+    if !trimmed.is_empty() {
+        return Some(
+            turn_budget::utf8_tail_slice(trimmed, turn_budget::MAX_REASONING_NOTES_BYTES).to_string(),
+        );
+    }
+    let (_, inline_body) = leading_inline_think(said);
+    let inline_trimmed = inline_body.trim();
+    if !inline_trimmed.is_empty() {
+        return Some(
+            turn_budget::utf8_tail_slice(inline_trimmed, turn_budget::MAX_REASONING_NOTES_BYTES)
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn is_empty_reply_message(message: &str) -> bool {
+    message == provider::EMPTY_REPLY
+        || message
+            .strip_prefix(provider::EMPTY_REPLY)
+            .is_some_and(|rest| rest.starts_with(": "))
+}
+
 /// An incremental reply. The core owns the framing and the event format, as it
 /// does on Android: the host hands it the bytes as they arrive and reports the
 /// text decoded so far.
@@ -1847,21 +1949,22 @@ fn read_stream(
     mut stall_deadline: Instant,
     request_deadline: Option<Instant>,
     guard: Option<&WriteDeadline>,
-) -> Result<Vec<u8>> {
+) -> std::result::Result<Vec<u8>, ExchangeFailure> {
     let provider = text(effect, "purpose") == "model";
     let protocol = if text(effect, "stream_protocol").is_empty() { "local".to_string() } else { text(effect, "stream_protocol") };
     let mut opening = obj(vec![("op", s("stream_open")), ("protocol", s(&protocol))]);
     if get(effect, "mcp_control") != &Null {
         put(&mut opening, "mcp_control", get(effect, "mcp_control").clone());
     }
-    let id = core_call(opening)?;
+    let id = core_call(opening).map_err(ExchangeFailure::response)?;
     let limit = (!provider).then(|| stream_response_budget(effect));
     let reasoning_budget = if provider { provider_reasoning_budget(effect) } else { None };
     let heartbeat = provider_heartbeat_interval(stall_timeout);
     let status_interval = heartbeat.min(Duration::from_secs(1));
     let non_provider_deadline = request_deadline.unwrap_or_else(silence_deadline);
-    let outcome = (|| -> Result<Vec<u8>> {
+    let outcome = (|| -> std::result::Result<Vec<u8>, ExchangeFailure> {
         let mut said = String::new();
+        let mut reasoning_said = String::new();
         let mut published = 0usize;
         let mut published_reasoning = 0usize;
         let mut published_tool = 0usize;
@@ -1886,16 +1989,18 @@ fn read_stream(
                     effective_turn_deadline,
                     Some(heartbeat),
                     &mut || {
-                        let note = if !said.is_empty() {
+                        let (has_visible, inline_think) = leading_inline_think(&said);
+                        let shown_reasoning = last_reasoning_bytes.max(inline_think.len());
+                        let note = if has_visible {
                             format!(
                                 "Streaming model response… ({} received, {} elapsed)",
                                 format_bytes_brief(said.len()),
                                 format_duration_brief(started.elapsed()),
                             )
-                        } else if last_reasoning_bytes > 0 {
+                        } else if shown_reasoning > 0 {
                             format!(
                                 "Model reasoning… ({} streamed, {} elapsed)",
-                                format_bytes_brief(last_reasoning_bytes),
+                                format_bytes_brief(shown_reasoning),
                                 format_duration_brief(started.elapsed()),
                             )
                         } else if last_tool_bytes > 0 {
@@ -1920,27 +2025,49 @@ fn read_stream(
                             && request_deadline.map_or(true, |until| Instant::now() < until)
                             && reasoning_only_deadline.is_some_and(|until| Instant::now() >= until) =>
                     {
-                        return Err(turn_budget::TURN_REASONING_BUDGET_REACHED.into());
+                        return Err(
+                            ExchangeFailure::permanent(turn_budget::TURN_REASONING_BUDGET_REACHED)
+                                .with_partial_reasoning(captured_reasoning(&reasoning_said, &said)),
+                        );
                     }
-                    Err(err) => return Err(err),
+                    Err(err) if err == turn_budget::TURN_TIME_BUDGET_REACHED => {
+                        return Err(
+                            ExchangeFailure::permanent(err)
+                                .with_partial_reasoning(captured_reasoning(&reasoning_said, &said)),
+                        );
+                    }
+                    Err(err) => {
+                        return Err(
+                            ExchangeFailure::response(err)
+                                .with_partial_reasoning(captured_reasoning(&reasoning_said, &said)),
+                        );
+                    }
                 }
             } else {
-                wait_until(stream, &mut chunk, Some(non_provider_deadline))?
+                wait_until(stream, &mut chunk, Some(non_provider_deadline))
+                    .map_err(ExchangeFailure::response)?
             };
             if read == 0 {
                 if provider {
                     let now = Instant::now();
+                    let (has_visible, _) = leading_inline_think(&said);
                     if request_deadline.is_some_and(|until| now >= until) {
-                        return Err(turn_budget::TURN_TIME_BUDGET_REACHED.into());
+                        return Err(
+                            ExchangeFailure::permanent(turn_budget::TURN_TIME_BUDGET_REACHED)
+                                .with_partial_reasoning(captured_reasoning(&reasoning_said, &said)),
+                        );
                     }
-                    if said.is_empty()
+                    if !has_visible
                         && last_tool_bytes == 0
                         && reasoning_only_deadline.is_some_and(|until| now >= until)
                     {
-                        return Err(turn_budget::TURN_REASONING_BUDGET_REACHED.into());
+                        return Err(
+                            ExchangeFailure::permanent(turn_budget::TURN_REASONING_BUDGET_REACHED)
+                                .with_partial_reasoning(captured_reasoning(&reasoning_said, &said)),
+                        );
                     }
                     if now >= stall_deadline {
-                        return Err(RESPONSE_SILENCE.into());
+                        return Err(ExchangeFailure::response(RESPONSE_SILENCE.into()));
                     }
                 }
                 ended = true;
@@ -1949,24 +2076,34 @@ fn read_stream(
             if let Some(limit) = limit {
                 total += read;
                 if total > limit {
-                    return Err("Stream exceeds the current response memory budget".into());
+                    return Err(ExchangeFailure::permanent("Stream exceeds the current response memory budget"));
                 }
             }
-            let part = core_call(obj(vec![("op", s("stream_feed")), ("id", id.clone()), ("data", s(&network::b64(&chunk[..read])))]))?;
+            let part = core_call(obj(vec![("op", s("stream_feed")), ("id", id.clone()), ("data", s(&network::b64(&chunk[..read])))]))
+                .map_err(ExchangeFailure::response)?;
             let delta = get(&part, "delta").text().unwrap_or("");
-            said.try_reserve(delta.len()).map_err(|_| "Insufficient memory to display the streamed reply")?;
+            said.try_reserve(delta.len()).map_err(|_| ExchangeFailure::permanent("Insufficient memory to display the streamed reply"))?;
             said.push_str(delta);
+            let reasoning_delta = get(&part, "reasoning_delta").text().unwrap_or("");
+            if !reasoning_delta.is_empty() {
+                push_bounded_utf8_tail(&mut reasoning_said, reasoning_delta, turn_budget::MAX_REASONING_NOTES_BYTES);
+            }
             if get(&part, "error") != &Null {
-                return Err(text(&part, "error"));
+                return Err(
+                    ExchangeFailure::response(text(&part, "error"))
+                        .with_partial_reasoning(captured_reasoning(&reasoning_said, &said)),
+                );
             }
             let reasoning_bytes = number(&part, "reasoning_bytes").max(0) as usize;
             let tool_bytes = number(&part, "tool_bytes").max(0) as usize;
-            last_reasoning_bytes = reasoning_bytes;
+            let (has_visible, inline_think) = leading_inline_think(&said);
+            let total_reasoning_bytes = reasoning_bytes.max(inline_think.len());
+            last_reasoning_bytes = total_reasoning_bytes;
             last_tool_bytes = tool_bytes;
             if provider {
-                if !said.is_empty() || tool_bytes > 0 {
+                if has_visible || tool_bytes > 0 {
                     reasoning_only_deadline = None;
-                } else if reasoning_bytes > 0 && reasoning_only_deadline.is_none() {
+                } else if total_reasoning_bytes > 0 && reasoning_only_deadline.is_none() {
                     reasoning_only_deadline = reasoning_budget.map(|dur| Instant::now() + dur);
                 }
             }
@@ -1995,20 +2132,21 @@ fn read_stream(
                     } else {
                         non_provider_deadline
                     };
-                    complete = acknowledge_controls(items, &id, ctrl_deadline)?;
+                    complete = acknowledge_controls(items, &id, ctrl_deadline)
+                        .map_err(ExchangeFailure::response)?;
                 }
             }
-            if provider && reasoning_bytes > published_reasoning && said.is_empty()
+            if provider && total_reasoning_bytes > published_reasoning && !has_visible
                 && (published_reasoning == 0 || last_status.elapsed() >= status_interval)
             {
                 heard(ExchangeProgress::Status(format!(
                     "Model reasoning… ({} streamed, {} elapsed)",
-                    format_bytes_brief(reasoning_bytes),
+                    format_bytes_brief(total_reasoning_bytes),
                     format_duration_brief(started.elapsed()),
                 )));
-                published_reasoning = reasoning_bytes;
+                published_reasoning = total_reasoning_bytes;
                 last_status = Instant::now();
-            } else if provider && tool_bytes > published_tool && said.is_empty()
+            } else if provider && tool_bytes > published_tool && !has_visible
                 && (published_tool == 0 || last_status.elapsed() >= status_interval)
             {
                 heard(ExchangeProgress::Status(format!(
@@ -2036,29 +2174,51 @@ fn read_stream(
             if provider {
                 let now = Instant::now();
                 if request_deadline.is_some_and(|until| now >= until) {
-                    return Err(turn_budget::TURN_TIME_BUDGET_REACHED.into());
+                    return Err(
+                        ExchangeFailure::permanent(turn_budget::TURN_TIME_BUDGET_REACHED)
+                            .with_partial_reasoning(captured_reasoning(&reasoning_said, &said)),
+                    );
                 }
-                if said.is_empty() && tool_bytes == 0 && reasoning_only_deadline.is_some_and(|until| now >= until) {
-                    return Err(turn_budget::TURN_REASONING_BUDGET_REACHED.into());
+                if !has_visible && tool_bytes == 0 && reasoning_only_deadline.is_some_and(|until| now >= until) {
+                    return Err(
+                        ExchangeFailure::permanent(turn_budget::TURN_REASONING_BUDGET_REACHED)
+                            .with_partial_reasoning(captured_reasoning(&reasoning_said, &said)),
+                    );
                 }
                 if now >= stall_deadline {
-                    return Err(RESPONSE_SILENCE.into());
+                    return Err(ExchangeFailure::response(RESPONSE_SILENCE.into()));
                 }
             }
         }
         if provider {
-            let result = provider_stream_completion(&id, ended)?;
+            let captured = captured_reasoning(&reasoning_said, &said);
+            let result = match provider_stream_completion(&id, ended) {
+                Ok(result) => result,
+                Err(err) if captured.is_some() && is_empty_reply_message(&err) => {
+                    return Err(ExchangeFailure::permanent(err).with_partial_reasoning(captured));
+                }
+                Err(err) => {
+                    return Err(ExchangeFailure::response(err).with_partial_reasoning(captured));
+                }
+            };
             // Count the assembled response, since SSE event overhead is not model output.
             if boolean(effect, "desktop_task_text") && result.len() > response_budget(effect) {
-                return Err(network::MODEL_RESPONSE_ALLOWANCE.into());
+                return Err(ExchangeFailure::permanent(network::MODEL_RESPONSE_ALLOWANCE));
             }
             if boolean(effect, "desktop_task_text") && !said.is_empty() {
                 heard(ExchangeProgress::TaskText(&said));
             }
+            let (has_visible, _) = leading_inline_think(&said);
+            if !has_visible {
+                if let Some(notes) = captured {
+                    heard(ExchangeProgress::PartialReasoning(notes));
+                }
+            }
             return Ok(result);
         }
-        let finished = core_call(obj(vec![("op", s("stream_finish")), ("id", id.clone()), ("eof", Bool(ended))]))?;
-        network::unbase64(&text(&finished, "data"))
+        let finished = core_call(obj(vec![("op", s("stream_finish")), ("id", id.clone()), ("eof", Bool(ended))]))
+            .map_err(ExchangeFailure::response)?;
+        network::unbase64(&text(&finished, "data")).map_err(ExchangeFailure::response)
     })();
     if outcome.is_err() {
         let _ = core_call(obj(vec![("op", s("stream_close")), ("id", id)]));
@@ -5185,6 +5345,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                 let ticket = text(&effect, "model_ticket");
                 let started = std::time::Instant::now();
                 let mut task_text = None;
+                let mut partial_reasoning = None;
                 let outcome = exchange(&effect, &mut |update| {
                     if ticket.is_empty() {
                         return;
@@ -5193,6 +5354,12 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                     match update {
                         ExchangeProgress::TaskText(said) => {
                             task_text = Some(s(said));
+                            return;
+                        }
+                        ExchangeProgress::PartialReasoning(notes) => {
+                            if !notes.is_empty() {
+                                partial_reasoning = Some(Str(notes));
+                            }
                             return;
                         }
                         ExchangeProgress::Preview(said, elapsed) => {
@@ -5204,6 +5371,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                         }
                         ExchangeProgress::Retry { failed, limit, delay, idle, stall_timeout } => {
                             task_text = None;
+                            partial_reasoning = None;
                             let delay = if delay < Duration::from_secs(1) {
                                 format!("{} ms", delay.as_millis())
                             } else {
@@ -5238,6 +5406,7 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                     Ok(response) => {
                         let mut callback = callback_inputs(&effect, state);
                         if let Some(task_text) = task_text { put(&mut callback, "desktop_task_text", task_text); }
+                        if let Some(notes) = partial_reasoning { put(&mut callback, "partial_reasoning", notes); }
                         if text(&effect, "purpose") == "model" && boolean(&effect, "stream") {
                             provider_bytes = Some(response);
                         } else {
@@ -5253,6 +5422,11 @@ fn advance_inner(state: &mut Json, root:&str, action:&str, inputs:Json, shown:&m
                         let mut callback = callback_inputs(&effect, state);
                         put(&mut callback, "error", Str(error.message));
                         put(&mut callback, "sent", Bool(error.sent));
+                        if let Some(notes) = error.partial_reasoning {
+                            if !notes.is_empty() {
+                                put(&mut callback, "partial_reasoning", Str(notes));
+                            }
+                        }
                         if error.received_bytes > 0 {
                             put(&mut callback, "received_bytes", Num(error.received_bytes.to_string()));
                         }
@@ -13248,6 +13422,308 @@ fn stdio_reread_budget_and_stall_regression() {
             .find(|m| text(m, "role") == "assistant")
             .expect("expected early concise final assistant message");
         assert_eq!(text(assistant, "content"), expected_verdict);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 15. Forced final answer sends wire thinking suppression, carries captured reasoning notes,
+    //         and falls back cleanly on provider HTTP 400 parameter rejection ---
+    {
+        let (dir, vault) = make_env("forced-wire-suppression-fallback");
+        let root = path_text(&dir);
+        let mut big_diff = String::from("diff --git a/src/one.rs b/src/one.rs\n+pub fn one() {}\n");
+        for i in 0..480 {
+            big_diff.push_str(&format!("+const DIFF_ROW_{i}: usize = {i}; // checked patch line padding\n"));
+        }
+        assert!(big_diff.len() >= 28_244, "test diff should mirror a ~28 KB audit patch (len={})", big_diff.len());
+        std::fs::write(dir.join("audit_large.diff"), &big_diff).unwrap();
+
+        let expected_verdict =
+            "Audit Verdict:\n- `src/one.rs` — PASS\n- `src/two.rs` — PASS\n- `src/three.rs` — PASS\n- `src/four.rs` — PASS\nOVERALL: PASS → WIRE_FALLBACK_VERDICT_OK";
+        let pieces: Vec<String> = expected_verdict
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(29)
+            .map(|c| c.iter().collect::<String>())
+            .collect();
+        let pieces_for_mock = pieces.clone();
+
+        let provider = ConcurrentMockProvider::start(move |turn, body| match turn {
+            0 => MockTurn::Stream {
+                reasoning_deltas: Vec::new(),
+                deltas: vec![r#"{"tool":"read","args":{"path":"audit_large.diff","offset":0,"limit":32768}}"#.into()],
+                chunk_delay_ms: 5,
+            },
+            1 => MockTurn::Stream {
+                reasoning_deltas: vec![
+                    "Analyzing src/one.rs and src/two.rs: CAPTURED_PRIOR_ANALYSIS_MARKER — PASS. ".into();
+                    60
+                ],
+                deltas: Vec::new(),
+                chunk_delay_ms: 120,
+            },
+            2 => {
+                assert!(
+                    body.contains("\"chat_template_kwargs\":{\"enable_thinking\":false}")
+                        && body.contains("\"reasoning_effort\":\"none\""),
+                    "forced tier 0 must send both chat_template_kwargs.enable_thinking=false and reasoning_effort=none: {body}"
+                );
+                assert!(
+                    body.contains("CAPTURED_PRIOR_ANALYSIS_MARKER"),
+                    "forced final-answer request must include captured prior reasoning notes"
+                );
+                MockTurn::HttpStatus {
+                    code: 400,
+                    body: r#"{"error":{"message":"Extra inputs are not permitted: chat_template_kwargs"}}"#.into(),
+                }
+            }
+            3 => {
+                assert!(
+                    !body.contains("chat_template_kwargs") && body.contains("\"reasoning_effort\":\"none\""),
+                    "after chat_template_kwargs rejection, fallback must keep reasoning_effort=none without chat_template_kwargs"
+                );
+                assert!(body.contains("CAPTURED_PRIOR_ANALYSIS_MARKER"));
+                MockTurn::HttpStatus {
+                    code: 400,
+                    body: r#"{"error":{"message":"Invalid value 'none' for reasoning_effort"}}"#.into(),
+                }
+            }
+            _ => {
+                assert!(
+                    !body.contains("chat_template_kwargs") && body.contains("\"reasoning_effort\":\"low\""),
+                    "after reasoning_effort=none rejection, fallback must downgrade to reasoning_effort=low"
+                );
+                assert!(body.contains("CAPTURED_PRIOR_ANALYSIS_MARKER"));
+                MockTurn::Stream {
+                    reasoning_deltas: Vec::new(),
+                    deltas: pieces_for_mock.clone(),
+                    chunk_delay_ms: 5,
+                }
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![
+                        ("turn_time_budget_seconds", s("6")),
+                        ("stream_stall_seconds", s("8")),
+                    ])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Audit audit_large.diff and give PASS or FAIL for each file plus overall verdict."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(10), "wire fallback audit took too long: {elapsed:?}");
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"), "forced fallback audit must settle busy=false");
+        let msgs = get(final_ui, "messages").array().unwrap();
+        let assistant = msgs
+            .iter()
+            .rev()
+            .find(|m| text(m, "role") == "assistant")
+            .expect("expected final assistant verdict");
+        assert_eq!(text(assistant, "content"), expected_verdict);
+        assert!(
+            !msgs.iter().any(|m| text(m, "role") == "assistant" && text(m, "content").contains("CAPTURED_PRIOR_ANALYSIS_MARKER")),
+            "internal reasoning notes must never leak into visible saved assistant messages"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 16. Forced final-answer step cannot spend its whole reserve on reasoning-only output;
+    //         it cuts off early and finishes with a real PASS/FAIL verdict via compact direct synthesis ---
+    {
+        let (dir, vault) = make_env("forced-reasoning-spiral-rescue");
+        let root = path_text(&dir);
+        let mut big_diff = String::from("diff --git a/src/moveset.rs b/src/moveset.rs\n+pub fn swing() {}\n");
+        for i in 0..480 {
+            big_diff.push_str(&format!("+const RAW_DIFF_BULK_LINE_{i}: u32 = {i}; // audit diff payload\n"));
+        }
+        assert!(big_diff.len() >= 28_244, "test diff must be at least 28,244 bytes (len={})", big_diff.len());
+        std::fs::write(dir.join("audit_patch.diff"), &big_diff).unwrap();
+
+        let expected_verdict =
+            "File Verdicts:\n- `src/moveset.rs` — PASS\n- `src/combat.rs` — PASS\n- `src/hud.rs` — PASS\n- `src/state.rs` — PASS\nOverall Verdict: PASS — COMPACT_RESCUE_VERDICT_OK";
+        let pieces: Vec<String> = expected_verdict
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(31)
+            .map(|c| c.iter().collect::<String>())
+            .collect();
+        let pieces_for_mock = pieces.clone();
+
+        let turn_times: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let turn_times_mock = Arc::clone(&turn_times);
+
+        let provider = ConcurrentMockProvider::start(move |turn, body| {
+            turn_times_mock.lock().unwrap().push(Instant::now());
+            match turn {
+                0 => MockTurn::Stream {
+                    reasoning_deltas: Vec::new(),
+                    deltas: vec![r#"{"tool":"read","args":{"path":"audit_patch.diff","offset":0,"limit":32768}}"#.into()],
+                    chunk_delay_ms: 5,
+                },
+                1 => {
+                    // Stage 0: continuous reasoning-only past the ~2.6s single-step reasoning budget.
+                    MockTurn::Stream {
+                        reasoning_deltas: vec!["TURN_ONE_NOTES_MARKER: moveset and combat checks pass. ".into(); 80],
+                        deltas: Vec::new(),
+                        chunk_delay_ms: 120,
+                    }
+                }
+                2 => {
+                    // Stage 1 (forced final answer): simulate a server that ignores enable_thinking=false
+                    // and keeps streaming reasoning-only for 12s (longer than the entire 8s forced reserve!).
+                    // The forced reasoning sub-budget (~2s) must cut it off well before 8s.
+                    assert!(
+                        body.contains("\"enable_thinking\":false") && body.contains("TURN_ONE_NOTES_MARKER"),
+                        "forced stage 1 must suppress thinking on wire and pass turn-one reasoning notes"
+                    );
+                    MockTurn::Stream {
+                        reasoning_deltas: vec!["FORCED_STAGE_NOTES_MARKER: hud and state checks pass. ".into(); 100],
+                        deltas: Vec::new(),
+                        chunk_delay_ms: 120,
+                    }
+                }
+                _ => {
+                    // Stage 2 (compact direct synthesis rescue): carries accumulated notes from BOTH
+                    // prior cutoffs without re-injecting the 28 KB raw diff.
+                    assert!(
+                        body.contains("[Turn budget — final direct output required]"),
+                        "stage 2 rescue must use the compact direct synthesis prompt"
+                    );
+                    assert!(
+                        body.contains("TURN_ONE_NOTES_MARKER") && body.contains("FORCED_STAGE_NOTES_MARKER"),
+                        "stage 2 rescue must carry accumulated reasoning notes from both cutoffs"
+                    );
+                    assert!(
+                        !body.contains("RAW_DIFF_BULK_LINE_100"),
+                        "stage 2 compact synthesis must omit the raw 28 KB diff payload so the model finalizes directly"
+                    );
+                    MockTurn::Stream {
+                        reasoning_deltas: Vec::new(),
+                        deltas: pieces_for_mock.clone(),
+                        chunk_delay_ms: 5,
+                    }
+                }
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![
+                        ("turn_time_budget_seconds", s("8")),
+                        ("stream_stall_seconds", s("8")),
+                    ])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Audit audit_patch.diff and return PASS or FAIL for each file and overall verdict."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        let times = turn_times.lock().unwrap().clone();
+        assert_eq!(times.len(), 4, "expected 4 provider turns (read, reasoning, forced, rescue); got {}", times.len());
+        let forced_step_duration = times[3].saturating_duration_since(times[2]);
+        assert!(
+            forced_step_duration < Duration::from_secs(5),
+            "forced step must cut off reasoning-only early (at ~2s) instead of spending its whole 8s reserve; forced_step_duration={forced_step_duration:?}, total={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "end-to-end 28 KB forced rescue should complete promptly; elapsed={elapsed:?}"
+        );
+        assert!(
+            lines.iter().any(|u| boolean(u, "busy") && text(u, "status").contains("Forced final answer spent its reasoning reserve")),
+            "must emit visible --stdio progress when transitioning to compact direct synthesis rescue"
+        );
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"), "compact synthesis rescue must settle busy=false");
+        let msgs = get(final_ui, "messages").array().unwrap();
+        let assistant = msgs
+            .iter()
+            .rev()
+            .find(|m| text(m, "role") == "assistant")
+            .expect("expected real PASS/FAIL verdict from compact synthesis rescue");
+        let content = text(assistant, "content");
+        assert_eq!(content, expected_verdict);
+        assert!(!content.contains("Forced final answer failed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 17. Forced final answer that emits only hidden <think>...</think> text recovers via rescue ---
+    {
+        let (dir, vault) = make_env("forced-inline-think-only-rescue");
+        let root = path_text(&dir);
+        std::fs::write(dir.join("small.diff"), "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n").unwrap();
+
+        let provider = ConcurrentMockProvider::start(|turn, body| match turn {
+            0 => MockTurn::Stream {
+                reasoning_deltas: Vec::new(),
+                deltas: vec![r#"{"tool":"read","args":{"path":"small.diff","offset":0,"limit":4096}}"#.into()],
+                chunk_delay_ms: 5,
+            },
+            1 => MockTurn::Stream {
+                reasoning_deltas: Vec::new(),
+                // Forced final answer (step budget = 1) returns only a hidden <think> block with zero visible text.
+                deltas: vec!["<think>INLINE_THINK_FINDING: src/lib.rs is clean and PASS.</think>".into()],
+                chunk_delay_ms: 5,
+            },
+            _ => {
+                assert!(
+                    body.contains("INLINE_THINK_FINDING") && body.contains("[Turn budget — final direct output required]"),
+                    "hidden <think>-only forced reply must carry its notes into compact rescue: {body}"
+                );
+                MockTurn::Stream {
+                    reasoning_deltas: Vec::new(),
+                    deltas: vec!["Verdict: `src/lib.rs` — PASS (INLINE_THINK_RESCUE_OK).".into()],
+                    chunk_delay_ms: 5,
+                }
+            }
+        });
+
+        let (lines, stderr, elapsed) = drive(
+            &vault,
+            &root,
+            provider.port,
+            vec![
+                obj(vec![
+                    ("action", s("resources_save")),
+                    ("inputs", obj(vec![("turn_step_budget", s("1"))])),
+                ]),
+                obj(vec![("action", s("new")), ("inputs", obj(vec![]))]),
+                obj(vec![
+                    ("action", s("send")),
+                    ("inputs", obj(vec![("draft", s("Audit small.diff and return PASS or FAIL."))])),
+                ]),
+            ],
+        );
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(elapsed < Duration::from_secs(10));
+        let final_ui = lines.last().unwrap();
+        assert!(!boolean(final_ui, "busy"));
+        let msgs = get(final_ui, "messages").array().unwrap();
+        let assistant = msgs
+            .iter()
+            .rev()
+            .find(|m| text(m, "role") == "assistant")
+            .expect("expected recovered visible verdict");
+        assert!(text(assistant, "content").contains("INLINE_THINK_RESCUE_OK"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

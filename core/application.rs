@@ -1840,6 +1840,340 @@ pub(crate) fn take_queued_steers_for_followup(st: &mut Json) -> Result<Option<St
     }
 }
 
+fn active_turn_connection(st: &Json) -> usize {
+    if get(st, "task_run") != &Null && get(get(st, "task_run"), "connection") != &Null {
+        number(get(st, "task_run"), "connection")
+    } else {
+        number(st, "request_index")
+    }
+}
+
+fn is_empty_reply_error(error: &str) -> bool {
+    error == super::provider::EMPTY_REPLY
+        || error
+            .strip_prefix(super::provider::EMPTY_REPLY)
+            .is_some_and(|rest| rest.starts_with(": "))
+}
+
+fn extract_leading_think_body(raw: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    let mut cursor = 0usize;
+    let mut out = String::new();
+    loop {
+        let rest = &raw[cursor..];
+        let trimmed = rest.trim_start();
+        if !trimmed.starts_with(OPEN) {
+            break;
+        }
+        let start = raw.len() - trimmed.len();
+        let body_start = start + OPEN.len();
+        let mut depth = 1usize;
+        let mut p = body_start;
+        let b = raw.as_bytes();
+        let mut body_end = raw.len();
+        while p < b.len() {
+            if b[p] == b'<' && raw[p..].starts_with(OPEN) {
+                depth += 1;
+                p += OPEN.len();
+            } else if b[p] == b'<' && raw[p..].starts_with(CLOSE) {
+                depth -= 1;
+                if depth == 0 {
+                    body_end = p;
+                    p += CLOSE.len();
+                    break;
+                }
+                p += CLOSE.len();
+            } else {
+                p += 1;
+            }
+        }
+        let piece = raw[body_start..body_end].trim();
+        if !piece.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n---\n");
+            }
+            out.push_str(piece);
+        }
+        if depth != 0 {
+            break;
+        }
+        cursor = p;
+    }
+    out
+}
+
+fn profile_is_ollama_gpt_oss(p: &Json) -> bool {
+    if text(p, "protocol") != "local" {
+        return false;
+    }
+    let model = text(p, "model").to_ascii_lowercase();
+    let name = model.rsplit('/').next().unwrap_or_default();
+    name.split(':').next() == Some("gpt-oss")
+}
+
+/// Apply wire-level thinking suppression during forced final-answer turns so
+/// reasoning models emit visible plain-text verdicts immediately instead of
+/// burning the forced reserve on internal thinking. Higher tiers step down
+/// automatically if a provider rejects an unsupported wire field with HTTP 400/422.
+fn apply_forced_thinking_suppression(
+    p: &Json,
+    protocol: &str,
+    responses: bool,
+    tier: usize,
+    body: &mut Json,
+) {
+    let Obj(fields) = body else { return };
+    match (protocol, responses) {
+        ("chat", false) => match tier {
+            0 => {
+                let mut kwargs = match fields.get("chat_template_kwargs") {
+                    Some(Obj(existing)) => Obj(existing.clone()),
+                    _ => obj(vec![]),
+                };
+                put(&mut kwargs, "enable_thinking", Bool(false));
+                fields.insert("chat_template_kwargs".into(), kwargs);
+                fields.insert("reasoning_effort".into(), s("none"));
+            }
+            1 => {
+                fields.remove("reasoning_effort");
+                let mut kwargs = match fields.get("chat_template_kwargs") {
+                    Some(Obj(existing)) => Obj(existing.clone()),
+                    _ => obj(vec![]),
+                };
+                put(&mut kwargs, "enable_thinking", Bool(false));
+                fields.insert("chat_template_kwargs".into(), kwargs);
+            }
+            2 => {
+                fields.remove("chat_template_kwargs");
+                fields.insert("reasoning_effort".into(), s("none"));
+            }
+            3 => {
+                fields.remove("chat_template_kwargs");
+                fields.insert("reasoning_effort".into(), s("low"));
+            }
+            _ => {}
+        },
+        ("responses", _) | ("chat", true) => match tier {
+            0 => {
+                fields.remove("chat_template_kwargs");
+                fields.insert("reasoning_effort".into(), s("none"));
+            }
+            1 => {
+                fields.remove("chat_template_kwargs");
+                fields.insert("reasoning_effort".into(), s("low"));
+            }
+            _ => {}
+        },
+        ("local", _) => match tier {
+            0 => {
+                if profile_is_ollama_gpt_oss(p) {
+                    fields.insert("think".into(), s("low"));
+                } else {
+                    fields.insert("think".into(), Bool(false));
+                }
+            }
+            1 => {
+                fields.insert("think".into(), s("low"));
+            }
+            _ => {}
+        },
+        ("messages", _) => {
+            if tier == 0 {
+                fields.insert("thinking".into(), obj(vec![("type", s("disabled"))]));
+                fields.remove("output_config");
+            }
+        }
+        ("content", _) => match tier {
+            0 => {
+                let mut config = match fields.get("generationConfig") {
+                    Some(Obj(existing)) => Obj(existing.clone()),
+                    _ => obj(vec![]),
+                };
+                put(&mut config, "thinkingConfig", obj(vec![("thinkingBudget", Num("0".into()))]));
+                fields.insert("generationConfig".into(), config);
+            }
+            1 => {
+                let mut config = match fields.get("generationConfig") {
+                    Some(Obj(existing)) => Obj(existing.clone()),
+                    _ => obj(vec![]),
+                };
+                put(&mut config, "thinkingConfig", obj(vec![("thinkingLevel", s("low"))]));
+                fields.insert("generationConfig".into(), config);
+            }
+            _ => {}
+        },
+        ("aicore", _) => {
+            if tier == 0 {
+                let mut config = match fields.get("generation") {
+                    Some(Obj(existing)) => Obj(existing.clone()),
+                    _ => obj(vec![]),
+                };
+                put(&mut config, "enable_thinking", Bool(false));
+                fields.insert("generation".into(), config);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn forced_wire_fallback(st: &mut Json, inputs: &Json, error: &str) -> Result<Option<Json>> {
+    if !repeat_watch::forcing_answer(st) {
+        return Ok(None);
+    }
+    let protocol = text(st, "request_protocol");
+    let responses = protocol == "responses";
+    let base_protocol = if responses { "chat" } else { protocol.as_str() };
+    if super::turn_budget::advance_forced_wire_tier(st, base_protocol, responses, error).is_none() {
+        return Ok(None);
+    }
+    harness::finish_attempt(st, inputs, "stopped");
+    put(st, "stream_text", Null);
+    put(st, "model_expected", Null);
+    put(st, "hosted_request", Null);
+    let index = active_turn_connection(st);
+    let next_effect = model_effect_at(st, index)?;
+    put(
+        st,
+        "notice",
+        s("Provider rejected thinking-suppression parameter; retrying forced final answer with compatible request"),
+    );
+    Ok(Some(next_effect))
+}
+
+fn build_compact_synthesis_messages(st: &Json, prior_messages: &[Json]) -> Vec<Json> {
+    let chat_msgs = array(&chat(st), "messages");
+    let original_request = chat_msgs
+        .iter()
+        .rev()
+        .find(|m| text(m, "role") == "user" && !operation_result_message(m))
+        .map(|m| text(m, "content"))
+        .or_else(|| {
+            prior_messages
+                .iter()
+                .rev()
+                .find(|m| text(m, "role") == "user" && !operation_result_message(m))
+                .map(|m| text(m, "content"))
+        })
+        .unwrap_or_default();
+    let notes = super::turn_budget::reasoning_notes(st);
+    let notes_excerpt = super::turn_budget::utf8_tail_slice(notes.trim(), 12_288);
+
+    // Include compact tool evidence snippets when captured reasoning notes are
+    // brief, without re-injecting the full raw multi-kilobyte diff payload.
+    let mut tool_summary = String::new();
+    if notes_excerpt.len() < 1_024 {
+        let last_user_idx = chat_msgs
+            .iter()
+            .rposition(|m| text(m, "role") == "user" && !operation_result_message(m))
+            .unwrap_or(0);
+        for m in chat_msgs.iter().skip(last_user_idx) {
+            if operation_result_message(m) {
+                let content = text(m, "content");
+                let trimmed = content.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("[Turn budget]") {
+                    if !tool_summary.is_empty() {
+                        tool_summary.push_str("\n---\n");
+                    }
+                    tool_summary.push_str(text_prefix(trimmed, 1_536));
+                    if tool_summary.len() >= 4_096 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut prompt = String::new();
+    if !original_request.trim().is_empty() {
+        prompt.push_str("Original user request:\n");
+        prompt.push_str(text_prefix(original_request.trim(), 4_096));
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str(
+        "[Turn budget — final direct output required]\nYour prior forced reply spent its reasoning reserve without emitting visible text. Do NOT analyze further and do NOT repeat internal reasoning. Using your analysis notes below, immediately write ONLY the complete, direct final plain-text answer (including every requested per-item and overall verdict).\n",
+    );
+    if !notes_excerpt.is_empty() {
+        prompt.push_str("\nYour analysis notes from earlier in this turn:\n");
+        prompt.push_str(notes_excerpt);
+        prompt.push('\n');
+    }
+    if !tool_summary.is_empty() {
+        prompt.push_str("\nGathered tool evidence excerpts:\n");
+        prompt.push_str(text_prefix(&tool_summary, 4_096));
+        prompt.push('\n');
+    }
+    prompt.push_str("\nOutput ONLY the final answer right now in plain text.");
+
+    vec![
+        obj(vec![
+            ("role", s("system")),
+            (
+                "content",
+                s("Write ONLY the direct final plain-text answer to the user's request right now. Do not call tools and do not output internal reasoning."),
+            ),
+        ]),
+        obj(vec![("role", s("user")), ("content", s(&prompt))]),
+    ]
+}
+
+fn start_forced_final_answer(
+    st: &mut Json,
+    inputs: &Json,
+    reason: &str,
+    placeholder: &str,
+    notice: &str,
+) -> Result<Json> {
+    harness::finish_attempt(st, inputs, "stopped");
+    put(st, "stream_text", Null);
+    put(st, "model_expected", Null);
+    put(st, "hosted_request", Null);
+    retain_proposal_batch(st, Vec::new());
+    super::turn_budget::mark_forced(st, reason);
+    repeat_watch::escalate_force_answer(st, reason);
+    let index = active_turn_connection(st);
+    let directive = format!(
+        "[Turn budget] {reason} Tool execution is paused for your next reply. Keep internal reasoning minimal and immediately provide your concise final answer in plain text using the information already gathered."
+    );
+    put(st, "agent_running", Bool(true));
+    if get(st, "task_run") != &Null {
+        let mut run = get(st, "task_run").clone();
+        let mut trail = array(&run, "tool_trail");
+        if trail.last().is_some_and(|m| text(m, "role") != "assistant") {
+            trail.push(obj(vec![("role", s("assistant")), ("content", s(placeholder))]));
+        }
+        trail.push(obj(vec![("role", s("user")), ("content", s(&directive))]));
+        put(&mut run, "tool_trail", Arr(trail));
+        put(st, "task_run", run);
+    } else {
+        let msgs = array(&chat(st), "messages");
+        if msgs.last().is_some_and(|m| text(m, "role") != "assistant") {
+            append(st, "assistant", placeholder)?;
+        }
+        append_operation_result(st, &directive)?;
+    }
+    let next_effect = model_effect_at(st, index)?;
+    put(st, "notice", s(notice));
+    Ok(next_effect)
+}
+
+fn start_forced_compact_rescue(st: &mut Json, inputs: &Json) -> Result<Json> {
+    harness::finish_attempt(st, inputs, "stopped");
+    put(st, "stream_text", Null);
+    put(st, "model_expected", Null);
+    put(st, "hosted_request", Null);
+    retain_proposal_batch(st, Vec::new());
+    put(st, "agent_running", Bool(true));
+    let index = active_turn_connection(st);
+    let next_effect = model_effect_at(st, index)?;
+    put(
+        st,
+        "notice",
+        s("Forced final answer spent its reasoning reserve without visible output; retrying direct final synthesis"),
+    );
+    Ok(next_effect)
+}
+
 fn model_effect_at(st: &mut Json, index: usize) -> Result<Json> {
     if interrupt_steer::paused(st) {
         return interrupt_steer::hold(st);
@@ -2293,19 +2627,39 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
     read_tracker::set_evicted_offloads(st, &evicted_offloads);
     context_memory::retrieve_into_prompt(st, &mut messages);
     if force_plain_answer {
-        if let Some(system) = messages.iter_mut().find(|message| text(message, "role") == "system") {
-            let mut prompt = text(system, "content");
-            let reason = if super::turn_budget::is_forced(st) && !super::turn_budget::forced_reason(st).is_empty() {
-                super::turn_budget::forced_reason(st)
-            } else {
-                repeat_watch::breakout_reason(st)
-            };
-            if reason.is_empty() {
-                prompt.push_str("\nTool execution is paused for this turn. Keep internal reasoning minimal and write your concise, direct final answer right now in plain text using the information already gathered in this conversation. Do not output any tool calls or tool-call JSON.");
-            } else {
-                prompt.push_str(&format!("\nTool execution is paused for this turn ({reason}). Keep internal reasoning minimal and write your concise, direct final answer right now in plain text using the information already gathered in this conversation. Do not output any tool calls or tool-call JSON."));
+        if super::turn_budget::compact_synthesis(st) {
+            messages = build_compact_synthesis_messages(st, &messages);
+        } else {
+            if let Some(system) = messages.iter_mut().find(|message| text(message, "role") == "system") {
+                let mut prompt = text(system, "content");
+                let reason = if super::turn_budget::is_forced(st) && !super::turn_budget::forced_reason(st).is_empty() {
+                    super::turn_budget::forced_reason(st)
+                } else {
+                    repeat_watch::breakout_reason(st)
+                };
+                if reason.is_empty() {
+                    prompt.push_str("\nTool execution is paused for this turn. Keep internal reasoning minimal and write your concise, direct final answer right now in plain text using the information already gathered in this conversation. Do not output any tool calls or tool-call JSON.");
+                } else {
+                    prompt.push_str(&format!("\nTool execution is paused for this turn ({reason}). Keep internal reasoning minimal and write your concise, direct final answer right now in plain text using the information already gathered in this conversation. Do not output any tool calls or tool-call JSON."));
+                }
+                put(system, "content", s(&prompt));
             }
-            put(system, "content", s(&prompt));
+            let notes = super::turn_budget::reasoning_notes(st);
+            if !notes.trim().is_empty() {
+                let excerpt = super::turn_budget::utf8_tail_slice(notes.trim(), 12_288);
+                let addendum = format!(
+                    "\n\nYour prior internal analysis before the budget cutoff (reuse directly; do NOT re-analyze from scratch):\n{excerpt}\n\nWrite ONLY the concise final answer and requested verdicts right now in plain text."
+                );
+                if messages.last().is_some_and(|m| text(m, "role") == "user") {
+                    if let Some(last) = messages.last_mut() {
+                        let mut content = text(last, "content");
+                        content.push_str(&addendum);
+                        put(last, "content", s(&content));
+                    }
+                } else {
+                    messages.push(obj(vec![("role", s("user")), ("content", s(addendum.trim_start()))]));
+                }
+            }
         }
     } else if harness::can_request_operations(st)
         && (get(st, "task_run") == &Null || text(get(st, "task_run"), "phase") == "delegate")
@@ -2538,6 +2892,15 @@ fn model_request_at(st: &mut Json, index: usize, refreshed: bool) -> Result<Json
         }
     }
     generation::apply(&p,&mut body,model_messages)?;
+    if force_plain_answer {
+        apply_forced_thinking_suppression(
+            &p,
+            &configured_protocol,
+            responses,
+            super::turn_budget::forced_wire_tier(st),
+            &mut body,
+        );
+    }
     if protocol=="aicore" {
         #[cfg(target_os="android")]
         {
@@ -8475,7 +8838,17 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                     }
                 }
                 if text(inputs,"purpose")=="model"{if let Some(next)=aicore_capability_fallback(&mut st,&callback_original,inputs,&text(inputs,"error"))?{effect=next;return Ok(());}}
-                if text(inputs,"purpose")=="model"{let error=text(inputs,"error");if error!=super::turn_budget::TURN_TIME_BUDGET_REACHED && error!=super::turn_budget::TURN_REASONING_BUDGET_REACHED {if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}}}
+                if text(inputs,"purpose")=="model"{
+                    let error=text(inputs,"error");
+                    if let Some(next)=forced_wire_fallback(&mut st,inputs,&error)?{effect=next;return Ok(());}
+                    let reasoning_empty = is_empty_reply_error(&error) && !text(inputs,"partial_reasoning").is_empty();
+                    if error!=super::turn_budget::TURN_TIME_BUDGET_REACHED
+                        && error!=super::turn_budget::TURN_REASONING_BUDGET_REACHED
+                        && !reasoning_empty
+                    {
+                        if let Some(next)=failover_unavailable_model(&mut st,&callback_original,inputs,action,&error)?{effect=next;return Ok(());}
+                    }
+                }
                 if text(inputs, "purpose") == "model" && interrupted_phone_transport(&text(inputs, "error"))
                     && get(&st, "pending") == &Null && harness::can_request_operations(&st)
                     && answer_mode::take_phone_reply_recovery(&mut st)
@@ -8543,66 +8916,46 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 }
                 if text(inputs,"purpose")=="model" {
                     let raw_error = text(inputs, "error");
+                    let partial_reasoning = text(inputs, "partial_reasoning");
+                    if !partial_reasoning.is_empty() {
+                        super::turn_budget::append_reasoning_notes(&mut st, &partial_reasoning);
+                    }
+                    let reasoning_empty = is_empty_reply_error(&raw_error) && !partial_reasoning.is_empty();
                     let budget_cut = raw_error == super::turn_budget::TURN_TIME_BUDGET_REACHED
-                        || raw_error == super::turn_budget::TURN_REASONING_BUDGET_REACHED;
+                        || raw_error == super::turn_budget::TURN_REASONING_BUDGET_REACHED
+                        || reasoning_empty;
                     if budget_cut && !repeat_watch::forcing_answer(&st) {
                         let reasoning_cut = raw_error == super::turn_budget::TURN_REASONING_BUDGET_REACHED;
-                        harness::finish_attempt(&mut st, inputs, "stopped");
-                        put(&mut st, "stream_text", Null);
-                        put(&mut st, "model_expected", Null);
-                        put(&mut st, "hosted_request", Null);
-                        retain_proposal_batch(&mut st, Vec::new());
                         let reason = if reasoning_cut {
                             super::turn_budget::TURN_REASONING_BUDGET_REACHED.to_string()
+                        } else if reasoning_empty {
+                            "Model returned internal reasoning without visible output".to_string()
                         } else {
                             super::turn_budget::exhausted_reason(&st)
                                 .unwrap_or_else(|| super::turn_budget::TURN_TIME_BUDGET_REACHED.to_string())
                         };
-                        super::turn_budget::mark_forced(&mut st, &reason);
-                        repeat_watch::escalate_force_answer(&mut st, &reason);
-                        let index = if get(&st, "task_run") != &Null && get(get(&st, "task_run"), "connection") != &Null {
-                            number(get(&st, "task_run"), "connection")
-                        } else {
-                            number(&st, "request_index")
-                        };
-                        let directive = format!(
-                            "[Turn budget] {reason} Tool execution is paused for your next reply. Keep internal reasoning minimal and immediately provide your concise final answer in plain text using the information already gathered."
-                        );
-                        let placeholder = if reasoning_cut {
+                        let placeholder = if reasoning_cut || reasoning_empty {
                             "(Previous response reached the single-step reasoning budget without visible output.)"
                         } else {
                             "(Previous response reached the turn time budget.)"
                         };
-                        put(&mut st, "agent_running", Bool(true));
-                        if get(&st, "task_run") != &Null {
-                            let mut run = get(&st, "task_run").clone();
-                            let mut trail = array(&run, "tool_trail");
-                            if trail.last().is_some_and(|m| text(m, "role") != "assistant") {
-                                trail.push(obj(vec![("role", s("assistant")), ("content", s(placeholder))]));
-                            }
-                            trail.push(obj(vec![("role", s("user")), ("content", s(&directive))]));
-                            put(&mut run, "tool_trail", Arr(trail));
-                            put(&mut st, "task_run", run);
+                        let notice = if reasoning_cut || reasoning_empty {
+                            "Reasoning budget reached without output; requesting concise final answer"
                         } else {
-                            let msgs = array(&chat(&st), "messages");
-                            if msgs.last().is_some_and(|m| text(m, "role") != "assistant") {
-                                append(&mut st, "assistant", placeholder)?;
-                            }
-                            append_operation_result(&mut st, &directive)?;
-                        }
-                        effect = model_effect_at(&mut st, index)?;
-                        put(
-                            &mut st,
-                            "notice",
-                            s(if reasoning_cut {
-                                "Reasoning budget reached without output; requesting concise final answer"
-                            } else {
-                                "Turn time budget reached; requesting final answer with gathered context"
-                            }),
-                        );
+                            "Turn time budget reached; requesting final answer with gathered context"
+                        };
+                        effect = start_forced_final_answer(&mut st, inputs, &reason, placeholder, notice)?;
                         return Ok(());
                     }
                     if repeat_watch::forcing_answer(&st) {
+                        let forced_reasoning_stall = raw_error == super::turn_budget::TURN_REASONING_BUDGET_REACHED
+                            || reasoning_empty
+                            || (raw_error == super::turn_budget::TURN_TIME_BUDGET_REACHED
+                                && !super::turn_budget::reasoning_notes(&st).is_empty());
+                        if forced_reasoning_stall && super::turn_budget::take_forced_rescue(&mut st) {
+                            effect = start_forced_compact_rescue(&mut st, inputs)?;
+                            return Ok(());
+                        }
                         harness::finish_attempt(&mut st, inputs, "error");
                         let reason = repeat_watch::breakout_reason(&st);
                         let preview = repeat_watch::breakout_preview(&st);
@@ -9005,6 +9358,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                 let decoded=if provider_bytes.is_some(){network::decoded_provider_stream(bytes)}else if text(inputs,"purpose")=="web_tool"&&text(&web_context,"tool")=="web_read"{web_document::read(bytes,web_document::response_room(&st),&web_context).map_err(|e|{let(response,text)=web_document::explain(e);if response{web_failure_kind=Some("response");web_operation::page_error(text)}else{text}})}else if text(inputs,"purpose")=="saved_probe"{network::decoded_optional_file(bytes)}else{network::decoded(bytes)};
                 if text(inputs,"purpose")=="model" {
                     if let Err(error) = &decoded {
+                        if let Some(next) = forced_wire_fallback(&mut st, inputs, error)? { effect = next; return Ok(()); }
                         if error.starts_with("HTTP 404") {
                             let mut named = error.clone();
                             if let Some(detail) = network::not_found_detail(bytes) {
@@ -9184,6 +9538,10 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         );
                     }
                     "model" => {
+                        let partial_reasoning = text(inputs, "partial_reasoning");
+                        if !partial_reasoning.is_empty() {
+                            super::turn_budget::append_reasoning_notes(&mut st, &partial_reasoning);
+                        }
                         let protocol = text(&st, "request_protocol");
                         let mut document = None;
                         let desktop_text = (!cfg!(target_os = "android") || boolean(&chat(&st), "desktop_agent_task") || child_callback)
@@ -9236,6 +9594,22 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             match result {
                                 Ok(reply) => reply,
                                 Err(error) => {
+                                    if is_empty_reply_error(&error) && !super::turn_budget::reasoning_notes(&st).is_empty() {
+                                        if !repeat_watch::forcing_answer(&st) {
+                                            effect = start_forced_final_answer(
+                                                &mut st,
+                                                inputs,
+                                                "Model returned internal reasoning without visible output",
+                                                "(Previous response produced internal reasoning without visible output.)",
+                                                "Reasoning budget reached without output; requesting concise final answer",
+                                            )?;
+                                            return Ok(());
+                                        }
+                                        if super::turn_budget::take_forced_rescue(&mut st) {
+                                            effect = start_forced_compact_rescue(&mut st, inputs)?;
+                                            return Ok(());
+                                        }
+                                    }
                                     if error == super::provider::EMPTY_REPLY && answer_mode::plays_phone_game(&st)
                                         && answer_mode::take_phone_reply_recovery(&mut st)
                                     {
@@ -9357,6 +9731,31 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                         if interrupted {
                             if harness::repeating_refinement(&st){harness::finish_attempt(&mut st,inputs,"interrupted");effect=harness::interrupted_refinement(&mut st)?;return Ok(());}
                             let reason=received.stop_reason.as_deref().unwrap_or("output_limit");
+                            if reasoning_text::project(&reply, false).text.trim().is_empty()
+                                && text(get(&st, "task_run"), "phase") != "compact"
+                                && array(&st, "delegation_stack").is_empty()
+                            {
+                                let think_body = extract_leading_think_body(&reply);
+                                if !think_body.is_empty() {
+                                    super::turn_budget::append_reasoning_notes(&mut st, &think_body);
+                                }
+                                if !super::turn_budget::reasoning_notes(&st).is_empty() {
+                                    if !repeat_watch::forcing_answer(&st) {
+                                        effect = start_forced_final_answer(
+                                            &mut st,
+                                            inputs,
+                                            &format!("Provider reached {reason} during internal reasoning without visible output"),
+                                            "(Previous response hit the output limit during internal reasoning.)",
+                                            "Reasoning reached output limit without visible answer; requesting concise final answer",
+                                        )?;
+                                        return Ok(());
+                                    }
+                                    if super::turn_budget::take_forced_rescue(&mut st) {
+                                        effect = start_forced_compact_rescue(&mut st, inputs)?;
+                                        return Ok(());
+                                    }
+                                }
+                            }
                             retain_interruption(&mut st,&reply,reason)?;
                             harness::finish_attempt(&mut st,inputs,"interrupted");
                             if desktop_task_feedback(&st) && !child_callback {
@@ -9520,6 +9919,17 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                             }
                         }
                         if repeat_watch::forcing_answer(&st) {
+                            let visible_forced = reasoning_text::project(&reply, false);
+                            if visible_forced.text.trim().is_empty() && visible_forced.hidden {
+                                let think_body = extract_leading_think_body(&reply);
+                                if !think_body.is_empty() {
+                                    super::turn_budget::append_reasoning_notes(&mut st, &think_body);
+                                }
+                                if super::turn_budget::take_forced_rescue(&mut st) {
+                                    effect = start_forced_compact_rescue(&mut st, inputs)?;
+                                    return Ok(());
+                                }
+                            }
                             let bare = parse(reply.trim()).ok();
                             let proposed = first_proposal.as_ref().or_else(|| {
                                 bare.as_ref().filter(|p| get(p, "tool") != &Null && matches!(get(p, "args"), Obj(_)))
@@ -18409,7 +18819,75 @@ read
         assert!(reasoning_ms > 0 && reasoning_ms <= 40_000, "reasoning budget after tools must be bounded to time_limit/3, got {reasoning_ms}");
         let (_, forced_deadline_ms, forced_reasoning_ms) = super::turn_budget::provider_deadlines(&st_budget, true);
         assert!(forced_deadline_ms >= 30_000);
-        assert_eq!(forced_reasoning_ms, 0, "forced final-answer step must not impose early reasoning-only cutoff");
+        assert!(
+            forced_reasoning_ms > 0 && forced_reasoning_ms <= forced_deadline_ms / 2 && forced_reasoning_ms <= 30_000,
+            "forced final-answer step must strictly bound reasoning-only output so it cannot spend its whole reserve; got {forced_reasoning_ms} of {forced_deadline_ms}"
+        );
+        // Verify bounded UTF-8 tail capture of reasoning notes, wire fallback tiers, and single rescue cap.
+        let wide_notes = format!("{}FINAL_FINDING_MARKER", "分析—".repeat(4_000));
+        super::turn_budget::append_reasoning_notes(&mut st_budget, &wide_notes);
+        let retained = super::turn_budget::reasoning_notes(&st_budget);
+        assert!(retained.len() <= super::turn_budget::MAX_REASONING_NOTES_BYTES);
+        assert!(retained.ends_with("FINAL_FINDING_MARKER"));
+        assert!(
+            super::turn_budget::advance_forced_wire_tier(
+                &mut st_budget,
+                "chat",
+                false,
+                "HTTP 400: forced turn rejected by upstream",
+            )
+            .is_none(),
+            "unrelated 400 error must not trigger parameter compatibility fallback"
+        );
+        assert_eq!(
+            super::turn_budget::advance_forced_wire_tier(
+                &mut st_budget,
+                "chat",
+                false,
+                "HTTP 422: Extra inputs are not permitted: chat_template_kwargs",
+            ),
+            Some(2),
+            "chat_template_kwargs rejection should jump directly to reasoning_effort-only tier"
+        );
+        assert_eq!(
+            super::turn_budget::advance_forced_wire_tier(
+                &mut st_budget,
+                "chat",
+                false,
+                "HTTP 400: Invalid value 'none' for reasoning_effort",
+            ),
+            Some(3),
+            "reasoning_effort 'none' rejection should fall back to 'low'"
+        );
+        assert_eq!(
+            super::turn_budget::advance_forced_wire_tier(
+                &mut st_budget,
+                "chat",
+                false,
+                "HTTP 400: Unrecognized request argument: reasoning_effort",
+            ),
+            Some(4),
+            "reasoning_effort rejection should fall back to plain unmodified request"
+        );
+        assert_eq!(
+            super::turn_budget::advance_forced_wire_tier(
+                &mut st_budget,
+                "chat",
+                false,
+                "HTTP 400: Unrecognized request argument: reasoning_effort",
+            ),
+            None,
+            "wire fallback ladder must terminate after plain tier"
+        );
+        assert!(!super::turn_budget::compact_synthesis(&st_budget));
+        assert!(super::turn_budget::take_forced_rescue(&mut st_budget));
+        assert!(super::turn_budget::compact_synthesis(&st_budget));
+        assert!(!super::turn_budget::take_forced_rescue(&mut st_budget), "compact synthesis rescue must run at most once");
+        let (_, rescue_deadline_ms, rescue_reasoning_ms) = super::turn_budget::provider_deadlines(&st_budget, true);
+        assert!(
+            rescue_reasoning_ms > 0 && rescue_reasoning_ms <= rescue_deadline_ms / 2 && rescue_reasoning_ms <= 20_000,
+            "rescue step must also strictly bound reasoning-only output; got {rescue_reasoning_ms} of {rescue_deadline_ms}"
+        );
         let pacing = super::turn_budget::prompt_pacing_note(&st_budget).expect("pacing note expected with active budget");
         assert!(pacing.contains("Turn budget pacing") || pacing.contains("Efficiency"));
 

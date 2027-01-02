@@ -156,6 +156,19 @@ pub(crate) fn reset_turn(st: &mut Json) {
     put(st, STATE_KEY, Null);
 }
 
+pub(crate) const MAX_REASONING_NOTES_BYTES: usize = 16_384;
+
+pub(crate) fn utf8_tail_slice(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut start = input.len() - max_bytes;
+    while start < input.len() && !input.is_char_boundary(start) {
+        start += 1;
+    }
+    &input[start..]
+}
+
 pub(crate) fn start_turn(st: &mut Json, send_inputs: Option<&Json>) {
     let step_limit = send_inputs
         .and_then(|inputs| read_u64_field(inputs, "turn_step_budget"))
@@ -180,6 +193,10 @@ pub(crate) fn start_turn(st: &mut Json, send_inputs: Option<&Json>) {
             ("stall_timeout_ms", Num(stall_secs.saturating_mul(1000).to_string())),
             ("forced", Bool(false)),
             ("reason", s("")),
+            ("forced_rescues", Num("0".into())),
+            ("forced_wire_tier", Num("0".into())),
+            ("compact_synthesis", Bool(false)),
+            ("reasoning_notes", s("")),
         ]),
     );
 }
@@ -206,6 +223,139 @@ pub(crate) fn mark_forced(st: &mut Json, reason: &str) {
         put(&mut budget, "reason", s(reason));
     }
     put(st, STATE_KEY, budget);
+}
+
+/// Append captured partial reasoning notes for the current turn, keeping the
+/// bounded UTF-8 tail (where conclusions appear) without mutating chat history.
+pub(crate) fn append_reasoning_notes(st: &mut Json, notes: &str) {
+    let trimmed = notes.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    ensure_active(st);
+    let mut budget = get(st, STATE_KEY).clone();
+    let existing = text(&budget, "reasoning_notes");
+    let combined = if existing.is_empty() {
+        trimmed.to_string()
+    } else {
+        format!("{existing}\n---\n{trimmed}")
+    };
+    let bounded = utf8_tail_slice(&combined, MAX_REASONING_NOTES_BYTES).to_string();
+    put(&mut budget, "reasoning_notes", s(&bounded));
+    put(st, STATE_KEY, budget);
+}
+
+pub(crate) fn reasoning_notes(st: &Json) -> String {
+    text(get(st, STATE_KEY), "reasoning_notes")
+}
+
+pub(crate) fn forced_wire_tier(st: &Json) -> usize {
+    read_u64_field(get(st, STATE_KEY), "forced_wire_tier").unwrap_or(0) as usize
+}
+
+pub(crate) fn compact_synthesis(st: &Json) -> bool {
+    boolean(get(st, STATE_KEY), "compact_synthesis")
+}
+
+/// Consume the single bounded compact-synthesis rescue pass when a forced
+/// final-answer attempt still spent its reasoning reserve without visible output.
+pub(crate) fn take_forced_rescue(st: &mut Json) -> bool {
+    ensure_active(st);
+    let mut budget = get(st, STATE_KEY).clone();
+    let rescues = read_u64_field(&budget, "forced_rescues").unwrap_or(0);
+    if rescues >= 1 {
+        return false;
+    }
+    put(&mut budget, "forced_rescues", Num((rescues + 1).to_string()));
+    put(&mut budget, "compact_synthesis", Bool(true));
+    put(st, STATE_KEY, budget);
+    true
+}
+
+/// Decide whether a provider HTTP 400/422 error rejected an injected
+/// thinking-suppression wire field on a forced final-answer step, and if so
+/// advance to the next compatible wire tier for an immediate retry.
+pub(crate) fn advance_forced_wire_tier(
+    st: &mut Json,
+    protocol: &str,
+    responses: bool,
+    error: &str,
+) -> Option<usize> {
+    let status = crate::network::http_error_status(error).or_else(|| {
+        if error.contains("HTTP 400") {
+            Some(400)
+        } else if error.contains("HTTP 422") {
+            Some(422)
+        } else {
+            None
+        }
+    });
+    if !matches!(status, Some(400 | 422)) {
+        return None;
+    }
+    let lower = error.to_ascii_lowercase();
+    let mentions_chat_template =
+        lower.contains("chat_template_kwargs") || lower.contains("enable_thinking");
+    let mentions_reasoning_effort = lower.contains("reasoning_effort");
+    let parameter_rejected = mentions_chat_template
+        || mentions_reasoning_effort
+        || [
+            "thinkingconfig",
+            "thinkingbudget",
+            "thinkinglevel",
+            "thinking",
+            "think",
+            "reasoning",
+            "extra inputs",
+            "extra_forbidden",
+            "additional properties",
+            "unrecognized",
+            "unknown field",
+            "unknown parameter",
+            "unsupported parameter",
+            "unsupported value",
+            "invalid value",
+            "not permitted",
+            "unexpected keyword",
+            "must be one of",
+            "enum",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if !parameter_rejected {
+        return None;
+    }
+    ensure_active(st);
+    let mut budget = get(st, STATE_KEY).clone();
+    let current = read_u64_field(&budget, "forced_wire_tier").unwrap_or(0) as usize;
+    let next = match (protocol, responses) {
+        ("chat", false) => match current {
+            0 if mentions_chat_template && !mentions_reasoning_effort => Some(2),
+            0 => Some(1),
+            1 => Some(2),
+            2 => Some(3),
+            3 => Some(4),
+            _ => None,
+        },
+        ("responses", _) | ("chat", true) => match current {
+            0 => Some(1),
+            1 => Some(2),
+            _ => None,
+        },
+        ("local", _) | ("content", _) => match current {
+            0 => Some(1),
+            1 => Some(2),
+            _ => None,
+        },
+        ("messages", _) | ("aicore", _) => match current {
+            0 => Some(1),
+            _ => None,
+        },
+        _ => None,
+    }?;
+    put(&mut budget, "forced_wire_tier", Num(next.to_string()));
+    put(st, STATE_KEY, budget);
+    Some(next)
 }
 
 /// Check whether either the per-turn tool-step budget or per-turn time budget
@@ -332,15 +482,24 @@ pub(crate) fn provider_deadlines(st: &Json, forcing_answer: bool) -> (u64, u64, 
         return (stall_ms, deadline_ms, reasoning_ms);
     }
     // Give the forced final-answer step a bounded window so the model can emit
-    // its concise plain-text verdict even if the tool-turn time budget just hit 0.
-    let reserve_cap = time_limit_ms.max(3_000).min(120_000);
+    // its concise plain-text verdict even if the tool-turn time budget just hit 0,
+    // while strictly capping reasoning-only output (zero visible answer bytes)
+    // so a forced step can never spend its whole reserve on reasoning-only output.
+    let rescues = read_u64_field(budget, "forced_rescues").unwrap_or(0);
+    let max_reserve = if rescues == 0 { 120_000 } else { 90_000 };
+    let reserve_cap = time_limit_ms.max(3_000).min(max_reserve);
     let reserve_ms = if time_limit_ms >= 60_000 {
-        stall_ms.max(reserve_cap).min(120_000)
+        stall_ms.max(reserve_cap).min(max_reserve)
     } else {
         stall_ms.min(reserve_cap).max(2_000)
     };
     let deadline_ms = remaining_ms.max(reserve_ms);
-    (stall_ms, deadline_ms, 0)
+    let reasoning_cap = if rescues == 0 { 30_000 } else { 20_000 };
+    let reasoning_ms = (deadline_ms / 4)
+        .max(1_000)
+        .min(reasoning_cap)
+        .min((deadline_ms / 2).max(1_000));
+    (stall_ms, deadline_ms, reasoning_ms)
 }
 
 /// Apply CLI-provided budget overrides directly onto `state["resources"]` at startup
