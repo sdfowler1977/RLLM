@@ -153,8 +153,8 @@ pub(super) fn run(root: &Path, args: &Json, expected_dir: &str, cancelled: impl 
             Some(status) => status,
             None => child.wait().map_err(|error| error.to_string())?,
         };
-        while drain(&mut stdout, &mut out).unwrap_or(false) {}
-        while drain(&mut stderr, &mut err).unwrap_or(false) {}
+        while !cancelled() && started.elapsed() < args_parsed.timeout && drain(&mut stdout, &mut out).unwrap_or(false) {}
+        while !cancelled() && started.elapsed() < args_parsed.timeout && drain(&mut stderr, &mut err).unwrap_or(false) {}
         if reason == "bounded" {
             return Err(crate::application::tool_bound::stop_error());
         }
@@ -321,9 +321,16 @@ fn shell_result(root: &Path, reason: &str, code: Option<i32>, out: &Capture, err
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum WindowsShellPlan {
     PowerShellEncoded {
+        executable: Option<String>,
         use_pwsh: bool,
         flags: Vec<String>,
         encoded: String,
+    },
+    PowerShellFile {
+        executable: Option<String>,
+        use_pwsh: bool,
+        flags: Vec<String>,
+        script: String,
     },
     BatchFile {
         script: String,
@@ -423,8 +430,7 @@ fn decode_single_quoted_powershell(input: &str) -> Option<String> {
             b'}' | b')' if !in_double => depth = depth.saturating_sub(1),
             b'\'' if !in_double && depth == 0 => {
                 let tail = inner[i + 1..].trim_start();
-                if tail.starts_with("&&")
-                    || tail.starts_with("||")
+                if tail.starts_with('&')
                     || tail.starts_with('|')
                     || tail.starts_with('>')
                     || tail.starts_with('<')
@@ -460,7 +466,7 @@ fn has_cmd_chaining_operator(input: &str) -> bool {
                 b'"' | b'\'' => quote = b,
                 b'{' | b'(' => depth += 1,
                 b'}' | b')' => depth = depth.saturating_sub(1),
-                b'&' if depth == 0 && bytes.get(i + 1) == Some(&b'&') => return true,
+                b'&' | b'>' | b'<' if depth == 0 => return true,
                 b'|' if depth == 0 && bytes.get(i + 1) == Some(&b'|') => return true,
                 _ => {}
             }
@@ -471,7 +477,7 @@ fn has_cmd_chaining_operator(input: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn parse_standalone_powershell_command(line: &str) -> Option<(bool, Vec<String>, String)> {
+fn parse_standalone_powershell_command(line: &str) -> Option<(Option<String>, bool, Vec<String>, String)> {
     let trimmed = line.trim_start();
     let (exe, mut rest) = consume_win_token(trimmed)?;
     let base = exe
@@ -483,6 +489,11 @@ fn parse_standalone_powershell_command(line: &str) -> Option<(bool, Vec<String>,
         "powershell" | "powershell.exe" => false,
         "pwsh" | "pwsh.exe" => true,
         _ => return None,
+    };
+    let explicit_exe = if exe.contains('\\') || exe.contains('/') {
+        Some(exe)
+    } else {
+        None
     };
     let mut flags = Vec::new();
     loop {
@@ -506,7 +517,9 @@ fn parse_standalone_powershell_command(line: &str) -> Option<(bool, Vec<String>,
             } else if body.starts_with('\'') {
                 decode_single_quoted_powershell(body)?
             } else {
-                if !use_pwsh && has_cmd_chaining_operator(body) {
+                // Unquoted multi-line commands belong to cmd.exe batch scripts
+                // (e.g. `powershell -Command Get-Date\ndir /b`).
+                if body.contains('\n') || body.contains('\r') || has_cmd_chaining_operator(body) {
                     return None;
                 }
                 body.to_string()
@@ -514,7 +527,7 @@ fn parse_standalone_powershell_command(line: &str) -> Option<(bool, Vec<String>,
             if script.trim().is_empty() {
                 return None;
             }
-            return Some((use_pwsh, flags, script));
+            return Some((explicit_exe, use_pwsh, flags, script));
         }
         if matches!(
             lower.as_str(),
@@ -540,9 +553,19 @@ fn parse_standalone_powershell_command(line: &str) -> Option<(bool, Vec<String>,
 
 #[cfg(any(windows, test))]
 pub(super) fn prepare_windows_shell_plan(line: &str) -> WindowsShellPlan {
-    if let Some((use_pwsh, flags, script)) = parse_standalone_powershell_command(line) {
+    if let Some((executable, use_pwsh, flags, script)) = parse_standalone_powershell_command(line) {
         let encoded = encode_powershell_utf16le_base64(&script);
+        // CreateProcessW limits the full command line to 32,767 UTF-16 code units.
+        if encoded.len() > 28_000 {
+            return WindowsShellPlan::PowerShellFile {
+                executable,
+                use_pwsh,
+                flags,
+                script,
+            };
+        }
         return WindowsShellPlan::PowerShellEncoded {
+            executable,
             use_pwsh,
             flags,
             encoded,
@@ -688,6 +711,27 @@ mod platform {
         }
     }
 
+    fn create_temp_script(ext: &str, bytes: &[u8]) -> Result<PathBuf> {
+        use std::io::Write;
+        for _ in 0..64 {
+            let seq = TEMP_CMD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let temp_path = std::env::temp_dir().join(format!(
+                "rllm-shell-{}-{seq}.{ext}",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp_path) {
+                Ok(mut file) => {
+                    file.write_all(bytes)
+                        .map_err(|error| format!("Preparing shell script: {error}"))?;
+                    return Ok(temp_path);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("Preparing shell script: {error}")),
+            }
+        }
+        Err("Preparing shell script: could not allocate temporary script path".into())
+    }
+
     pub(super) fn shell(line: &str) -> Result<(Command, Option<PathBuf>)> {
         let mut path = [0u16; 1024];
         let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
@@ -698,12 +742,14 @@ mod platform {
         let powershell_dir = system32.join("WindowsPowerShell").join("v1.0");
         let (mut command, temp_script) = match prepare_windows_shell_plan(line) {
             WindowsShellPlan::PowerShellEncoded {
+                executable,
                 use_pwsh,
                 flags,
                 encoded,
-                ..
             } => {
-                let mut cmd = if use_pwsh {
+                let mut cmd = if let Some(explicit) = executable {
+                    Command::new(explicit)
+                } else if use_pwsh {
                     Command::new("pwsh.exe")
                 } else {
                     Command::new(powershell_dir.join("powershell.exe"))
@@ -712,14 +758,29 @@ mod platform {
                 cmd.arg("-EncodedCommand").arg(&encoded);
                 (cmd, None)
             }
+            WindowsShellPlan::PowerShellFile {
+                executable,
+                use_pwsh,
+                flags,
+                script,
+            } => {
+                let mut bytes = Vec::with_capacity(3 + script.len());
+                bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                bytes.extend_from_slice(script.as_bytes());
+                let temp_path = create_temp_script("ps1", &bytes)?;
+                let mut cmd = if let Some(explicit) = executable {
+                    Command::new(explicit)
+                } else if use_pwsh {
+                    Command::new("pwsh.exe")
+                } else {
+                    Command::new(powershell_dir.join("powershell.exe"))
+                };
+                cmd.args(&flags);
+                cmd.arg("-File").arg(&temp_path);
+                (cmd, Some(temp_path))
+            }
             WindowsShellPlan::BatchFile { script } => {
-                let seq = TEMP_CMD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let temp_path = std::env::temp_dir().join(format!(
-                    "rllm-shell-{}-{seq}.cmd",
-                    std::process::id()
-                ));
-                std::fs::write(&temp_path, script.as_bytes())
-                    .map_err(|error| format!("Preparing shell batch script: {error}"))?;
+                let temp_path = create_temp_script("cmd", script.as_bytes())?;
                 let mut cmd = Command::new(system32.join("cmd.exe"));
                 cmd.args(["/d", "/c"]).arg(&temp_path);
                 (cmd, Some(temp_path))

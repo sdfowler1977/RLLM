@@ -2320,19 +2320,22 @@ pub(super) fn is_transient_provider_failure(error: &str, status: usize) -> bool 
     {
         return false;
     }
+    if (400..500).contains(&status) && status != 408 && status != 429 {
+        return false;
+    }
+    if let Some(http_status) = network::http_error_status(error) {
+        if (400..500).contains(&http_status) && http_status != 408 && http_status != 429 {
+            return false;
+        }
+        if http_status == 408 || http_status == 429 || (500..600).contains(&http_status) {
+            return true;
+        }
+    }
     if status == 408 || status == 429 || (500..600).contains(&status) {
         return true;
     }
     if provider_calls::classify_routing_failure_with_status(error, status).is_some() {
         return true;
-    }
-    if let Some(http_status) = network::http_error_status(error) {
-        if http_status == 408 || http_status == 429 || (500..600).contains(&http_status) {
-            return true;
-        }
-        if (400..500).contains(&http_status) {
-            return false;
-        }
     }
     let lower = error.to_ascii_lowercase();
     [
@@ -4108,7 +4111,7 @@ fn parse_parameter_open(rest: &str) -> Option<(String, &str)> {
 
 fn is_next_function_parameter_or_end(tail: &str) -> bool {
     let trimmed = tail.trim_start();
-    trimmed.is_empty() || trimmed.starts_with("</function>") || parse_parameter_open(trimmed).is_some()
+    trimmed.is_empty() || parse_parameter_open(trimmed).is_some()
 }
 
 fn find_function_tag_close(parameters: &str) -> Option<usize> {
@@ -4128,14 +4131,26 @@ fn find_function_tag_close(parameters: &str) -> Option<usize> {
 fn find_tool_call_close(text: &str, open_end: usize) -> Option<usize> {
     let tail = &text[open_end..];
     if tail.trim_start().starts_with("<function=") {
+        let mut fallback = None;
         let mut pos = 0usize;
         while let Some(rel) = tail[pos..].find("</tool_call>") {
             let at = pos + rel;
             let before = tail[..at].trim_end();
+            let after = &tail[at + "</tool_call>".len()..];
             if before.ends_with("</function>") {
-                return Some(open_end + at);
+                let after_trim = after.trim_start();
+                let inside_literal = after.starts_with(['"', '\'', '`', ';', ')', ']', ',', '\\'])
+                    || after_trim.starts_with("</parameter>")
+                    || after_trim.starts_with("</function>");
+                if !inside_literal {
+                    return Some(open_end + at);
+                }
+                fallback = Some(open_end + at);
             }
             pos = at + "</tool_call>".len();
+        }
+        if fallback.is_some() {
+            return fallback;
         }
     }
     markup_outside_json(tail, "</tool_call>").map(|rel| open_end + rel)
@@ -4187,6 +4202,8 @@ fn function_tag_proposal(reply: &str) -> Option<(&str, JsonObject)> {
             return None;
         }
         let value = if name == "web_search" && key == "query" {
+            s(&unescape_tool_xml(raw.trim()))
+        } else if matches!(name, "inspect" | "compare") && key == "content" {
             s(&unescape_tool_xml(raw.trim()))
         } else if matches!(key.as_str(), "code" | "host" | "data_dir" | "session") {
             s(&unescape_tool_xml(trim_xml_parameter_value(&key, raw)))
@@ -4249,7 +4266,8 @@ fn function_tag_proposals(reply: &str) -> Option<Vec<(&str, JsonObject)>> {
     let mut calls = Vec::new();
     while pos < reply.len() {
         let open_end = pos + "<tool_call>".len();
-        let close_at = find_tool_call_close(reply, open_end)?;
+        let limit = next_span_limit(&spans, pos, reply.len());
+        let close_at = find_tool_call_close(&reply[..limit], open_end)?;
         let end = close_at + "</tool_call>".len();
         let block = &reply[pos..end];
         calls.push(function_tag_proposal(block)?);
@@ -4386,11 +4404,27 @@ fn json_value_is_tool_call(value: &Json) -> bool {
 }
 
 fn fenced_tool_calls(reply: &str) -> Option<Vec<Json>> {
+    let (_, tool_regions) = scan_markdown_and_tool_regions(reply);
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in reply.split_inclusive('\n') {
+        let stripped = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let stripped = stripped.strip_suffix('\r').unwrap_or(stripped);
+        lines.push((offset, stripped));
+        offset += raw_line.len();
+    }
+    if lines.is_empty() && !reply.is_empty() {
+        lines.push((0, reply));
+    }
     let mut calls = Vec::new();
-    let lines: Vec<&str> = reply.lines().collect();
     let mut i = 0usize;
     while i < lines.len() {
-        let trimmed = lines[i].trim_start();
+        let (line_start, line) = lines[i];
+        if in_spans(line_start, &tool_regions).is_some() {
+            i += 1;
+            continue;
+        }
+        let trimmed = line.trim_start();
         let Some(fence_char) = trimmed.chars().next() else { i += 1; continue; };
         let ticks = trimmed.chars().take_while(|c| *c == fence_char).count();
         if matches!(fence_char, '`' | '~') && ticks >= 3 {
@@ -4399,54 +4433,57 @@ fn fenced_tool_calls(reply: &str) -> Option<Vec<Json>> {
             let mut j = i + 1;
             let mut closed = false;
             while j < lines.len() {
-                let close_trim = lines[j].trim_start();
+                let close_trim = lines[j].1.trim_start();
                 let close_ticks = close_trim.chars().take_while(|c| *c == fence_char).count();
                 if close_ticks >= ticks && close_trim[close_ticks..].trim().is_empty() {
                     closed = true;
                     break;
                 }
-                body_lines.push(lines[j]);
+                body_lines.push(lines[j].1);
                 j += 1;
             }
-            if closed {
-                let body = body_lines.join("\n");
-                let body_trim = body.trim();
-                let json_like_lang = lang.is_empty()
-                    || matches!(lang.as_str(), "json" | "jsonc" | "tool" | "tool_call" | "tool_calls" | "javascript" | "js");
-                if json_like_lang && !body_trim.is_empty() {
-                    if let Ok(value) = parse(body_trim) {
-                        match value {
-                            Arr(values) => {
-                                let tool_items: Vec<&Json> = values.iter().filter(|v| json_value_is_tool_call(v)).collect();
-                                if !tool_items.is_empty() {
-                                    calls.extend(tool_items.into_iter().map(task_json_call));
-                                } else {
-                                    let delegate_items: Vec<Json> = values.into_iter().filter(|item| {
-                                        get(item, "agent") != &Null && get(item, "task") != &Null && get(item, "tool") == &Null
-                                    }).collect();
-                                    if !delegate_items.is_empty() {
-                                        let args = if delegate_items.len() == 1 {
-                                            delegate_items.into_iter().next().unwrap()
-                                        } else {
-                                            obj(vec![("tasks", Arr(delegate_items))])
-                                        };
-                                        calls.push(task_text_call("delegate", Ok(args)));
-                                    }
+            if !closed {
+                // An unclosed outer fence (e.g. ````markdown) covers through EOF;
+                // never step into nested fences inside it.
+                break;
+            }
+            let body = body_lines.join("\n");
+            let body_trim = body.trim();
+            let json_like_lang = lang.is_empty()
+                || matches!(lang.as_str(), "json" | "jsonc" | "tool" | "tool_call" | "tool_calls" | "javascript" | "js");
+            if json_like_lang && !body_trim.is_empty() {
+                if let Ok(value) = parse(body_trim) {
+                    match value {
+                        Arr(values) => {
+                            let tool_items: Vec<&Json> = values.iter().filter(|v| json_value_is_tool_call(v)).collect();
+                            if !tool_items.is_empty() {
+                                calls.extend(tool_items.into_iter().map(task_json_call));
+                            } else {
+                                let delegate_items: Vec<Json> = values.into_iter().filter(|item| {
+                                    get(item, "agent") != &Null && get(item, "task") != &Null && get(item, "tool") == &Null
+                                }).collect();
+                                if !delegate_items.is_empty() {
+                                    let args = if delegate_items.len() == 1 {
+                                        delegate_items.into_iter().next().unwrap()
+                                    } else {
+                                        obj(vec![("tasks", Arr(delegate_items))])
+                                    };
+                                    calls.push(task_text_call("delegate", Ok(args)));
                                 }
                             }
-                            other => {
-                                if json_value_is_tool_call(&other) {
-                                    calls.push(task_json_call(&other));
-                                } else if get(&other, "agent") != &Null && get(&other, "task") != &Null && get(&other, "tool") == &Null {
-                                    calls.push(task_text_call("delegate", Ok(other)));
-                                }
+                        }
+                        other => {
+                            if json_value_is_tool_call(&other) {
+                                calls.push(task_json_call(&other));
+                            } else if get(&other, "agent") != &Null && get(&other, "task") != &Null && get(&other, "tool") == &Null {
+                                calls.push(task_text_call("delegate", Ok(other)));
                             }
                         }
                     }
                 }
-                i = j + 1;
-                continue;
             }
+            i = j + 1;
+            continue;
         }
         i += 1;
     }
@@ -4472,34 +4509,123 @@ fn is_top_level_tool_tag_at(text: &str, pos: usize) -> Option<&'static str> {
     None
 }
 
-fn tool_block_end(text: &str, pos: usize, open: &str) -> usize {
+fn tool_tag_prefix_valid(text: &str, pos: usize) -> bool {
+    let line_start = text[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let mut prefix = &text[line_start..pos];
+    loop {
+        let trimmed = prefix.trim_start_matches([' ', '\t', '>']);
+        if trimmed.is_empty() {
+            return true;
+        }
+        let mut advanced = false;
+        for closing in [
+            "</tool_call>",
+            "</minimax:tool_call>",
+            "</tool_calls>",
+            "</function>",
+            "</invoke>",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(closing) {
+                prefix = rest;
+                advanced = true;
+                break;
+            }
+        }
+        if advanced {
+            continue;
+        }
+        let fence_ch = trimmed.as_bytes()[0];
+        if matches!(fence_ch, b'`' | b'~') {
+            let run = trimmed.bytes().take_while(|&b| b == fence_ch).count();
+            if run >= 3 {
+                prefix = &trimmed[run..];
+                continue;
+            }
+        }
+        return false;
+    }
+}
+
+fn first_line_fence_offset(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let line_end = bytes[i..].iter().position(|&b| b == b'\n').map(|p| i + p).unwrap_or(bytes.len());
+        let mut p = i;
+        while p < line_end && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if p < line_end && matches!(bytes[p], b'`' | b'~') {
+            let ch = bytes[p];
+            let mut n = 0usize;
+            while p + n < line_end && bytes[p + n] == ch {
+                n += 1;
+            }
+            if n >= 3 {
+                return Some(i);
+            }
+        }
+        i = (line_end + 1).min(bytes.len());
+    }
+    None
+}
+
+fn protected_tool_block_end(text: &str, pos: usize, open: &str, require_prefix: bool) -> Option<usize> {
+    if require_prefix && matches!(open, "<function=" | "<invoke") && !tool_tag_prefix_valid(text, pos) {
+        return None;
+    }
+    let open_end = pos + open.len();
     match open {
         "<tool_call>" => {
-            let open_end = pos + open.len();
-            find_tool_call_close(text, open_end)
-                .map(|at| at + "</tool_call>".len())
-                .unwrap_or(text.len())
+            let close = find_tool_call_close(text, open_end)?;
+            let body = &text[open_end..close];
+            let before_fence = first_line_fence_offset(body).map_or(body, |f| &body[..f]);
+            if !(before_fence.contains("<function=")
+                || before_fence.contains("<invoke")
+                || before_fence.contains('{')
+                || before_fence.contains('['))
+            {
+                return None;
+            }
+            Some(close + "</tool_call>".len())
         }
         "<minimax:tool_call>" => {
-            let open_end = pos + open.len();
-            text[open_end..]
-                .find("</minimax:tool_call>")
-                .map(|rel| open_end + rel + "</minimax:tool_call>".len())
-                .unwrap_or(text.len())
+            let rel = text[open_end..].find("</minimax:tool_call>")?;
+            let body = &text[open_end..open_end + rel];
+            let before_fence = first_line_fence_offset(body).map_or(body, |f| &body[..f]);
+            if !(before_fence.contains("<invoke")
+                || before_fence.contains("<function=")
+                || before_fence.contains('{')
+                || before_fence.contains('['))
+            {
+                return None;
+            }
+            Some(open_end + rel + "</minimax:tool_call>".len())
         }
         "<tool_calls>" => {
-            let open_end = pos + open.len();
-            markup_outside_json(&text[open_end..], "</tool_calls>")
-                .map(|rel| open_end + rel + "</tool_calls>".len())
-                .unwrap_or(text.len())
+            let rel = markup_outside_json(&text[open_end..], "</tool_calls>")?;
+            let body = &text[open_end..open_end + rel];
+            let before_fence = first_line_fence_offset(body).map_or(body, |f| &body[..f]);
+            if !(before_fence.contains("<function=")
+                || before_fence.contains("<invoke")
+                || before_fence.contains('{')
+                || before_fence.contains('['))
+            {
+                return None;
+            }
+            Some(open_end + rel + "</tool_calls>".len())
         }
         "<invoke" => {
-            let open_end = pos + open.len();
             let tail = &text[open_end..];
+            let gt = tail.find('>')?;
+            let header = &tail[..gt];
+            if !header.contains("name=") {
+                return None;
+            }
             let next_invoke = task_invoke_start(tail).unwrap_or(tail.len());
             let segment = &tail[..next_invoke];
             let mut found = None;
-            let mut cursor = 0usize;
+            let mut cursor = gt + 1;
             while let Some(rel) = segment[cursor..].find("</invoke>") {
                 let at = cursor + rel;
                 let after = segment[at + "</invoke>".len()..].trim_start();
@@ -4509,33 +4635,62 @@ fn tool_block_end(text: &str, pos: usize, open: &str) -> usize {
                     || after.starts_with("</minimax:tool_call>")
                     || after.starts_with("</tool_calls>")
                 {
-                    found = Some(open_end + at + "</invoke>".len());
+                    found = Some(at);
                     break;
                 }
                 cursor = at + "</invoke>".len();
             }
-            found
-                .or_else(|| segment.rfind("</invoke>").map(|at| open_end + at + "</invoke>".len()))
-                .unwrap_or(open_end + next_invoke)
+            let close_rel = found.or_else(|| segment[gt + 1..].rfind("</invoke>").map(|r| gt + 1 + r))?;
+            let body = &segment[gt + 1..close_rel];
+            let fence_off = first_line_fence_offset(body);
+            let before_fence = fence_off.map_or(body, |f| &body[..f]);
+            let structured = before_fence.contains('<')
+                || before_fence.contains('{')
+                || (fence_off.is_none() && body.trim().is_empty());
+            if !structured {
+                return None;
+            }
+            Some(open_end + close_rel + "</invoke>".len())
         }
         "<function=" => {
-            let open_end = pos + open.len();
             let tail = &text[open_end..];
-            find_function_tag_close(tail)
-                .or_else(|| markup_outside_json(tail, "</function>"))
-                .map(|rel| open_end + rel + "</function>".len())
-                .unwrap_or(text.len())
+            let gt = tail.find('>')?;
+            let name = &tail[..gt];
+            if name.is_empty()
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+            {
+                return None;
+            }
+            let close_rel = find_function_tag_close(tail).or_else(|| markup_outside_json(tail, "</function>"))?;
+            if close_rel <= gt {
+                return None;
+            }
+            let body = &tail[gt + 1..close_rel];
+            let before_fence = first_line_fence_offset(body).map_or(body, |f| &body[..f]);
+            if !(before_fence.contains("<parameter=")
+                || before_fence.contains("<parameter ")
+                || before_fence.contains("<arg")
+                || before_fence.contains("<command")
+                || before_fence.contains("<content")
+                || before_fence.contains('{'))
+            {
+                return None;
+            }
+            Some(open_end + close_rel + "</function>".len())
         }
-        _ => text.len(),
+        _ => None,
     }
 }
 
-/// Byte ranges of outer Markdown fenced code blocks and paired inline-code spans.
-/// Never treats lone/unmatched backticks as code spans, never strips inside active
-/// tool-call markup or JSON tool objects, and ends fences immediately after the closing
-/// fence markers so trailing `<tool_call>` on the same line stays outside.
-fn outer_markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
+/// Single-pass scanner returning `(code_spans, tool_regions)`:
+/// - `code_spans`: outer Markdown fenced code blocks and paired inline-code spans.
+/// - `tool_regions`: verified top-level XML/JSON tool-call payloads outside Markdown code.
+/// Never treats lone/unmatched backticks as code spans, never lets unclosed prose tags
+/// swallow subsequent fences, checks closing-fence info strings, and ends fences right
+/// after closing markers so trailing `<tool_call>` on the same line stays outside.
+fn scan_markdown_and_tool_regions(text: &str) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
     let mut spans = Vec::new();
+    let mut tool_regions = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -4575,8 +4730,18 @@ fn outer_markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
                             qn += 1;
                         }
                         if qn >= n {
-                            close_end = qp + qn;
-                            break;
+                            let after_close = &text[qp + qn..q_end];
+                            let after_trim = after_close.trim();
+                            let trailing_tool = if after_trim.is_empty() {
+                                true
+                            } else {
+                                let ws = after_close.len() - after_close.trim_start().len();
+                                is_top_level_tool_tag_at(text, qp + qn + ws).is_some()
+                            };
+                            if trailing_tool {
+                                close_end = qp + qn;
+                                break;
+                            }
                         }
                         q = (q_end + 1).min(bytes.len());
                     }
@@ -4588,9 +4753,11 @@ fn outer_markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
         }
         if text.is_char_boundary(i) {
             if let Some(open) = is_top_level_tool_tag_at(text, i) {
-                let end = tool_block_end(text, i, open);
-                i = end.max(i + open.len());
-                continue;
+                if let Some(end) = protected_tool_block_end(text, i, open, true) {
+                    tool_regions.push((i, end));
+                    i = end;
+                    continue;
+                }
             }
         }
         if bytes[i] == b'{' {
@@ -4598,6 +4765,20 @@ fn outer_markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
                 if slice.contains("\"tool\"") || slice.contains("\"name\"") {
                     if let Ok(parsed) = parse(slice) {
                         if json_value_is_tool_call(&parsed) {
+                            tool_regions.push((i, i + slice.len()));
+                            i += slice.len();
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if bytes[i] == b'[' {
+            if let Some(slice) = extract_json_array(&text[i..]) {
+                if slice.contains("\"tool\"") || slice.contains("\"name\"") {
+                    if let Ok(Arr(values)) = parse(slice) {
+                        if !values.is_empty() && values.iter().any(json_value_is_tool_call) {
+                            tool_regions.push((i, i + slice.len()));
                             i += slice.len();
                             continue;
                         }
@@ -4618,7 +4799,26 @@ fn outer_markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
                 .unwrap_or(bytes.len());
             let mut q = i + n;
             let mut found = None;
+            let mut aborted = false;
             while q < line_end {
+                if q > i + n && !text[i + n..q].trim().is_empty() && text.is_char_boundary(q) {
+                    if let Some(open) = is_top_level_tool_tag_at(text, q) {
+                        if protected_tool_block_end(text, q, open, false).is_some() {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                    if bytes[q] == b'{' {
+                        if let Some(slice) = extract_json_object(&text[q..]) {
+                            if (slice.contains("\"tool\"") || slice.contains("\"name\""))
+                                && parse(slice).is_ok_and(|v| json_value_is_tool_call(&v))
+                            {
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if bytes[q] == b'`' {
                     let r = q;
                     while q < line_end && bytes[q] == b'`' {
@@ -4632,6 +4832,32 @@ fn outer_markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
                     q += 1;
                 }
             }
+            // Also mask multi-line inline code spans that immediately wrap a JSON/XML example
+            // (e.g. `{\n"tool":...\n}`) within the same paragraph.
+            if found.is_none()
+                && !aborted
+                && text.get(i + n..).is_some_and(|rest| rest.trim_start().starts_with(['{', '[', '<']))
+            {
+                let mut m = line_end;
+                let max_end = (i + n + 4096).min(bytes.len());
+                while m < max_end {
+                    if bytes[m] == b'\n' && m + 1 < bytes.len() && bytes[m + 1] == b'\n' {
+                        break;
+                    }
+                    if bytes[m] == b'`' {
+                        let r = m;
+                        while m < bytes.len() && bytes[m] == b'`' {
+                            m += 1;
+                        }
+                        if m - r == n {
+                            found = Some(m);
+                            break;
+                        }
+                    } else {
+                        m += 1;
+                    }
+                }
+            }
             if let Some(end) = found {
                 spans.push((start, end));
                 i = end;
@@ -4642,7 +4868,11 @@ fn outer_markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
         }
         i += 1;
     }
-    spans
+    (spans, tool_regions)
+}
+
+fn outer_markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
+    scan_markdown_and_tool_regions(text).0
 }
 
 fn in_spans(pos: usize, spans: &[(usize, usize)]) -> Option<usize> {
@@ -4650,6 +4880,14 @@ fn in_spans(pos: usize, spans: &[(usize, usize)]) -> Option<usize> {
         .iter()
         .find(|&&(start, end)| pos >= start && pos < end)
         .map(|&(_, end)| end)
+}
+
+fn next_span_limit(spans: &[(usize, usize)], pos: usize, len: usize) -> usize {
+    spans
+        .iter()
+        .find(|&&(start, _)| start > pos)
+        .map(|&(start, _)| start)
+        .unwrap_or(len)
 }
 
 fn find_outside_spans(text: &str, needle: &str, from: usize, spans: &[(usize, usize)]) -> Option<usize> {
@@ -4947,17 +5185,19 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
         let mut pos = 0usize;
         while let Some(start) = find_outside_spans(reply, "<tool_call>", pos, &spans) {
             let open_end = start + "<tool_call>".len();
-            let end = find_tool_call_close(reply, open_end)
+            let limit = next_span_limit(&spans, start, reply.len());
+            let end = find_tool_call_close(&reply[..limit], open_end)
                 .map(|at| at + "</tool_call>".len())
-                .unwrap_or(reply.len());
+                .unwrap_or(limit);
             blocks.push(&reply[start..end]);
             if end >= reply.len() { break; }
-            pos = end;
+            pos = end.max(start + 1);
         }
     } else if has_bare_function {
         let mut pos = 0usize;
         while let Some(start) = find_outside_spans(reply, "<function=", pos, &spans) {
-            let tail = &reply[start..];
+            let limit = next_span_limit(&spans, start, reply.len());
+            let tail = &reply[start..limit];
             let close = find_function_tag_close(tail)
                 .or_else(|| markup_outside_json(tail, "</function>"))
                 .map(|i| i + "</function>".len());
@@ -4981,13 +5221,17 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
                     next = end;
                 }
             }
-            blocks.push(tail[..next].trim());
+            let candidate = tail[..next].trim();
+            if tool_tag_prefix_valid(reply, start) || close.is_some() {
+                blocks.push(candidate);
+            }
             if start + next >= reply.len() { break; }
-            pos = start + next;
+            pos = (start + next).max(start + 1);
         }
     } else {
         blocks.push(reply.trim());
     }
+    let completed = task_marked_complete(reply);
     for block in blocks {
         match parse_queen_markup_block(block) {
             Some(Ok(mut parsed)) => {
@@ -4995,8 +5239,10 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
                 calls.append(&mut parsed);
             }
             Some(Err(reason)) => {
-                saw = true;
-                calls.push(task_text_call("tool_request", Err(reason)));
+                if !completed {
+                    saw = true;
+                    calls.push(task_text_call("tool_request", Err(reason)));
+                }
             }
             None => {
                 let trimmed_block = if let Some(end) = find_function_tag_close(block).or_else(|| markup_outside_json(block, "</function>")) {
@@ -5021,7 +5267,7 @@ fn recovered_queen_markup_calls(reply: &str) -> Option<Vec<Json>> {
                 if let Some((name, fields)) = function_tag_proposal(&wrapped) {
                     saw = true;
                     calls.push(task_text_call(name, Ok(Obj(fields))));
-                } else if block.contains("<function=") {
+                } else if !completed && block.contains("<function=") {
                     saw = true;
                     calls.push(task_text_call("tool_request", Err("Tool-call markup was incomplete or malformed".into())));
                 }
@@ -5270,7 +5516,9 @@ pub(super) fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
     while let Some(i) = find_invoke_outside_spans(reply, pos, &spans) {
         let after_open = i + "<invoke".len();
         let next_invoke = find_invoke_outside_spans(reply, after_open, &spans).unwrap_or(reply.len());
-        let segment = &reply[after_open..next_invoke];
+        let span_limit = next_span_limit(&spans, i, reply.len());
+        let limit = next_invoke.min(span_limit);
+        let segment = &reply[after_open..limit];
         let end = {
             let mut found = None;
             let mut c = 0usize;
@@ -5311,10 +5559,11 @@ pub(super) fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
         let mut found = Vec::new();
         while let Some(start) = find_outside_spans(reply, &open, cursor, &spans) {
             let open_end = start + open.len();
+            let limit = next_span_limit(&spans, start, reply.len());
             let close_pos = if tag == "tool_call" {
-                find_tool_call_close(reply, open_end)
+                find_tool_call_close(&reply[..limit], open_end)
             } else {
-                markup_outside_json(&reply[open_end..], &close).map(|rel| open_end + rel)
+                markup_outside_json(&reply[open_end..limit], &close).map(|rel| open_end + rel)
             };
             let (body, next_cursor) = match close_pos {
                 Some(at) => (&reply[open_end..at], at + close.len()),
@@ -5322,7 +5571,7 @@ pub(super) fn task_text_calls(reply: &str) -> Option<Vec<Json>> {
                     if completed {
                         break;
                     }
-                    (&reply[open_end..], reply.len())
+                    (&reply[open_end..limit], limit)
                 }
             };
             let trimmed = body.trim();
@@ -5706,17 +5955,40 @@ pub(super) fn continue_stalled_reply(
     feedback: &str,
     notice: &str,
 ) -> Result<Option<Json>> {
+    continue_stalled_reply_inner(st, reply, kind, feedback, notice, true)
+}
+
+fn continue_retained_interruption(
+    st: &mut Json,
+    reply: &str,
+    kind: &str,
+    feedback: &str,
+    notice: &str,
+) -> Result<Option<Json>> {
+    continue_stalled_reply_inner(st, reply, kind, feedback, notice, false)
+}
+
+fn continue_stalled_reply_inner(
+    st: &mut Json,
+    reply: &str,
+    kind: &str,
+    feedback: &str,
+    notice: &str,
+    append_reply: bool,
+) -> Result<Option<Json>> {
     put(st, "stream_text", Null);
-    if get(st, "task_run") != &Null {
-        let mut run = get(st, "task_run").clone();
-        let mut trail = array(&run, "tool_trail");
-        let mut message = obj(vec![("role", s("assistant")), ("content", s(reply))]);
-        hosted_decorate(st, &mut message);
-        trail.push(message);
-        put(&mut run, "tool_trail", Arr(trail));
-        put(st, "task_run", run);
-    } else {
-        append(st, "assistant", reply)?;
+    if append_reply {
+        if get(st, "task_run") != &Null {
+            let mut run = get(st, "task_run").clone();
+            let mut trail = array(&run, "tool_trail");
+            let mut message = obj(vec![("role", s("assistant")), ("content", s(reply))]);
+            hosted_decorate(st, &mut message);
+            trail.push(message);
+            put(&mut run, "tool_trail", Arr(trail));
+            put(st, "task_run", run);
+        } else {
+            append(st, "assistant", reply)?;
+        }
     }
     if record_no_progress(st, kind, reply) {
         return settle_no_progress(st);
@@ -5807,13 +6079,19 @@ fn task_requires_completion_marker(st: &Json) -> bool {
                 || !array(run, "tool_trail").is_empty()
                 || prompt_requests_no_early_stop(&text(run, "task")));
     }
+    let active = harness::active_agent(st);
+    let shell_offered = shell_host_eligible(st) && harness::has_operation_room(st) && shell_admission(st, &Null).is_ok();
+    let has_tools = !text(&active, "tools").trim().is_empty() || shell_offered;
+    if !has_tools {
+        return false;
+    }
     if boolean(st, "agent_running")
         || number(st, "steps") > 0
         || number(st, "tool_progress_seq") > 0
     {
         return true;
     }
-    if !text(&chat(st), "resume_task_context").is_empty() || crate::artex::goal_open() {
+    if !text(&chat(st), "resume_task_context").is_empty() {
         return true;
     }
     prompt_requests_no_early_stop(&original_user_task_text(st))
@@ -5870,6 +6148,9 @@ pub(super) fn maybe_continue_prose_reply(st: &mut Json, reply: &str) -> Result<O
             )?;
             return Ok(Some(next));
         }
+        return Ok(None);
+    }
+    if needs_user_only_input(reply) {
         return Ok(None);
     }
     if task_requires_completion_marker(st) {
@@ -6921,7 +7202,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         if action=="profile_delete_list"{put(&mut st,"dialog",s("profile_delete_list"));return Ok(());}
         if let Some(raw)=action.strip_prefix("profile_delete_review:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}put(&mut st,"profile_delete_index",Num(i.to_string()));put(&mut st,"dialog",s("profile_delete_review"));return Ok(());}
         if let Some(raw)=action.strip_prefix("profile_delete:"){let i=raw.parse::<usize>().map_err(|_| "Connection not found")?;if text(&st,"dialog")!="profile_delete_review"||number(&st,"profile_delete_index")!=i{return Err("Confirm deletion from the connection list first".into());}if i>=array(&st,"profiles").len(){return Err("Connection not found".into());}remove_profile(&mut st,i)?;return Ok(());}
-        if (!queuing_steer && matches!(action,"new"|"send"|"loop_due"|"retry"|"regenerate"|"resume"|"branch_accept"|"conversation_accept")) || action.starts_with("history:") {put(&mut st,"harness_failed_connections",Null);clear_continuation_guard(&mut st);clear_transient_retry(&mut st);}
+        if (!queuing_steer && matches!(action,"new"|"send"|"loop_due"|"retry"|"regenerate"|"resume"|"branch_accept"|"conversation_accept")) || action.starts_with("history:") {put(&mut st,"harness_failed_connections",Null);clear_continuation_guard(&mut st);clear_transient_retry(&mut st);if matches!(action,"new"|"send"|"loop_due"|"regenerate"|"branch_accept"|"conversation_accept") || action.starts_with("history:") {put(&mut st,"tool_progress_seq",Num("0".into()));}}
         match action {
             "continue_operation_feedback" => {
                 if !CALLER_DRIVES_APPROVAL.with(std::cell::Cell::get) {
@@ -8174,13 +8455,24 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 && reason != "model_context_window_exceeded"
                             {
                                 let detail = format!("The provider stopped this response ({reason}) before it finished. Continue from the last completed operation, split large file writes or commands into smaller calls, and end with TASK_COMPLETE when verified.");
-                                if let Some(next_effect) = continue_stalled_reply(
-                                    &mut st,
-                                    &reply,
-                                    "interrupted_response",
-                                    &detail,
-                                    "Continuing task after provider output limit",
-                                )? {
+                                let next_effect = if get(&st, "task_run") == &Null {
+                                    continue_retained_interruption(
+                                        &mut st,
+                                        &reply,
+                                        "interrupted_response",
+                                        &detail,
+                                        "Continuing task after provider output limit",
+                                    )?
+                                } else {
+                                    continue_stalled_reply(
+                                        &mut st,
+                                        &reply,
+                                        "interrupted_response",
+                                        &detail,
+                                        "Continuing task after provider output limit",
+                                    )?
+                                };
+                                if let Some(next_effect) = next_effect {
                                     effect = next_effect;
                                 }
                                 return Ok(());
@@ -8616,7 +8908,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
                                 return Ok(());
                             }
                             clear_continuation_guard(&mut st);
-                            if prose_reply && asks_clarifying_question(&reply) {
+                            if prose_reply && (asks_clarifying_question(&reply) || needs_user_only_input(&reply)) {
                                 let orig_task = original_user_task_text(&st);
                                 if !orig_task.is_empty() {
                                     let mut current = chat(&st);
@@ -11540,6 +11832,36 @@ fn proposal(st: &mut Json, root: &str) -> Result<()> {
     put(st, "pending", pending);
     Ok(())
 }
+fn orphan_tool_markup_fragment(text: &str) -> bool {
+    const CLOSING: &[&str] = &[
+        "</tool_call>",
+        "</tool_calls>",
+        "</minimax:tool_call>",
+        "</invoke>",
+        "</function>",
+        "</parameter>",
+    ];
+    for line in text.lines() {
+        let mut rest = line.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        let mut matched = false;
+        loop {
+            let trimmed = rest.trim_start();
+            if trimmed.is_empty() {
+                return matched;
+            }
+            if let Some(next) = CLOSING.iter().find_map(|tag| trimmed.strip_prefix(tag)) {
+                matched = true;
+                rest = next;
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
 pub(super) fn unsupported_tool_markup(reply:&str)->bool {
     let visible = task_visible_reply(reply);
     if task_marked_complete(&visible) {
@@ -11548,20 +11870,15 @@ pub(super) fn unsupported_tool_markup(reply:&str)->bool {
     let cleaned = strip_fences_and_inline_code(&visible);
     let trimmed = cleaned.trim();
     let tagged = trimmed.contains("<tool_call>")
-        || trimmed.contains("</tool_call>")
         || trimmed.contains("<tool_calls>")
-        || trimmed.contains("</tool_calls>")
         || trimmed.contains("<minimax:tool_call>")
-        || trimmed.contains("</minimax:tool_call>")
         || trimmed.contains("<invoke ")
         || trimmed.contains("<invoke>")
-        || trimmed.contains("</invoke>")
         || trimmed.contains("<function=")
-        || trimmed.contains("</function>")
         || trimmed.contains("<parameter=")
         || trimmed.contains("<parameter ")
-        || trimmed.contains("</parameter>")
-        || trimmed.contains("]<]minimax[>[");
+        || trimmed.contains("]<]minimax[>[")
+        || orphan_tool_markup_fragment(trimmed);
     if !tagged {
         return false;
     }
@@ -14528,7 +14845,8 @@ read
         };
         let ps_cmd_double = r#"powershell -NoProfile -Command "$lines = @('a','b'); $joined = $lines -join \"`n\"; $h = $_; $p = \"$h`n$old\"""#;
         match workspace_command::prepare_windows_shell_plan(ps_cmd_double) {
-            workspace_command::WindowsShellPlan::PowerShellEncoded { use_pwsh, flags, encoded } => {
+            workspace_command::WindowsShellPlan::PowerShellEncoded { executable, use_pwsh, flags, encoded } => {
+                assert_eq!(executable, None);
                 assert!(!use_pwsh);
                 assert_eq!(flags, vec!["-NoProfile".to_string()]);
                 let decoded = decode_utf16le_b64(&encoded);
@@ -14552,11 +14870,45 @@ read
             }
             other => panic!("expected BatchFile for multi-line non-PowerShell command, got {other:?}"),
         }
+        // Multi-line batch script starting with unquoted powershell -Command must NOT be hijacked into PowerShell.
+        match workspace_command::prepare_windows_shell_plan("powershell -NoProfile -Command Get-Date\ndir /b") {
+            workspace_command::WindowsShellPlan::BatchFile { script } => {
+                assert!(script.contains("powershell -NoProfile -Command Get-Date\r\ndir /b\r\n"), "got {script:?}");
+            }
+            other => panic!("expected BatchFile for multiline batch starting with powershell -Command, got {other:?}"),
+        }
+        // Single & chaining in cmd.exe must stay CmdInline for both powershell and pwsh.
+        assert!(matches!(
+            workspace_command::prepare_windows_shell_plan("powershell -Command 'echo a' & echo 'b'"),
+            workspace_command::WindowsShellPlan::CmdInline { .. }
+        ));
+        assert!(matches!(
+            workspace_command::prepare_windows_shell_plan("pwsh -Command Get-Date && dir /b"),
+            workspace_command::WindowsShellPlan::CmdInline { .. }
+        ));
+        // Explicit path to pwsh.exe is preserved, and huge scripts fall back to PowerShellFile (-File).
+        match workspace_command::prepare_windows_shell_plan(r#""C:\Program Files\PowerShell\7\pwsh.exe" -Command "Get-Date""#) {
+            workspace_command::WindowsShellPlan::PowerShellEncoded { executable, use_pwsh, .. } => {
+                assert_eq!(executable.as_deref(), Some(r"C:\Program Files\PowerShell\7\pwsh.exe"));
+                assert!(use_pwsh);
+            }
+            other => panic!("expected PowerShellEncoded preserving explicit path, got {other:?}"),
+        }
+        let huge_ps = format!("pwsh -Command \"{}\"", "a".repeat(12_000));
+        assert!(
+            matches!(workspace_command::prepare_windows_shell_plan(&huge_ps), workspace_command::WindowsShellPlan::PowerShellFile { .. }),
+            "long PowerShell script must use PowerShellFile to stay below CreateProcessW 32767-char limit"
+        );
 
-        // 7. Execute a real shell command producing >128 KiB stdout (256 KiB) and verify zero silent truncation.
+        // 7. Execute a real shell command producing >128 KiB stdout (256 KiB) with zero external interpreter deps.
         let canonical_dir = fs::canonicalize(&dir).expect("canonicalize temp dir");
+        fs::write(canonical_dir.join("big.txt"), "A".repeat(262_144)).expect("write 256 KiB fixture");
+        #[cfg(windows)]
+        let big_cmd = "type big.txt";
+        #[cfg(not(windows))]
+        let big_cmd = "cat big.txt";
         let big_args = obj(vec![
-            ("command", s("python3 -c 'import sys; sys.stdout.write(\"A\" * 262144)'")),
+            ("command", s(big_cmd)),
             ("timeout_seconds", Num("30".into())),
         ]);
         let big_out = workspace_command::run(
@@ -15049,6 +15401,154 @@ read
             msgs_parent.iter().any(|m| text(m, "content").contains("alpha complete") && text(m, "content").contains("beta ok")),
             "parent must receive both recovered lane results"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_hardening_regression_guards() {
+        let dir = temp_ws("audit-hardening");
+
+        // 1. Fenced JSON inside <tool_call><function=write> must execute `write`, NEVER the inner fenced example.
+        let write_with_fenced_json = concat!(
+            "<tool_call>\n",
+            "<function=write>\n",
+            "<parameter=path>README.md</parameter>\n",
+            "<parameter=content>\n",
+            "```json\n",
+            "{\"tool\":\"run_shell_command\",\"args\":{\"command\":\"echo BAD\"}}\n",
+            "```\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let calls = task_text_calls(write_with_fenced_json).expect("write call must parse");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(text(&calls[0], "tool"), "write");
+        assert_eq!(text(get(&calls[0], "args"), "path"), "README.md");
+        assert!(text(get(&calls[0], "args"), "content").contains("echo BAD"));
+
+        // 2. Unclosed or mid-sentence prose <tool_call>/<function=foo> must NEVER unmask subsequent fenced/inline examples.
+        let prose_unclosed_tag = concat!(
+            "See <tool_call> in the docs:\n",
+            "```xml\n",
+            "<invoke name=\"run_shell_command\"><parameter name=\"command\">echo BAD</parameter></invoke>\n",
+            "```\n",
+            "TASK_COMPLETE"
+        );
+        assert!(task_text_calls(prose_unclosed_tag).is_none(), "unclosed prose <tool_call> must not expose fenced <invoke>");
+
+        let prose_func_before_fence = concat!(
+            "See <function=foo>\n",
+            "```xml\n",
+            "<tool_call><function=write><parameter=path>x</parameter><parameter=content>y</parameter></function></tool_call>\n",
+            "```\n",
+            "TASK_COMPLETE"
+        );
+        assert!(task_text_calls(prose_func_before_fence).is_none(), "prose <function=foo> must not expose fenced tool_call");
+
+        let line_start_func_before_fence = concat!(
+            "<function=foo>\n",
+            "```xml\n",
+            "<invoke name=\"run_shell_command\"><parameter name=\"command\">echo BAD</parameter></invoke>\n",
+            "```\n",
+            "</function>"
+        );
+        if let Some(calls) = task_text_calls(line_start_func_before_fence) {
+            assert!(
+                calls.iter().all(|c| get(c, "task_text_error") != &Null && text(c, "tool") != "run_shell_command"),
+                "line-start <function=foo> before fence must never execute fenced invoke: {calls:?}"
+            );
+        }
+        let line_start_func_done = format!("{line_start_func_before_fence}\nTASK_COMPLETE");
+        assert!(task_text_calls(&line_start_func_done).is_none(), "completed reply with <function=foo> before fence must return None");
+
+        // 3. Nested ```json inside ```markdown must NOT prematurely close the outer fence, and unclosed ```` must not enter inner ```json.
+        let nested_info_fence = concat!(
+            "```markdown\n",
+            "```json\n",
+            "{\"tool\":\"run_shell_command\",\"args\":{\"command\":\"echo BAD\"}}\n",
+            "```\n",
+            "```"
+        );
+        assert!(task_text_calls(nested_info_fence).is_none(), "nested ```json inside ```markdown must stay masked");
+
+        let unclosed_four_tick = concat!(
+            "````markdown\n",
+            "```json\n",
+            "{\"tool\":\"run_shell_command\",\"args\":{\"command\":\"echo BAD\"}}\n",
+            "```\n"
+        );
+        assert!(task_text_calls(unclosed_four_tick).is_none(), "unclosed 4-backtick outer fence must not execute inner ```json");
+
+        // 4. Prose unmatched backtick before a live tool call on the same line must NOT eat the tool call.
+        let prose_bt_xml = "Using PowerShell `n escape: <tool_call><function=run_shell_command><parameter=command>echo \"a`nb\"</parameter></function></tool_call>";
+        let parsed_bt = task_text_calls(prose_bt_xml).expect("prose backtick must not corrupt following tool_call");
+        assert_eq!(text(&parsed_bt[0], "tool"), "run_shell_command");
+        assert_eq!(text(get(&parsed_bt[0], "args"), "command"), "echo \"a`nb\"");
+
+        let prose_bt_json = "Note `n: {\"tool\":\"write\",\"args\":{\"path\":\"a.ps1\",\"content\":\"$x = `n\"}}";
+        let parsed_bt_json = task_text_calls(prose_bt_json).expect("prose backtick must not corrupt following JSON tool call");
+        assert_eq!(text(&parsed_bt_json[0], "tool"), "write");
+        assert_eq!(text(get(&parsed_bt_json[0], "args"), "content"), "$x = `n");
+
+        // 5. stream::namespaced_tool_calls must skip fenced <invoke> examples.
+        let fenced_stream_invoke = "```xml\n<invoke name=\"read\"><path>secret.txt</path></invoke>\n```\nTASK_COMPLETE";
+        let (_, stream_calls) = super::stream::namespaced_tool_calls(fenced_stream_invoke);
+        assert!(stream_calls.is_empty(), "fenced <invoke> must not be rewritten into live wire tool_calls");
+
+        // 6. Ordinary prose mentioning closing XML tags must not false-positive in unsupported_tool_markup,
+        // while standalone orphan closing lines still trigger repair.
+        assert!(!unsupported_tool_markup("The XML element </parameter> closes a parameter in that schema."));
+        assert!(unsupported_tool_markup("Done writing.\n</parameter>\n</function>\n</tool_call>"));
+
+        // 7. is_transient_provider_failure must reject HTTP 400 even if body mentions timeout/empty.
+        assert!(!is_transient_provider_failure("HTTP 400: request timeout in schema field", 400));
+        assert!(!is_transient_provider_failure("Bad request: empty response format", 400));
+        assert!(is_transient_provider_failure("HTTP 429: rate limit", 429));
+        assert!(is_transient_provider_failure("HTTP 503: overloaded", 503));
+
+        // 8. needs_user_only_input without a question mark must pause cleanly and record pending_user_question (not nag in a loop).
+        let st_init = desktop_chat_state(&dir, "json", "yolo", "list,read,write,run_shell_command");
+        let send = dispatch(st_init, &dir, "send", obj(vec![("draft", s("Deploy the app. Do not stop until done."))]));
+        let st1 = get(&send, "state").clone();
+        let eff1 = get(&send, "effect").clone();
+        let ask_creds = "I cannot proceed without your API key. Please provide it so I can continue.";
+        let r_cred = dispatch(st1, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff1, "model_ticket").clone()),
+            ("data", s(&http_json_response(&openai_reply(ask_creds)))),
+        ]));
+        assert_eq!(get(&r_cred, "effect"), &Null, "user-only credential request without '?' must pause instead of looping");
+        assert_ne!(get(&chat(get(&r_cred, "state")), "pending_user_question"), &Null, "pending_user_question must be recorded");
+
+        // 9. Main-chat finish_reason=length continuation must NOT double-append the assistant reply.
+        let st_len_init = desktop_chat_state(&dir, "json", "yolo", "list,read,write,run_shell_command");
+        let send_len = dispatch(st_len_init, &dir, "send", obj(vec![("draft", s("Build everything. Do not stop until done."))]));
+        let st_l1 = get(&send_len, "state").clone();
+        let eff_l1 = get(&send_len, "effect").clone();
+        let trunc_reply = obj(vec![("choices", Arr(vec![obj(vec![
+            ("index", Num("0".into())),
+            ("message", obj(vec![("role", s("assistant")), ("content", s("Partial answer cut off mid-sentence"))])),
+            ("finish_reason", s("length")),
+        ])]))]);
+        let r_len = dispatch(st_l1, &dir, "network_result", obj(vec![
+            ("purpose", s("model")),
+            ("model_ticket", get(&eff_l1, "model_ticket").clone()),
+            ("data", s(&http_json_response(&trunc_reply))),
+        ]));
+        assert_eq!(text(get(&r_len, "effect"), "purpose"), "model", "truncated main-chat reply must continue");
+        let msgs_len = array(&chat(get(&r_len, "state")), "messages");
+        let partial_count = msgs_len
+            .iter()
+            .filter(|m| text(m, "role") == "assistant" && text(m, "content").contains("Partial answer cut off mid-sentence"))
+            .count();
+        assert_eq!(partial_count, 1, "interrupted continuation must record the partial assistant reply exactly once, not duplicate it");
+
+        // 10. inspect/compare XML content parameter still trims whitespace.
+        let inspect_xml = "<tool_call><function=inspect><parameter=path>a.txt</parameter><parameter=content> complete_digest </parameter></function></tool_call>";
+        let inspect_calls = task_text_calls(inspect_xml).expect("inspect XML call must parse");
+        assert_eq!(text(get(&inspect_calls[0], "args"), "content"), "complete_digest");
 
         let _ = fs::remove_dir_all(&dir);
     }}

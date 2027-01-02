@@ -166,7 +166,7 @@ pub(super) fn start(st:&mut Json,p:&Json)->Result<Json>{
  harness::allowed_tool(st,p)?;let agent=target(st,p)?;let images=harness::parent_request_images(st)?;let(mut next,connection)=prospective(st,p,agent)?;
  if text(p,"delegate_review_guard")!=review_guard(st,p,get(get(&next,"task_run"),"agent"),connection){return Err("Delegation owner, child or model settings changed after review; no child was started. Review the current destination again".into());}
  put(&mut next,"steps",Num((number(st,"steps")+1).to_string()));let mut run=get(&next,"task_run").clone();put(&mut run,"attachments",Arr(images));put(&mut run,"connection",Num(connection.to_string()));put(&mut run,"observations",Arr(vec![]));put(&mut next,"task_run",run);
- put(&mut next,"pending",Null);put(&mut next,"dialog",Null);put(&mut next,"agent_pending",Bool(false));put(&mut next,"agent_running",Bool(false));record_status(&mut next,"started",&format!("Actual child request prepared on configured connection{connection}; waiting for its owned response"),"");let effect=model_effect_at(&mut next,connection)?;*st=next;Ok(effect)
+ put(&mut next,"pending",Null);put(&mut next,"dialog",Null);put(&mut next,"agent_pending",Bool(false));put(&mut next,"agent_running",Bool(false));put(&mut next,"tool_progress_seq",Num("0".into()));record_status(&mut next,"started",&format!("Actual child request prepared on configured connection{connection}; waiting for its owned response"),"");let effect=model_effect_at(&mut next,connection)?;*st=next;Ok(effect)
 }
 pub(super) fn start_parallel(st:&mut Json,p:&Json)->Result<Json>{
  let normalized=unwrap_args(p);
@@ -370,7 +370,12 @@ fn resume_parallel(st:&mut Json)->Result<Json>{
   }
   let is_tool_proposal = parse(reply.trim()).is_ok_and(|proposed| matches!(proposed, Obj(_)) && get(&proposed, "tool") != &Null);
   if !is_tool_proposal {
-   if lane_interrupted && !lane_stop_reason.contains("model_context_window_exceeded") {
+   if lane_interrupted {
+    if lane_stop_reason.contains("model_context_window_exceeded") {
+     let settled=settle(&mut state,"Child request result: failed. Reason: Child request exceeded model context window.","failed")?;
+     *st=state;
+     return Ok(settled.unwrap_or(Null));
+    }
     let feedback="Your previous reply was cut off before finishing. Continue from where it stopped, run any remaining tool calls, verify the result, and finish with TASK_COMPLETE only when done.";
     let next=super::continue_stalled_reply(&mut state,&reply,"lane_interrupted",feedback,"Continuing truncated child lane")?;
     return lane_settle_or_return(st,state,&batch,index,next,"Child reply stopped at output limit");
@@ -464,7 +469,14 @@ fn retry_lane_same_connection(st:&mut Json,batch:&mut Json,index:usize,lane:&Jso
   return Ok(None);
  }
  let delay_ms=retry_after.map(|secs|secs.clamp(1,3)*1000).unwrap_or(if attempt==0{150}else{350});
- if delay_ms>0 {std::thread::sleep(std::time::Duration::from_millis(delay_ms));}
+ let mut slept=0u64;
+ while slept<delay_ms {
+  if super::execution::cancelled() { return Ok(None); }
+  let step=(delay_ms-slept).min(50);
+  std::thread::sleep(std::time::Duration::from_millis(step));
+  slept+=step;
+ }
+ if super::execution::cancelled() { return Ok(None); }
  let mut retry_state=lane_state(st,batch,index)?;
  let inputs=obj(vec![("purpose",s("model")),("model_ticket",get(lane,"ticket").clone()),("error",s(error)),("sent",Bool(true))]);
  harness::finish_attempt(&mut retry_state,&inputs,"error");
@@ -472,6 +484,17 @@ fn retry_lane_same_connection(st:&mut Json,batch:&mut Json,index:usize,lane:&Jso
  put(&mut retry_state,"schedule_route_override",Bool(true));
  put(&mut retry_state,"schedule_route_connection",Num(current.to_string()));
  match model_request_at(&mut retry_state,current,false){
+  Ok(_) if get(&retry_state,"harness_route_waiting")!=&Null=>{
+   put(&mut retry_state,"harness_route_waiting",Null);put(&mut retry_state,"busy",Bool(false));
+   let mut lanes=array(batch,"lanes");
+   if let Some(next)=lanes.get_mut(index){
+    put(next,"retry",Bool(true));put(next,"retry_after_seconds",Null);
+    put(next,"transient_retries",Num((attempt+1).to_string()));
+   }
+   put(batch,"lanes",Arr(lanes));
+   save_lane_state(batch,index,&retry_state,"queued");
+   Ok(None)
+  }
   Ok(mut effect) if text(&effect,"purpose")=="model"=>{
    let profile=array(&retry_state,"profiles").get(current).cloned().ok_or("Parallel retry connection is missing")?;
    let limit=super::provider::streams(&profile).max(1);
