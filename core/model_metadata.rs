@@ -40,6 +40,7 @@ pub(super) fn expected(st:&Json,inputs:&Json)->bool{
 }
 fn clear(st:&mut Json){for key in ["metadata_pending","metadata_binding","metadata_record","metadata_error","metadata_version","metadata_version_error"]{put(st,key,Null);}}
 pub(super) fn reconcile(st:&mut Json,action:&str)->bool{
+    if super::super::busy_nav_preview_active(){return false;}
     let reset=matches!(action,"cancel"|"resume"|"close"|"back"|"profile_edit"|"profile_new"|"connect_llm"|"home_server"|"profile_save");
     let changed=get(st,"metadata_binding")!=&Null && identity(get(st,"edit")).ok().as_ref()!=Some(get(st,"metadata_binding"));
     if reset||changed {

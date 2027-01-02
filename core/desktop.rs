@@ -4251,10 +4251,21 @@ pub(crate) fn preview_busy_navigation(
 }
 
 pub(crate) fn merge_busy_navigation(state: &mut Json, nav: &Json) -> Option<Json> {
+    merge_busy_navigation_inner(state, nav, false)
+}
+
+pub(crate) fn merge_busy_navigation_after_error(state: &mut Json, nav: &Json) -> Option<Json> {
+    // The failed worker result is discarded, so a dialog still on app.state is
+    // the panel the operation started from, not a new approval. Keep the panel
+    // the user opened while that operation was running.
+    merge_busy_navigation_inner(state, nav, true)
+}
+
+fn merge_busy_navigation_inner(state: &mut Json, nav: &Json, keep_launch_dialog: bool) -> Option<Json> {
     if get(get(state, "rc"), "active") == &Bool(true) {
         return None;
     }
-    if get(state, "dialog") != &Null {
+    if !keep_launch_dialog && get(state, "dialog") != &Null {
         return None;
     }
     let page = text(nav, "page");

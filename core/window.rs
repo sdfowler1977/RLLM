@@ -1751,8 +1751,11 @@ fn finish() {
                 }
                 if let Some(nav) = busy_nav.as_ref() {
                     let mut state = app.state.clone();
-                    if let Some(ui) = super::merge_busy_navigation(&mut state, nav) {
+                    if let Some(mut ui) = super::merge_busy_navigation_after_error(&mut state, nav) {
                         app.state = state;
+                        if !pending.is_empty() {
+                            put(&mut ui, "draft", s(&window_text(app.draft)));
+                        }
                         adopt(app, ui, true);
                     } else {
                         app.ui = super::application::ui(&app.state);

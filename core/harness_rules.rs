@@ -600,6 +600,7 @@ struct PhoneReview{tool:String,tree:String,mode:String,granted:bool}
 fn phone_reviews()->&'static std::sync::Mutex<Option<PhoneReview>>{static CELL:std::sync::OnceLock<std::sync::Mutex<Option<PhoneReview>>>=std::sync::OnceLock::new();CELL.get_or_init(||std::sync::Mutex::new(None))}
 fn phone_review_of(v:&Json)->(String,String,bool){(text(v,"reviewed_tree"),text(v,"reviewed_phone_mode"),boolean(v,"reviewed_phone_granted"))}
 fn remember_phone_folder(st:&mut Json){
+ if super::super::busy_nav_preview_active(){return;}
  let tool=text(get(st,"pending"),"tool");
  let Ok(mut slot)=phone_reviews().lock() else{return;};
  if phone_folder_tool(&tool){

@@ -148,7 +148,7 @@ pub(super) fn consume(st: &mut Json, root: &str, action: &str, inputs: &Json) ->
 /// recreated Activity re-binds to the live turn by that identity. The turn
 /// operation retires the identity once the turn really ends, and an uncertain
 /// remote completion is never adopted and never replayed.
-pub(super) fn interrupt(st: &mut Json) { retire(&text(get(st,"operation_expected"),"ticket"));retire_drive(&text(get(st,"drive_expected"),"ticket"));put(st,"operation_expected",Null);put(st,"drive_expected",Null); }
+pub(super) fn interrupt(st: &mut Json) { if crate::busy_nav_preview_active(){return;} retire(&text(get(st,"operation_expected"),"ticket"));retire_drive(&text(get(st,"drive_expected"),"ticket"));put(st,"operation_expected",Null);put(st,"drive_expected",Null); }
 
 /// Called only for a final admitted local-tool effect, after existing permission
 /// and resource checks. Network/web/MCP/revision callbacks keep their own owners.

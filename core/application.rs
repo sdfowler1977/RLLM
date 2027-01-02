@@ -6096,7 +6096,7 @@ fn event_inner_with_completion(v: &Json, provider_bytes: Option<&[u8]>) -> Resul
         app_observation::interrupt(&mut st);put(&mut st,"busy",Bool(false));let reason=text(inputs,"error").chars().take(512).map(|c|if c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'){'\u{fffd}'}else{c}).collect::<String>();put(&mut st,"notice",s(&format!("Usage observation unavailable: {}. No new observation was adopted; retry requires an explicit read.",if reason.is_empty(){"Android usage access or unlocked user storage is unavailable"}else{&reason})));
         let display=ui(&st);return Ok(obj(vec![("state",st),("ui",display),("effect",Null)]));
     }
-    let app_navigation_cancel=matches!(action,"close"|"back") && get(&st,"apps_expected")!=&Null;
+    let app_navigation_cancel=matches!(action,"close"|"back") && get(&st,"apps_expected")!=&Null && !crate::busy_nav_preview_active();
     if app_navigation_cancel {app_observation::interrupt(&mut st);put(&mut st,"busy",Bool(false));}
     if matches!(action,"cancel"|"resume"){app_observation::interrupt(&mut st);}
     let resume_interrupted_cleanup=if matches!(action,"cancel"|"resume"){harness::mcp_client_resume_interrupt(&st)}else{Arr(vec![])};
