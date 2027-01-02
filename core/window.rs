@@ -1,14 +1,14 @@
 //! The Windows window. The core says what is on screen, `arrange` lays it out for
 //! a desktop window, `raster` draws it, and this file owns the window itself:
 //! the pixel surface, the text boxes, the pointer and the keyboard.
-use super::{advance_shown, get, obj, s, text, Bool, Json, Null, Num, Result, Vault};
+use super::{advance_shown, get, obj, s, text, Bool, BusyNav, Json, Null, Num, Result, Vault};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[path = "arrange.rs"]
-mod arrange;
+pub(super) mod arrange;
 #[path = "picture.rs"]
 mod picture;
 #[path = "raster.rs"]
@@ -39,6 +39,7 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_XBUTTONUP: u32 = 0x020C;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP: u32 = 0x8000;
@@ -439,7 +440,7 @@ struct App {
     modal_scroll: i32,
     page_at: BTreeMap<String, usize>,
     busy: bool,
-    busy_session: super::BusySession,
+    busy_nav: BusyNav,
     tick: u32,
     note: String,
     menu: bool,
@@ -448,6 +449,7 @@ struct App {
     /// Last text accepted for each dialog edit. An unfocused control that has moved off this value still holds a user edit.
     field_sync: BTreeMap<String, String>,
     synced_draft: String,
+    inflight_send_draft: String,
     draft_lines: i32,
     dpi: u32,
     width: i32,
@@ -460,6 +462,7 @@ struct App {
     /// Where the button went down, so a press survives the page being laid out
     /// again underneath it (a reply streaming in while Cancel is clicked).
     press_at: Option<(i32, i32)>,
+    press_action: Option<String>,
     tracking: bool,
     fonts: [isize; FONTS],
     lines: [i32; FONTS],
@@ -1476,23 +1479,25 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
     }
     let page = text(&app.ui, "page");
     let messages = elements(&app.ui, "messages");
-    // A navigation the user is not in the middle of typing may start at the top.
-    // A refresh while a field is focused keeps the offset and the focused control.
-    if !typing && (page != before.0 || text(&app.ui, "conversation_id") != before.1) {
+    let dialog = identity(&app.ui);
+    let changed = dialog != before.3;
+    // A settled navigation explicitly moved the user to another page, chat, or
+    // dialog; only in-place refreshes keep the focused text box's state.
+    let navigated = settled && (page != before.0 || changed_chat || changed);
+    let keep_typing = typing && !navigated;
+    if !keep_typing && (page != before.0 || changed_chat) {
         app.scroll = 0;
         app.stick = true;
     }
-    if !typing && messages.len() > before.2 && messages.last().map(|message| text(message, "role") == "user").unwrap_or(false) {
+    if !keep_typing && messages.len() > before.2 && messages.last().map(|message| text(message, "role") == "user").unwrap_or(false) {
         app.stick = true;
     }
-    let dialog = identity(&app.ui);
-    let changed = dialog != before.3;
-    if changed && !typing {
+    if changed && !keep_typing {
         drop_fields(app);
         app.modal_scroll = 0;
         app.field_sync.clear();
     }
-    if !typing && (page != before.0 || changed) {
+    if !keep_typing && (page != before.0 || changed) {
         app.menu = false;
     }
     tune(app);
@@ -1504,7 +1509,7 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
         app.draft_lines = lines;
         place(app);
     }
-    if settled && !typing {
+    if settled && !keep_typing {
         unsafe {
             let focused = GetFocus();
             if !dialog.is_empty() {
@@ -1517,6 +1522,8 @@ fn adopt(app: &mut App, ui: Json, settled: bool) {
                 }
             } else if page == "chat" && focused != app.draft && !app.fields.iter().any(|(_, hwnd, _)| *hwnd == focused) {
                 SetFocus(app.draft);
+            } else if page != "chat" && focused != app.frame {
+                SetFocus(app.frame);
             }
         }
     }
@@ -1562,24 +1569,30 @@ fn launch(action: String) {
                 invalidate(app.frame);
                 return None;
             }
-            if super::application::is_busy_safe_navigation(&name) {
-                match app.busy_session.navigate(&app.state, &app.root, &name, &extra) {
+            if get(get(&app.state, "rc"), "active") != &Bool(true) {
+                let name = action.split_once('#').map(|(n, _)| n).unwrap_or(action.as_str());
+                let inputs = inputs_from(app, name);
+                match app.busy_nav.apply_action(&app.state, &app.ui, &app.root, &action, inputs) {
                     Ok(Some(ui)) => {
                         app.menu = false;
-                        adopt(app, ui, false);
-                    }
-                    Ok(None) => {
-                        if name == "close" || name == "back" {
-                            app.pending_back = action;
-                        }
+                        adopt(app, ui, true);
+                        return None;
                     }
                     Err(error) => {
                         toast(app, &error);
                         place(app);
                         invalidate(app.frame);
+                        return None;
                     }
+                    Ok(None) => {}
                 }
-                return None;
+            }
+            if action == "close" || action == "back" || action == "menu:close" {
+                app.pending_back = action;
+            } else {
+                toast(app, "Wait for the current operation or cancel it");
+                place(app);
+                invalidate(app.frame);
             }
             return None;
         }
@@ -1591,11 +1604,22 @@ fn launch(action: String) {
         }
         super::set_cancel_flag(false);
         app.busy = true;
-        app.busy_session.start();
+        app.busy_nav.reset();
+        WORKER_ACTIVE.store(true, Ordering::Release);
         app.tick = 0;
         app.menu = false;
-        app.synced_draft = window_text(app.draft);
-        WORKER_ACTIVE.store(true, Ordering::Release);
+        let current_draft = window_text(app.draft);
+        if name == "send" && get(get(&app.state, "rc"), "active") != &Bool(true) {
+            app.inflight_send_draft = current_draft;
+            set_text(app.draft, "");
+            app.synced_draft.clear();
+            app.draft_lines = 1;
+            place(app);
+            invalidate(app.frame);
+        } else {
+            app.inflight_send_draft.clear();
+            app.synced_draft = current_draft;
+        }
         unsafe { SetTimer(app.frame, 1, 40, 0); }
         Some((app.state.clone(), Vault { path: app.vault.path.clone(), key: app.vault.key }, app.root.clone(), inputs, name))
     })
@@ -1635,8 +1659,20 @@ fn launch(action: String) {
         WORKER_ACTIVE.store(false, Ordering::Release);
         with_app(|app| {
             app.busy = false;
-            app.busy_session.reset();
+            app.busy_nav.reset();
             app.tick = 0;
+            let inflight = std::mem::take(&mut app.inflight_send_draft);
+            if !inflight.is_empty() {
+                let existing = window_text(app.draft);
+                let mut restored = inflight;
+                if !existing.is_empty() {
+                    restored.push(char::from(10));
+                    restored.push_str(&existing);
+                }
+                set_text(app.draft, &restored);
+                app.synced_draft = restored;
+                app.draft_lines = draft_lines(app);
+            }
             unsafe { KillTimer(app.frame, 1); }
             toast(app, &format!("Could not start background operation: {error}"));
             place(app);
@@ -1686,7 +1722,8 @@ fn finish() {
         unsafe { KillTimer(app.frame, 1); }
         match finished.result {
             Ok((mut state, mut ui, vault)) => {
-                app.busy_session.merge_finished(&mut state, &mut ui);
+                app.inflight_send_draft.clear();
+                app.busy_nav.reconcile_finished(&mut state, &mut ui);
                 let before = text(&app.state, "notice");
                 let said = text(&state, "notice");
                 if let Some(tree) = chosen_work_tree(&state) {
@@ -1703,22 +1740,27 @@ fn finish() {
                 adopt(app, ui, true);
             }
             Err(error) => {
-                app.busy_session.reset();
+                let inflight = std::mem::take(&mut app.inflight_send_draft);
+                app.busy_nav.reset();
                 let active_id = text(&app.state, "active");
                 let pending = super::pending_local_steers(&active_id);
                 super::clear_local_steers();
+                adopt(app, super::application::ui(&app.state), true);
+                let existing = window_text(app.draft);
                 if !pending.is_empty() {
                     let mut combined = pending.join("\n");
-                    let existing = window_text(app.draft);
-                    if !existing.trim().is_empty() {
+                    if !existing.trim().is_empty() && existing.trim() != combined.trim() {
                         combined.push('\n');
                         combined.push_str(existing.trim());
                     }
                     set_text(app.draft, &combined);
                     app.synced_draft = combined;
                     app.draft_lines = draft_lines(app);
+                } else if existing.trim().is_empty() && !inflight.trim().is_empty() {
+                    set_text(app.draft, &inflight);
+                    app.synced_draft = inflight;
+                    app.draft_lines = draft_lines(app);
                 }
-                app.ui = super::application::ui(&app.state);
                 toast(app, &error);
                 place(app);
                 invalidate(app.frame);
@@ -1793,12 +1835,9 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             if let Some(ui) = shown {
                 with_app(|app| {
                     if app.busy {
-                        if let Some(live) = app.busy_session.on_shown(&app.state, ui, &mut app.ui) {
-                            adopt(app, live, false);
-                        } else {
-                            place(app);
-                            invalidate(app.frame);
-                        }
+                        let chat_id = text(&app.state, "active");
+                        let ui = app.busy_nav.merge_shown(ui, &app.ui, &chat_id);
+                        adopt(app, ui, false);
                     }
                 });
             }
@@ -1905,10 +1944,25 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
                 return 1;
             }
         }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                let previous = app.pressed.take();
+                app.press_at = None;
+                app.press_action = None;
+                app.thumb_drag = None;
+                invalidate_hit(app, previous);
+            });
+            return 0;
+        }
         WM_LBUTTONDOWN => {
             with_app(|app| {
                 app.press_at = Some(point);
                 app.pressed = hit_at(app, point.0, point.1);
+                app.press_action = app
+                    .pressed
+                    .and_then(|index| app.scene.hits.get(index))
+                    .map(|hit| hit.action.clone())
+                    .filter(|action| !action.is_empty());
                 app.thumb_drag = app.pressed.filter(|&i| app.scene.hits[i].action == "scroll:thumb").map(|_| (point.1,app.scroll));
                 invalidate_hit(app, app.pressed);
             });
@@ -1916,17 +1970,32 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
             return 0;
         }
         WM_LBUTTONUP => {
-            unsafe { ReleaseCapture(); }
-            if with_app(|app| {let dragged=app.thumb_drag.take().is_some();if dragged{app.pressed=None;app.press_at=None;}dragged}).unwrap_or(false){return 0;}
             let action = with_app(|app| {
+                if app.thumb_drag.take().is_some() {
+                    let previous = app.pressed.take();
+                    app.press_at = None;
+                    app.press_action = None;
+                    invalidate_hit(app, previous);
+                    return None;
+                }
                 let now = hit_at(app, point.0, point.1);
-                let fire = if now.is_some() && now == app.pressed { now.and_then(|index| app.scene.hits.get(index)).map(|hit| hit.action.clone()) } else { None };
+                let now_action = now
+                    .and_then(|index| app.scene.hits.get(index))
+                    .map(|hit| hit.action.clone())
+                    .filter(|action| !action.is_empty());
+                let fire = if now_action.is_some() && now_action == app.press_action {
+                    now_action
+                } else {
+                    None
+                };
                 invalidate_hit(app, app.pressed);
                 app.pressed = None;
                 app.press_at = None;
+                app.press_action = None;
                 fire
             })
             .flatten();
+            unsafe { ReleaseCapture(); }
             if let Some(action) = action {
                 activate(action);
             }
@@ -2520,13 +2589,14 @@ fn session(frame: isize, state: Json, ui: Json, vault: Vault, root: String) -> A
         modal_scroll: 0,
         page_at: BTreeMap::new(),
         busy: false,
-        busy_session: super::BusySession::default(),
+        busy_nav: BusyNav::default(),
         tick: 0,
         note: String::new(),
         menu: false,
         pending_back: String::new(),
         field_sync: BTreeMap::new(),
         synced_draft: String::new(),
+        inflight_send_draft: String::new(),
         draft_lines: 1,
         dpi,
         width: area.right.max(1),
@@ -2537,6 +2607,7 @@ fn session(frame: isize, state: Json, ui: Json, vault: Vault, root: String) -> A
         thumb_drag: None,
         pressed: None,
         press_at: None,
+        press_action: None,
         tracking: false,
         fonts: [0; FONTS],
         lines: [16; FONTS],
